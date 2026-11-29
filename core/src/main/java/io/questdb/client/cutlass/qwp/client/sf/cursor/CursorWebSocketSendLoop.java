@@ -34,8 +34,8 @@ import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.qwp.client.DurableAckTiers;
 import io.questdb.client.cutlass.qwp.client.NativeBufferWriter;
 import io.questdb.client.cutlass.qwp.client.QwpAuthFailedException;
+import io.questdb.client.cutlass.qwp.client.QwpCapabilityMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpCredentialUnavailableException;
-import io.questdb.client.cutlass.qwp.client.QwpDurableAckMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpIngressRoleRejectedException;
 import io.questdb.client.cutlass.qwp.client.QwpRoleMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpVersionMismatchException;
@@ -532,17 +532,17 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     // capability-gap recycle rests on. A CONSTANT credential never sets it (it stays fatal), and
     // foreground reconnects never set it either. Write-once alongside terminalError.
     private volatile QwpAuthFailedException authTerminal;
-    // Typed marker for a durable-ack CAPABILITY-GAP terminal: set (before the
+    // Typed marker for a server CAPABILITY-GAP terminal: set (before the
     // terminalError latch, so a checkError() caller that observes the latch is
     // guaranteed to observe this marker too) when a reconnect sweep threw
-    // QwpDurableAckMismatchException. The orphan drainer consults it to route
-    // a mid-drain capability gap into its budgeted settle-retry
-    // (BackgroundDrainer.connectWithDurableAckRetry) instead of quarantining
-    // the slot on the first sweep. Foreground reconnects never set this marker;
-    // they keep retrying after a successful initial connection. Write-once alongside
-    // terminalError: the only writer runs on the I/O thread under the same
-    // first-writer-wins latch.
-    private volatile QwpDurableAckMismatchException capabilityGapTerminal;
+    // QwpCapabilityMismatchException (durable-ack or strict-transaction). The
+    // orphan drainer consults it to route a mid-drain capability gap into its
+    // budgeted settle-retry (BackgroundDrainer.connectWithDurableAckRetry)
+    // instead of quarantining the slot on the first sweep. Foreground reconnects
+    // never set this marker; they keep retrying after a successful initial
+    // connection. Write-once alongside terminalError: the only writer runs on
+    // the I/O thread under the same first-writer-wins latch.
+    private volatile QwpCapabilityMismatchException capabilityGapTerminal;
     // Failed-stop hand-off callback: set when an owner could not stop the I/O
     // thread and must defer worker-reachable cleanup until the thread exits.
     // Read strictly after shutdownLatch.countDown(); see delegateClose().
@@ -1181,7 +1181,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                     }
                     return c;
                 }
-            } catch (QwpAuthFailedException | QwpDurableAckMismatchException
+            } catch (QwpAuthFailedException | QwpCapabilityMismatchException
                      | WebSocketUpgradeException e) {
                 // Terminal across all configured endpoints per sf-client.md sections
                 // 8.1 (durable-ack mismatch) and 13.3 (auth). Version mismatch is
@@ -1392,7 +1392,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * terminal). Package-private on purpose -- the foreground sender must
      * not branch on it (spec'd loud-fail, sf-client.md section 8.1).
      */
-    QwpDurableAckMismatchException capabilityGapTerminal() {
+    QwpCapabilityMismatchException capabilityGapTerminal() {
         return capabilityGapTerminal;
     }
 
@@ -2286,12 +2286,12 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                             phase, attempts, e.getMessage());
                     lastLogNanos = now;
                 }
-            } catch (QwpDurableAckMismatchException e) {
+            } catch (QwpCapabilityMismatchException e) {
                 if (endpointPolicyFailureIsTerminal()) {
                     // Orphans hand a capability gap back to BackgroundDrainer's
                     // settle budget.
-                    LOG.error("durable-ack mismatch during {} -- won't retry: {}",
-                            phase, e.getMessage());
+                    LOG.error("{} during {} -- won't retry: {}",
+                            e.getErrorPrefix(), phase, e.getMessage());
                     if (terminalError == null) {
                         // Publish the marker before terminalError, which is the
                         // volatile first-writer-wins latch observed by the owner.
@@ -2303,7 +2303,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                             SenderError.Category.PROTOCOL_VIOLATION,
                             SenderError.Policy.TERMINAL,
                             SenderError.NO_STATUS_BYTE,
-                            "durable-ack-mismatch: " + e.getMessage(),
+                            e.getErrorPrefix() + ": " + e.getMessage(),
                             SenderError.NO_MESSAGE_SEQUENCE,
                             fromFsn,
                             toFsn,
@@ -2319,12 +2319,12 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 lastReconnectError = e;
                 dispatchRetriedEndpointPolicyFailure(
                         SenderError.Category.PROTOCOL_VIOLATION,
-                        "durable-ack-mismatch: " + e.getMessage());
+                        e.getErrorPrefix() + ": " + e.getMessage());
                 long now = System.nanoTime();
                 if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
-                    LOG.warn("{} attempt {}: foreground durable-ack capability is temporarily "
+                    LOG.warn("{} attempt {}: foreground {} capability is temporarily "
                                     + "unavailable; retrying while store-and-forward owns the buffered data -- {}",
-                            phase, attempts, e.getMessage());
+                            phase, attempts, e.getCapabilityName(), e.getMessage());
                     lastLogNanos = now;
                 }
             } catch (QwpCredentialUnavailableException e) {

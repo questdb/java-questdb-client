@@ -1621,7 +1621,8 @@ public abstract class WebSocketClient implements QuietCloseable {
         serverMaxBatchSize = extractMaxBatchSize(response);
 
         // Extract X-QWP-Max-Uncommitted-Rows (optional). Older servers omit it;
-        // a strict transaction then assumes the server's default.
+        // strict transactional senders reject such servers at connect rather than
+        // risk silent partial commits, while non-strict senders ignore the cap.
         serverMaxUncommittedRows = extractMaxUncommittedRows(response);
 
         // Extract the X-QWP-Rollback confirmation (optional). Only a client that

@@ -36,6 +36,7 @@ import io.questdb.client.cutlass.qwp.client.QwpAuthFailedException;
 import io.questdb.client.std.Os;
 import io.questdb.client.cutlass.qwp.client.QwpDurableAckMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpIngressRoleRejectedException;
+import io.questdb.client.cutlass.qwp.client.QwpStrictTransactionMismatchException;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainer;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainerListener;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorWebSocketSendLoop;
@@ -114,6 +115,27 @@ public class BackgroundDrainerDurableAckRetryTest {
         // and cleared the stubs (close() is idempotent). The slot directory
         // itself is the TemporaryFolder rule's job.
         closeAllStubs();
+    }
+
+    @Test(timeout = 60_000)
+    public void testStrictTransactionMismatchUsesSettleBudgetWithoutDurableAckCallbacks() throws Exception {
+        assertMemoryLeak(() -> {
+            CountingListener listener = new CountingListener();
+            ScriptedFactory factory = ScriptedFactory.alwaysFailing(
+                    () -> new QwpStrictTransactionMismatchException("h", 1234));
+            BackgroundDrainer drainer = newDrainer(factory);
+            drainer.setListener(listener);
+            WebSocketClient out = drainer.connectWithDurableAckRetry();
+            assertNull("escalation must signal failure to caller", out);
+            assertEquals(BackgroundDrainer.DrainOutcome.FAILED, drainer.outcome());
+            assertEquals(BackgroundDrainer.DEFAULT_MAX_DURABLE_ACK_MISMATCH_ATTEMPTS, factory.calls.get());
+            assertEquals("strict mismatch must not fire onDurableAckUnavailable", 0, listener.unavailableAttempts.size());
+            assertEquals("strict mismatch must not fire onDurableAckPersistentFailure", 0, listener.persistentFailures.get());
+            String sentinel = slotPath + "/" + OrphanScanner.FAILED_SENTINEL_NAME;
+            assertTrue("expected .failed sentinel at " + sentinel, Files.exists(sentinel));
+            assertNotNull("lastErrorMessage populated", drainer.getLastErrorMessage());
+            TestUtils.assertContains(drainer.getLastErrorMessage(), "server does not support strict transactions");
+        });
     }
 
     @Test(timeout = 60_000)

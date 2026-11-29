@@ -2850,6 +2850,12 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * divided by {@code sender_pool_max}, less one segment with {@code sf_dir}.
          * A sender with no auto-flush trigger (see {@link #disableAutoFlush()}) is
          * in this mode unless {@link #transactional(boolean)} selects the mode.
+         * Requires a server that advertises {@code X-QWP-Max-Uncommitted-Rows} (and
+         * honours {@code FLAG_STRICT}); against an older server the sender fails at
+         * connect with
+         * {@link io.questdb.client.cutlass.qwp.client.QwpStrictTransactionMismatchException}
+         * rather than risk a silent partial commit. Use {@link #transactional(boolean)
+         * transaction=on} against older servers.
          * WebSocket transport only.
          *
          * @param enabled true to enable strict transactional mode; false leaves
@@ -3865,6 +3871,10 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 for (int i = 0, n = hosts.size(); i < n; i++) {
                     wsEndpoints.add(new QwpWebSocketSender.Endpoint(hosts.getQuick(i), ports.getQuick(i)));
                 }
+                // With no auto-flush trigger only flush() commits: a strict transaction of
+                // any size, unless transaction= chose the mode.
+                boolean effectiveStrict = strictTransactional || (!transactionModeSet && !hasAutoFlushTrigger());
+                boolean effectiveTransactional = transactional || effectiveStrict;
                 // The recovery seed inside connect() is the authority on whether a recovered
                 // slot can be replayed: it rebuilds the dictionary from its intact prefix and
                 // then from the surviving frames' own delta sections, and throws
@@ -3900,7 +3910,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                                 symbolDictReset,
                                 actualSymbolDictResetThreshold,
                                 actualSymbolDictResetMaxWaitMillis,
-                                keepaliveIntervalMillis
+                                keepaliveIntervalMillis,
+                                effectiveTransactional,
+                                effectiveStrict
                         );
                     } catch (UnreplayableSlotException e) {
                         // The one failure build() recovers from. The slot's frames reference ids
@@ -3952,12 +3964,6 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             // closing the engine alone would leak the I/O thread,
             // dispatcher daemon, drainer pool, microbatch buffers and
             // WebSocketClient inside the abandoned `connected`.
-            connected.setTransactional(transactional);
-            // With no auto-flush trigger only flush() commits: a strict transaction of
-            // any size, unless transaction= chose the mode.
-            if (strictTransactional || (!transactionModeSet && !hasAutoFlushTrigger())) {
-                connected.setStrictTransactional(true);
-            }
             try {
                 final String rebuildSfDir = sfDir;
                 final String rebuildSenderId = senderId;

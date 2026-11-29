@@ -28,12 +28,15 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import io.questdb.client.ConnectionHealth;
 import io.questdb.client.LineSenderServerException;
 import io.questdb.client.QuestDB;
 import io.questdb.client.Sender;
 import io.questdb.client.SenderError;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.qwp.client.BatchTooLargeForCapException;
+import io.questdb.client.cutlass.qwp.client.QwpConnectionHealthTracker;
+import io.questdb.client.cutlass.qwp.client.QwpStrictTransactionMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.TransactionTooLargeException;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
@@ -59,8 +62,10 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -1590,42 +1595,234 @@ public class QwpLargeTransactionTest {
     }
 
     @Test
-    public void testStrictRowLimitDefaultsWhenNotAdvertised() throws Exception {
+    public void testStrictModeRejectsServerWithoutMaxUncommittedRowsHeader() throws Exception {
+        // Servers that predate X-QWP-Max-Uncommitted-Rows also predate FLAG_STRICT and
+        // silently commit deferred rows in parts at their qwp.max.uncommitted.rows. A
+        // strict sender (explicit transaction=strict or no auto-flush triggers) must fail
+        // at connect rather than risk silent partial commits, while transaction=on keeps
+        // working against the same older server.
         assertMemoryLeak(() -> {
             TxnServer h = new TxnServer();
             try (TestWebSocketServer server = start(h, CAP)) {
-                try (Sender s = Sender.fromConfig(conf(server) + "transaction=strict;")) {
-                    QwpWebSocketSender ws = (QwpWebSocketSender) s;
-                    Assert.assertEquals(0, ws.getServerMaxUncommittedRows());
-                    // Pretend the server default is small to keep the test fast: the
-                    // assumed default applies only while nothing is advertised.
-                    ws.applyServerTransactionLimits(10, false);
-                    writeRows(s, "a", 0, 9);
-                    try {
-                        writeRows(s, "a", 9, 1);
-                        Assert.fail("the 10th row must be refused");
-                    } catch (TransactionTooLargeException e) {
-                        Assert.assertEquals(serverRowLimitError("a", 10), e.getMessage());
+                server.setAdvertisedMaxUncommittedRows(0);
+                String[] strictModes = {
+                        "transaction=strict;",
+                        "auto_flush=off;",
+                        "auto_flush_rows=off;auto_flush_interval=off;",
+                        "transaction=strict;initial_connect_retry=sync;reconnect_max_duration_millis=60000;"
+                };
+                for (String mode : strictModes) {
+                    long startNanos = System.nanoTime();
+                    try (Sender ignored = Sender.fromConfig(conf(server) + mode)) {
+                        Assert.fail("strict mode must reject a server advertising no X-QWP-Max-Uncommitted-Rows: " + mode);
+                    } catch (QwpStrictTransactionMismatchException e) {
+                        Assert.assertEquals("localhost", e.getHost());
+                        Assert.assertEquals(server.getPort(), e.getPort());
+                        Assert.assertEquals(
+                                "WebSocket upgrade failed: server does not support strict transactions [host=localhost, port="
+                                        + server.getPort()
+                                        + ", missing=X-QWP-Max-Uncommitted-Rows]; upgrade the server or use transaction=on",
+                                e.getMessage());
+                        Assert.assertEquals(
+                                ConnectionHealth.FailureClass.OTHER,
+                                QwpConnectionHealthTracker.classify(e, 1L).getFailureClass());
                     }
-                    ws.applyServerTransactionLimits(0, false);
-                    // 0 means "not advertised": the server default applies.
-                    writeRows(s, "a", 9, 1);
-                    s.flush();
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                    Assert.assertTrue("capability mismatch must fail fast, took " + elapsedMs + "ms for " + mode,
+                            elapsedMs < 10_000L);
                 }
+                Assert.assertEquals("zero frames must reach an incapable server", 0, h.frames.size());
+
+                // Enabling strict mode after connecting to an older server is also refused.
+                try (QwpWebSocketSender ws = (QwpWebSocketSender) Sender.fromConfig(conf(server))) {
+                    Assert.assertEquals(0, ws.getServerMaxUncommittedRows());
+                    try {
+                        ws.setStrictTransactional(true);
+                        Assert.fail("late setStrictTransactional(true) must reject an older server");
+                    } catch (QwpStrictTransactionMismatchException e) {
+                        Assert.assertEquals("localhost", e.getHost());
+                        Assert.assertEquals(server.getPort(), e.getPort());
+                    }
+                    Assert.assertFalse(ws.isStrictTransactional());
+                }
+
+                // transaction=on and auto_flush=off;transaction=on keep working on older servers.
+                for (String nonStrict : new String[]{"transaction=on;", "auto_flush=off;transaction=on;"}) {
+                    try (Sender s = Sender.fromConfig(conf(server) + nonStrict)) {
+                        writeRows(s, "t", 0, 10);
+                        s.flush();
+                        Assert.assertTrue(s.drain(5_000));
+                    }
+                }
+                Assert.assertEquals(2, h.commitFrames());
             }
         });
     }
 
     @Test
-    public void testStrictRowLimitIsServerDefaultWhenNotAdvertised() throws Exception {
-        // A server that does not advertise X-QWP-Max-Uncommitted-Rows commits a table on
-        // its own once its default qwp.max.uncommitted.rows of 1,000,000 rows are
-        // uncommitted, so a strict transaction holds at most 999,999 rows of a table.
-        // Rows of one LONG column keep the transaction small.
+    public void testStrictModeAsyncConnectLatchesTerminalAgainstOldServerWithoutSendingFrames() throws Exception {
+        // An async strict sender may buffer rows and deferred frames before the first
+        // handshake runs. When that handshake reaches a server without
+        // X-QWP-Max-Uncommitted-Rows, the loop must latch a startup terminal and never
+        // send a single frame onto the wire.
         assertMemoryLeak(() -> {
             TxnServer h = new TxnServer();
             try (TestWebSocketServer server = start(h, CAP)) {
-                try (QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(conf(server) + "transaction=strict;")) {
+                server.setAdvertisedMaxUncommittedRows(0);
+                CountDownLatch errorLatch = new CountDownLatch(1);
+                AtomicReference<SenderError> receivedError = new AtomicReference<>();
+                try (Sender s = Sender.builder(conf(server)
+                                + "transaction=strict;initial_connect_retry=async;auto_flush_rows=10;")
+                        .errorHandler(err -> {
+                            receivedError.compareAndSet(null, err);
+                            errorLatch.countDown();
+                        })
+                        .build()) {
+                    try {
+                        writeRows(s, "t", 0, 25);
+                    } catch (LineSenderServerException ignore) {
+                        // The I/O loop may latch the terminal before the producer finishes writing.
+                    }
+                    Assert.assertTrue("startup terminal must reach errorHandler",
+                            errorLatch.await(10, TimeUnit.SECONDS));
+                    SenderError err = receivedError.get();
+                    Assert.assertEquals(SenderError.Category.PROTOCOL_VIOLATION, err.getCategory());
+                    Assert.assertEquals(SenderError.Policy.TERMINAL, err.getAppliedPolicy());
+                    TestUtils.assertContains(err.getServerMessage(), "strict-transaction-mismatch");
+                    TestUtils.assertContains(err.getServerMessage(), "X-QWP-Max-Uncommitted-Rows");
+                    try {
+                        s.flush();
+                        Assert.fail("flush() must surface the latched startup terminal");
+                    } catch (LineSenderServerException e) {
+                        Assert.assertEquals(SenderError.Category.PROTOCOL_VIOLATION,
+                                e.getServerError().getCategory());
+                    }
+                }
+                Assert.assertEquals("old server must never receive a strict frame", 0, h.frames.size());
+            }
+        });
+    }
+
+    @Test
+    public void testStrictModeMixedClusterSkipsOldServerAndConnectsToNewServer() throws Exception {
+        // In a rolling-upgrade cluster [old, new], a strict sender skips the older node
+        // that omits X-QWP-Max-Uncommitted-Rows and connects to the capable node.
+        assertMemoryLeak(() -> {
+            TxnServer oldHandler = new TxnServer();
+            TxnServer newHandler = new TxnServer();
+            try (TestWebSocketServer oldServer = start(oldHandler, CAP);
+                 TestWebSocketServer newServer = start(newHandler, CAP)) {
+                oldServer.setAdvertisedMaxUncommittedRows(0);
+                newServer.setAdvertisedMaxUncommittedRows(1_000);
+                newServer.setRollbackSupported(true);
+                String config = "ws::addr=localhost:" + oldServer.getPort()
+                        + ",localhost:" + newServer.getPort()
+                        + ";transaction=strict;auto_flush_rows=10;";
+                try (QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(config)) {
+                    Assert.assertEquals(1_000, s.getServerMaxUncommittedRows());
+                    writeRows(s, "t", 0, 25);
+                    s.flush();
+                    Assert.assertTrue(s.drain(5_000));
+                }
+                Assert.assertEquals("old node must receive no frames", 0, oldHandler.frames.size());
+                Assert.assertEquals("DDC", frameKinds(newHandler));
+                assertOneTransaction(newHandler);
+            }
+        });
+    }
+
+    @Test
+    public void testStrictModeFailoverToOldServerRidesOutWithoutSplitting() throws Exception {
+        // After a strict sender has connected once, a reconnect that lands on an older
+        // server (no X-QWP-Max-Uncommitted-Rows) must neither send strict frames to it
+        // nor kill the sender: store-and-forward holds the transaction under Invariant B
+        // until a capable server returns, then commits it whole.
+        assertMemoryLeak(() -> {
+            int port = TestPorts.findUnusedPort();
+            TxnServer initial = new TxnServer();
+            TxnServer oldHandler = new TxnServer();
+            TxnServer revived = new TxnServer();
+            TestWebSocketServer oldServer = null;
+            TestWebSocketServer revivedServer = null;
+            try (TestWebSocketServer first = start(initial, CAP, port, true)) {
+                try (Sender s = Sender.fromConfig(outageConf(port) + "transaction=strict;auto_flush_rows=10;")) {
+                    writeRows(s, "t", 0, 5);
+                    s.flush();
+                    Assert.assertTrue(s.drain(5_000));
+
+                    first.close();
+                    oldServer = new TestWebSocketServer(oldHandler, false, null, port);
+                    oldServer.setAdvertisedMaxBatchSize(CAP);
+                    oldServer.start();
+                    Assert.assertTrue(oldServer.awaitStart(5, TimeUnit.SECONDS));
+
+                    writeRows(s, "t", 10, 25);
+                    s.flush();
+                    long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                    while (oldServer.upgradeRequestCount() < 2 && System.nanoTime() < deadlineNanos) {
+                        java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+                    }
+                    Assert.assertTrue("sender must probe and reject the older server",
+                            oldServer.upgradeRequestCount() >= 2);
+                    Assert.assertEquals("older server must receive zero strict frames", 0, oldHandler.frames.size());
+
+                    oldServer.close();
+                    oldServer = null;
+                    revivedServer = start(revived, CAP, port, true);
+                    Assert.assertTrue(s.drain(10_000));
+                }
+            } finally {
+                if (oldServer != null) {
+                    oldServer.close();
+                }
+                if (revivedServer != null) {
+                    revivedServer.close();
+                }
+            }
+            Assert.assertEquals("old server must never receive a frame", 0, oldHandler.frames.size());
+            Assert.assertEquals("DDC", frameKinds(revived));
+            assertOneTransaction(revived);
+        });
+    }
+
+    @Test
+    public void testStrictRowLimitDefaultsBeforeFirstConnect() throws Exception {
+        assertMemoryLeak(() -> {
+            int port = TestPorts.findUnusedPort();
+            try (QwpWebSocketSender ws = (QwpWebSocketSender) Sender.fromConfig(
+                    outageConf(port) + "initial_connect_retry=async;transaction=strict;")) {
+                Assert.assertEquals(0, ws.getServerMaxUncommittedRows());
+                // Pretend the server default is small to keep the test fast: the
+                // assumed default applies while no limit is advertised yet.
+                ws.applyServerTransactionLimits(10, false);
+                writeRows(ws, "a", 0, 9);
+                try {
+                    writeRows(ws, "a", 9, 1);
+                    Assert.fail("the 10th row must be refused");
+                } catch (TransactionTooLargeException e) {
+                    Assert.assertEquals(serverRowLimitError("a", 10), e.getMessage());
+                }
+                ws.applyServerTransactionLimits(0, false);
+                // 0 falls back to the 1,000,000 server default before a handshake learns the real cap.
+                writeRows(ws, "a", 9, 1);
+                ws.rollback();
+            }
+        });
+    }
+
+    @Test
+    public void testStrictRowLimitIsServerDefaultBeforeFirstConnect() throws Exception {
+        // Before its first handshake completes, a strict sender assumes the server's
+        // default qwp.max.uncommitted.rows of 1,000,000, so a strict transaction holds
+        // at most 999,999 rows of a table. Rows of one LONG column keep the transaction
+        // small; once a capable server starts, the buffered transaction commits as one.
+        assertMemoryLeak(() -> {
+            int port = TestPorts.findUnusedPort();
+            TxnServer h = new TxnServer();
+            TestWebSocketServer server = null;
+            try {
+                try (QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(
+                        outageConf(port) + "initial_connect_retry=async;transaction=strict;")) {
                     Assert.assertEquals(0, s.getServerMaxUncommittedRows());
                     for (int i = 0; i < 999_999; i++) {
                         s.table("a").longColumn("v", i).atNow();
@@ -1636,10 +1833,15 @@ public class QwpLargeTransactionTest {
                     } catch (TransactionTooLargeException e) {
                         Assert.assertEquals(serverRowLimitError("a", 1_000_000), e.getMessage());
                     }
+                    server = start(h, CAP, port, true);
                     s.flush();
-                    Assert.assertTrue(s.drain(5_000));
+                    Assert.assertTrue(s.drain(10_000));
                 }
                 assertOneTransaction(h);
+            } finally {
+                if (server != null) {
+                    server.close();
+                }
             }
         });
     }
@@ -2895,6 +3097,7 @@ public class QwpLargeTransactionTest {
     private static TestWebSocketServer start(TxnServer h, int cap) throws Exception {
         TestWebSocketServer server = new TestWebSocketServer(h);
         server.setAdvertisedMaxBatchSize(cap);
+        server.setAdvertisedMaxUncommittedRows(QwpConstants.DEFAULT_SERVER_MAX_UNCOMMITTED_ROWS);
         server.start();
         Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
         return server;
@@ -2905,6 +3108,7 @@ public class QwpLargeTransactionTest {
     private static TestWebSocketServer start(TxnServer h, int cap, int port, boolean isRollbackSupported) throws Exception {
         TestWebSocketServer server = new TestWebSocketServer(h, false, null, port);
         server.setAdvertisedMaxBatchSize(cap);
+        server.setAdvertisedMaxUncommittedRows(QwpConstants.DEFAULT_SERVER_MAX_UNCOMMITTED_ROWS);
         server.setRollbackSupported(isRollbackSupported);
         server.start();
         Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));

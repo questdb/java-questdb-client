@@ -724,6 +724,11 @@ public class QwpWebSocketSender implements Sender {
     // commits them on its own (X-QWP-Max-Uncommitted-Rows), 0 when not advertised.
     // Captured on each FOREGROUND handshake, like serverMaxBatchSize.
     private volatile long serverMaxUncommittedRows;
+    // True when the server of the last FOREGROUND handshake did not advertise
+    // X-QWP-Max-Uncommitted-Rows (and therefore predates FLAG_STRICT); false
+    // before the first handshake, while the sender cannot know. Guards late
+    // calls to setStrictTransactional(true) on an already-connected sender.
+    private volatile boolean isServerStrictUnsupported;
     // True when the server of the last FOREGROUND handshake did not confirm
     // X-QWP-Rollback; false before the first handshake, while the sender cannot know.
     // Only reset() of a transaction=on transaction reads it: on a server known to lack
@@ -737,8 +742,10 @@ public class QwpWebSocketSender implements Sender {
     private volatile boolean serverRollbackEnabled;
     // Strict transactional mode (transaction=strict, or a sender with no auto-flush
     // trigger): implies transactional, never lets an open transaction commit in
-    // parts, and close() discards instead of committing. See setStrictTransactional.
-    private boolean strictTransactional;
+    // parts, and close() discards instead of committing. Volatile because
+    // buildAndConnect reads it on the I/O thread during reconnects. See
+    // setStrictTransactional.
+    private volatile boolean strictTransactional;
     // Strict mode only: set when the client buffer cannot take another deferred
     // frame of the open transaction and still commit it. Rejects further rows
     // until flush() or rollback() ends the transaction. The rows accepted before
@@ -1354,6 +1361,57 @@ public class QwpWebSocketSender implements Sender {
             long symbolDictResetMaxWaitMillis,
             long keepaliveIntervalMillis
     ) {
+        return connectWithCredentialSupplier(
+                endpoints, tlsConfig, autoFlushRows, autoFlushBytes, autoFlushIntervalNanos,
+                authorizationHeaderSupplier, durableAckTiers, cursorEngine, closeFlushTimeoutMillis,
+                reconnectMaxDurationMillis, reconnectInitialBackoffMillis, reconnectMaxBackoffMillis,
+                initialConnectMode, errorHandler, errorInboxCapacity, durableAckKeepaliveIntervalMillis,
+                authTimeoutMs, connectTimeoutMs, connectionListener, connectionListenerInboxCapacity,
+                maxFrameRejections, poisonMinEscalationWindowMillis, catchUpCapGapMinEscalationWindowMillis,
+                symbolDictResetEnabled, symbolDictResetThresholdSymbols, symbolDictResetMaxWaitMillis,
+                keepaliveIntervalMillis, false, false
+        );
+    }
+
+    /**
+     * Master connect entry point — also accepts the transactional mode flags
+     * ({@code transactional}, {@code strictTransactional}) before the initial
+     * handshake runs so strict mode can reject servers that do not advertise
+     * {@code X-QWP-Max-Uncommitted-Rows} at connect time.
+     *
+     * @throws LineSenderException if either recycle setting is out of range
+     */
+    public static QwpWebSocketSender connectWithCredentialSupplier(
+            List<Endpoint> endpoints,
+            ClientTlsConfiguration tlsConfig,
+            int autoFlushRows,
+            int autoFlushBytes,
+            long autoFlushIntervalNanos,
+            Supplier<String> authorizationHeaderSupplier,
+            int durableAckTiers,
+            CursorSendEngine cursorEngine,
+            long closeFlushTimeoutMillis,
+            long reconnectMaxDurationMillis,
+            long reconnectInitialBackoffMillis,
+            long reconnectMaxBackoffMillis,
+            Sender.InitialConnectMode initialConnectMode,
+            SenderErrorHandler errorHandler,
+            int errorInboxCapacity,
+            long durableAckKeepaliveIntervalMillis,
+            long authTimeoutMs,
+            int connectTimeoutMs,
+            SenderConnectionListener connectionListener,
+            int connectionListenerInboxCapacity,
+            int maxFrameRejections,
+            long poisonMinEscalationWindowMillis,
+            long catchUpCapGapMinEscalationWindowMillis,
+            boolean symbolDictResetEnabled,
+            int symbolDictResetThresholdSymbols,
+            long symbolDictResetMaxWaitMillis,
+            long keepaliveIntervalMillis,
+            boolean transactional,
+            boolean strictTransactional
+    ) {
         if (symbolDictResetThresholdSymbols <= 0
                 || symbolDictResetThresholdSymbols > QwpConstants.MAX_SYMBOL_DICTIONARY_SIZE / 2) {
             throw new LineSenderException("symbol_dict_reset_threshold must be > 0 and <= ")
@@ -1391,6 +1449,10 @@ public class QwpWebSocketSender implements Sender {
             sender.initialConnectMode = initialConnectMode == null
                     ? Sender.InitialConnectMode.OFF
                     : initialConnectMode;
+            sender.setTransactional(transactional);
+            if (strictTransactional) {
+                sender.setStrictTransactional(true);
+            }
             if (errorHandler != null) {
                 sender.setErrorHandler(errorHandler);
             }
@@ -3886,6 +3948,11 @@ public class QwpWebSocketSender implements Sender {
      * transactional mode; disabling it leaves transactional mode on.
      */
     public void setStrictTransactional(boolean strict) {
+        if (strict && isServerStrictUnsupported) {
+            int idx = currentEndpointIdx;
+            Endpoint ep = idx >= 0 && idx < endpoints.size() ? endpoints.get(idx) : endpoints.get(0);
+            throw new QwpStrictTransactionMismatchException(ep.host, ep.port);
+        }
         this.strictTransactional = strict;
         // The server refuses a strict frame that would reach its limit, rather than
         // commit the transaction in parts.
@@ -4266,6 +4333,7 @@ public class QwpWebSocketSender implements Sender {
     @TestOnly
     public void applyServerTransactionLimits(long maxUncommittedRows, boolean rollbackEnabled) {
         serverMaxUncommittedRows = maxUncommittedRows;
+        isServerStrictUnsupported = maxUncommittedRows <= 0;
         serverRollbackEnabled = rollbackEnabled;
         isServerRollbackDeclined = !rollbackEnabled;
     }
@@ -4758,6 +4826,23 @@ public class QwpWebSocketSender implements Sender {
                                 SenderConnectionEvent.Kind.ENDPOINT_ATTEMPT_FAILED,
                                 ep.host, ep.port, null, SenderConnectionEvent.NO_PORT,
                                 attemptNumber, roundSeq, ackErr);
+                    }
+                    continue;
+                }
+                if (strictTransactional && newClient.getServerMaxUncommittedRows() <= 0) {
+                    newClient.close();
+                    hostTracker.recordRoleReject(idx, false, !background);
+                    QwpStrictTransactionMismatchException strictErr =
+                            new QwpStrictTransactionMismatchException(ep.host, ep.port);
+                    if (terminalUpgradeError == null) {
+                        terminalUpgradeError = strictErr;
+                    }
+                    lastError = strictErr;
+                    if (!background) {
+                        dispatchConnectionEvent(
+                                SenderConnectionEvent.Kind.ENDPOINT_ATTEMPT_FAILED,
+                                ep.host, ep.port, null, SenderConnectionEvent.NO_PORT,
+                                attemptNumber, roundSeq, strictErr);
                     }
                     continue;
                 }
