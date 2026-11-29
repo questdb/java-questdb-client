@@ -984,6 +984,190 @@ public class QwpLargeTransactionTest {
     }
 
     @Test
+    public void testSharedOneArgBudgetSizesStrictSendersToRegisteredCount() throws Exception {
+        // Two strict senders sharing a one-argument SegmentBudget(512k) via
+        // storeAndForwardSharedBudget used to both see maxSharers=1, fill the 512 KiB
+        // buffer together, and deadlock each other for sf_append_deadline_millis on
+        // every call. Each now counts on its share of the live registered count (2),
+        // refuses rows past that share immediately with TransactionTooLargeException,
+        // and commits cleanly; once the sibling closes, the surviving sender recovers
+        // the whole 512 KiB budget.
+        assertMemoryLeak(() -> {
+            String[] modes = {
+                    "auto_flush=off;sf_max_segment_bytes=64k;sf_append_deadline_millis=30000;",
+                    "auto_flush=off;sf_max_segment_bytes=64k;sf_append_deadline_millis=30000;",
+                    "auto_flush_rows=off;auto_flush_interval=off;sf_max_segment_bytes=64k;sf_append_deadline_millis=30000;",
+                    STRICT_FRAMES_OF_280
+            };
+            int[] serverCaps = {CAP, 2 * 1024 * 1024, CAP, CAP};
+            for (int m = 0; m < modes.length; m++) {
+                String mode = modes[m];
+                TxnServer h = new TxnServer();
+                try (TestWebSocketServer server = start(h, serverCaps[m])) {
+                    SegmentBudget shared = new SegmentBudget(512 * 1024);
+                    Assert.assertEquals(1, shared.getMaxSharers());
+                    String cfg = conf(server) + mode;
+                    Refusal[] refusals = new Refusal[2];
+                    try (Sender s1 = Sender.builder(cfg).storeAndForwardSharedBudget(shared).build()) {
+                        Sender s2 = Sender.builder(cfg).storeAndForwardSharedBudget(shared).build();
+                        try {
+                            Assert.assertEquals(mode, 2, shared.getEffectiveSharersForTesting());
+                            CyclicBarrier barrier = new CyclicBarrier(2);
+                            Throwable[] errors = new Throwable[2];
+                            Sender[] senders = {s1, s2};
+                            Thread[] threads = new Thread[2];
+                            long start = System.nanoTime();
+                            for (int i = 0; i < 2; i++) {
+                                final int idx = i;
+                                threads[i] = new Thread(() -> {
+                                    try {
+                                        barrier.await(10, TimeUnit.SECONDS);
+                                        refusals[idx] = writeUntilTooLarge(senders[idx], "t" + idx);
+                                        barrier.await(10, TimeUnit.SECONDS);
+                                        senders[idx].flush();
+                                    } catch (Throwable t) {
+                                        errors[idx] = t;
+                                        barrier.reset();
+                                    }
+                                });
+                                threads[i].start();
+                            }
+                            for (Thread thread : threads) {
+                                thread.join();
+                            }
+                            for (Throwable error : errors) {
+                                if (error != null) {
+                                    throw new AssertionError(mode, error);
+                                }
+                            }
+                            Assert.assertTrue(mode + ": must not wait for sf_append_deadline_millis",
+                                    System.nanoTime() - start < TimeUnit.SECONDS.toNanos(10));
+                            for (int i = 0; i < 2; i++) {
+                                assertShareRefusal(refusals[i].error, 524_288, 2, "so the row was not added");
+                            }
+                            Assert.assertTrue(mode, s1.drain(5_000));
+                            Assert.assertTrue(mode, s2.drain(5_000));
+                        } finally {
+                            s2.close();
+                        }
+
+                        // Once s2 closes, s1 is the sole sharer again and keeps the whole 512 KiB buffer.
+                        Assert.assertEquals(mode, 1, shared.getEffectiveSharersForTesting());
+                        Refusal solo = writeUntilTooLarge(s1, "solo");
+                        Assert.assertTrue(mode + ": solo sender must fit more rows than a 2-sender share",
+                                solo.row > refusals[0].row);
+                        assertClientBufferRefusal(solo.error, 524_288, "so the row was not added");
+                        s1.flush();
+                        Assert.assertTrue(mode, s1.drain(5_000));
+                    }
+                    Assert.assertEquals(mode, 3, h.commitFrames());
+                    Assert.assertEquals(mode, h.frames.size(), h.committedFrames().size());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSharedBudgetPastDeclaredSharersSizesToRegisteredCount() throws Exception {
+        // Sharing a 2-sharer budget across 4 strict senders scales the share to 4
+        // (1 MiB / 4 = 256 KiB = 4 segments each), so all 4 hold open strict
+        // transactions concurrently and commit without deadlocking.
+        assertMemoryLeak(() -> {
+            TxnServer h = new TxnServer();
+            try (TestWebSocketServer server = start(h, CAP)) {
+                SegmentBudget shared = new SegmentBudget(1_048_576, 2);
+                String cfg = conf(server) + STRICT_FRAMES_OF_280;
+                Sender[] senders = new Sender[4];
+                Refusal[] refusals = new Refusal[4];
+                try {
+                    for (int i = 0; i < senders.length; i++) {
+                        senders[i] = Sender.builder(cfg).storeAndForwardSharedBudget(shared).build();
+                    }
+                    Assert.assertEquals(2, shared.getMaxSharers());
+                    Assert.assertEquals(4, shared.getEffectiveSharersForTesting());
+                    CyclicBarrier barrier = new CyclicBarrier(senders.length);
+                    Throwable[] errors = new Throwable[senders.length];
+                    Thread[] threads = new Thread[senders.length];
+                    long start = System.nanoTime();
+                    for (int i = 0; i < senders.length; i++) {
+                        final int idx = i;
+                        threads[i] = new Thread(() -> {
+                            try {
+                                barrier.await(10, TimeUnit.SECONDS);
+                                refusals[idx] = writeUntilTooLarge(senders[idx], "t" + idx);
+                                barrier.await(10, TimeUnit.SECONDS);
+                                senders[idx].flush();
+                            } catch (Throwable t) {
+                                errors[idx] = t;
+                                barrier.reset();
+                            }
+                        });
+                        threads[i].start();
+                    }
+                    for (Thread thread : threads) {
+                        thread.join();
+                    }
+                    for (Throwable error : errors) {
+                        if (error != null) {
+                            throw new AssertionError(error);
+                        }
+                    }
+                    Assert.assertTrue("must not wait for sf_append_deadline_millis",
+                            System.nanoTime() - start < TimeUnit.SECONDS.toNanos(10));
+                    for (int i = 0; i < senders.length; i++) {
+                        Assert.assertEquals(1_120, refusals[i].row);
+                        assertShareRefusal(refusals[i].error, 1_048_576, 4, "so the row was not added");
+                        Assert.assertTrue(senders[i].drain(5_000));
+                    }
+                } finally {
+                    for (Sender sender : senders) {
+                        if (sender != null) {
+                            sender.close();
+                        }
+                    }
+                }
+                Assert.assertEquals(4, h.commitFrames());
+                Assert.assertEquals(h.frames.size(), h.committedFrames().size());
+            }
+        });
+    }
+
+    @Test
+    public void testSharedBudgetRefusalSnapshotsSharerCountAfterSiblingCloses() throws Exception {
+        // When an auto-flush latches txnBufferFull because of a 2-sender share, closing
+        // the sibling sender before the next row is written must not turn the thrown
+        // error's sharer count into 1: the refusal keeps the sharer count that tripped it.
+        assertMemoryLeak(() -> {
+            TxnServer h = new TxnServer();
+            try (TestWebSocketServer server = start(h, CAP)) {
+                SegmentBudget shared = new SegmentBudget(512 * 1024);
+                String cfg = conf(server) + STRICT_FRAMES_OF_280;
+                try (Sender s1 = Sender.builder(cfg).storeAndForwardSharedBudget(shared).build()) {
+                    try (Sender ignored = Sender.builder(cfg).storeAndForwardSharedBudget(shared).build()) {
+                        Assert.assertEquals(2, shared.getEffectiveSharersForTesting());
+                        // 1120 rows trips the 4th 280-row auto-flush, which exceeds the
+                        // 2-sender share of 4 segments and latches txnBufferFull without
+                        // throwing until the next row.
+                        writeRows(s1, "t1", 0, 1_120);
+                    }
+                    // Sibling closed: live sharers dropped back to 1.
+                    Assert.assertEquals(1, shared.getEffectiveSharersForTesting());
+                    try {
+                        writeRows(s1, "t1", 1_120, 1);
+                        Assert.fail("the next row after txnBufferFull must be refused");
+                    } catch (TransactionTooLargeException e) {
+                        assertShareRefusal(e, 524_288, 2, "so the row was not added");
+                    }
+                    s1.flush();
+                    Assert.assertTrue(s1.drain(5_000));
+                }
+                Assert.assertEquals("DDDC", frameKinds(h));
+                Assert.assertEquals(h.frames.size(), h.committedFrames().size());
+            }
+        });
+    }
+
+    @Test
     public void testPooledStrictShareLeavesRoomForPrefetchedSegment() throws Exception {
         // With sf_dir, the segment manager creates each sender's next segment ahead of
         // time, charged to the budget until the sender moves into it, which it may not do

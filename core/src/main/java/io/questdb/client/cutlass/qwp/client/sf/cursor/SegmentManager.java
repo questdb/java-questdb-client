@@ -501,7 +501,7 @@ public final class SegmentManager implements QuietCloseable {
                     // totalSegmentBytes() now, including a segment the
                     // provisioner holds after a failed rotation.
                     e.deregister();
-                    budget.release(ring.totalSegmentBytes());
+                    budget.deregisterRing(ring.totalSegmentBytes());
                     if (e.sideFileBytes != null) {
                         budget.removeSideFileGauge(e.sideFileBytes);
                     }
@@ -605,7 +605,7 @@ public final class SegmentManager implements QuietCloseable {
                 }
                 throw t;
             }
-            budget.charge(ringBytes);
+            budget.registerRing(ringBytes);
             if (syncIntervalNanos > 0L) {
                 ring.enablePeriodicSync();
             }

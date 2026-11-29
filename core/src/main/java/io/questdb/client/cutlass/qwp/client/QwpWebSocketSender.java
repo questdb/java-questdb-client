@@ -787,10 +787,12 @@ public class QwpWebSocketSender implements Sender {
     // flush the client buffer last refused, for the error messages. Reset with the
     // transaction.
     private long txnRefusedBytes;
-    // Strict mode only: the flush the client buffer last refused did fit the whole
-    // buffer but not this sender's share of a buffer other senders share, for the
-    // error messages. Reset with the transaction.
-    private boolean isTxnRefusedAtShare;
+    // Strict mode only: when > 1, the flush the client buffer last refused did
+    // fit the whole buffer but not this sender's share among that many sharers
+    // (snapshotted at the refusal so a sibling closing later cannot turn the
+    // error's sharer count to 1); 0 when not refused at a share. Reset with the
+    // transaction.
+    private int txnRefusedSharers;
     // Scratch for hasTransactionRoom: the frame sizes a flush will publish.
     // Producer thread only.
     private final IntList transactionFrameSizes = new IntList();
@@ -7879,7 +7881,7 @@ public class QwpWebSocketSender implements Sender {
         txnMaxCheckedRows = 0;
         txnBytes = 0;
         txnRefusedBytes = 0;
-        isTxnRefusedAtShare = false;
+        txnRefusedSharers = 0;
         txnRowsCommittedInParts = 0;
         txnSimSegments = 0;
         txnSimRemaining = 0;
@@ -7932,8 +7934,8 @@ public class QwpWebSocketSender implements Sender {
      * frames. Runs before anything of the flush is published, so a refusal
      * leaves the batch pending and the ring untouched. On a strict refusal it
      * records the size the transaction would have reached in
-     * {@link #txnRefusedBytes}, and in {@link #isTxnRefusedAtShare} whether only
-     * the share refused it.
+     * {@link #txnRefusedBytes}, and in {@link #txnRefusedSharers} the sharer
+     * count (> 1) when only the share refused it (0 otherwise).
      */
     private boolean hasTransactionRoom(int cap, int deltaBaseline, int messageSize, boolean deferCommit) {
         CursorSendEngine engine = cursorEngine;
@@ -8003,7 +8005,7 @@ public class QwpWebSocketSender implements Sender {
         if (segments > Math.max(2, capacity / engine.segmentSizeBytes())) {
             if (strictTransactional) {
                 txnRefusedBytes = bytes;
-                isTxnRefusedAtShare = false;
+                txnRefusedSharers = 0;
             }
             return false;
         }
@@ -8016,10 +8018,13 @@ public class QwpWebSocketSender implements Sender {
         // than the two segments the budget grants every sender past its cap, and a
         // share smaller than its room for that commit would refuse even a batch that
         // fits one frame.
-        if (strictTransactional && frameSegments > 1 && segments > Math.max(2, engine.shareSegments(capacity))) {
-            txnRefusedBytes = bytes;
-            isTxnRefusedAtShare = true;
-            return false;
+        if (strictTransactional && frameSegments > 1) {
+            int sharers = engine.budgetSharers();
+            if (sharers > 1 && segments > Math.max(2, engine.shareSegments(capacity, sharers))) {
+                txnRefusedBytes = bytes;
+                txnRefusedSharers = sharers;
+                return false;
+            }
         }
         return true;
     }
@@ -8128,8 +8133,8 @@ public class QwpWebSocketSender implements Sender {
      */
     private LineSenderException transactionTooLargeForClientBuffer(String outcome) {
         CursorSendEngine engine = cursorEngine;
-        if (isTxnRefusedAtShare) {
-            int senders = engine.budgetSharers();
+        if (txnRefusedSharers > 1) {
+            int senders = txnRefusedSharers;
             return new TransactionTooLargeException("transaction too large for this sender's share of the client buffer")
                     .put(" [transactionBytes=").put(txnRefusedBytes)
                     .put(", ringCapacityBytes=").put(engine.ringCapacityBytes())

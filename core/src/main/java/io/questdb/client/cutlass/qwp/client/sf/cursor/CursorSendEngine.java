@@ -1912,11 +1912,13 @@ public final class CursorSendEngine implements QuietCloseable {
     }
 
     /**
-     * The most senders that charge this ring's budget at once: 1 unless the
-     * budget is shared, as in a sender pool.
+     * Senders that share this ring's budget: the larger of the budget's
+     * declared {@link SegmentBudget#getMaxSharers()} and the rings currently
+     * registered on it. 1 unless the budget is shared, as in a sender pool or
+     * via {@code storeAndForwardSharedBudget}.
      */
     public int budgetSharers() {
-        return manager.getBudget().getMaxSharers();
+        return manager.getBudget().effectiveSharers();
     }
 
     /**
@@ -1928,8 +1930,15 @@ public final class CursorSendEngine implements QuietCloseable {
      * which stays charged to the budget until the ring moves into it.
      */
     public long shareSegments(long capacityBytes) {
-        int sharers = manager.getBudget().getMaxSharers();
-        if (sharers == 1) {
+        return shareSegments(capacityBytes, budgetSharers());
+    }
+
+    /**
+     * Same as {@link #shareSegments(long)} for a snapshotted {@code sharers}
+     * count from {@link #budgetSharers()}.
+     */
+    public long shareSegments(long capacityBytes, int sharers) {
+        if (sharers <= 1) {
             return capacityBytes / segmentSizeBytes;
         }
         long share = capacityBytes / sharers / segmentSizeBytes;
