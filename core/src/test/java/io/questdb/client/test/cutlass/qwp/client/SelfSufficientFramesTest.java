@@ -1373,6 +1373,7 @@ public class SelfSufficientFramesTest {
             CapturingHandler handler = new CapturingHandler();
             try (TestWebSocketServer server = new TestWebSocketServer(handler)) {
                 server.setAdvertisedMaxBatchSize(150);
+                server.setAdvertisedMaxUncommittedRows(QwpConstants.DEFAULT_SERVER_MAX_UNCOMMITTED_ROWS);
                 int port = server.getPort();
                 server.start();
                 Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
@@ -1602,6 +1603,7 @@ public class SelfSufficientFramesTest {
             CapturingHandler handler = new CapturingHandler();
             try (TestWebSocketServer server = new TestWebSocketServer(handler)) {
                 server.setAdvertisedMaxBatchSize(150);
+                server.setAdvertisedMaxUncommittedRows(QwpConstants.DEFAULT_SERVER_MAX_UNCOMMITTED_ROWS);
                 int port = server.getPort();
                 server.start();
                 Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
