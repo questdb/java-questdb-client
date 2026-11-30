@@ -644,12 +644,18 @@ public class QwpQueryClientQueryTimeoutTest {
         TestUtils.assertMemoryLeak(() -> {
             ScriptedServer script = new ScriptedServer();
             script.onQuery = (s, c, frame, n) -> {
-                // held until cancelled
+                long id = requestIdOf(frame);
+                if (n == 1) {
+                    // Streams one batch; only a CANCEL ends it.
+                    send(c, firstBatch(id, "a"));
+                } else {
+                    send(c, execDone(id));
+                }
             };
-            // The cancel is acknowledged only after the timeout has passed.
-            script.onCancel = (s, c, frame, n) -> s.replyOnce(c, requestIdOf(frame), 400,
+            // Like a real server, answers a CANCEL of a streaming query with STATUS_CANCELLED.
+            script.onCancel = (s, c, frame, n) -> s.replyOnce(c, requestIdOf(frame), 0,
                     queryError(requestIdOf(frame), QwpConstants.STATUS_CANCELLED, "cancelled by client"));
-            try (TestWebSocketServer server = startServer(script, CAPS_FLAGS_ONLY);
+            try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
                  QwpQueryClient client = connect(server, "")) {
                 RecordingHandler h = new RecordingHandler();
                 Thread canceller = new Thread(() -> {
@@ -661,11 +667,19 @@ public class QwpQueryClientQueryTimeoutTest {
                     }
                 });
                 canceller.start();
-                client.execute("SELECT slow()", null, h, false, 200);
+                client.execute("SELECT slow()", null, h, false, 0);
                 canceller.join();
 
-                Assert.assertEquals("the user's cancel came first and must be reported as such: " + h.errorMessage,
+                Assert.assertEquals("the batch sent before the cancel must reach the handler", 1, h.batches.get());
+                Assert.assertEquals("the user's cancel must be reported as such: " + h.errorMessage,
                         QwpConstants.STATUS_CANCELLED, h.errorStatus);
+                Assert.assertEquals("cancelled by client", h.errorMessage);
+                Assert.assertEquals("one terminal callback per query", 1, h.terminals.get());
+
+                RecordingHandler next = new RecordingHandler();
+                client.execute("INSERT INTO t VALUES (1)", null, next, false, 0);
+                Assert.assertTrue("the next statement must get its own reply", next.execDone);
+                Assert.assertEquals("the connection must be reused, not replaced", 1, server.handshakeCount());
             } finally {
                 script.close();
             }
