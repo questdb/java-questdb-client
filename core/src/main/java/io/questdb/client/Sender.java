@@ -778,7 +778,10 @@ public interface Sender extends Closeable, ArraySender<Sender> {
      * {@link #flush()} that failed partway, as {@link #rollback()} does. The exception is a {@code transaction=on} sender that last
      * connected to a server without QWP rollback support: it keeps those rows, and the next
      * flush or close commits them, as before rollback existed; call {@link #rollback()} to
-     * discard them.
+     * discard them. If publishing the rollback request fails (for example because the
+     * store-and-forward buffer is full), buffered rows have already been discarded and the
+     * rollback remains pending until completed ahead of the next operation, so the
+     * discarded rows are never committed.
      * <br>
      * Note: the ILP TCP and UDP transports don't support this operation.
      *
@@ -794,9 +797,14 @@ public interface Sender extends Closeable, ArraySender<Sender> {
      * <br>
      * Like {@link #flush()}, this returns without waiting for the server, so a
      * server outage makes it fail only when the store-and-forward buffer is full,
-     * as it would a flush. The request goes out ahead of anything sent later, so
-     * later rows never commit the discarded ones, even across reconnects. Call
-     * {@link #drain(long)} to wait until the server confirms.
+     * as it would a flush. If this call fails, buffered rows have already been
+     * discarded and the rollback remains pending: retrying {@code rollback()}, or
+     * the next {@link #table(CharSequence)}, {@link #flush()}, {@link #drain(long)},
+     * {@link #reset()}, or {@link #close()} call, publishes the rollback request
+     * ahead of any later work (or throws again while the buffer stays full). The
+     * request goes out ahead of anything sent later, so later rows never commit
+     * the discarded ones, even across reconnects. Call {@link #drain(long)} to wait
+     * until the server confirms.
      * <br>
      * A {@code transaction=on} transaction that already committed in parts (see
      * {@link LineSenderBuilder#transactional(boolean)}) keeps the parts it committed;

@@ -40,8 +40,10 @@ import io.questdb.client.cutlass.qwp.client.QwpStrictTransactionMismatchExceptio
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.TransactionTooLargeException;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
+import io.questdb.client.cutlass.qwp.client.sf.cursor.MmapSegment;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.SegmentBudget;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
+import io.questdb.client.impl.PooledSender;
 import io.questdb.client.impl.SenderPool;
 import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 import io.questdb.client.test.tools.TestUtils;
@@ -3226,6 +3228,467 @@ public class QwpLargeTransactionTest {
     @Test
     public void testTransactionOffPartlySentSplitRetryDuringOutageSendsEachTableOnce() throws Exception {
         assertRetryOfPartlySentSplitSendsEachTableOnce("transaction=off;");
+    }
+
+    @Test
+    public void testRollbackFailureOnFullRingNeverCommitsOnNextTransaction() throws Exception {
+        // When a full ring leaves < 20 raw bytes in the active segment (8-byte MmapSegment
+        // frame header + 12-byte rollback frame), rollback() fails on append backpressure
+        // after discarding pending rows. The rollback stays latched: while the ring stays
+        // full, table() and flush() also throw; once the server returns, the next transaction
+        // publishes the rollback frame first so zero rolled-back rows commit.
+        assertFailedDiscardNeverCommitsOnNextTransaction("transaction=strict;", Sender::rollback);
+        assertFailedDiscardNeverCommitsOnNextTransaction("transaction=on;", Sender::rollback);
+    }
+
+    @Test
+    public void testResetFailureOnFullRingNeverCommitsOnNextTransaction() throws Exception {
+        assertFailedDiscardNeverCommitsOnNextTransaction("transaction=strict;", Sender::reset);
+        assertFailedDiscardNeverCommitsOnNextTransaction("transaction=on;", Sender::reset);
+    }
+
+    @Test
+    public void testRollbackFailureOnFullRingRetryDiscardsRows() throws Exception {
+        assertMemoryLeak(() -> {
+            int port = TestPorts.findUnusedPort();
+            TxnServer before = new TxnServer();
+            TxnServer after = new TxnServer();
+            TestWebSocketServer revived = null;
+            int fillers;
+            int deferred;
+            try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, true)) {
+                try (QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(fullRingRollbackConf(port, "transaction=strict;"))) {
+                    first.close();
+                    fillers = fillFourSegmentRingDuringOutage(s);
+                    deferred = packDeferredFramesLeavingRawBytes(s, 19);
+                    writeRows(s, "t_rolled_back", 10_000, 5);
+
+                    assertBackpressured(() -> s.rollback());
+                    Assert.assertTrue(s.hasPendingRollbackForTesting());
+                    Assert.assertTrue(s.hasDeferredMessagesForTesting());
+                    Assert.assertEquals(0L, s.getPendingBytes());
+
+                    revived = start(after, OUTAGE_SPLIT_CAP, port, true);
+                    Assert.assertTrue(after.awaitFrames(fillers));
+                    s.rollback();
+                    Assert.assertFalse(s.hasPendingRollbackForTesting());
+                    Assert.assertFalse(s.hasDeferredMessagesForTesting());
+
+                    writeRows(s, "t_next", 20_000, 3);
+                    s.flush();
+                    Assert.assertTrue(s.drain(10_000));
+                }
+            } finally {
+                if (revived != null) {
+                    revived.close();
+                }
+            }
+            Assert.assertEquals(0, before.frames.size());
+            Assert.assertEquals(TestUtils.repeat("C", fillers) + TestUtils.repeat("D", deferred) + "RC", frameKinds(after));
+            Assert.assertEquals(1, after.rolledBackGroups);
+            Assert.assertEquals(fillers + 1, after.committedFrames().size());
+        });
+    }
+
+    @Test
+    public void testRollbackFailureOnFullRingEmptyFlushAndDrainDiscardInsteadOfCommit() throws Exception {
+        // After a failed rollback(), calling flushAndGetSequence() / drain() with no new rows
+        // must publish the latched rollback frame rather than sendCommitMessage().
+        assertMemoryLeak(() -> {
+            int port = TestPorts.findUnusedPort();
+            TxnServer before = new TxnServer();
+            TxnServer after = new TxnServer();
+            TestWebSocketServer revived = null;
+            int fillers;
+            int deferred;
+            try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, true)) {
+                try (QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(fullRingRollbackConf(port, "transaction=on;"))) {
+                    first.close();
+                    fillers = fillFourSegmentRingDuringOutage(s);
+                    deferred = packDeferredFramesLeavingRawBytes(s, 19);
+                    writeRows(s, "t_rolled_back", 10_000, 5);
+
+                    assertBackpressured(() -> s.rollback());
+                    Assert.assertTrue(s.hasPendingRollbackForTesting());
+
+                    revived = start(after, OUTAGE_SPLIT_CAP, port, true);
+                    Assert.assertTrue(after.awaitFrames(fillers));
+                    // Empty flush completes the rollback and returns -1 (no user batch published).
+                    Assert.assertEquals(-1L, s.flushAndGetSequence());
+                    Assert.assertFalse(s.hasPendingRollbackForTesting());
+                    Assert.assertFalse(s.hasDeferredMessagesForTesting());
+                    Assert.assertTrue(s.drain(10_000));
+                }
+            } finally {
+                if (revived != null) {
+                    revived.close();
+                }
+            }
+            Assert.assertEquals(0, before.frames.size());
+            Assert.assertEquals(TestUtils.repeat("C", fillers) + TestUtils.repeat("D", deferred) + "R", frameKinds(after));
+            Assert.assertEquals(1, after.rolledBackGroups);
+            Assert.assertEquals(fillers, after.committedFrames().size());
+        });
+    }
+
+    @Test
+    public void testTransactionOnCloseAfterFailedRollbackNeverCommits() throws Exception {
+        // After a failed rollback(), close() on a transaction=on sender must complete the
+        // rollback rather than fall into the non-strict commit path: both when the server
+        // returned before close() and when the server stays down past the append deadline.
+        for (boolean serverReturnsBeforeClose : new boolean[]{true, false}) {
+            assertMemoryLeak(() -> {
+                int port = TestPorts.findUnusedPort();
+                TxnServer before = new TxnServer();
+                TxnServer after = new TxnServer();
+                TestWebSocketServer revived = null;
+                int fillers;
+                int deferred;
+                try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, true)) {
+                    String closeTimeout = serverReturnsBeforeClose ? "" : "close_flush_timeout_millis=0;";
+                    QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(
+                            fullRingRollbackConf(port, "transaction=on;") + closeTimeout);
+                    try {
+                        first.close();
+                        fillers = fillFourSegmentRingDuringOutage(s);
+                        deferred = packDeferredFramesLeavingRawBytes(s, 19);
+                        writeRows(s, "t_rolled_back", 10_000, 5);
+
+                        assertBackpressured(() -> s.rollback());
+                        Assert.assertTrue(s.hasPendingRollbackForTesting());
+
+                        if (serverReturnsBeforeClose) {
+                            revived = start(after, OUTAGE_SPLIT_CAP, port, true);
+                            Assert.assertTrue(after.awaitFrames(fillers));
+                        }
+                    } finally {
+                        if (serverReturnsBeforeClose) {
+                            s.close();
+                        } else {
+                            // Server stays down: close() fails to publish the rollback frame,
+                            // surfaces the error, and never falls through to sendCommitMessage().
+                            assertBackpressured(s::close);
+                            Assert.assertTrue(s.hasDeferredMessagesForTesting());
+                        }
+                    }
+                } finally {
+                    if (revived != null) {
+                        revived.close();
+                    }
+                }
+                Assert.assertEquals(0, before.frames.size());
+                if (serverReturnsBeforeClose) {
+                    Assert.assertEquals(TestUtils.repeat("C", fillers) + TestUtils.repeat("D", deferred) + "R",
+                            frameKinds(after));
+                    Assert.assertEquals(1, after.rolledBackGroups);
+                    Assert.assertEquals(fillers, after.committedFrames().size());
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testRollbackFailureWithoutServerRollbackNeverCommitsOnNextTxnOrClose() throws Exception {
+        // Against a server without X-QWP-Rollback, a latched pending rollback still never
+        // commits: the next transaction sends the rollback frame through the I/O loop's
+        // retireRollbackFrame() (which closes and reconnects), and close() drops the
+        // uncommitted frames on disconnect without sending a commit.
+        for (boolean closeDirectly : new boolean[]{false, true}) {
+            assertMemoryLeak(() -> {
+                int port = TestPorts.findUnusedPort();
+                TxnServer before = new TxnServer();
+                TxnServer after = new TxnServer();
+                TestWebSocketServer revived = null;
+                int fillers;
+                try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, false)) {
+                    QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(fullRingRollbackConf(port, "transaction=on;"));
+                    try {
+                        first.close();
+                        fillers = fillFourSegmentRingDuringOutage(s);
+                        packDeferredFramesLeavingRawBytes(s, 19);
+                        writeRows(s, "t_rolled_back", 10_000, 5);
+
+                        assertBackpressured(() -> s.rollback());
+                        Assert.assertTrue(s.hasPendingRollbackForTesting());
+
+                        revived = start(after, OUTAGE_SPLIT_CAP, port, false);
+                        Assert.assertTrue(after.awaitFrames(fillers));
+                        if (!closeDirectly) {
+                            writeRows(s, "t_next", 20_000, 3);
+                            s.flush();
+                            Assert.assertTrue(s.drain(10_000));
+                        }
+                    } finally {
+                        s.close();
+                    }
+                } finally {
+                    if (revived != null) {
+                        revived.close();
+                    }
+                }
+                Assert.assertEquals(0, before.frames.size());
+                Assert.assertEquals(0, after.rollbackFrames());
+                int expectedCommits = closeDirectly ? fillers : fillers + 1;
+                Assert.assertEquals(expectedCommits, after.committedFrames().size());
+                for (TxnFrame f : after.committedFrames()) {
+                    Assert.assertTrue("no deferred frame may commit: " + after.committedFrames(), f.isCommit());
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testStrictCloseAfterFailedRollbackSuppressesUncommittedWarning() throws Exception {
+        assertMemoryLeak(() -> {
+            ListAppender<ILoggingEvent> log = captureSenderLog();
+            try {
+                int port = TestPorts.findUnusedPort();
+                TxnServer before = new TxnServer();
+                TxnServer after = new TxnServer();
+                TestWebSocketServer revived = null;
+                int fillers;
+                int deferred;
+                try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, true)) {
+                    try (QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(fullRingRollbackConf(port, "transaction=strict;"))) {
+                        first.close();
+                        fillers = fillFourSegmentRingDuringOutage(s);
+                        deferred = packDeferredFramesLeavingRawBytes(s, 19);
+                        writeRows(s, "t_rolled_back", 10_000, 5);
+
+                        assertBackpressured(() -> s.rollback());
+                        Assert.assertTrue(s.hasPendingRollbackForTesting());
+
+                        revived = start(after, OUTAGE_SPLIT_CAP, port, true);
+                        Assert.assertTrue(after.awaitFrames(fillers));
+                    }
+                } finally {
+                    if (revived != null) {
+                        revived.close();
+                    }
+                }
+                Assert.assertEquals(Collections.emptyList(), discardWarnings(log));
+                Assert.assertEquals(TestUtils.repeat("C", fillers) + TestUtils.repeat("D", deferred) + "R", frameKinds(after));
+                Assert.assertEquals(fillers, after.committedFrames().size());
+            } finally {
+                releaseSenderLog(log);
+            }
+        });
+    }
+
+    @Test
+    public void testPooledLeaseReturnAfterFailedRollbackNeverCommits() throws Exception {
+        // PooledSender.close() calls live.flush() for transaction=on and
+        // discardTransactionForReuse() for strict. After a failed rollback() on a full
+        // ring, returning the lease once the server is back must publish the rollback
+        // frame, commit zero rolled-back rows, and keep the sender reusable.
+        for (String mode : new String[]{"transaction=on;", "transaction=strict;"}) {
+            assertMemoryLeak(() -> {
+                int port = TestPorts.findUnusedPort();
+                TxnServer before = new TxnServer();
+                TxnServer after = new TxnServer();
+                TestWebSocketServer revived = null;
+                int fillers;
+                int deferred;
+                try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, true)) {
+                    try (QuestDB db = QuestDB.connect(fullRingRollbackConf(port, mode)
+                            + "sender_pool_max=1;query_pool_min=0;")) {
+                        Sender lease = db.borrowSender();
+                        QwpWebSocketSender ws = (QwpWebSocketSender) ((PooledSender) lease).getDelegateForTesting();
+                        first.close();
+                        fillers = fillFourSegmentRingDuringOutage(ws);
+                        deferred = packDeferredFramesLeavingRawBytes(ws, 19);
+                        writeRows(lease, "t_rolled_back", 10_000, 5);
+
+                        assertBackpressured(lease::rollback);
+                        Assert.assertTrue(ws.hasPendingRollbackForTesting());
+
+                        revived = start(after, OUTAGE_SPLIT_CAP, port, true);
+                        Assert.assertTrue(after.awaitFrames(fillers));
+                        // Lease return completes the rollback without committing T1.
+                        lease.close();
+                        Assert.assertFalse(ws.hasPendingRollbackForTesting());
+
+                        Sender next = db.borrowSender();
+                        writeRows(next, "t_next", 20_000, 3);
+                        next.flush();
+                        Assert.assertTrue(next.drain(10_000));
+                        next.close();
+                    }
+                } finally {
+                    if (revived != null) {
+                        revived.close();
+                    }
+                }
+                Assert.assertEquals(0, before.frames.size());
+                Assert.assertEquals(mode, TestUtils.repeat("C", fillers) + TestUtils.repeat("D", deferred) + "RC",
+                        frameKinds(after));
+                Assert.assertEquals(mode, 1, after.rolledBackGroups);
+                Assert.assertEquals(mode, fillers + 1, after.committedFrames().size());
+            });
+        }
+    }
+
+    @Test
+    public void testRollbackSucceedsInPlaceAtExactly20RawBytes() throws Exception {
+        // Exact boundary: 8-byte MmapSegment frame header + 12-byte rollback frame = 20 bytes.
+        // With 20 raw bytes left in the active segment of a full ring, rollback() succeeds
+        // immediately in-place without rotating or latching a pending rollback.
+        assertMemoryLeak(() -> {
+            int port = TestPorts.findUnusedPort();
+            TxnServer before = new TxnServer();
+            TxnServer after = new TxnServer();
+            TestWebSocketServer revived = null;
+            int fillers;
+            int deferred;
+            try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, true)) {
+                try (QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(fullRingRollbackConf(port, "transaction=strict;"))) {
+                    first.close();
+                    fillers = fillFourSegmentRingDuringOutage(s);
+                    deferred = packDeferredFramesLeavingRawBytes(s, 20);
+                    writeRows(s, "t_rolled_back", 10_000, 5);
+
+                    assertDiscardDoesNotWait(s, Sender::rollback);
+                    Assert.assertFalse(s.hasPendingRollbackForTesting());
+                    Assert.assertFalse(s.hasDeferredMessagesForTesting());
+                    Assert.assertEquals(0L, rawBytesRemaining(s));
+
+                    revived = start(after, OUTAGE_SPLIT_CAP, port, true);
+                    writeRows(s, "t_next", 20_000, 3);
+                    s.flush();
+                    Assert.assertTrue(s.drain(10_000));
+                }
+            } finally {
+                if (revived != null) {
+                    revived.close();
+                }
+            }
+            Assert.assertEquals(0, before.frames.size());
+            Assert.assertEquals(TestUtils.repeat("C", fillers) + TestUtils.repeat("D", deferred) + "RC", frameKinds(after));
+            Assert.assertEquals(1, after.rolledBackGroups);
+            Assert.assertEquals(fillers + 1, after.committedFrames().size());
+        });
+    }
+
+    private static void assertFailedDiscardNeverCommitsOnNextTransaction(String mode, Consumer<Sender> discard) throws Exception {
+        assertMemoryLeak(() -> {
+            int port = TestPorts.findUnusedPort();
+            TxnServer before = new TxnServer();
+            TxnServer after = new TxnServer();
+            TestWebSocketServer revived = null;
+            int fillers;
+            int deferred;
+            try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, true)) {
+                try (QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(fullRingRollbackConf(port, mode))) {
+                    first.close();
+                    fillers = fillFourSegmentRingDuringOutage(s);
+                    deferred = packDeferredFramesLeavingRawBytes(s, 19);
+                    writeRows(s, "t_rolled_back", 10_000, 5);
+                    Assert.assertEquals(5, s.getTableBuffer("t_rolled_back").getRowCount());
+
+                    assertBackpressured(() -> discard.accept(s));
+                    Assert.assertTrue(mode, s.hasPendingRollbackForTesting());
+                    Assert.assertTrue(mode, s.hasDeferredMessagesForTesting());
+                    Assert.assertEquals(mode, 0, s.getTableBuffer("t_rolled_back").getRowCount());
+                    Assert.assertEquals(mode, 0L, s.getPendingBytes());
+
+                    // While the ring is still full, starting a new row or flushing must
+                    // retry the pending rollback and fail rather than accept rows or commit.
+                    assertBackpressured(() -> s.table("t_next"));
+                    Assert.assertTrue(mode, s.hasPendingRollbackForTesting());
+                    assertBackpressured(s::flush);
+                    Assert.assertTrue(mode, s.hasPendingRollbackForTesting());
+
+                    // Server comes back; app does not retry rollback(), just writes T2 and flushes.
+                    revived = start(after, OUTAGE_SPLIT_CAP, port, true);
+                    Assert.assertTrue(after.awaitFrames(fillers));
+                    writeRows(s, "t_next", 20_000, 3);
+                    Assert.assertFalse(mode, s.hasPendingRollbackForTesting());
+                    s.flush();
+                    Assert.assertTrue(s.drain(10_000));
+                }
+            } finally {
+                if (revived != null) {
+                    revived.close();
+                }
+            }
+            Assert.assertEquals(0, before.frames.size());
+            Assert.assertEquals(mode, TestUtils.repeat("C", fillers) + TestUtils.repeat("D", deferred) + "RC",
+                    frameKinds(after));
+            Assert.assertEquals(mode, 1, after.rolledBackGroups);
+            List<TxnFrame> expectedCommitted = new ArrayList<>(after.frames.subList(0, fillers));
+            expectedCommitted.add(after.frames.get(after.frames.size() - 1));
+            Assert.assertEquals(mode, expectedCommitted, after.committedFrames());
+        });
+    }
+
+    private static void assertBackpressured(Runnable action) {
+        try {
+            action.run();
+            Assert.fail("expected cursor SF append backpressure");
+        } catch (LineSenderException e) {
+            TestUtils.assertContains(e.getMessage(), "cursor SF append failed");
+            TestUtils.assertContains(e.getCause().getMessage(), "cursor ring backpressured");
+        }
+    }
+
+    private static String fullRingRollbackConf(int port, String mode) {
+        return "ws::addr=localhost:" + port
+                + ";reconnect_initial_backoff_millis=10;reconnect_max_backoff_millis=50;"
+                + "close_flush_timeout_millis=5000;"
+                + mode
+                + "auto_flush_bytes=off;auto_flush_rows=10;auto_flush_interval=off;"
+                + "sf_max_segment_bytes=64k;sf_max_total_bytes=256k;"
+                + "sf_append_deadline_millis=300;";
+    }
+
+    private static long rawBytesRemaining(QwpWebSocketSender s) {
+        MmapSegment seg = s.getCursorEngineForTesting().activeSegment();
+        return seg.sizeBytes() - seg.publishedOffset();
+    }
+
+    // Commits ~39 KiB filler frames (one per 64 KiB segment) until all 4 segments of the
+    // 256 KiB ring are live, leaving ~26 KiB free in the 4th (active) segment.
+    private static int fillFourSegmentRingDuringOutage(QwpWebSocketSender s) {
+        int fillers = 0;
+        String bigPad = TestUtils.repeat("f", 7_800);
+        while (s.getCursorEngineForTesting().getRingForTesting().liveSegmentCount() < 4) {
+            for (int r = 0; r < 5; r++) {
+                s.table("filler").longColumn("v", fillers * 10L + r).stringColumn("s", bigPad).atNow();
+            }
+            s.flush();
+            fillers++;
+            Assert.assertTrue("must reach 4 live segments", fillers <= 10);
+        }
+        Assert.assertEquals(4, s.getCursorEngineForTesting().getRingForTesting().liveSegmentCount());
+        return fillers;
+    }
+
+    // Sends 10-row auto-flushed deferred frames into the active segment until exactly
+    // targetRawBytes remain before segment end (e.g. 19 to force rotation, 20 to fit in place).
+    private static int packDeferredFramesLeavingRawBytes(QwpWebSocketSender s, long targetRawBytes) {
+        int deferredFrames = 0;
+        while (rawBytesRemaining(s) > 5_000) {
+            writeRows(s, "t_rolled_back", deferredFrames * 10, 10);
+            deferredFrames++;
+        }
+        long rawBeforeCalib = rawBytesRemaining(s);
+        for (int r = 0; r < 9; r++) {
+            s.table("t_rolled_back").longColumn("v", 50_000L + r).stringColumn("s", "").atNow();
+        }
+        s.table("t_rolled_back").longColumn("v", 50_009L).stringColumn("s", TestUtils.repeat("c", 500)).atNow();
+        deferredFrames++;
+        long baseOverhead = (rawBeforeCalib - rawBytesRemaining(s)) - 500;
+
+        int finalPadLen = (int) (rawBytesRemaining(s) - targetRawBytes - baseOverhead);
+        Assert.assertTrue("finalPadLen must stay in 2-byte varint range [128, 16383]: " + finalPadLen,
+                finalPadLen >= 128 && finalPadLen <= 16_383);
+        for (int r = 0; r < 9; r++) {
+            s.table("t_rolled_back").longColumn("v", 60_000L + r).stringColumn("s", "").atNow();
+        }
+        s.table("t_rolled_back").longColumn("v", 60_009L).stringColumn("s", TestUtils.repeat("z", finalPadLen)).atNow();
+        deferredFrames++;
+        Assert.assertEquals(targetRawBytes, rawBytesRemaining(s));
+        return deferredFrames;
     }
 
     // Captures what QwpWebSocketSender logs, so a test can assert its warnings.

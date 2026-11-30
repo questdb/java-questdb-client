@@ -784,6 +784,13 @@ public class QwpWebSocketSender implements Sender {
     // because the transaction outgrew the client buffer, 0 when it did not. Reset
     // with the transaction; committing a part keeps it.
     private long txnRowsCommittedInParts;
+    // Action ("rollback()", "reset()", ...) whose rollback frame failed to reach
+    // the ring after discardPendingRows() ran; null when no rollback is pending.
+    // While non-null, pendingRowCount == 0, currentTableBuffer == null and
+    // hasDeferredMessages == true. Completed ahead of any later table(), flush(),
+    // drain(), rollback(), reset(), discardTransactionForReuse() or close() so the
+    // discarded deferred frames can never commit. Producer thread only.
+    private String pendingRollbackAction;
     // Tables with rows in deferred frames of the open transaction, so a commit
     // or rollback resets only those tables' counters. Producer thread only.
     private final ObjList<QwpTableBuffer> txnTables = new ObjList<>();
@@ -1981,7 +1988,26 @@ public class QwpWebSocketSender implements Sender {
                 //    sender to discard the batch, so honour that:
                 //    discard it, remember the error, and let the rest of
                 //    close() run. rethrowTerminal below still surfaces it.
-                if (strictTransactional) {
+                if (pendingRollbackAction != null) {
+                    // A prior rollback()/reset() already discarded the pending rows
+                    // and failed to publish the rollback frame. Never fall through to
+                    // the non-strict commit path below: publish the rollback frame if
+                    // the server supports it, or leave the deferred frames uncommitted
+                    // for connection close / orphan-tail recovery to discard.
+                    if (hasDeferredMessages && serverRollbackEnabled) {
+                        try {
+                            completePendingRollback();
+                        } catch (Throwable t) {
+                            terminalError = captureCloseError(terminalError, t);
+                        }
+                    } else {
+                        long committedRows = txnRowsCommittedInParts;
+                        String action = pendingRollbackAction;
+                        clearTransactionState();
+                        pendingRollbackAction = null;
+                        warnRollbackCommittedInParts(action, committedRows);
+                    }
+                } else if (strictTransactional) {
                     // A strict transaction commits only on an explicit flush(), so
                     // closing without one discards it. The pending rows never left the
                     // client. The frames of the open transaction already sent stay
@@ -2023,11 +2049,11 @@ public class QwpWebSocketSender implements Sender {
                     if (!deferCommit && hasDeferredMessages) {
                         sendCommitMessage();
                     }
-                }
-                if (!strictTransactional && activeBuffer != null && activeBuffer.hasData()) {
-                    sealAndSwapBuffer();
-                    if (!deferCommit) {
-                        lastCommitBoundaryFsn = cursorEngine.publishedFsn();
+                    if (activeBuffer != null && activeBuffer.hasData()) {
+                        sealAndSwapBuffer();
+                        if (!deferCommit) {
+                            lastCommitBoundaryFsn = cursorEngine.publishedFsn();
+                        }
                     }
                 }
                 // 2) Safety-net rethrow: surface the latched terminal
@@ -2485,6 +2511,9 @@ public class QwpWebSocketSender implements Sender {
         }
         ensureNoInProgressRow();
         ensureConnected();
+        if (pendingRollbackAction != null) {
+            completePendingRollback();
+        }
 
         long beforeFsn = cursorEngine != null ? cursorEngine.publishedFsn() : -1L;
 
@@ -2720,6 +2749,11 @@ public class QwpWebSocketSender implements Sender {
     @TestOnly
     public boolean hasDeferredMessagesForTesting() {
         return hasDeferredMessages;
+    }
+
+    @TestOnly
+    public boolean hasPendingRollbackForTesting() {
+        return pendingRollbackAction != null;
     }
 
     /**
@@ -3522,11 +3556,18 @@ public class QwpWebSocketSender implements Sender {
      * sent, and the next flush or close commits them, as before rollback existed;
      * call {@link #rollback()} to discard them. A transaction that sent no frames
      * yet ends on any server, so the next row starts a new one, also after the
-     * client buffer refused a row of a strict transaction.
+     * client buffer refused a row of a strict transaction. If publishing the
+     * rollback frame fails (for example because the store-and-forward buffer is
+     * full), buffered rows have already been discarded and the rollback stays
+     * pending so no later operation can commit the discarded frames.
      */
     @Override
     public void reset() {
         checkNotClosed();
+        if (pendingRollbackAction != null) {
+            completePendingRollback();
+            return;
+        }
         discardPendingRows();
         if (!hasDeferredMessages) {
             // No frame of the open transaction was sent, so there is nothing to roll
@@ -3554,14 +3595,19 @@ public class QwpWebSocketSender implements Sender {
      * <p>
      * Like {@link #flush()}, it hands the rollback frame to store-and-forward and
      * returns without waiting for the server, so a server outage makes it fail
-     * only when the store-and-forward buffer is full, as it would a flush. The
-     * frame goes out behind the transaction's frames and ahead of anything sent
-     * later, on every connection and after a restart, so nothing sent later can
-     * commit the discarded rows. A server that supports QWP rollback discards them
-     * on the frame. A server without that support never receives it: the sender
-     * closes the connection that holds the rows instead, which makes the server
-     * discard them, and reconnects. Call {@link #drain(long)} to wait until the
-     * rows are discarded.
+     * only when the store-and-forward buffer is full, as it would a flush. If
+     * publishing the rollback frame fails, the buffered rows have already been
+     * discarded and the rollback remains pending: retrying {@code rollback()}, or
+     * the next {@link #table(CharSequence)}, {@link #flush()}, {@link #drain(long)},
+     * {@link #reset()}, or {@link #close()} call, publishes the rollback frame
+     * ahead of any later work (or throws again while the buffer stays full), so
+     * nothing sent later can commit the discarded rows. The frame goes out behind
+     * the transaction's frames and ahead of anything sent later, on every
+     * connection and after a restart. A server that supports QWP rollback discards
+     * them on the frame. A server without that support never receives it: the
+     * sender closes the connection that holds the rows instead, which makes the
+     * server discard them, and reconnects. Call {@link #drain(long)} to wait until
+     * the rows are discarded.
      * <p>
      * A transaction=on transaction that already committed in parts, at the
      * client buffer or the server's {@code qwp.max.uncommitted.rows}, keeps the
@@ -3571,6 +3617,10 @@ public class QwpWebSocketSender implements Sender {
     public void rollback() {
         checkNotClosed();
         checkRecycleFailure();
+        if (pendingRollbackAction != null) {
+            completePendingRollback();
+            return;
+        }
         discardPendingRows();
         if (!hasDeferredMessages) {
             clearTransactionState();
@@ -3587,6 +3637,10 @@ public class QwpWebSocketSender implements Sender {
      */
     public void discardTransactionForReuse() {
         checkNotClosed();
+        if (pendingRollbackAction != null) {
+            completePendingRollback();
+            return;
+        }
         warnDiscardedTransaction("returning the sender to the pool");
         discardPendingRows();
         if (!hasDeferredMessages) {
@@ -3665,13 +3719,34 @@ public class QwpWebSocketSender implements Sender {
      * {@code action} names the call in the warning that says so.
      */
     private void rollbackOpenTransaction(String action) {
-        long committedRows = txnRowsCommittedInParts;
-        publishRollbackFrame();
-        // The rollback frame gets an OK ack covering the transaction's frames, or the
-        // I/O loop acknowledges it when it discards the transaction itself, so
-        // close-time drains may wait for it like for a commit.
-        lastCommitBoundaryFsn = cursorEngine.publishedFsn();
-        clearTransactionState();
+        if (pendingRollbackAction == null) {
+            pendingRollbackAction = action;
+        }
+        completePendingRollback();
+    }
+
+    private void completePendingRollback() {
+        if (pendingRollbackAction == null) {
+            return;
+        }
+        String action = pendingRollbackAction;
+        if (hasDeferredMessages) {
+            long committedRows = txnRowsCommittedInParts;
+            publishRollbackFrame();
+            // The rollback frame gets an OK ack covering the transaction's frames, or the
+            // I/O loop acknowledges it when it discards the transaction itself, so
+            // close-time drains may wait for it like for a commit.
+            lastCommitBoundaryFsn = cursorEngine.publishedFsn();
+            clearTransactionState();
+            pendingRollbackAction = null;
+            warnRollbackCommittedInParts(action, committedRows);
+        } else {
+            clearTransactionState();
+            pendingRollbackAction = null;
+        }
+    }
+
+    private static void warnRollbackCommittedInParts(String action, long committedRows) {
         if (committedRows > 0) {
             LOG.warn("{} discarded the rows of the open transaction sent since the sender last committed part of "
                     + "it, but the {} rows it committed when the transaction outgrew the client buffer stay "
@@ -4178,6 +4253,9 @@ public class QwpWebSocketSender implements Sender {
     public QwpWebSocketSender table(CharSequence tableName) {
         checkNotClosed();
         checkRecycleFailure();
+        if (pendingRollbackAction != null) {
+            completePendingRollback();
+        }
         if (recycleResume != RecycleResume.NONE) {
             resumeRecycleIfPending();
         } else if (resetArmed) {
