@@ -30,6 +30,7 @@ import io.questdb.client.cutlass.http.client.WebSocketClient;
 import io.questdb.client.cutlass.http.client.WebSocketUpgradeException;
 import io.questdb.client.cutlass.qwp.client.DurableAckTiers;
 import io.questdb.client.cutlass.qwp.client.QwpAuthFailedException;
+import io.questdb.client.cutlass.qwp.client.QwpCapabilityMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpCredentialUnavailableException;
 import io.questdb.client.cutlass.qwp.client.QwpDurableAckMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpIngressRoleRejectedException;
@@ -590,16 +591,17 @@ public final class BackgroundDrainer implements Runnable {
                             slotPath, roleRejectAttempts);
                     lastReplicaWarnNanos = nowWarn;
                 }
-            } catch (QwpDurableAckMismatchException e) {
-                // Genuine cluster-wide durable-ack CAPABILITY gap: a server
-                // upgraded but does not advertise durable ack. Unlike a role
-                // reject this will not clear by waiting for a promotion, so it
-                // stays terminal for the drainer -- give the cluster a bounded
-                // settle budget (rolling upgrade), then quarantine the slot.
+            } catch (QwpCapabilityMismatchException e) {
+                // Genuine cluster-wide CAPABILITY gap (durable-ack or strict
+                // transactions): a server upgraded but does not confirm the
+                // required capability. Unlike a role reject this will not clear
+                // by waiting for a promotion, so it stays terminal for the
+                // drainer -- give the cluster a bounded settle budget (rolling
+                // upgrade), then quarantine the slot.
                 capabilityGapAttempts++;
                 // Symmetry with the arm above, which restarts the capability-gap episode because an auth
                 // rejection says nothing about a node's batch cap: a capability gap says nothing about the
-                // credential either. We reached a node and it answered - it simply cannot do durable ack -
+                // credential either. We reached a node and it answered - it simply lacks the capability -
                 // so this is not time the credential spent REJECTED, and charging it to the rotating-401
                 // dwell would let a rolling upgrade satisfy that floor for free. The settle budget below can
                 // legitimately run for the whole reconnect budget, which is exactly the span the dwell is
@@ -619,9 +621,9 @@ public final class BackgroundDrainer implements Runnable {
                         || capabilityGapElapsedNanos >= reconnectBudgetNanos;
                 BackgroundDrainerListener l = listener;
                 if (exhausted) {
-                    LOG.error("drainer giving up on slot {} after {} durable-ack-mismatch attempts ({}ms): {}",
-                            slotPath, capabilityGapAttempts, elapsedMs, e.getMessage());
-                    if (l != null) {
+                    LOG.error("drainer giving up on slot {} after {} {} attempts ({}ms): {}",
+                            slotPath, capabilityGapAttempts, e.getErrorPrefix(), elapsedMs, e.getMessage());
+                    if (l != null && e instanceof QwpDurableAckMismatchException) {
                         try {
                             l.onDurableAckPersistentFailure(slotPath, capabilityGapAttempts, elapsedMs);
                         } catch (Throwable cb) {
@@ -630,7 +632,7 @@ public final class BackgroundDrainer implements Runnable {
                         }
                     }
                     lastErrorMessage = e.getMessage();
-                    String reason = "durable-ack persistently unavailable after "
+                    String reason = e.getCapabilityName() + " persistently unavailable after "
                             + capabilityGapAttempts + " attempts: " + e.getMessage();
                     OrphanScanner.markFailed(slotPath, reason);
                     dispatchDataLoss(reason);
@@ -638,7 +640,7 @@ public final class BackgroundDrainer implements Runnable {
                     return null;
                 }
                 boundedByBudget = true;
-                if (l != null) {
+                if (l != null && e instanceof QwpDurableAckMismatchException) {
                     try {
                         l.onDurableAckUnavailable(slotPath, capabilityGapAttempts);
                     } catch (Throwable cb) {
@@ -646,8 +648,8 @@ public final class BackgroundDrainer implements Runnable {
                                 cb.getMessage());
                     }
                 }
-                LOG.warn("drainer slot {} attempt {}: durable-ack unavailable, retrying after backoff",
-                        slotPath, capabilityGapAttempts);
+                LOG.warn("drainer slot {} attempt {}: {} unavailable, retrying after backoff",
+                        slotPath, capabilityGapAttempts, e.getCapabilityName());
             } catch (Throwable t) {
                 if (t instanceof Error) {
                     // java.lang.Error (OOM, LinkageError, StackOverflowError)
@@ -1218,9 +1220,9 @@ public final class BackgroundDrainer implements Runnable {
                                                 + "re-entering the rotating-401 ride-out",
                                         slotPath, t.getMessage());
                             } else {
-                                LOG.warn("drainer slot {}: durable-ack capability gap "
+                                LOG.warn("drainer slot {}: {} capability gap "
                                                 + "mid-drain ({}), re-entering settle budget",
-                                        slotPath, t.getMessage());
+                                        slotPath, loop.capabilityGapTerminal().getCapabilityName(), t.getMessage());
                             }
                             try {
                                 loop.close();

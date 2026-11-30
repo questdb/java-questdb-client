@@ -473,6 +473,14 @@ public final class SegmentManager implements QuietCloseable {
     }
 
     /**
+     * The {@code sf_max_total_bytes} budget this manager charges its rings'
+     * segments to; shared with other managers in a sender pool.
+     */
+    public SegmentBudget getBudget() {
+        return budget;
+    }
+
+    /**
      * Stop tracking {@code ring}. Idempotent; safe to call from any thread.
      * <p>
      * Non-blocking: a worker service pass already in flight for this ring
@@ -493,7 +501,7 @@ public final class SegmentManager implements QuietCloseable {
                     // totalSegmentBytes() now, including a segment the
                     // provisioner holds after a failed rotation.
                     e.deregister();
-                    budget.release(ring.totalSegmentBytes());
+                    budget.deregisterRing(ring.totalSegmentBytes());
                     if (e.sideFileBytes != null) {
                         budget.removeSideFileGauge(e.sideFileBytes);
                     }
@@ -597,7 +605,7 @@ public final class SegmentManager implements QuietCloseable {
                 }
                 throw t;
             }
-            budget.charge(ringBytes);
+            budget.registerRing(ringBytes);
             if (syncIntervalNanos > 0L) {
                 ring.enablePeriodicSync();
             }
