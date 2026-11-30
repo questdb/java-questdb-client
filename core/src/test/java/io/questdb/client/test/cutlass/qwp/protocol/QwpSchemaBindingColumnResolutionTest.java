@@ -32,6 +32,8 @@ import io.questdb.client.std.Unsafe;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.time.temporal.ChronoUnit;
+
 import static io.questdb.client.test.cutlass.qwp.protocol.QwpSchemaTestFixtures.assertReason;
 import static io.questdb.client.test.cutlass.qwp.protocol.QwpSchemaTestFixtures.binding;
 import static io.questdb.client.test.cutlass.qwp.protocol.QwpSchemaTestFixtures.column;
@@ -101,16 +103,42 @@ public class QwpSchemaBindingColumnResolutionTest {
     }
 
     @Test
-    public void testRejectedSchemaColumnsStayRejectedAcrossRows() throws Exception {
+    public void testNamedDesignatedTimestampReusesUnnamedColumnAcrossRows() throws Exception {
         assertMemoryLeak(() -> {
             try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
                 QwpSchemaBinding binding = binding(buffer, 0,
                         column("ts", ColumnType.TIMESTAMP_MICRO),
+                        column("v", ColumnType.INT));
+                binding.longColumn("ts", 100L).longColumn("v", 1);
+                buffer.nextRow();
+                binding.longColumn("TS", 200L).longColumn("v", 2);
+                buffer.nextRow();
+                binding.longColumn("v", 3).designatedTimestamp(300L, ChronoUnit.MICROS);
+                buffer.nextRow();
+                Assert.assertEquals(2, buffer.getColumnCount());
+                Assert.assertEquals("", buffer.getColumnDefs()[0].getName());
+                QwpTableBuffer.ColumnBuffer ts = buffer.getColumn(0);
+                Assert.assertEquals(QwpConstants.TYPE_TIMESTAMP, ts.getType());
+                Assert.assertEquals(3, ts.getSize());
+                Assert.assertEquals(100L, Unsafe.getUnsafe().getLong(ts.getDataAddress()));
+                Assert.assertEquals(200L, Unsafe.getUnsafe().getLong(ts.getDataAddress() + Long.BYTES));
+                Assert.assertEquals(300L, Unsafe.getUnsafe().getLong(ts.getDataAddress() + 2L * Long.BYTES));
+                assertInts(buffer.getColumn(1), 1, 2, 3);
+            }
+        });
+    }
+
+    @Test
+    public void testRejectedSchemaColumnsStayRejectedAcrossRows() throws Exception {
+        assertMemoryLeak(() -> {
+            try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
+                QwpSchemaBinding binding = binding(buffer, 0,
+                        column("bad_ts", ColumnType.LONG),
                         parameterizedColumn("p", ColumnType.LONG),
                         column("v", ColumnType.INT));
                 for (int attempt = 0; attempt < 2; attempt++) {
                     assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
-                            () -> binding.longColumn("ts", 1), "designated timestamp writes");
+                            () -> binding.longColumn("bad_ts", 1), "designated timestamp conversion is not implemented");
                     buffer.cancelCurrentRow();
                     assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
                             () -> binding.longColumn("p", 1), "parameterized target type");

@@ -227,11 +227,6 @@ public class QwpTableBuffer implements QuietCloseable {
         return lookupColumn(name, type);
     }
 
-    ColumnBuffer getExistingColumnByName(CharSequence name) {
-        int index = columnNameToIndex.get(name);
-        return index >= 0 ? columns.get(index) : null;
-    }
-
     /**
      * Claims {@code column}, found by {@link #findColumn}, for the in-progress
      * row. Returns {@code null} when the row already holds a value for it, with
@@ -1674,6 +1669,20 @@ public class QwpTableBuffer implements QuietCloseable {
                 inferredArrayDimensionality = dimensionality;
             }
             return inferredArrayDimensionality;
+        }
+
+        /**
+         * Replaces the NULL this nullable fixed-width column holds as its last entry
+         * with {@code value}. A bitmap NULL stores no data, so the value goes after
+         * the column's last stored value, where an append would put it.
+         */
+        void replaceTrailingNullWithLong(long value) {
+            assert useNullBitmap && elemSize == Long.BYTES && size > 0 && isNull(size - 1);
+            int index = size - 1;
+            long longAddr = nullBufPtr + ((long) (index >>> 6)) * 8;
+            Unsafe.getUnsafe().putLong(longAddr, Unsafe.getUnsafe().getLong(longAddr) & ~(1L << (index & 63)));
+            dataBuffer.putLong(value);
+            valueCount++;
         }
 
         public long getStringDataAddress() {

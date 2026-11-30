@@ -154,8 +154,22 @@ public class QwpSchemaBindingTimestampTextTest {
             buffer.nextRow();
             Assert.assertEquals(QwpConstants.TYPE_TIMESTAMP_NANOS, buffer.getColumnDefs()[0].getTypeCode());
         }
+        try (QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
+             QwpTableBuffer buffer = new QwpTableBuffer("t")) {
+            QwpSchemaBinding binding = binding(buffer, 0, column("ts", ColumnType.TIMESTAMP_NANO));
+            binding.timestampColumn("ts", 1, ChronoUnit.MICROS);
+            buffer.nextRow();
+            int size = encoder.encode(buffer);
+            QwpTestWireReader reader = tableHeader(encoder, size, 1, 1);
+            Assert.assertEquals("", reader.string());
+            Assert.assertEquals(QwpConstants.TYPE_TIMESTAMP_NANOS, reader.u8());
+            Assert.assertEquals(0, reader.u8());
+            Assert.assertEquals(0, reader.u8());
+            Assert.assertEquals(1_000L, reader.i64());
+            Assert.assertEquals(size, reader.position());
+        }
         try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
-            QwpSchemaBinding binding = binding(buffer, 0, column("ts", ColumnType.TIMESTAMP_MICRO));
+            QwpSchemaBinding binding = binding(buffer, 0, column("ts", ColumnType.VARCHAR));
             assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
                     () -> binding.timestampColumn("ts", 1, ChronoUnit.MICROS));
         }

@@ -136,6 +136,32 @@ public class QwpSchemaBindingDoubleArrayTest {
     }
 
     @Test
+    public void testNamedDesignatedTimestampIgnoresArrayDuplicate() throws Exception {
+        assertMemoryLeak(() -> {
+            try (QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
+                 QwpTableBuffer buffer = new QwpTableBuffer("t");
+                 DoubleArray closedDuplicate = new DoubleArray(1)) {
+                QwpSchemaBinding binding = binding(buffer, 0, column("ts", ColumnType.TIMESTAMP_MICRO));
+
+                binding.timestampColumn("ts", 1L, java.time.temporal.ChronoUnit.MICROS);
+                binding.doubleArray("TS", new double[]{99.0}); // duplicate: first value wins
+                closedDuplicate.close();
+                binding.doubleArray("ts", closedDuplicate); // duplicate: do not inspect an ignored value
+                buffer.nextRow();
+
+                int size = encoder.encode(buffer);
+                QwpTestWireReader reader = tableHeader(encoder, size, 1, 1);
+                Assert.assertEquals("", reader.string());
+                Assert.assertEquals(QwpConstants.TYPE_TIMESTAMP, reader.u8());
+                Assert.assertEquals(0, reader.u8());
+                Assert.assertEquals(0, reader.u8());
+                Assert.assertEquals(1L, reader.i64());
+                Assert.assertEquals(size, reader.position());
+            }
+        });
+    }
+
+    @Test
     public void testMissingSchemaPinsFirstEffectiveRank() throws Exception {
         assertMemoryLeak(() -> {
             try (QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
@@ -189,7 +215,7 @@ public class QwpSchemaBindingDoubleArrayTest {
         try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
             QwpSchemaBinding binding = binding(buffer, 0, column("v", arrayType(1)));
             assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
-                    () -> binding.doubleArray("v", new double[]{1.0}), "designated timestamp writes");
+                    () -> binding.doubleArray("v", new double[]{1.0}), "designated timestamp conversion is not implemented");
         }
     }
 

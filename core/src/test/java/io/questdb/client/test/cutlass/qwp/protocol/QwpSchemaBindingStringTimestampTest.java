@@ -152,7 +152,7 @@ public class QwpSchemaBindingStringTimestampTest {
     }
 
     @Test
-    public void testNativeInferenceAndNamedDesignatedRejection() {
+    public void testNativeInferenceAndNamedDesignatedTarget() {
         try (QwpWebSocketEncoder encoder = new QwpWebSocketEncoder(); QwpTableBuffer buffer = new QwpTableBuffer("t")) {
             QwpSchemaBinding binding = new QwpSchemaBinding(buffer, missing());
             binding.stringColumn("value", "1970-01-01T00:00:00Z");
@@ -171,10 +171,23 @@ public class QwpSchemaBindingStringTimestampTest {
             Assert.assertEquals("1970-01-01T00:00:00Z", reader.ascii(20));
             Assert.assertEquals(size, reader.position());
         }
-        try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
+        try (QwpWebSocketEncoder encoder = new QwpWebSocketEncoder(); QwpTableBuffer buffer = new QwpTableBuffer("t")) {
             QwpSchemaBinding binding = binding(buffer, 0, column("ts", ColumnType.TIMESTAMP_MICRO));
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
-                    () -> binding.stringColumn("ts", "1970-01-01T00:00:00Z"));
+            binding.stringColumn("ts", "1970-01-01T00:00:01Z");
+            buffer.nextRow();
+            binding.stringColumn("ts", null);
+            buffer.nextRow();
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
+                    () -> binding.stringColumn("ts", "not-a-timestamp"));
+            buffer.cancelCurrentRow();
+            buffer.rollbackUncommittedColumns();
+            int size = encoder.encode(buffer);
+            QwpTestWireReader reader = tableReader(encoder, size, 2, "", QwpConstants.TYPE_TIMESTAMP);
+            Assert.assertEquals(1, reader.u8());
+            Assert.assertEquals(2, reader.u8());
+            Assert.assertEquals(0, reader.u8());
+            Assert.assertEquals(1_000_000L, reader.i64());
+            Assert.assertEquals(size, reader.position());
         }
     }
 

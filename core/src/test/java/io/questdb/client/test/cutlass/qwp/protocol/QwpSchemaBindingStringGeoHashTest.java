@@ -160,7 +160,7 @@ public class QwpSchemaBindingStringGeoHashTest {
             }
             try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
                 QwpSchemaBinding binding = new QwpSchemaBinding(buffer,
-                        known(0, column("ts", ColumnType.TIMESTAMP_MICRO)));
+                        known(0, column("ts", geo8)));
                 assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
                         () -> binding.stringColumn("ts", "z"));
             }

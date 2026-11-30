@@ -317,15 +317,71 @@ public class QwpSchemaBindingTest {
                             () -> rows.timestampColumn("ts", 1, ChronoUnit.MICROS));
                 }
             }
-            try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
+            try (QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
+                 QwpTableBuffer buffer = new QwpTableBuffer("t")) {
                 QwpSchemaBinding rows = new QwpSchemaBinding(buffer,
                         known(0, column("ts", ColumnType.TIMESTAMP_MICRO)));
+                // Named writes route to the unnamed designated timestamp wire column and
+                // share first-value-wins duplicate suppression with designatedTimestamp().
+                rows.timestampColumn("ts", 1_000_000L, ChronoUnit.MICROS)
+                        .timestampColumn("TS", 2_000_000L, ChronoUnit.MICROS)
+                        .designatedTimestamp(3_000_000L, ChronoUnit.MICROS);
+                buffer.nextRow();
+                // A named value wins over at(), but at() still rejects invalid arguments.
+                rows.timestampColumn("ts", Instant.ofEpochSecond(2));
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
+                        () -> rows.designatedTimestamp((Instant) null), "timestamp value is null");
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
+                        () -> rows.designatedTimestamp(0, null), "timestamp unit is null");
                 assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
-                        () -> rows.timestampColumn("ts", 1, ChronoUnit.MICROS));
+                        () -> rows.designatedTimestamp(0, ChronoUnit.WEEKS), "timestamp unit is not supported");
+                rows.designatedTimestamp(Instant.ofEpochSecond(9));
+                buffer.nextRow();
+                // A NULL named value leaves the designated timestamp to at() ...
+                rows.stringColumn("ts", null)
+                        .designatedTimestamp(4_000_000L, ChronoUnit.MICROS);
+                buffer.nextRow();
+                rows.longColumn("ts", Long.MIN_VALUE)
+                        .designatedTimestamp(Instant.ofEpochSecond(8));
+                buffer.nextRow();
+                // ... and atNow() leaves it NULL for the server to assign.
+                rows.stringColumn("ts", null);
+                buffer.nextRow();
+                rows.designatedTimestamp(5_000_000L, ChronoUnit.MICROS)
+                        .timestampColumn("ts", 6_000_000L, ChronoUnit.MICROS);
+                buffer.nextRow();
+                Assert.assertEquals(1, buffer.getColumnCount());
+                Assert.assertEquals("", buffer.getColumnDefs()[0].getName());
+
+                int size = encoder.encode(buffer);
+                QwpTestWireReader reader = tableReader(encoder, size, 6, QwpConstants.TYPE_TIMESTAMP);
+                Assert.assertEquals("NULL bitmap must be present", 1, reader.u8());
+                Assert.assertEquals("only the atNow() row is NULL", 0x10, reader.u8());
+                // The encoder writes the column's stored values, which skip the NULL row.
+                QwpTableBuffer.ColumnBuffer col = buffer.getColumn(0);
+                Assert.assertEquals(5, col.getValueCount());
+                long[] expected = {1_000_000L, 2_000_000L, 4_000_000L, 8_000_000L, 5_000_000L};
+                for (int i = 0; i < expected.length; i++) {
+                    Assert.assertEquals(expected[i], Unsafe.getUnsafe().getLong(col.getDataAddress() + (long) i * Long.BYTES));
+                }
+
+                buffer.reset();
+                rows.designatedTimestamp(7_000_000L, ChronoUnit.MICROS);
+                buffer.nextRow();
+                int resetSize = encoder.encode(buffer);
+                QwpTestWireReader resetReader = tableReader(encoder, resetSize, 1, 1, 1, QwpConstants.TYPE_TIMESTAMP);
+                Assert.assertEquals(0, resetReader.u8());
+                Assert.assertEquals(0, resetReader.u8());
+                Assert.assertEquals(7_000_000L, resetReader.i64());
+                Assert.assertEquals(resetSize, resetReader.position());
+            }
+            try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
+                QwpSchemaBinding rows = new QwpSchemaBinding(buffer,
+                        known(0, column("ts", ColumnType.TIMESTAMP_MICRO, new byte[]{1})));
                 assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
-                        () -> rows.timestampColumn("ts", Instant.EPOCH));
+                        () -> rows.timestampColumn("ts", 1, ChronoUnit.MICROS), "parameterized target type");
                 assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
-                        () -> rows.stringColumn("ts", null));
+                        () -> rows.timestampColumn("ts", Instant.EPOCH), "parameterized target type");
             }
         });
     }
@@ -926,6 +982,24 @@ public class QwpSchemaBindingTest {
         try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
             QwpSchemaBinding rows = new QwpSchemaBinding(buffer,
                     known(0, column("designated", ColumnType.TIMESTAMP_MICRO)));
+            rows.intColumn("designated", 1);
+            buffer.nextRow();
+            rows.shortColumn("designated", (short) 2);
+            buffer.nextRow();
+            rows.byteColumn("designated", (byte) 3);
+            buffer.nextRow();
+            Assert.assertEquals(1, buffer.getColumnCount());
+            Assert.assertEquals("", buffer.getColumnDefs()[0].getName());
+            Assert.assertEquals(QwpConstants.TYPE_TIMESTAMP, buffer.getColumnDefs()[0].getTypeCode());
+            QwpTableBuffer.ColumnBuffer col = buffer.getColumn(0);
+            Assert.assertEquals(3, col.getSize());
+            Assert.assertEquals(1L, Unsafe.getUnsafe().getLong(col.getDataAddress()));
+            Assert.assertEquals(2L, Unsafe.getUnsafe().getLong(col.getDataAddress() + Long.BYTES));
+            Assert.assertEquals(3L, Unsafe.getUnsafe().getLong(col.getDataAddress() + 2L * Long.BYTES));
+        }
+        try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
+            QwpSchemaBinding rows = new QwpSchemaBinding(buffer,
+                    known(0, column("designated", ColumnType.LONG)));
             assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
                     () -> rows.intColumn("designated", 1));
         }

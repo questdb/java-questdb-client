@@ -77,6 +77,9 @@ public final class QwpSchemaBinding {
     private static final int UUID_LENGTH = 36;
 
     private final QwpTableBuffer buffer;
+    // Name of the KNOWN schema's designated timestamp column, or null. Named writes to
+    // it share the unnamed designated timestamp wire column with designatedTimestamp().
+    private final String designatedName;
     private final QwpSchemaResponse schema;
     private final String tableName;
     private boolean hasRejectedKnownColumn;
@@ -108,6 +111,10 @@ public final class QwpSchemaBinding {
         this.tableName = tableName;
         this.schema = schema;
         requireUsableSchema();
+        int designatedIndex = schema.getDesignatedIndex();
+        this.designatedName = schema.getResult() == QwpSchemaProtocol.RESULT_KNOWN && designatedIndex >= 0
+                ? schema.getColumnName(designatedIndex)
+                : null;
         this.buffer = buffer;
         buffer.attachSchemaBinding(this);
     }
@@ -323,11 +330,16 @@ public final class QwpSchemaBinding {
         int targetType = schema.getResult() == QwpSchemaProtocol.RESULT_MISSING
                 ? (unit == ChronoUnit.NANOS ? ColumnType.TIMESTAMP_NANO : ColumnType.TIMESTAMP_MICRO)
                 : schema.getColumnType(requireDesignatedTimestamp("TIMESTAMP"));
+        // Invalid arguments fail even when a named write already set the timestamp.
         if (unit == null) {
             throw error(INVALID_VALUE, null, "TIMESTAMP", targetType, "timestamp unit is null");
         }
         if (!isSupportedTimestampUnit(unit)) {
             throw unsupported(null, "TIMESTAMP", targetType, "timestamp unit is not supported: " + unit);
+        }
+        QwpTableBuffer.ColumnBuffer existing = buffer.findColumn("");
+        if (isDesignatedTimestampSet(existing)) {
+            return this;
         }
         final long converted;
         try {
@@ -337,7 +349,7 @@ public final class QwpSchemaBinding {
         } catch (ArithmeticException e) {
             throw error(INVALID_VALUE, null, "TIMESTAMP", targetType, "value is outside target timestamp range");
         }
-        designatedColumn(targetType, "TIMESTAMP").addLong(converted);
+        appendDesignatedTimestamp(existing, targetType, converted);
         return this;
     }
 
@@ -347,8 +359,13 @@ public final class QwpSchemaBinding {
         int targetType = schema.getResult() == QwpSchemaProtocol.RESULT_MISSING
                 ? ColumnType.TIMESTAMP_MICRO
                 : schema.getColumnType(requireDesignatedTimestamp("TIMESTAMP"));
+        // An invalid argument fails even when a named write already set the timestamp.
         if (value == null) {
             throw error(INVALID_VALUE, null, "TIMESTAMP", targetType, "timestamp value is null");
+        }
+        QwpTableBuffer.ColumnBuffer existing = buffer.findColumn("");
+        if (isDesignatedTimestampSet(existing)) {
+            return this;
         }
         final long converted;
         try {
@@ -358,20 +375,8 @@ public final class QwpSchemaBinding {
         } catch (ArithmeticException e) {
             throw error(INVALID_VALUE, null, "TIMESTAMP", targetType, "value is outside target timestamp range");
         }
-        designatedColumn(targetType, "TIMESTAMP").addLong(converted);
+        appendDesignatedTimestamp(existing, targetType, converted);
         return this;
-    }
-
-    private QwpTableBuffer.ColumnBuffer designatedColumn(int targetType, String inputType) {
-        byte wireType = timestampWireType(targetType);
-        if (schema.getResult() == QwpSchemaProtocol.RESULT_MISSING) {
-            QwpTableBuffer.ColumnBuffer inferred = buffer.getExistingColumnByName("");
-            if (inferred != null && inferred.getType() != wireType) {
-                throw unsupported(null, inputType, -1, "inferred designated timestamp type conflict [inferredType="
-                        + QwpConstants.getTypeName(inferred.getType()) + ']');
-            }
-        }
-        return buffer.getOrCreateDesignatedTimestampColumn(wireType);
     }
 
     public QwpSchemaBinding floatColumn(CharSequence name, float value) {
@@ -756,11 +761,12 @@ public final class QwpSchemaBinding {
     }
 
     /**
-     * Appends a non-designated timestamp supplied in an explicitly supported fixed-duration unit
-     * to an exact TIMESTAMP, TIMESTAMP_NS, STRING or VARCHAR schema target. Text targets normalize
-     * through checked microseconds and use the server's UTC millisecond presentation. Conversion
-     * fails on overflow; nanos converted to micros truncate toward zero. The caller retains the
-     * class-level row-cancellation and uncommitted-column rollback responsibility on failure.
+     * Appends a timestamp supplied in an explicitly supported fixed-duration unit to a TIMESTAMP,
+     * TIMESTAMP_NS, STRING or VARCHAR schema target; a named write to the designated timestamp
+     * column encodes into the unnamed designated timestamp column. Text targets normalize through
+     * checked microseconds and use the server's UTC millisecond presentation. Conversion fails on
+     * overflow; nanos converted to micros truncate toward zero. The caller retains the class-level
+     * row-cancellation and uncommitted-column rollback responsibility on failure.
      */
     public QwpSchemaBinding timestampColumn(CharSequence name, long value, ChronoUnit unit) {
         buffer.requireSchemaBinding(this);
@@ -801,10 +807,11 @@ public final class QwpSchemaBinding {
     }
 
     /**
-     * Appends a non-designated Instant to an exact TIMESTAMP, TIMESTAMP_NS, STRING or VARCHAR
-     * schema target. Timestamp targets preserve their precision; text targets normalize through
-     * checked microseconds and use the server's UTC millisecond presentation. Final values outside
-     * the selected signed-long range are rejected. The caller retains the class-level rollback
+     * Appends an Instant to a TIMESTAMP, TIMESTAMP_NS, STRING or VARCHAR schema target; a named
+     * write to the designated timestamp column encodes into the unnamed designated timestamp
+     * column. Timestamp targets preserve their precision; text targets normalize through checked
+     * microseconds and use the server's UTC millisecond presentation. Final values outside the
+     * selected signed-long range are rejected. The caller retains the class-level rollback
      * responsibility on failure.
      */
     public QwpSchemaBinding timestampColumn(CharSequence name, Instant value) {
@@ -1014,13 +1021,52 @@ public final class QwpSchemaBinding {
         return column;
     }
 
+    // Writes at()'s timestamp. A named write that left NULL in the in-progress row
+    // gave no timestamp, so at() replaces that NULL; see isDesignatedTimestampSet().
+    private void appendDesignatedTimestamp(QwpTableBuffer.ColumnBuffer existing, int targetType, long timestamp) {
+        byte wireType = timestampWireType(null, "TIMESTAMP", targetType);
+        if (existing != null) {
+            if (existing.getType() != wireType) {
+                throw unsupported(null, "TIMESTAMP", -1, "inferred designated timestamp type conflict [inferredType="
+                        + QwpConstants.getTypeName(existing.getType()) + ']');
+            }
+            if (existing.getSize() > buffer.getRowCount()) {
+                existing.replaceTrailingNullWithLong(timestamp);
+                return;
+            }
+            buffer.claimColumn(existing).addLong(timestamp);
+            return;
+        }
+        QwpTableBuffer.ColumnBuffer column = buffer.getOrCreateDesignatedTimestampColumn(wireType);
+        if (designatedName != null) {
+            column.setSchemaIndex(schema.getDesignatedIndex());
+        }
+        column.addLong(timestamp);
+    }
+
+    // Whether a named write already gave the in-progress row a designated timestamp:
+    // a value, which wins over at() as an ILP field named like the designated column
+    // does. A NULL gives none.
+    private boolean isDesignatedTimestampSet(QwpTableBuffer.ColumnBuffer existing) {
+        int row = buffer.getRowCount();
+        return existing != null && existing.getSize() > row && !existing.isNull(row);
+    }
+
     /**
      * Finds the buffer column for {@code name}, advancing the buffer's
      * sequential cursor. An invalid name never matches, so the caller still
      * rejects it through {@link #targetIndex}.
      */
     private QwpTableBuffer.ColumnBuffer existingColumn(CharSequence name) {
-        return name == null || name.length() == 0 ? null : buffer.findColumn(name);
+        if (name == null || name.length() == 0) {
+            return null;
+        }
+        QwpTableBuffer.ColumnBuffer column = buffer.findColumn(name);
+        if (column == null && designatedName != null && Chars.equalsIgnoreCase(designatedName, name)) {
+            // Named writes to the designated timestamp share its unnamed wire column.
+            column = buffer.findColumn("");
+        }
+        return column;
     }
 
     /**
@@ -1127,7 +1173,18 @@ public final class QwpSchemaBinding {
             return buffer.claimColumn(existing);
         }
         if (index == schema.getDesignatedIndex()) {
-            throw unsupported(name, inputType, targetType, "designated timestamp writes are not implemented");
+            byte wireType = timestampWireType(name, inputType, targetType);
+            if (schema.hasColumnExtensionParameters(index)) {
+                throw unsupported(name, inputType, targetType, "parameterized target type");
+            }
+            // existingColumn() resolved the name to the unnamed designated wire column.
+            QwpTableBuffer.ColumnBuffer column = existing != null
+                    ? buffer.claimColumn(existing)
+                    : buffer.getOrCreateDesignatedTimestampColumn(wireType);
+            if (column != null) {
+                column.setSchemaIndex(index);
+            }
+            return column;
         }
         final byte wireType = wireType(targetType);
         if (wireType == 0) {
@@ -1929,21 +1986,21 @@ public final class QwpSchemaBinding {
             throw unsupported(null, inputType, -1, "target table has no designated timestamp");
         }
         int targetType = schema.getColumnType(index);
-        timestampWireType(targetType);
+        timestampWireType(null, inputType, targetType);
         if (schema.hasColumnExtensionParameters(index)) {
             throw unsupported(null, inputType, targetType, "parameterized target type");
         }
         return index;
     }
 
-    private byte timestampWireType(int targetType) {
+    private byte timestampWireType(CharSequence name, String inputType, int targetType) {
         if (targetType == ColumnType.TIMESTAMP_MICRO) {
             return QwpConstants.TYPE_TIMESTAMP;
         }
         if (targetType == ColumnType.TIMESTAMP_NANO) {
             return QwpConstants.TYPE_TIMESTAMP_NANOS;
         }
-        throw unsupported(null, "TIMESTAMP", targetType, "designated timestamp conversion is not implemented");
+        throw unsupported(name, inputType, targetType, "designated timestamp conversion is not implemented");
     }
 
     /**

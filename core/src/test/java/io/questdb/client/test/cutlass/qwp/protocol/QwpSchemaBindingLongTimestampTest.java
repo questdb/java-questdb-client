@@ -145,7 +145,7 @@ public class QwpSchemaBindingLongTimestampTest {
     }
 
     @Test
-    public void testNativeInferenceAndNamedDesignatedRejection() {
+    public void testNativeInferenceAndNamedDesignatedTarget() {
         try (QwpWebSocketEncoder encoder = new QwpWebSocketEncoder(); QwpTableBuffer buffer = new QwpTableBuffer("t")) {
             QwpSchemaBinding binding = new QwpSchemaBinding(buffer, missing());
             binding.longColumn("value", Long.MIN_VALUE);
@@ -162,9 +162,24 @@ public class QwpSchemaBindingLongTimestampTest {
             Assert.assertEquals(1, reader.u8());
             Assert.assertEquals(size, reader.position());
         }
-        try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
-            QwpSchemaBinding binding = binding(buffer, 0, column("ts", ColumnType.TIMESTAMP_MICRO));
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, () -> binding.longColumn("ts", 1));
+        for (int target : new int[]{ColumnType.TIMESTAMP_MICRO, ColumnType.TIMESTAMP_NANO}) {
+            byte wireType = target == ColumnType.TIMESTAMP_MICRO
+                    ? QwpConstants.TYPE_TIMESTAMP
+                    : QwpConstants.TYPE_TIMESTAMP_NANOS;
+            try (QwpWebSocketEncoder encoder = new QwpWebSocketEncoder(); QwpTableBuffer buffer = new QwpTableBuffer("t")) {
+                QwpSchemaBinding binding = binding(buffer, 0, column("ts", target));
+                binding.longColumn("ts", 1_000_000L);
+                buffer.nextRow();
+                binding.longColumn("TS", Long.MIN_VALUE);
+                buffer.nextRow();
+                int size = encoder.encode(buffer);
+                QwpTestWireReader reader = tableReader(encoder, size, 2, "", wireType);
+                Assert.assertEquals(1, reader.u8());
+                Assert.assertEquals(2, reader.u8());
+                Assert.assertEquals(0, reader.u8());
+                Assert.assertEquals(1_000_000L, reader.i64());
+                Assert.assertEquals(size, reader.position());
+            }
         }
     }
 

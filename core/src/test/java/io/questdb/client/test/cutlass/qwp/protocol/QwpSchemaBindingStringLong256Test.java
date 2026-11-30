@@ -176,7 +176,7 @@ public class QwpSchemaBindingStringLong256Test {
         }
         try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
             QwpSchemaBinding binding = new QwpSchemaBinding(buffer,
-                    known(0, column("ts", ColumnType.TIMESTAMP_MICRO)));
+                    known(0, column("ts", ColumnType.LONG256)));
             assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
                     () -> binding.stringColumn("ts", "0x00"));
         }

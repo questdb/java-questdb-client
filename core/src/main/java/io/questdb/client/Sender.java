@@ -852,7 +852,14 @@ public interface Sender extends Closeable, ArraySender<Sender> {
     Sender table(CharSequence table);
 
     /**
-     * Add a column with a non-designated timestamp value.
+     * Add a column with a timestamp value.
+     * <p>
+     * A column named like the table's designated timestamp sets the row's designated
+     * timestamp, and its value takes precedence over the timestamp passed to {@code at()}.
+     * The exception is a QWP WebSocket sender that encodes the row without the table's
+     * schema, such as under {@link SchemaMode#OFF}: it sends the column and the
+     * {@code at()} timestamp, and the server rejects the batch. {@code at()} sets the
+     * designated timestamp on every transport.
      *
      * @param name  name of the column
      * @param value timestamp value since epoch
@@ -862,7 +869,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
     Sender timestampColumn(CharSequence name, long value, ChronoUnit unit);
 
     /**
-     * Add a column with a non-designated timestamp value.
+     * Add a column with a timestamp value. A column named like the table's designated
+     * timestamp sets the row's designated timestamp, as
+     * {@link #timestampColumn(CharSequence, long, ChronoUnit)} describes.
      *
      * @param name  name of the column
      * @param value timestamp value
