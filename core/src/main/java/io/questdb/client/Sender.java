@@ -777,7 +777,8 @@ public interface Sender extends Closeable, ArraySender<Sender> {
      * discards the rows of the open transaction already sent, by auto-flush or by a
      * {@link #flush()} that failed partway, as {@link #rollback()} does. The exception is a {@code transaction=on} sender that last
      * connected to a server without QWP rollback support: it keeps those rows, and the next
-     * flush commits them, as before rollback existed.
+     * flush or close commits them, as before rollback existed; call {@link #rollback()} to
+     * discard them.
      * <br>
      * Note: the ILP TCP and UDP transports don't support this operation.
      *

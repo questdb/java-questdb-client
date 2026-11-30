@@ -3507,10 +3507,10 @@ public class QwpWebSocketSender implements Sender {
      * sent, as {@link #rollback()} does, without waiting for the server. The
      * exception is a transaction=on transaction on a sender whose last handshake
      * was with a server without QWP rollback support: it keeps the frames already
-     * sent, and the next flush commits them, as before rollback existed. A
-     * transaction that sent no frames yet ends on any server, so the next row
-     * starts a new one, also after the client buffer refused a row of a strict
-     * transaction.
+     * sent, and the next flush or close commits them, as before rollback existed;
+     * call {@link #rollback()} to discard them. A transaction that sent no frames
+     * yet ends on any server, so the next row starts a new one, also after the
+     * client buffer refused a row of a strict transaction.
      */
     @Override
     public void reset() {
@@ -3529,7 +3529,8 @@ public class QwpWebSocketSender implements Sender {
                 isResetRollbackWarned = true;
                 LOG.warn("reset() discarded the rows not yet sent, but the server does not support QWP "
                         + "rollback, so the open transaction's rows already sent stay on the server and the "
-                        + "next flush() commits them. Close the sender to discard them instead");
+                        + "next flush() or close() commits them. Call rollback() to discard them; on such a "
+                        + "server it closes the connection that holds them");
             }
         }
     }

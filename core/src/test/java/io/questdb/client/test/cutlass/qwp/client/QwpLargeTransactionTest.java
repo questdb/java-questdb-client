@@ -117,7 +117,8 @@ public class QwpLargeTransactionTest {
     // rows already sent because the server of the last handshake lacks rollback support.
     private static final String RESET_KEEPS_ROWS_WARNING = "reset() discarded the rows not yet sent, but the "
             + "server does not support QWP rollback, so the open transaction's rows already sent stay on the "
-            + "server and the next flush() commits them. Close the sender to discard them instead";
+            + "server and the next flush() or close() commits them. Call rollback() to discard them; on such a "
+            + "server it closes the connection that holds them";
     // The settings a refusal at a sender's share of a shared client buffer names.
     private static final String SHARE_REMEDY = "Raise sf_max_total_bytes, lower sender_pool_max, or set sf_dir to "
             + "keep the transaction on disk";
@@ -1412,8 +1413,8 @@ public class QwpLargeTransactionTest {
     @Test
     public void testResetKeepsLegacyBehaviourWithoutServerRollback() throws Exception {
         // transaction=on against a server that the handshake showed to lack rollback:
-        // reset() keeps the frames already sent, and the next flush() commits them, as
-        // before rollback existed. It says so once per sender.
+        // reset() keeps the frames already sent, and the next flush() or close() commits
+        // them, as before rollback existed. It says so once per sender.
         assertMemoryLeak(() -> {
             ListAppender<ILoggingEvent> log = captureSenderLog();
             try {
@@ -1431,6 +1432,120 @@ public class QwpLargeTransactionTest {
                     // committed them with an empty commit frame.
                     assertOneTransaction(h);
                     Assert.assertEquals(1, server.upgradeRequestCount());
+                }
+                Assert.assertEquals(Collections.singletonList(RESET_KEEPS_ROWS_WARNING), resetKeepsRowsWarnings(log));
+            } finally {
+                releaseSenderLog(log);
+            }
+        });
+    }
+
+    @Test
+    public void testResetThenCloseCommitsSentFramesWithoutServerRollback() throws Exception {
+        // In transaction=on against a server without rollback support, close() commits
+        // the deferred frames reset() kept -- on both a standalone sender and a pooled
+        // lease (whose close() calls flush()). The warning names flush() or close() and
+        // advises rollback() instead of close().
+        assertMemoryLeak(() -> {
+            ListAppender<ILoggingEvent> log = captureSenderLog();
+            try {
+                TxnServer standalone = new TxnServer();
+                try (TestWebSocketServer server = start(standalone, CAP)) {
+                    try (Sender s = Sender.fromConfig(conf(server) + "transaction=on;")) {
+                        writeRows(s, "t", 0, 1_000);
+                        Assert.assertTrue(standalone.awaitFrames(2));
+                        s.reset();
+                    }
+                    assertOneTransaction(standalone);
+                    Assert.assertTrue(standalone.frames.get(standalone.frames.size() - 1).isBareCommit());
+                    Assert.assertEquals(standalone.frames, standalone.committedFrames());
+                    Assert.assertEquals(1, server.upgradeRequestCount());
+                }
+                Assert.assertEquals(Collections.singletonList(RESET_KEEPS_ROWS_WARNING), resetKeepsRowsWarnings(log));
+
+                clearLog(log);
+                TxnServer pooled = new TxnServer();
+                try (TestWebSocketServer server = start(pooled, CAP)) {
+                    try (QuestDB db = QuestDB.connect(conf(server) + "transaction=on;sender_pool_max=1;query_pool_min=0;")) {
+                        Sender lease = db.borrowSender();
+                        writeRows(lease, "t", 0, 1_000);
+                        Assert.assertTrue(pooled.awaitFrames(2));
+                        lease.reset();
+                        lease.close();
+                    }
+                    assertOneTransaction(pooled);
+                    Assert.assertTrue(pooled.frames.get(pooled.frames.size() - 1).isBareCommit());
+                    Assert.assertEquals(pooled.frames, pooled.committedFrames());
+                    Assert.assertEquals(1, server.upgradeRequestCount());
+                }
+                Assert.assertEquals(Collections.singletonList(RESET_KEEPS_ROWS_WARNING), resetKeepsRowsWarnings(log));
+            } finally {
+                releaseSenderLog(log);
+            }
+        });
+    }
+
+    @Test
+    public void testResetThenRollbackDiscardsSentFramesWithoutServerRollback() throws Exception {
+        // Following reset()'s warning advice -- calling rollback() after reset() on a
+        // server without rollback support -- discards the deferred frames already sent
+        // by closing the connection that holds them, whether the sender is then closed
+        // immediately, reused directly, or returned to a pool.
+        assertMemoryLeak(() -> {
+            ListAppender<ILoggingEvent> log = captureSenderLog();
+            try {
+                // 1) reset() -> rollback() -> immediate close() (no drain()).
+                TxnServer closed = new TxnServer();
+                try (TestWebSocketServer server = start(closed, CAP)) {
+                    try (Sender s = Sender.fromConfig(conf(server) + "transaction=on;")) {
+                        writeRows(s, "t", 0, 1_000);
+                        Assert.assertTrue(closed.awaitFrames(2));
+                        s.reset();
+                        s.rollback();
+                    }
+                    Assert.assertEquals(Collections.emptyList(), closed.committedFrames());
+                    Assert.assertEquals(0, closed.commitFrames());
+                    Assert.assertEquals(0, closed.rollbackFrames());
+                }
+                Assert.assertEquals(Collections.singletonList(RESET_KEEPS_ROWS_WARNING), resetKeepsRowsWarnings(log));
+
+                // 2) reset() -> rollback() -> next transaction commits on a fresh connection.
+                clearLog(log);
+                TxnServer reused = new TxnServer();
+                try (TestWebSocketServer server = start(reused, CAP)) {
+                    try (Sender s = Sender.fromConfig(conf(server) + "transaction=on;")) {
+                        writeRows(s, "t", 0, 1_000);
+                        Assert.assertTrue(reused.awaitFrames(2));
+                        s.reset();
+                        s.rollback();
+                        writeRows(s, "t", 0, 10);
+                        s.flush();
+                        Assert.assertTrue(s.drain(5_000));
+                    }
+                    assertDiscardedByClosingConnection("reset() then rollback()", reused);
+                    Assert.assertEquals(2, server.upgradeRequestCount());
+                }
+                Assert.assertEquals(Collections.singletonList(RESET_KEEPS_ROWS_WARNING), resetKeepsRowsWarnings(log));
+
+                // 3) Pooled lease: reset() -> rollback() -> close() returns a healthy slot.
+                clearLog(log);
+                TxnServer pooled = new TxnServer();
+                try (TestWebSocketServer server = start(pooled, CAP)) {
+                    try (QuestDB db = QuestDB.connect(conf(server) + "transaction=on;sender_pool_max=1;query_pool_min=0;")) {
+                        Sender lease = db.borrowSender();
+                        writeRows(lease, "t", 0, 1_000);
+                        Assert.assertTrue(pooled.awaitFrames(2));
+                        lease.reset();
+                        lease.rollback();
+                        lease.close();
+                        Sender next = db.borrowSender();
+                        writeRows(next, "t", 0, 10);
+                        next.flush();
+                        Assert.assertTrue(next.drain(5_000));
+                        next.close();
+                    }
+                    assertDiscardedByClosingConnection("pooled reset() then rollback()", pooled);
+                    Assert.assertEquals(2, server.upgradeRequestCount());
                 }
                 Assert.assertEquals(Collections.singletonList(RESET_KEEPS_ROWS_WARNING), resetKeepsRowsWarnings(log));
             } finally {
