@@ -38,12 +38,10 @@ import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -83,12 +81,15 @@ public class QwpQueryClientQueryTimeoutTest {
             script.onQuery = (s, c, frame, n) -> {
                 long id = requestIdOf(frame);
                 if (n == 1) {
-                    send(c, firstBatch(id, "a"));
-                    s.sendLater(c, 400, nextBatch(id, 1, "b"), nextBatch(id, 2, "c"),
-                            queryError(id, QwpConstants.STATUS_QUERY_TIMEOUT, "timeout, query aborted"));
+                    send(c, QwpEgressFrames.resultBatchOfLongs(id, 0, 1));
+                    s.sendLater(c, 400,
+                            QwpEgressFrames.resultBatchOfLongs(id, 1, 2),
+                            QwpEgressFrames.resultBatchOfLongs(id, 2, 3),
+                            QwpEgressFrames.queryError(id, QwpConstants.STATUS_QUERY_TIMEOUT,
+                                    "timeout, query aborted").toFrame());
                 } else {
-                    send(c, firstBatch(id, "z"));
-                    send(c, resultEnd(id, 1));
+                    send(c, QwpEgressFrames.resultBatchOfLongs(id, 0, 1));
+                    send(c, QwpEgressFrames.resultEnd(id, 0, 1).toFrame());
                 }
             };
             try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
@@ -120,9 +121,11 @@ public class QwpQueryClientQueryTimeoutTest {
             script.onQuery = (s, c, frame, n) -> {
                 long id = requestIdOf(frame);
                 if (n == 1) {
-                    send(c, firstBatch(id, "a"));
+                    send(c, QwpEgressFrames.resultBatchOfLongs(id, 0, 1));
                     // The rest arrives after the handler has thrown.
-                    s.sendLater(c, 300, nextBatch(id, 1, "b"), resultEnd(id, 2));
+                    s.sendLater(c, 300,
+                            QwpEgressFrames.resultBatchOfLongs(id, 1, 2),
+                            QwpEgressFrames.resultEnd(id, 1, 2).toFrame());
                 } else {
                     // Held: only a CANCEL ends it.
                     received.add(id);
@@ -132,7 +135,8 @@ public class QwpQueryClientQueryTimeoutTest {
             script.onCancel = (s, c, frame, n) -> {
                 long id = requestIdOf(frame);
                 if (received.contains(id)) {
-                    s.replyOnce(c, id, 0, queryError(id, QwpConstants.STATUS_CANCELLED, "cancelled by client"));
+                    s.replyOnce(c, id, 0, QwpEgressFrames.queryError(id, QwpConstants.STATUS_CANCELLED,
+                            "cancelled by client").toFrame());
                 }
             };
             try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
@@ -170,10 +174,10 @@ public class QwpQueryClientQueryTimeoutTest {
                 script.onQuery = (s, c, frame, n) -> {
                     long id = requestIdOf(frame);
                     if (n == 1) {
-                        s.sendLater(c, replyDelayMs,
-                                queryError(id, QwpConstants.STATUS_QUERY_TIMEOUT, "timeout, query aborted"));
+                        s.sendLater(c, replyDelayMs, QwpEgressFrames.queryError(id, QwpConstants.STATUS_QUERY_TIMEOUT,
+                                "timeout, query aborted").toFrame());
                     } else {
-                        send(c, execDone(id));
+                        send(c, QwpEgressFrames.execDone(id, 0, 0).toFrame());
                     }
                 };
                 try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
@@ -215,7 +219,9 @@ public class QwpQueryClientQueryTimeoutTest {
                 long id = requestIdOf(frame);
                 // A server cannot stop every statement: some run to completion and
                 // answer long after the timeout.
-                s.sendLater(c, 1_200, n == 1 ? resultEnd(id, 0) : execDone(id));
+                s.sendLater(c, 1_200, n == 1
+                        ? QwpEgressFrames.resultEnd(id, 0, 0).toFrame()
+                        : QwpEgressFrames.execDone(id, 0, 0).toFrame());
             };
             try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
                  QwpQueryClient client = connect(server, "")) {
@@ -246,7 +252,7 @@ public class QwpQueryClientQueryTimeoutTest {
                     // A transport failure mid-query: the client fails over and replays.
                     s.closeLater(c, 200);
                 } else {
-                    send(c, execDone(requestIdOf(frame)));
+                    send(c, QwpEgressFrames.execDone(requestIdOf(frame), 0, 0).toFrame());
                 }
             };
             try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
@@ -257,9 +263,9 @@ public class QwpQueryClientQueryTimeoutTest {
                 Assert.assertTrue("the replay must complete", h.execDone);
                 Assert.assertEquals(1, h.failoverResets.get());
 
-                Assert.assertEquals(10_000, trailerOf(script.queries.take())[1]);
+                Assert.assertEquals(10_000, script.takeQuery().timeoutMs);
                 Assert.assertEquals("the replay overrides the server default with the same timeout",
-                        10_000, trailerOf(script.queries.take())[1]);
+                        10_000, script.takeQuery().timeoutMs);
             } finally {
                 script.close();
             }
@@ -270,7 +276,7 @@ public class QwpQueryClientQueryTimeoutTest {
     public void testInterruptReleasesTheCallerOnlyOnceItsRequestIsEncoded() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             ScriptedServer script = new ScriptedServer();
-            script.onQuery = (s, c, frame, n) -> send(c, execDone(requestIdOf(frame)));
+            script.onQuery = (s, c, frame, n) -> send(c, QwpEgressFrames.execDone(requestIdOf(frame), 0, 0).toFrame());
             try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
                  QwpQueryClient client = connect(server, "")) {
                 // The I/O thread picks the request up, and stops inside its SQL text.
@@ -309,7 +315,7 @@ public class QwpQueryClientQueryTimeoutTest {
     public void testInterruptWithAStuckIoThreadGivesUpTheConnection() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             ScriptedServer script = new ScriptedServer();
-            script.onQuery = (s, c, frame, n) -> send(c, execDone(requestIdOf(frame)));
+            script.onQuery = (s, c, frame, n) -> send(c, QwpEgressFrames.execDone(requestIdOf(frame), 0, 0).toFrame());
             try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
                  QwpQueryClient client = connect(server, "")) {
                 final long shutdownJoinMs = 300;
@@ -358,9 +364,11 @@ public class QwpQueryClientQueryTimeoutTest {
                 long id = requestIdOf(frame);
                 if (n == 1) {
                     // Answers only after its caller has stopped waiting.
-                    s.sendLater(c, 500, firstBatch(id, "late"), resultEnd(id, 1));
+                    s.sendLater(c, 500,
+                            QwpEgressFrames.resultBatchOfLongs(id, 0, 1),
+                            QwpEgressFrames.resultEnd(id, 0, 1).toFrame());
                 } else {
-                    send(c, execDone(id));
+                    send(c, QwpEgressFrames.execDone(id, 0, 0).toFrame());
                 }
             };
             try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
@@ -368,7 +376,7 @@ public class QwpQueryClientQueryTimeoutTest {
                 RecordingHandler first = new RecordingHandler();
                 Thread caller = new Thread(() -> client.execute("SELECT s FROM t", null, first, false, 0));
                 caller.start();
-                long firstId = requestIdOf(script.queries.take());
+                long firstId = script.takeQuery().requestId;
                 caller.interrupt();
                 caller.join(5_000);
                 Assert.assertFalse("execute() must return when its thread is interrupted", caller.isAlive());
@@ -396,12 +404,14 @@ public class QwpQueryClientQueryTimeoutTest {
             script.onQuery = (s, c, frame, n) -> {
                 long id = requestIdOf(frame);
                 if (n == 1) {
-                    send(c, firstBatch(id, "a"));
+                    send(c, QwpEgressFrames.resultBatchOfLongs(id, 0, 1));
                     // The rest arrives late; until then the I/O thread does not pick up
                     // the next request.
-                    s.sendLater(c, 500, nextBatch(id, 1, "b"), resultEnd(id, 2));
+                    s.sendLater(c, 500,
+                            QwpEgressFrames.resultBatchOfLongs(id, 1, 2),
+                            QwpEgressFrames.resultEnd(id, 1, 2).toFrame());
                 } else {
-                    send(c, execDone(id));
+                    send(c, QwpEgressFrames.execDone(id, 0, 0).toFrame());
                 }
             };
             try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
@@ -434,7 +444,7 @@ public class QwpQueryClientQueryTimeoutTest {
                 // the server; every other statement reaches it exactly once.
                 List<String> received = new ArrayList<>();
                 for (byte[] frame : script.queries) {
-                    received.add(sqlOf(frame));
+                    received.add(QwpEgressFrames.parseQueryRequest(frame).sql);
                 }
                 Assert.assertEquals(Arrays.asList("SELECT s FROM t", "INSERT INTO t VALUES (3)", "INSERT INTO t VALUES (4)"),
                         received);
@@ -448,23 +458,23 @@ public class QwpQueryClientQueryTimeoutTest {
     public void testNoTimeoutFieldWithoutTheCapabilityOrTimeout() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             ScriptedServer script = new ScriptedServer();
-            script.onQuery = (s, c, frame, n) -> send(c, execDone(requestIdOf(frame)));
+            script.onQuery = (s, c, frame, n) -> send(c, QwpEgressFrames.execDone(requestIdOf(frame), 0, 0).toFrame());
             try (TestWebSocketServer server = startServer(script, CAPS_FLAGS_ONLY);
                  QwpQueryClient client = connect(server, "")) {
                 client.execute("SELECT 1", null, new RecordingHandler(), false, 30_000);
-                Assert.assertNull("a server without CAP_QUERY_TIMEOUT must get no timeout field",
-                        trailerOf(script.queries.take()));
+                Assert.assertFalse("a server without CAP_QUERY_TIMEOUT must get no timeout field",
+                        script.takeQuery().hasQueryFlags);
             } finally {
                 script.close();
             }
 
             ScriptedServer script2 = new ScriptedServer();
-            script2.onQuery = (s, c, frame, n) -> send(c, execDone(requestIdOf(frame)));
+            script2.onQuery = (s, c, frame, n) -> send(c, QwpEgressFrames.execDone(requestIdOf(frame), 0, 0).toFrame());
             try (TestWebSocketServer server = startServer(script2, CAPS_WITH_TIMEOUT);
                  QwpQueryClient client = connect(server, "")) {
                 client.execute("SELECT 1", null, new RecordingHandler(), false, 0);
-                Assert.assertNull("a query without a timeout must send no timeout field",
-                        trailerOf(script2.queries.take()));
+                Assert.assertFalse("a query without a timeout must send no timeout field",
+                        script2.takeQuery().hasQueryFlags);
             } finally {
                 script2.close();
             }
@@ -475,7 +485,8 @@ public class QwpQueryClientQueryTimeoutTest {
     public void testOlderServerGetsNoTimeoutAndNoCancel() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             ScriptedServer script = new ScriptedServer();
-            script.onQuery = (s, c, frame, n) -> s.sendLater(c, 500, execDone(requestIdOf(frame)));
+            script.onQuery = (s, c, frame, n) ->
+                    s.sendLater(c, 500, QwpEgressFrames.execDone(requestIdOf(frame), 0, 0).toFrame());
             try (TestWebSocketServer server = startServer(script, CAPS_FLAGS_ONLY);
                  QwpQueryClient client = connect(server, "")) {
                 RecordingHandler h = new RecordingHandler();
@@ -484,7 +495,7 @@ public class QwpQueryClientQueryTimeoutTest {
                 // A server without CAP_QUERY_TIMEOUT applies its own default; the
                 // client does not stand in for it.
                 Assert.assertTrue("got status=" + h.errorStatus + ", message=" + h.errorMessage, h.execDone);
-                Assert.assertNull("the timeout must not go on the wire", trailerOf(script.queries.take()));
+                Assert.assertFalse("the timeout must not go on the wire", script.takeQuery().hasQueryFlags);
                 Assert.assertTrue("the client must not cancel in the server's place", script.cancels.isEmpty());
                 Assert.assertFalse(client.hasTerminalFailure());
                 Assert.assertEquals(1, server.handshakeCount());
@@ -501,10 +512,10 @@ public class QwpQueryClientQueryTimeoutTest {
             script.onQuery = (s, c, frame, n) -> {
                 long id = requestIdOf(frame);
                 if (n == 1) {
-                    s.sendLater(c, 150, queryError(id, QwpConstants.STATUS_QUERY_TIMEOUT,
-                            "timeout, query aborted [runtime=150ms, timeout=100ms]"));
+                    s.sendLater(c, 150, QwpEgressFrames.queryError(id, QwpConstants.STATUS_QUERY_TIMEOUT,
+                            "timeout, query aborted [runtime=150ms, timeout=100ms]").toFrame());
                 } else {
-                    send(c, execDone(id));
+                    send(c, QwpEgressFrames.execDone(id, 0, 0).toFrame());
                 }
             };
             try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
@@ -537,11 +548,11 @@ public class QwpQueryClientQueryTimeoutTest {
             script.onQuery = (s, c, frame, n) -> {
                 long id = requestIdOf(frame);
                 if (n == 1) {
-                    send(c, firstBatch(id, "a"));
-                    send(c, nextBatch(id, 1, "b"));
-                    send(c, resultEnd(id, 2));
+                    send(c, QwpEgressFrames.resultBatchOfLongs(id, 0, 1));
+                    send(c, QwpEgressFrames.resultBatchOfLongs(id, 1, 2));
+                    send(c, QwpEgressFrames.resultEnd(id, 1, 2).toFrame());
                 } else {
-                    send(c, execDone(id));
+                    send(c, QwpEgressFrames.execDone(id, 0, 0).toFrame());
                 }
             };
             try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
@@ -573,11 +584,13 @@ public class QwpQueryClientQueryTimeoutTest {
             script.onQuery = (s, c, frame, n) -> {
                 long id = requestIdOf(frame);
                 if (n == 1) {
-                    send(c, firstBatch(id, "a"));
+                    send(c, QwpEgressFrames.resultBatchOfLongs(id, 0, 1));
                     // The rest of the result arrives after the handler has thrown.
-                    s.sendLater(c, 300, nextBatch(id, 1, "b"), resultEnd(id, 2));
+                    s.sendLater(c, 300,
+                            QwpEgressFrames.resultBatchOfLongs(id, 1, 2),
+                            QwpEgressFrames.resultEnd(id, 1, 2).toFrame());
                 } else {
-                    send(c, execDone(id));
+                    send(c, QwpEgressFrames.execDone(id, 0, 0).toFrame());
                 }
             };
             try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
@@ -589,7 +602,7 @@ public class QwpQueryClientQueryTimeoutTest {
                 } catch (IllegalStateException e) {
                     Assert.assertSame(failure, e);
                 }
-                long firstId = requestIdOf(script.queries.take());
+                long firstId = script.takeQuery().requestId;
                 byte[] cancel = script.cancels.poll(5, TimeUnit.SECONDS);
                 Assert.assertNotNull("the abandoned query must be cancelled", cancel);
                 Assert.assertEquals(firstId, requestIdOf(cancel));
@@ -611,7 +624,7 @@ public class QwpQueryClientQueryTimeoutTest {
     public void testTimeoutFieldCarriesTheTimeout() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             ScriptedServer script = new ScriptedServer();
-            script.onQuery = (s, c, frame, n) -> send(c, execDone(requestIdOf(frame)));
+            script.onQuery = (s, c, frame, n) -> send(c, QwpEgressFrames.execDone(requestIdOf(frame), 0, 0).toFrame());
             try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
                  QwpQueryClient client = connect(server, "query_timeout_ms=20000;")) {
                 Assert.assertEquals(20_000, client.getQueryTimeoutMs());
@@ -620,19 +633,17 @@ public class QwpQueryClientQueryTimeoutTest {
                 // client spends, so the server gets the value as given.
                 client.execute("SELECT 1", binds -> LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(50)),
                         new RecordingHandler(), false, 30_000);
-                long[] trailer = trailerOf(script.queries.take());
-                Assert.assertNotNull(trailer);
-                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_TIMEOUT, trailer[0]);
-                Assert.assertEquals(30_000, trailer[1]);
+                QwpEgressFrames.QueryRequest request = script.takeQuery();
+                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_TIMEOUT, request.queryFlags);
+                Assert.assertEquals(30_000, request.timeoutMs);
 
                 // The overloads without a timeout apply the configured default, and
                 // the field composes with the other query flags.
                 client.execute("SELECT 1", new RecordingHandler(), true);
-                trailer = trailerOf(script.queries.take());
-                Assert.assertNotNull(trailer);
+                request = script.takeQuery();
                 Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_RESET_DICT | QwpEgressMsgKind.QUERY_FLAG_TIMEOUT,
-                        trailer[0]);
-                Assert.assertEquals("the configured default must apply", 20_000, trailer[1]);
+                        request.queryFlags);
+                Assert.assertEquals("the configured default must apply", 20_000, request.timeoutMs);
             } finally {
                 script.close();
             }
@@ -647,14 +658,15 @@ public class QwpQueryClientQueryTimeoutTest {
                 long id = requestIdOf(frame);
                 if (n == 1) {
                     // Streams one batch; only a CANCEL ends it.
-                    send(c, firstBatch(id, "a"));
+                    send(c, QwpEgressFrames.resultBatchOfLongs(id, 0, 1));
                 } else {
-                    send(c, execDone(id));
+                    send(c, QwpEgressFrames.execDone(id, 0, 0).toFrame());
                 }
             };
             // Like a real server, answers a CANCEL of a streaming query with STATUS_CANCELLED.
             script.onCancel = (s, c, frame, n) -> s.replyOnce(c, requestIdOf(frame), 0,
-                    queryError(requestIdOf(frame), QwpConstants.STATUS_CANCELLED, "cancelled by client"));
+                    QwpEgressFrames.queryError(requestIdOf(frame), QwpConstants.STATUS_CANCELLED,
+                            "cancelled by client").toFrame());
             try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
                  QwpQueryClient client = connect(server, "")) {
                 RecordingHandler h = new RecordingHandler();
@@ -719,10 +731,6 @@ public class QwpQueryClientQueryTimeoutTest {
         return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
     }
 
-    private static byte[] execDone(long requestId) {
-        return serverFrame(QwpEgressMsgKind.EXEC_DONE, requestId, 0, new byte[]{0, 0}); // op_type, rows_affected
-    }
-
     private static QwpColumnBatchHandler failingOnBatch(RuntimeException failure) {
         return new QwpColumnBatchHandler() {
             @Override
@@ -740,82 +748,8 @@ public class QwpQueryClientQueryTimeoutTest {
         };
     }
 
-    /**
-     * RESULT_BATCH {@code batch_seq == 0}: the schema (one VARCHAR column) and a
-     * single row.
-     */
-    private static byte[] firstBatch(long requestId, String value) {
-        ByteArrayOutputStream body = new ByteArrayOutputStream();
-        putVarint(body, 0);       // batch_seq
-        putVarint(body, 0);       // table name length
-        putVarint(body, 1);       // row_count
-        putVarint(body, 1);       // column_count
-        putVarint(body, 1);       // column name length
-        body.write('s');
-        body.write(QwpConstants.TYPE_VARCHAR);
-        putVarcharCell(body, value);
-        return serverFrame(QwpEgressMsgKind.RESULT_BATCH, requestId, 1, body.toByteArray());
-    }
-
-    /**
-     * Continuation RESULT_BATCH ({@code batch_seq > 0}): rows only, against the
-     * schema of {@link #firstBatch}.
-     */
-    private static byte[] nextBatch(long requestId, long batchSeq, String value) {
-        ByteArrayOutputStream body = new ByteArrayOutputStream();
-        putVarint(body, batchSeq);
-        putVarint(body, 0);       // table name length
-        putVarint(body, 1);       // row_count
-        putVarcharCell(body, value);
-        return serverFrame(QwpEgressMsgKind.RESULT_BATCH, requestId, 1, body.toByteArray());
-    }
-
-    private static void putVarcharCell(ByteArrayOutputStream body, String value) {
-        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-        body.write(0);            // null_flag: no nulls
-        ByteBuffer offsets = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
-        offsets.putInt(0).putInt(bytes.length);
-        body.write(offsets.array(), 0, 8);
-        body.write(bytes, 0, bytes.length);
-    }
-
-    private static void putVarint(ByteArrayOutputStream out, long value) {
-        while ((value & ~0x7FL) != 0) {
-            out.write((int) ((value & 0x7F) | 0x80));
-            value >>>= 7;
-        }
-        out.write((int) value);
-    }
-
-    private static byte[] queryError(long requestId, byte status, String message) {
-        byte[] msg = message.getBytes(StandardCharsets.UTF_8);
-        ByteBuffer body = ByteBuffer.allocate(1 + 2 + msg.length).order(ByteOrder.LITTLE_ENDIAN);
-        body.put(status).putShort((short) msg.length).put(msg);
-        return serverFrame(QwpEgressMsgKind.QUERY_ERROR, requestId, 0, body.array());
-    }
-
-    private static long readVarint(byte[] buf, int[] pos) {
-        long value = 0;
-        int shift = 0;
-        while (true) {
-            byte b = buf[pos[0]++];
-            value |= (long) (b & 0x7F) << shift;
-            if ((b & 0x80) == 0) {
-                return value;
-            }
-            shift += 7;
-        }
-    }
-
     private static long requestIdOf(byte[] clientFrame) {
         return ByteBuffer.wrap(clientFrame, 1, 8).order(ByteOrder.LITTLE_ENDIAN).getLong();
-    }
-
-    private static byte[] resultEnd(long requestId, long totalRows) {
-        ByteArrayOutputStream body = new ByteArrayOutputStream();
-        putVarint(body, 0);       // final_seq
-        putVarint(body, totalRows);
-        return serverFrame(QwpEgressMsgKind.RESULT_END, requestId, 0, body.toByteArray());
     }
 
     private static void send(TestWebSocketServer.ClientHandler client, byte[] frame) {
@@ -830,33 +764,10 @@ public class QwpQueryClientQueryTimeoutTest {
         }
     }
 
-    private static byte[] serverFrame(byte msgKind, long requestId, int tableCount, byte[] body) {
-        int payloadLen = 1 + 8 + body.length;
-        ByteBuffer bb = ByteBuffer.allocate(QwpConstants.HEADER_SIZE + payloadLen).order(ByteOrder.LITTLE_ENDIAN);
-        bb.putInt(QwpConstants.MAGIC_MESSAGE);
-        bb.put(QwpConstants.VERSION);
-        bb.put((byte) 0);                 // flags
-        bb.putShort((short) tableCount);
-        bb.putInt(payloadLen);
-        bb.put(msgKind);
-        bb.putLong(requestId);
-        bb.put(body);
-        return bb.array();
-    }
-
     private static void setShutdownJoinMs(QwpQueryClient client, long millis) throws Exception {
         Field field = QwpQueryClient.class.getDeclaredField("shutdownJoinMs");
         field.setAccessible(true);
         field.setLong(client, millis);
-    }
-
-    /**
-     * The SQL text of a captured {@code QUERY_REQUEST}.
-     */
-    private static String sqlOf(byte[] queryRequest) {
-        int[] p = {1 + 8};
-        int len = (int) readVarint(queryRequest, p);
-        return new String(queryRequest, p[0], len, StandardCharsets.UTF_8);
     }
 
     private static TestWebSocketServer startServer(ScriptedServer script, int capabilities) throws Exception {
@@ -866,28 +777,6 @@ public class QwpQueryClientQueryTimeoutTest {
         server.start();
         Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
         return server;
-    }
-
-    /**
-     * Decodes the trailer of a captured {@code QUERY_REQUEST}: {@code {query_flags,
-     * timeout_ms}}, with {@code timeout_ms == -1} when the timeout flag is not
-     * set, or {@code null} when the frame carries no trailer at all. Assumes no
-     * binds.
-     */
-    private static long[] trailerOf(byte[] f) {
-        Assert.assertEquals(QwpEgressMsgKind.QUERY_REQUEST, f[0]);
-        int[] p = {1 + 8};
-        long sqlLen = readVarint(f, p);
-        p[0] += (int) sqlLen;
-        readVarint(f, p);         // initial_credit
-        Assert.assertEquals("test frames carry no binds", 0L, readVarint(f, p));
-        if (p[0] >= f.length) {
-            return null;
-        }
-        long flags = readVarint(f, p);
-        long timeoutMs = (flags & QwpEgressMsgKind.QUERY_FLAG_TIMEOUT) != 0 ? readVarint(f, p) : -1L;
-        Assert.assertEquals("the trailer must end the frame", f.length, p[0]);
-        return new long[]{flags, timeoutMs};
     }
 
     @FunctionalInterface
@@ -1069,6 +958,17 @@ public class QwpQueryClientQueryTimeoutTest {
                     send(client, frame);
                 }
             }, delayMs, TimeUnit.MILLISECONDS);
+        }
+
+        /**
+         * Takes the next recorded {@code QUERY_REQUEST} and decodes it on the
+         * calling thread, so a malformed request fails the test, not the
+         * server's read thread.
+         */
+        QwpEgressFrames.QueryRequest takeQuery() throws InterruptedException {
+            QwpEgressFrames.QueryRequest request = QwpEgressFrames.parseQueryRequest(queries.take());
+            Assert.assertEquals("the trailer must end the frame", 0, request.trailingBytes);
+            return request;
         }
     }
 }

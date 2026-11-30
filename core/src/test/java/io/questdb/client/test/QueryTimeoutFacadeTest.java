@@ -25,7 +25,6 @@
 
 package io.questdb.client.test;
 
-import io.questdb.client.Completion;
 import io.questdb.client.Query;
 import io.questdb.client.QueryException;
 import io.questdb.client.QuestDB;
@@ -33,16 +32,13 @@ import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
+import io.questdb.client.test.cutlass.qwp.client.QwpEgressFrames;
 import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
@@ -71,10 +67,10 @@ public class QueryTimeoutFacadeTest {
             Script script = new Script();
             script.onQuery = (s, c, id, n) -> {
                 if (n == 1) {
-                    s.sendLater(c, replyDelayMs,
-                            queryError(id, QwpConstants.STATUS_QUERY_TIMEOUT, "timeout, query aborted"));
+                    s.sendLater(c, replyDelayMs, QwpEgressFrames.queryError(id, QwpConstants.STATUS_QUERY_TIMEOUT,
+                            "timeout, query aborted").toFrame());
                 } else {
-                    s.send(c, execDone(id));
+                    s.send(c, QwpEgressFrames.execDone(id, 0, 0).toFrame());
                 }
             };
             // failover=off and a short close budget: a client that gave up on the
@@ -100,6 +96,7 @@ public class QueryTimeoutFacadeTest {
             }
         });
     }
+
     @Test(timeout = 30_000)
     public void testCloseWithoutBudgetKeepsTheConnectionOfCompletedQueries() throws Exception {
         assertCloseKeepsTheConnectionOfCompletedQueries("query_close_timeout_ms=0;", false);
@@ -109,7 +106,7 @@ public class QueryTimeoutFacadeTest {
     public void testConfiguredDefaultAppliesAndHandleCanOverrideIt() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             Script script = new Script();
-            script.onQuery = (s, c, id, n) -> s.send(c, resultEnd(id));
+            script.onQuery = (s, c, id, n) -> s.send(c, QwpEgressFrames.resultEnd(id, 0, 0).toFrame());
             try (TestWebSocketServer server = startServer(script, QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_TIMEOUT);
                  QuestDB db = QuestDB.connect(config(server) + "query_timeout_ms=100;")) {
                 try (Query q = db.borrowQuery()) {
@@ -138,6 +135,7 @@ public class QueryTimeoutFacadeTest {
             }
         });
     }
+
     @Test(timeout = 30_000)
     public void testInterruptedCloseKeepsTheConnectionOfCompletedQueries() throws Exception {
         assertCloseKeepsTheConnectionOfCompletedQueries("", true);
@@ -149,12 +147,12 @@ public class QueryTimeoutFacadeTest {
             Script script = new Script();
             script.onQuery = (s, c, id, n) -> {
                 if (n == 1) {
-                    s.send(c, firstBatch(id));
+                    s.send(c, QwpEgressFrames.resultBatchOfLongs(id, 0, 1));
                     // The rest of the result arrives after the handler has thrown.
-                    s.sendLater(c, 300, nextBatch(id));
-                    s.sendLater(c, 300, resultEnd(id));
+                    s.sendLater(c, 300, QwpEgressFrames.resultBatchOfLongs(id, 1, 2));
+                    s.sendLater(c, 300, QwpEgressFrames.resultEnd(id, 1, 2).toFrame());
                 } else {
-                    s.send(c, execDone(id));
+                    s.send(c, QwpEgressFrames.execDone(id, 0, 0).toFrame());
                 }
             };
             try (TestWebSocketServer server = startServer(script, QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_TIMEOUT);
@@ -202,9 +200,10 @@ public class QueryTimeoutFacadeTest {
             Script script = new Script();
             script.onQuery = (s, c, id, n) -> {
                 if (n == 1) {
-                    s.sendLater(c, 150, queryError(id, QwpConstants.STATUS_QUERY_TIMEOUT, "timeout, query aborted"));
+                    s.sendLater(c, 150, QwpEgressFrames.queryError(id, QwpConstants.STATUS_QUERY_TIMEOUT,
+                            "timeout, query aborted").toFrame());
                 } else {
-                    s.send(c, execDone(id));
+                    s.send(c, QwpEgressFrames.execDone(id, 0, 0).toFrame());
                 }
             };
             try (TestWebSocketServer server = startServer(script, QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_TIMEOUT);
@@ -241,16 +240,17 @@ public class QueryTimeoutFacadeTest {
             }
         });
     }
+
     @Test(timeout = 30_000)
     public void testTimedOutQueryKeepsThePooledConnection() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             Script script = new Script();
             script.onQuery = (s, c, id, n) -> {
                 if (n == 1) {
-                    s.sendLater(c, 150, queryError(id, QwpConstants.STATUS_QUERY_TIMEOUT,
-                            "timeout, query aborted [runtime=150ms, timeout=100ms]"));
+                    s.sendLater(c, 150, QwpEgressFrames.queryError(id, QwpConstants.STATUS_QUERY_TIMEOUT,
+                            "timeout, query aborted [runtime=150ms, timeout=100ms]").toFrame());
                 } else {
-                    s.send(c, execDone(id));
+                    s.send(c, QwpEgressFrames.execDone(id, 0, 0).toFrame());
                 }
             };
             try (TestWebSocketServer server = startServer(script, QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_TIMEOUT);
@@ -283,7 +283,7 @@ public class QueryTimeoutFacadeTest {
                 if (n == 1) {
                     s.closeConnection(c);
                 } else {
-                    s.send(c, execDone(id));
+                    s.send(c, QwpEgressFrames.execDone(id, 0, 0).toFrame());
                 }
             };
             // failover=off: the client cannot replace the connection by itself, so
@@ -309,13 +309,15 @@ public class QueryTimeoutFacadeTest {
             }
         });
     }
+
     /**
-     * The terminal callback releases the caller while the worker thread is still
-     * returning from the job, so close() regularly lands in that window. It must
-     * return the worker there rather than give up on it: each discard would show
-     * as one more connection. Hitting the window is a matter of timing; the
-     * zero-budget and interrupted-close cases of QueryCloseDrainTest pin it
-     * deterministically.
+     * The terminal callback releases the caller while the worker thread is
+     * still returning from the job, so close() regularly lands in that
+     * window. close() must return the worker there without waiting for the
+     * thread: with no budget, or with the caller's interrupt flag set, a wait
+     * would give up at once and discard a healthy worker, and each discard
+     * would show as one more connection. Hitting the window is a matter of
+     * timing, hence the 2,000 cycles.
      */
     private static void assertCloseKeepsTheConnectionOfCompletedQueries(
             String extraConfig,
@@ -323,7 +325,7 @@ public class QueryTimeoutFacadeTest {
     ) throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             Script script = new Script();
-            script.onQuery = (s, c, id, n) -> s.send(c, resultEnd(id));
+            script.onQuery = (s, c, id, n) -> s.send(c, QwpEgressFrames.resultEnd(id, 0, 0).toFrame());
             try (TestWebSocketServer server = startServer(script, QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_TIMEOUT);
                  QuestDB db = QuestDB.connect(config(server) + extraConfig)) {
                 NoopHandler handler = new NoopHandler();
@@ -376,99 +378,6 @@ public class QueryTimeoutFacadeTest {
         return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
     }
 
-    private static byte[] execDone(long requestId) {
-        return frame(QwpEgressMsgKind.EXEC_DONE, requestId, new byte[]{0, 0}); // op_type, rows_affected
-    }
-
-    /**
-     * RESULT_BATCH {@code batch_seq == 0}: the schema (one VARCHAR column) and a
-     * single row.
-     */
-    private static byte[] firstBatch(long requestId) {
-        ByteArrayOutputStream body = new ByteArrayOutputStream();
-        putVarint(body, 0);       // batch_seq
-        putVarint(body, 0);       // table name length
-        putVarint(body, 1);       // row_count
-        putVarint(body, 1);       // column_count
-        putVarint(body, 1);       // column name length
-        body.write('s');
-        body.write(QwpConstants.TYPE_VARCHAR);
-        putVarcharCell(body, "a");
-        return frame(QwpEgressMsgKind.RESULT_BATCH, requestId, 1, body.toByteArray());
-    }
-
-    private static byte[] frame(byte msgKind, long requestId, byte[] body) {
-        return frame(msgKind, requestId, 0, body);
-    }
-
-    private static byte[] frame(byte msgKind, long requestId, int tableCount, byte[] body) {
-        int payloadLen = 1 + 8 + body.length;
-        ByteBuffer bb = ByteBuffer.allocate(QwpConstants.HEADER_SIZE + payloadLen).order(ByteOrder.LITTLE_ENDIAN);
-        bb.putInt(QwpConstants.MAGIC_MESSAGE);
-        bb.put(QwpConstants.VERSION);
-        bb.put((byte) 0);       // flags
-        bb.putShort((short) tableCount);
-        bb.putInt(payloadLen);
-        bb.put(msgKind);
-        bb.putLong(requestId);
-        bb.put(body);
-        return bb.array();
-    }
-
-    /**
-     * Continuation RESULT_BATCH ({@code batch_seq == 1}): one row against the
-     * schema of {@link #firstBatch}.
-     */
-    private static byte[] nextBatch(long requestId) {
-        ByteArrayOutputStream body = new ByteArrayOutputStream();
-        putVarint(body, 1);       // batch_seq
-        putVarint(body, 0);       // table name length
-        putVarint(body, 1);       // row_count
-        putVarcharCell(body, "b");
-        return frame(QwpEgressMsgKind.RESULT_BATCH, requestId, 1, body.toByteArray());
-    }
-
-    private static void putVarcharCell(ByteArrayOutputStream body, String value) {
-        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-        body.write(0);            // null_flag: no nulls
-        ByteBuffer offsets = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
-        offsets.putInt(0).putInt(bytes.length);
-        body.write(offsets.array(), 0, 8);
-        body.write(bytes, 0, bytes.length);
-    }
-
-    private static void putVarint(ByteArrayOutputStream out, long value) {
-        while ((value & ~0x7FL) != 0) {
-            out.write((int) ((value & 0x7F) | 0x80));
-            value >>>= 7;
-        }
-        out.write((int) value);
-    }
-
-    private static byte[] queryError(long requestId, byte status, String message) {
-        byte[] msg = message.getBytes(StandardCharsets.UTF_8);
-        ByteBuffer body = ByteBuffer.allocate(1 + 2 + msg.length).order(ByteOrder.LITTLE_ENDIAN);
-        body.put(status).putShort((short) msg.length).put(msg);
-        return frame(QwpEgressMsgKind.QUERY_ERROR, requestId, body.array());
-    }
-
-    private static long readVarint(byte[] buf, int[] pos) {
-        long value = 0;
-        int shift = 0;
-        while (true) {
-            byte b = buf[pos[0]++];
-            value |= (long) (b & 0x7F) << shift;
-            if ((b & 0x80) == 0) {
-                return value;
-            }
-            shift += 7;
-        }
-    }
-
-    private static byte[] resultEnd(long requestId) {
-        return frame(QwpEgressMsgKind.RESULT_END, requestId, new byte[]{0, 0}); // final_seq, total_rows
-    }
-
     private static TestWebSocketServer startServer(Script script, int capabilities) throws Exception {
         TestWebSocketServer server = new TestWebSocketServer(script);
         server.setSendServerInfo(true);
@@ -476,23 +385,6 @@ public class QueryTimeoutFacadeTest {
         server.start();
         Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
         return server;
-    }
-
-    /**
-     * The {@code timeout_ms} of a captured {@code QUERY_REQUEST}, or {@code -1}
-     * when it carries none. Assumes no binds.
-     */
-    private static long timeoutOf(byte[] f) {
-        int[] p = {1 + 8};
-        long sqlLen = readVarint(f, p);
-        p[0] += (int) sqlLen;
-        readVarint(f, p);         // initial_credit
-        readVarint(f, p);         // bind count
-        if (p[0] >= f.length) {
-            return -1L;
-        }
-        long flags = readVarint(f, p);
-        return (flags & QwpEgressMsgKind.QUERY_FLAG_TIMEOUT) != 0 ? readVarint(f, p) : -1L;
     }
 
     @FunctionalInterface
@@ -559,16 +451,14 @@ public class QueryTimeoutFacadeTest {
 
         @Override
         public void onBinaryMessage(TestWebSocketServer.ClientHandler client, byte[] data) {
-            if (data.length < 9) {
+            if (data.length == 0 || data[0] != QwpEgressMsgKind.QUERY_REQUEST) {
                 return;
             }
-            long requestId = ByteBuffer.wrap(data, 1, 8).order(ByteOrder.LITTLE_ENDIAN).getLong();
-            if (data[0] == QwpEgressMsgKind.QUERY_REQUEST) {
-                timeouts.add(timeoutOf(data));
-                OnQuery script = onQuery;
-                if (script != null) {
-                    script.run(this, client, requestId, queryCount.incrementAndGet());
-                }
+            QwpEgressFrames.QueryRequest request = QwpEgressFrames.parseQueryRequest(data);
+            timeouts.add(request.timeoutMs);
+            OnQuery script = onQuery;
+            if (script != null) {
+                script.run(this, client, request.requestId, queryCount.incrementAndGet());
             }
         }
 
