@@ -85,9 +85,8 @@ public class QueryException extends RuntimeException {
     }
 
     /**
-     * Returns {@code true} when the query ran past its timeout, whether the
-     * server or the client detected it. The connection that ran it stays
-     * usable.
+     * Returns {@code true} when the server stopped the query because it ran
+     * past its timeout. The connection that ran it stays usable.
      */
     public boolean isTimeout() {
         return status == QwpConstants.STATUS_QUERY_TIMEOUT;

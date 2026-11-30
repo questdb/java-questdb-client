@@ -524,7 +524,8 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
      * Pops the next event, waiting at most until the absolute
      * {@link System#nanoTime()} {@code deadlineNanos}. Returns {@code null} when
      * the deadline passes with no event available. Called by the user thread
-     * during {@code execute()} when the query has a timeout.
+     * while it stops an I/O thread it gave up on, releasing what that thread
+     * still publishes.
      */
     public QueryEvent takeEvent(long deadlineNanos) throws InterruptedException {
         return events.take(deadlineNanos);

@@ -43,66 +43,63 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * {@link Query#timeout} through the {@link QuestDB} facade: a timed-out query is
- * reported as a {@link QueryException} whose {@link QueryException#isTimeout()}
- * holds, while the pooled, authenticated connection stays open and serves the
- * following queries. A worker still draining a timed-out query is not handed to
- * the next borrower before it is idle, and one whose connection stopped
- * responding is replaced rather than reused, while one whose query has ended goes
- * back to the pool at once -- even when close() has no budget or the caller's
- * interrupt flag is set. A handler that throws -- on the
- * timeout, or mid-result -- fails only its own submission.
+ * {@link Query#timeout} through the {@link QuestDB} facade: the timeout goes to
+ * the server as an override of its default, and the client keeps no deadline of
+ * its own. A query the server stops is reported as a {@link QueryException}
+ * whose {@link QueryException#isTimeout()} holds, however late the server
+ * reports it, while the pooled, authenticated connection stays open and serves
+ * the following queries. A worker whose connection failed is replaced rather
+ * than reused, while one whose query has ended goes back to the pool at once --
+ * even when close() has no budget or the caller's interrupt flag is set. A
+ * handler that throws -- on the timeout, or mid-result -- fails only its own
+ * submission.
  */
 public class QueryTimeoutFacadeTest {
 
     @Test(timeout = 30_000)
-    public void testCancelOfASubmissionQueuedBehindADrainIsNotLost() throws Exception {
+    public void testAwaitWaitsForTheServerPastTheTimeout() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final long timeoutMs = 100;
-            final long graceMs = 1_000;
+            final long replyDelayMs = 1_500;
             Script script = new Script();
             script.onQuery = (s, c, id, n) -> {
                 if (n == 1) {
-                    // Past the grace period: the caller is released while the worker
-                    // is still draining this query.
-                    s.replyOnceLater(c, id, timeoutMs + graceMs + 600,
+                    s.sendLater(c, replyDelayMs,
                             queryError(id, QwpConstants.STATUS_QUERY_TIMEOUT, "timeout, query aborted"));
+                } else {
+                    s.send(c, execDone(id));
                 }
-                // n == 2: held until cancelled
             };
-            script.onCancel = (s, c, id) -> s.replyOnce(c, id,
-                    queryError(id, QwpConstants.STATUS_CANCELLED, "cancelled by client"));
+            // failover=off and a short close budget: a client that gave up on the
+            // slow query would fail every later query on this connection.
             try (TestWebSocketServer server = startServer(script, QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_TIMEOUT);
-                 QuestDB db = QuestDB.connect(config(server) + "query_close_timeout_ms=" + graceMs + ";");
-                 Query q = db.borrowQuery()) {
-                q.sql("SELECT slow()").handler(new NoopHandler()).timeout(timeoutMs, TimeUnit.MILLISECONDS);
-                assertTimesOut(q);
-
-                // The worker is still draining the first query, so this submission
-                // waits for it -- and is cancelled while it waits.
-                Completion c = q.timeout(5, TimeUnit.SECONDS).submit();
-                c.cancel();
-                try {
-                    c.await();
-                    Assert.fail("the cancelled query must not complete");
-                } catch (QueryException e) {
-                    Assert.assertEquals("the cancel must reach the queued query: " + e.getMessage(),
-                            QwpConstants.STATUS_CANCELLED, e.getStatus());
+                 QuestDB db = QuestDB.connect(config(server) + "query_close_timeout_ms=200;failover=off;")) {
+                try (Query q = db.borrowQuery()) {
+                    q.sql("SELECT slow()").handler(new NoopHandler()).timeout(timeoutMs, TimeUnit.MILLISECONDS);
+                    long start = System.nanoTime();
+                    QueryException e = assertTimesOut(q);
+                    long awaitMs = elapsedMs(start);
+                    Assert.assertEquals("timeout, query aborted", e.getMessage());
+                    Assert.assertTrue("await() must wait for the server's report, returned after " + awaitMs + "ms",
+                            awaitMs >= replyDelayMs);
                 }
+                try (Query q = db.borrowQuery()) {
+                    q.sql("INSERT INTO t VALUES (1)").handler(new NoopHandler());
+                    assertOwnOutcome(q);
+                }
+                Assert.assertEquals("a slow query must not cost the connection", 1, server.handshakeCount());
             } finally {
                 script.close();
             }
         });
     }
-
     @Test(timeout = 30_000)
     public void testCloseWithoutBudgetKeepsTheConnectionOfCompletedQueries() throws Exception {
         assertCloseKeepsTheConnectionOfCompletedQueries("query_close_timeout_ms=0;", false);
@@ -112,28 +109,28 @@ public class QueryTimeoutFacadeTest {
     public void testConfiguredDefaultAppliesAndHandleCanOverrideIt() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             Script script = new Script();
-            // An older server: the client cancels at the deadline. Query 2 is the
-            // one run without a timeout, so it is allowed to take its time.
-            script.onQuery = (s, c, id, n) -> {
-                if (n == 2) {
-                    s.sendLater(c, 300, resultEnd(id));
-                }
-            };
-            script.onCancel = (s, c, id) -> s.replyOnce(c, id,
-                    queryError(id, QwpConstants.STATUS_CANCELLED, "cancelled by client"));
-            try (TestWebSocketServer server = startServer(script, QwpEgressMsgKind.CAP_QUERY_FLAGS);
+            script.onQuery = (s, c, id, n) -> s.send(c, resultEnd(id));
+            try (TestWebSocketServer server = startServer(script, QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_TIMEOUT);
                  QuestDB db = QuestDB.connect(config(server) + "query_timeout_ms=100;")) {
                 try (Query q = db.borrowQuery()) {
-                    q.sql("SELECT slow()").handler(new NoopHandler());
-                    assertTimesOut(q);
+                    q.sql("SELECT 1").handler(new NoopHandler());
+                    q.submit().await();
+                    Assert.assertEquals("the configured default must go on the wire", 100L, (long) script.timeouts.take());
 
-                    q.timeout(0, TimeUnit.MILLISECONDS);
-                    q.submit().await(); // no timeout: completes after 300ms
+                    q.timeout(250, TimeUnit.MILLISECONDS).submit().await();
+                    Assert.assertEquals("the handle's timeout must override the default", 250L, (long) script.timeouts.take());
+
+                    q.timeout(1, TimeUnit.MICROSECONDS).submit().await();
+                    Assert.assertEquals("a positive timeout below 1ms must not become none", 1L, (long) script.timeouts.take());
+
+                    q.timeout(0, TimeUnit.MILLISECONDS).submit().await();
+                    Assert.assertEquals("timeout 0 must send none, so the server's default applies",
+                            -1L, (long) script.timeouts.take());
                 }
                 // A fresh borrow starts from the configured default again.
                 try (Query q = db.borrowQuery()) {
-                    q.sql("SELECT slow()").handler(new NoopHandler());
-                    assertTimesOut(q);
+                    q.sql("SELECT 1").handler(new NoopHandler()).submit().await();
+                    Assert.assertEquals(100L, (long) script.timeouts.take());
                 }
                 Assert.assertEquals("all queries must share one connection", 1, server.handshakeCount());
             } finally {
@@ -141,7 +138,6 @@ public class QueryTimeoutFacadeTest {
             }
         });
     }
-
     @Test(timeout = 30_000)
     public void testInterruptedCloseKeepsTheConnectionOfCompletedQueries() throws Exception {
         assertCloseKeepsTheConnectionOfCompletedQueries("", true);
@@ -203,21 +199,16 @@ public class QueryTimeoutFacadeTest {
     @Test(timeout = 30_000)
     public void testThrowingHandlerLeavesTheNextSubmissionIntact() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final long timeoutMs = 100;
-            final long graceMs = 1_000;
             Script script = new Script();
             script.onQuery = (s, c, id, n) -> {
                 if (n == 1) {
-                    // Ends the query halfway through the second grace period: the
-                    // caller is released first, while the worker still drains it.
-                    s.replyOnceLater(c, id, timeoutMs + graceMs + graceMs / 2,
-                            queryError(id, QwpConstants.STATUS_QUERY_TIMEOUT, "timeout, query aborted"));
+                    s.sendLater(c, 150, queryError(id, QwpConstants.STATUS_QUERY_TIMEOUT, "timeout, query aborted"));
                 } else {
                     s.send(c, execDone(id));
                 }
             };
             try (TestWebSocketServer server = startServer(script, QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_TIMEOUT);
-                 QuestDB db = QuestDB.connect(config(server) + "query_close_timeout_ms=" + graceMs + ";")) {
+                 QuestDB db = QuestDB.connect(config(server))) {
                 try (Query q = db.borrowQuery()) {
                     q.sql("SELECT slow()").handler(new QwpColumnBatchHandler() {
                         @Override
@@ -232,27 +223,24 @@ public class QueryTimeoutFacadeTest {
                         public void onError(byte status, String message) {
                             throw new IllegalStateException("handler failed: " + message);
                         }
-                    }).timeout(timeoutMs, TimeUnit.MILLISECONDS);
+                    }).timeout(100, TimeUnit.MILLISECONDS);
+                    // onError releases the caller before its exception leaves the
+                    // worker's execute(), so the next submission can race that exception.
                     assertTimesOut(q);
 
-                    // Submitted while the worker still drains the timed-out query: it runs
-                    // once the drain ends and must get its own outcome -- neither the
-                    // aborted query's late reply nor the handler's failure.
                     q.sql("INSERT INTO t VALUES (1)").handler(new NoopHandler()).timeout(0, TimeUnit.MILLISECONDS);
                     assertOwnOutcome(q);
                 }
-                // The pooled connection is handed to the next borrower in step too.
                 try (Query q = db.borrowQuery()) {
                     q.sql("INSERT INTO t VALUES (2)").handler(new NoopHandler());
                     assertOwnOutcome(q);
                 }
-                Assert.assertEquals("the drained connection must be reused", 1, server.handshakeCount());
+                Assert.assertEquals("the connection must be reused", 1, server.handshakeCount());
             } finally {
                 script.close();
             }
         });
     }
-
     @Test(timeout = 30_000)
     public void testTimedOutQueryKeepsThePooledConnection() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
@@ -288,74 +276,39 @@ public class QueryTimeoutFacadeTest {
     }
 
     @Test(timeout = 30_000)
-    public void testWorkerDrainingATimedOutQueryIsReturnedOnlyWhenIdle() throws Exception {
+    public void testWorkerWhoseConnectionFailedIsReplaced() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final long timeoutMs = 100;
-            final long graceMs = 1_000;
             Script script = new Script();
             script.onQuery = (s, c, id, n) -> {
                 if (n == 1) {
-                    // Past the grace period but within the second one: the caller is
-                    // released first, the connection drains the reply afterwards.
-                    s.sendLater(c, timeoutMs + graceMs + 400,
-                            queryError(id, QwpConstants.STATUS_QUERY_TIMEOUT, "timeout, query aborted"));
+                    s.closeConnection(c);
                 } else {
                     s.send(c, execDone(id));
                 }
             };
-            try (TestWebSocketServer server = startServer(script, QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_TIMEOUT);
-                 QuestDB db = QuestDB.connect(config(server) + "query_close_timeout_ms=" + graceMs + ";")) {
-                Query q = db.borrowQuery();
-                q.sql("SELECT slow()").handler(new NoopHandler()).timeout(timeoutMs, TimeUnit.MILLISECONDS);
-                long start = System.nanoTime();
-                assertTimesOut(q);
-                long awaitMs = elapsedMs(start);
-                Assert.assertTrue("the caller is released at the end of the grace period, after " + awaitMs + "ms",
-                        awaitMs >= timeoutMs + graceMs);
-                Assert.assertEquals("the caller must not wait for the server's late reply", 0, script.sends.get());
-
-                q.close();
-                Assert.assertEquals("close() must wait for the drain before returning the worker",
-                        1, script.sends.get());
-
-                try (Query next = db.borrowQuery()) {
-                    next.sql("INSERT INTO t VALUES (1)").handler(new NoopHandler()).submit().await();
-                }
-                Assert.assertEquals("the drained connection must be reused", 1, server.handshakeCount());
-            } finally {
-                script.close();
-            }
-        });
-    }
-
-    @Test(timeout = 30_000)
-    public void testWorkerWhoseConnectionStoppedRespondingIsReplaced() throws Exception {
-        TestUtils.assertMemoryLeak(() -> {
-            Script script = new Script();
-            script.onQuery = (s, c, id, n) -> {
-                if (n > 1) {
-                    s.send(c, execDone(id));
-                }
-                // n == 1: never answered, not even after a CANCEL.
-            };
             // failover=off: the client cannot replace the connection by itself, so
             // the next query succeeds only if the pool discarded the worker.
             try (TestWebSocketServer server = startServer(script, QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_TIMEOUT);
-                 QuestDB db = QuestDB.connect(config(server) + "query_close_timeout_ms=200;failover=off;")) {
+                 QuestDB db = QuestDB.connect(config(server) + "failover=off;")) {
                 try (Query q = db.borrowQuery()) {
                     q.sql("SELECT slow()").handler(new NoopHandler()).timeout(100, TimeUnit.MILLISECONDS);
-                    assertTimesOut(q);
+                    try {
+                        q.submit().await();
+                        Assert.fail("the query must fail with its connection");
+                    } catch (QueryException e) {
+                        Assert.assertFalse("a failed connection is not a timeout: " + e.getMessage(), e.isTimeout());
+                    }
                 }
                 try (Query q = db.borrowQuery()) {
-                    q.sql("INSERT INTO t VALUES (1)").handler(new NoopHandler()).submit().await();
+                    q.sql("INSERT INTO t VALUES (1)").handler(new NoopHandler());
+                    assertOwnOutcome(q);
                 }
-                Assert.assertEquals("the silent connection must be replaced by a new one", 2, server.handshakeCount());
+                Assert.assertEquals("the failed connection must be replaced by a new one", 2, server.handshakeCount());
             } finally {
                 script.close();
             }
         });
     }
-
     /**
      * The terminal callback releases the caller while the worker thread is still
      * returning from the job, so close() regularly lands in that window. It must
@@ -499,6 +452,19 @@ public class QueryTimeoutFacadeTest {
         return frame(QwpEgressMsgKind.QUERY_ERROR, requestId, body.array());
     }
 
+    private static long readVarint(byte[] buf, int[] pos) {
+        long value = 0;
+        int shift = 0;
+        while (true) {
+            byte b = buf[pos[0]++];
+            value |= (long) (b & 0x7F) << shift;
+            if ((b & 0x80) == 0) {
+                return value;
+            }
+            shift += 7;
+        }
+    }
+
     private static byte[] resultEnd(long requestId) {
         return frame(QwpEgressMsgKind.RESULT_END, requestId, new byte[]{0, 0}); // final_seq, total_rows
     }
@@ -512,9 +478,21 @@ public class QueryTimeoutFacadeTest {
         return server;
     }
 
-    @FunctionalInterface
-    private interface OnCancel {
-        void run(Script script, TestWebSocketServer.ClientHandler client, long requestId);
+    /**
+     * The {@code timeout_ms} of a captured {@code QUERY_REQUEST}, or {@code -1}
+     * when it carries none. Assumes no binds.
+     */
+    private static long timeoutOf(byte[] f) {
+        int[] p = {1 + 8};
+        long sqlLen = readVarint(f, p);
+        p[0] += (int) sqlLen;
+        readVarint(f, p);         // initial_credit
+        readVarint(f, p);         // bind count
+        if (p[0] >= f.length) {
+            return -1L;
+        }
+        long flags = readVarint(f, p);
+        return (flags & QwpEgressMsgKind.QUERY_FLAG_TIMEOUT) != 0 ? readVarint(f, p) : -1L;
     }
 
     @FunctionalInterface
@@ -560,21 +538,18 @@ public class QueryTimeoutFacadeTest {
     }
 
     /**
-     * Scripted egress server. Like a real one it sends one terminal frame per
-     * request, so a cancel of a query that already ended gets no reply.
+     * Scripted egress server. Records the {@code timeout_ms} of every
+     * {@code QUERY_REQUEST} and replies as each test scripts.
      */
     private static final class Script implements TestWebSocketServer.WebSocketServerHandler, AutoCloseable {
-        // Delayed sends that have started, for ordering assertions. Counted before
-        // the frame goes out, so a client that has received it sees the count.
-        final AtomicInteger sends = new AtomicInteger();
-        private final Set<Long> answered = ConcurrentHashMap.newKeySet();
+        // timeout_ms of each QUERY_REQUEST, in order; -1 when the request carries none.
+        final LinkedBlockingQueue<Long> timeouts = new LinkedBlockingQueue<>();
         private final AtomicInteger queryCount = new AtomicInteger();
         private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "scripted-egress-server");
             t.setDaemon(true);
             return t;
         });
-        volatile OnCancel onCancel;
         volatile OnQuery onQuery;
 
         @Override
@@ -589,27 +564,19 @@ public class QueryTimeoutFacadeTest {
             }
             long requestId = ByteBuffer.wrap(data, 1, 8).order(ByteOrder.LITTLE_ENDIAN).getLong();
             if (data[0] == QwpEgressMsgKind.QUERY_REQUEST) {
+                timeouts.add(timeoutOf(data));
                 OnQuery script = onQuery;
                 if (script != null) {
                     script.run(this, client, requestId, queryCount.incrementAndGet());
                 }
-            } else if (data[0] == QwpEgressMsgKind.CANCEL) {
-                OnCancel script = onCancel;
-                if (script != null) {
-                    script.run(this, client, requestId);
-                }
             }
         }
 
-        void replyOnce(TestWebSocketServer.ClientHandler client, long requestId, byte[] frame) {
-            if (answered.add(requestId)) {
-                send(client, frame);
-            }
-        }
-
-        void replyOnceLater(TestWebSocketServer.ClientHandler client, long requestId, long delayMs, byte[] frame) {
-            if (answered.add(requestId)) {
-                sendLater(client, delayMs, frame);
+        void closeConnection(TestWebSocketServer.ClientHandler client) {
+            try {
+                client.sendClose(1011, "scripted failure");
+            } catch (IOException ignore) {
+                // the client went away; the test's assertions report the outcome
             }
         }
 
@@ -622,10 +589,7 @@ public class QueryTimeoutFacadeTest {
         }
 
         void sendLater(TestWebSocketServer.ClientHandler client, long delayMs, byte[] frame) {
-            scheduler.schedule(() -> {
-                sends.incrementAndGet();
-                send(client, frame);
-            }, delayMs, TimeUnit.MILLISECONDS);
+            scheduler.schedule(() -> send(client, frame), delayMs, TimeUnit.MILLISECONDS);
         }
     }
 }

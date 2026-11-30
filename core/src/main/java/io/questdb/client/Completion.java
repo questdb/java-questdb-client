@@ -65,8 +65,9 @@ public interface Completion {
      * completed, {@code false} on timeout.
      * <p>
      * This bounds only how long the caller waits: on {@code false} the query
-     * keeps running. To stop queries that run too long, set a query timeout
-     * ({@link Query#timeout(long, TimeUnit)} or {@code query_timeout_ms}).
+     * keeps running. To have the server stop queries that run too long, set a
+     * query timeout ({@link Query#timeout(long, TimeUnit)} or
+     * {@code query_timeout_ms}).
      *
      * @throws QueryException       if the server reported an error or
      *                              {@link #cancel()} won the race

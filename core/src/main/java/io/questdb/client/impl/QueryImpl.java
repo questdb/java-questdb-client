@@ -96,10 +96,9 @@ final class QueryImpl {
     // it without the lock. Lets runOn() tell its own submission from a later one,
     // see signalUnexpected(long, Throwable).
     private volatile long submissionSeq;
-    // Stamped by submit() for the worker thread: when the query was submitted and
-    // the timeout it runs under (0 = none), so runOn() can hand the client only
-    // the part of the budget that is left. Published by worker.dispatch().
-    private long submitNanos;
+    // Stamped by submit() for the worker thread: the timeout the query sends to
+    // the server (0 = none, the server's default applies). Published by
+    // worker.dispatch().
     private long submitTimeoutMillis;
     // Query timeout set on this handle, in milliseconds: -1 = the pooled client's
     // default (query_timeout_ms), 0 = none. Kept across submits like the other
@@ -199,33 +198,15 @@ final class QueryImpl {
         // is now uncertain -- a late RESULT_* for the abandoned query could
         // corrupt the next borrower's stream -- so it is discarded rather than
         // returned. The pool grows a fresh worker on the next borrow.
-        final long budgetMillis = worker.closeQueryTimeoutMillis();
-        long remainingMillis = budgetMillis;
         if (!done) {
-            final long startNanos = System.nanoTime();
             worker.cancelInFlight(gen);
-            if (!awaitDone(budgetMillis)) {
+            if (!awaitDone(worker.closeQueryTimeoutMillis())) {
                 worker.discardFromPool(gen);
                 return;
             }
-            remainingMillis -= (System.nanoTime() - startNanos) / 1_000_000L;
         }
-        // done means the caller has its outcome, not always that the connection
-        // is free: after a query timeout the worker may still be draining the
-        // aborted query so that its connection stays reusable. It must not reach
-        // another borrower before that finishes, so wait for it within what is
-        // left of the same budget; one that does not finish is discarded as above.
-        // Only a drain is waited for. Any other job is past its terminal callback
-        // and merely returning from runOn(), which the run loop already tolerates
-        // (a job dispatched meanwhile runs next), so the worker goes back at once:
-        // waiting for that return would discard a healthy worker whenever the
-        // budget is 0 or the caller's interrupt flag is set.
-        if (worker.client().isDrainingTimedOutQuery() && !worker.awaitIdle(remainingMillis)) {
-            worker.discardFromPool(gen);
-            return;
-        }
-        // A connection the client gave up on -- it stopped responding after a
-        // query timeout, or the server closed it -- must not go back to the pool.
+        // A connection that failed -- the server closed it, or the client gave
+        // up on a stuck I/O thread -- must not go back to the pool.
         if (worker.client().hasTerminalFailure()) {
             worker.discardFromPool(gen);
             return;
@@ -279,8 +260,8 @@ final class QueryImpl {
      * generation was validated, so a stale handle cannot mark a later borrower's
      * query. Needed because {@code execute()} starts by clearing the client's
      * cancel latch: a cancel that lands while the submission still waits for the
-     * worker -- for instance behind a timed-out query the worker is draining --
-     * would otherwise be dropped.
+     * worker -- for instance while the worker thread is still returning from the
+     * previous query's {@code runOn()} -- would otherwise be dropped.
      */
     void requestCancel() {
         cancelRequested = true;
@@ -307,10 +288,7 @@ final class QueryImpl {
         if (!done) {
             throw new IllegalStateException("a previous submit() is still in flight; await the Completion first");
         }
-        // The timeout runs from here, so a dispatch that has to wait for the
-        // worker (still draining a previously timed-out query) counts against it.
         submitTimeoutMillis = timeoutMillis >= 0 ? timeoutMillis : worker.client().getQueryTimeoutMs();
-        submitNanos = System.nanoTime();
         cancelRequested = false;
         // Reset terminal state under the lock so a stale signal from a prior
         // run can't be observed by the upcoming await().
@@ -422,10 +400,10 @@ final class QueryImpl {
     /**
      * Signals an error that escaped the run of {@code submission}, unless a later
      * {@link #submit} has taken that submission's place. A run can end with an
-     * exception after it signalled its outcome: when a handler throws on a query
-     * timeout, the client rethrows the exception only once the aborted query has
-     * drained, and the caller, already released, may have submitted again
-     * meanwhile. That exception must not become the newer submission's outcome.
+     * exception after it signalled its outcome: when a terminal handler callback
+     * throws, {@link WrappingHandler} signals the outcome before the exception
+     * leaves {@code execute()}, and the caller, already released, may have
+     * submitted again meanwhile. That exception must not become the newer submission's outcome.
      * The check and the signal share {@code doneLock}, which {@code submit()}
      * takes to start a submission.
      */
@@ -460,8 +438,7 @@ final class QueryImpl {
      * The reset is unconditional: the worker was just acquired from the pool, so
      * its previous job, if any, is past its terminal callback and can no longer
      * change this state -- even while the worker thread is still returning from
-     * that job's {@code runOn()}. {@link #close(long)} pools no worker that is
-     * still draining a timed-out query.
+     * that job's {@code runOn()}.
      */
     void resetForBorrow() {
         userBinds = null;
@@ -481,29 +458,16 @@ final class QueryImpl {
         // The submission this run executes. No later submit() can happen before
         // the run signals this one's outcome, so the value is stable until then.
         final long submission = submissionSeq;
-        long timeoutArg = 0;
-        if (submitTimeoutMillis > 0) {
-            // Only what is left of the budget since submit(); at least 1ms so the
-            // query still runs under a timeout rather than without one.
-            long elapsedMillis = (System.nanoTime() - submitNanos) / 1_000_000L;
-            timeoutArg = Math.max(1L, submitTimeoutMillis - elapsedMillis);
-        }
-        // The grace period after an expired timeout is query_close_timeout_ms,
-        // read per query: the pool learns it only after prewarming its clients.
-        client.withQueryTimeoutGrace(worker.closeQueryTimeoutMillis());
         // Pass the StringSink directly as a CharSequence -- the wire encoder
         // reads chars and writes UTF-8 bytes straight into the send buffer.
         // The query reads sqlBuffer, the binds and the handler while it runs;
         // the Query contract tells the caller not to change them before
-        // await() returns, but nothing enforces it. sqlBuffer must stay stable
-        // until the request is encoded: after a query timeout, execute()
-        // releases the caller once the I/O thread has encoded the request (see
-        // QwpQueryClient.executeOnce). The options come from submittedOptions
+        // await() returns, but nothing enforces it. The options come from submittedOptions
         // instead, which submit() filled: execute() reads them once, when it
         // starts, and options() may change the handle's options for the next
         // query meanwhile.
         try {
-            client.execute(sqlBuffer, wireBinds, wrappingHandler, submittedOptions, timeoutArg);
+            client.execute(sqlBuffer, wireBinds, wrappingHandler, submittedOptions, submitTimeoutMillis);
         } catch (Throwable t) {
             signalUnexpected(submission, t);
         }

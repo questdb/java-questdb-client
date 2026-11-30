@@ -41,17 +41,11 @@ import org.junit.Test;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
-import java.net.InetAddress;
-import java.net.ServerSocket;
-import java.net.Socket;
-import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -66,13 +60,13 @@ import java.util.concurrent.locks.LockSupport;
 /**
  * Per-query timeout of {@link QwpQueryClient}, against a scripted mock server.
  * Pins the wire contract (the capability-gated {@code timeout_ms} field after
- * {@code query_flags}), the client-side deadline and its grace periods, and the
- * central promise of the feature: a timed-out query ends gracefully -- reported
- * as {@link QwpConstants#STATUS_QUERY_TIMEOUT} -- on a connection that stays
- * open and authenticated for the next query. Only a connection that does not
- * answer at all is replaced. The same holds for a query its caller abandons --
- * the handler throws, or the thread is interrupted -- before the query ends: the
- * next query never sees the abandoned one's leftovers.
+ * {@code query_flags}) and the central promise of the feature: the timeout only
+ * overrides the server's default. The client keeps no deadline of its own, never
+ * cancels or drops a connection because a query is slow, and the server's
+ * {@link QwpConstants#STATUS_QUERY_TIMEOUT} ends the query on a connection that
+ * stays open for the next query. A query its caller abandons -- the handler
+ * throws, or the thread is interrupted -- before the query ends never leaks its
+ * leftovers into the next query.
  * <p>
  * The server-side enforcement (breaker timeout, status mapping) is covered
  * against a live server in the questdb repository.
@@ -83,7 +77,7 @@ public class QwpQueryClientQueryTimeoutTest {
     private static final int CAPS_WITH_TIMEOUT = QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_TIMEOUT;
 
     @Test(timeout = 30_000)
-    public void testBatchesArrivingAfterTheDeadlineAreDiscarded() throws Exception {
+    public void testBatchesSentPastTheTimeoutReachTheHandler() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             ScriptedServer script = new ScriptedServer();
             script.onQuery = (s, c, frame, n) -> {
@@ -101,67 +95,17 @@ public class QwpQueryClientQueryTimeoutTest {
                  QwpQueryClient client = connect(server, "")) {
                 RecordingHandler h = new RecordingHandler();
                 client.execute("SELECT s FROM t", null, h, false, 150);
-                Assert.assertEquals("only the batch that arrived before the deadline reaches the handler",
-                        1, h.batches.get());
+                Assert.assertEquals("the client withholds no batch the server sends, however late",
+                        3, h.batches.get());
                 h.assertTimedOut();
+                Assert.assertEquals("timeout, query aborted", h.errorMessage);
+                Assert.assertTrue("the client must leave the timeout to the server", script.cancels.isEmpty());
 
-                // The discarded batches were still decoded, so the connection-scoped
-                // state stays in step with the server and the next query decodes.
                 RecordingHandler next = new RecordingHandler();
                 client.execute("SELECT s FROM t", null, next, false, 0);
                 Assert.assertTrue("the next query must complete on the same connection", next.ended);
                 Assert.assertEquals(1, next.batches.get());
                 Assert.assertEquals("the connection must be reused, not replaced", 1, server.handshakeCount());
-            } finally {
-                script.close();
-            }
-        });
-    }
-
-    @Test(timeout = 30_000)
-    public void testCallerIsReleasedAfterTheGraceWhileTheConnectionDrains() throws Exception {
-        TestUtils.assertMemoryLeak(() -> {
-            final long timeoutMs = 100;
-            final long graceMs = 1_000;
-            ScriptedServer script = new ScriptedServer();
-            script.onQuery = (s, c, frame, n) -> {
-                long id = requestIdOf(frame);
-                if (n == 1) {
-                    // Ends the query well after the grace period, but well within the
-                    // second one: the caller must not wait for it, the connection must.
-                    s.sendLater(c, timeoutMs + graceMs + 400,
-                            queryError(id, QwpConstants.STATUS_QUERY_TIMEOUT, "timeout, query aborted"));
-                } else {
-                    send(c, execDone(id));
-                }
-            };
-            try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
-                 QwpQueryClient client = connect(server, "")) {
-                client.withQueryTimeoutGrace(graceMs);
-                RecordingHandler h = new RecordingHandler();
-                long start = System.nanoTime();
-                client.execute("SELECT slow()", null, h, false, timeoutMs);
-                long executeMs = elapsedMs(start);
-
-                h.assertTimedOut();
-                Assert.assertTrue("the message must say the server did not end the query in time: " + h.errorMessage,
-                        h.errorMessage.contains("grace period"));
-                long releasedMs = TimeUnit.NANOSECONDS.toMillis(h.terminalNanos - start);
-                Assert.assertTrue("the caller must be released only once the grace period is over, after "
-                        + releasedMs + "ms", releasedMs >= timeoutMs + graceMs);
-                Assert.assertTrue("the caller must be released before the server's late reply was even sent",
-                        h.terminalNanos < script.lastSendNanos);
-                Assert.assertTrue("execute() must return only after draining the server's reply, after "
-                        + executeMs + "ms", executeMs >= timeoutMs + graceMs + 400);
-                Assert.assertEquals("one terminal callback per query", 1, h.terminals.get());
-                Assert.assertNotNull("the end of the grace period must nudge the server with a CANCEL",
-                        script.cancels.poll(5, TimeUnit.SECONDS));
-                Assert.assertFalse("a drained connection is healthy", client.hasTerminalFailure());
-
-                RecordingHandler next = new RecordingHandler();
-                client.execute("INSERT INTO t VALUES (1)", null, next, false, 0);
-                Assert.assertTrue(next.execDone);
-                Assert.assertEquals("the drained connection must be reused", 1, server.handshakeCount());
             } finally {
                 script.close();
             }
@@ -193,7 +137,6 @@ public class QwpQueryClientQueryTimeoutTest {
             };
             try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
                  QwpQueryClient client = connect(server, "")) {
-                client.withQueryTimeoutGrace(500);
                 try {
                     client.execute("SELECT s FROM t", null, failingOnBatch(new IllegalStateException("handler failed")), false, 0);
                     Assert.fail("the handler's exception must propagate out of execute()");
@@ -215,99 +158,78 @@ public class QwpQueryClientQueryTimeoutTest {
     }
 
     @Test(timeout = 30_000)
-    public void testCompleteResultJustPastTheDeadlineIsASuccess() throws Exception {
+    public void testClientWaitsForTheServerPastTheTimeout() throws Exception {
+        // The timeout only overrides the server's default: the client has no
+        // deadline of its own, so a server that ends the query long after the
+        // timeout leaves a healthy connection, with failover on or off.
+        for (String config : new String[]{"", "failover=off;"}) {
+            TestUtils.assertMemoryLeak(() -> {
+                final long timeoutMs = 100;
+                final long replyDelayMs = 1_500;
+                ScriptedServer script = new ScriptedServer();
+                script.onQuery = (s, c, frame, n) -> {
+                    long id = requestIdOf(frame);
+                    if (n == 1) {
+                        s.sendLater(c, replyDelayMs,
+                                queryError(id, QwpConstants.STATUS_QUERY_TIMEOUT, "timeout, query aborted"));
+                    } else {
+                        send(c, execDone(id));
+                    }
+                };
+                try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
+                     QwpQueryClient client = connect(server, config)) {
+                    RecordingHandler h = new RecordingHandler();
+                    long start = System.nanoTime();
+                    client.execute("SELECT slow()", null, h, false, timeoutMs);
+                    long elapsed = elapsedMs(start);
+
+                    h.assertTimedOut();
+                    Assert.assertEquals("config=" + config + ": the server's own report must reach the handler",
+                            "timeout, query aborted", h.errorMessage);
+                    Assert.assertEquals("one terminal callback per query", 1, h.terminals.get());
+                    Assert.assertTrue("config=" + config + ": execute() must wait for the server, returned after "
+                            + elapsed + "ms", elapsed >= replyDelayMs);
+                    Assert.assertTrue("the client must leave the timeout to the server", script.cancels.isEmpty());
+                    Assert.assertFalse("config=" + config + ": a slow query must not fail the connection",
+                            client.hasTerminalFailure());
+                    Assert.assertEquals(ConnectionHealth.State.CONNECTED, client.health().getState());
+
+                    RecordingHandler next = new RecordingHandler();
+                    client.execute("INSERT INTO t VALUES (1)", null, next, false, 0);
+                    Assert.assertTrue("config=" + config + ": the next statement must get its own reply, got status="
+                            + next.errorStatus + ", message=" + next.errorMessage, next.execDone);
+                    Assert.assertEquals(0, next.failoverResets.get());
+                    Assert.assertEquals("the connection must be reused, not replaced", 1, server.handshakeCount());
+                } finally {
+                    script.close();
+                }
+            });
+        }
+    }
+
+    @Test(timeout = 30_000)
+    public void testCompleteResultPastTheTimeoutIsASuccess() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             ScriptedServer script = new ScriptedServer();
             script.onQuery = (s, c, frame, n) -> {
                 long id = requestIdOf(frame);
-                // No result batch is withheld from the handler, so a reply that lands
-                // after the client's deadline still reports the real outcome.
-                s.sendLater(c, 300, n == 1 ? resultEnd(id, 0) : execDone(id));
+                // A server cannot stop every statement: some run to completion and
+                // answer long after the timeout.
+                s.sendLater(c, 1_200, n == 1 ? resultEnd(id, 0) : execDone(id));
             };
             try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
                  QwpQueryClient client = connect(server, "")) {
                 RecordingHandler select = new RecordingHandler();
                 client.execute("SELECT 1 WHERE false", null, select, false, 100);
-                Assert.assertTrue("an empty result past the deadline is still complete", select.ended);
+                Assert.assertTrue("a complete result past the timeout is a success", select.ended);
                 Assert.assertEquals(0, select.errorStatus);
 
                 RecordingHandler insert = new RecordingHandler();
-                client.execute("INSERT INTO t VALUES (1)", null, insert, false, 100);
-                Assert.assertTrue("a statement that completed past the deadline took effect", insert.execDone);
+                client.execute("INSERT INTO t SELECT slow()", null, insert, false, 100);
+                Assert.assertTrue("a statement that completed past the timeout took effect and must say so",
+                        insert.execDone);
                 Assert.assertEquals(0, insert.errorStatus);
-            } finally {
-                script.close();
-            }
-        });
-    }
-
-    @Test(timeout = 30_000)
-    public void testConnectionFailingPastTheDeadlineIsReportedAsTimeout() throws Exception {
-        TestUtils.assertMemoryLeak(() -> {
-            ScriptedServer script = new ScriptedServer();
-            script.onQuery = (s, c, frame, n) -> {
-                if (n > 1) {
-                    send(c, execDone(requestIdOf(frame)));
-                }
-                // n == 1: held
-            };
-            // An older server is sent its CANCEL only past the deadline, so the
-            // connection fails while the caller still waits for the outcome.
-            script.onCancel = (s, c, frame, n) -> send(c, closeFrame());
-            try (TestWebSocketServer server = startServer(script, CAPS_FLAGS_ONLY);
-                 QwpQueryClient client = connect(server, "")) {
-                RecordingHandler h = new RecordingHandler();
-                client.execute("SELECT slow()", null, h, false, 100);
-
-                h.assertTimedOut();
-                Assert.assertTrue("the message must report the failure: " + h.errorMessage,
-                        h.errorMessage.contains("the connection then failed"));
-                Assert.assertEquals("one terminal callback per query", 1, h.terminals.get());
-
-                RecordingHandler next = new RecordingHandler();
-                client.execute("INSERT INTO t VALUES (1)", null, next, false, 0);
-                Assert.assertTrue(next.execDone);
-                Assert.assertEquals("the failed connection must be replaced", 2, server.handshakeCount());
-            } finally {
-                script.close();
-            }
-        });
-    }
-
-    @Test(timeout = 30_000)
-    public void testCutShortResultIsATimeoutEvenThoughTheServerEndedIt() throws Exception {
-        TestUtils.assertMemoryLeak(() -> {
-            final long timeoutMs = 150;
-            ScriptedServer script = new ScriptedServer();
-            script.onQuery = (s, c, frame, n) -> {
-                long id = requestIdOf(frame);
-                if (n == 1) {
-                    // The whole result at once, well within the budget the server enforces.
-                    send(c, firstBatch(id, "a"));
-                    send(c, nextBatch(id, 1, "b"));
-                    send(c, resultEnd(id, 2));
-                } else {
-                    send(c, execDone(id));
-                }
-            };
-            try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
-                 QwpQueryClient client = connect(server, "")) {
-                // Still on the first batch when the deadline passes.
-                RecordingHandler h = new RecordingHandler(timeoutMs);
-                client.execute("SELECT s FROM t", null, h, false, timeoutMs);
-
-                // The handler did not get the whole result, so the server's end of
-                // it must not be reported as the query's end.
-                h.assertTimedOut();
-                Assert.assertEquals("one terminal callback per query", 1, h.terminals.get());
-                Assert.assertTrue("no batch may reach the handler past the deadline, got " + h.batches.get(),
-                        h.batches.get() <= 1);
-                Assert.assertTrue("the client must leave a server-enforced timeout to the server",
-                        script.cancels.isEmpty());
-
-                RecordingHandler next = new RecordingHandler();
-                client.execute("INSERT INTO t VALUES (1)", null, next, false, 0);
-                Assert.assertTrue(next.execDone);
+                Assert.assertTrue(script.cancels.isEmpty());
                 Assert.assertEquals("the connection must be reused, not replaced", 1, server.handshakeCount());
             } finally {
                 script.close();
@@ -316,7 +238,7 @@ public class QwpQueryClientQueryTimeoutTest {
     }
 
     @Test(timeout = 30_000)
-    public void testFailoverReplayCarriesTheRemainingBudget() throws Exception {
+    public void testFailoverReplayCarriesTheSameTimeout() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             ScriptedServer script = new ScriptedServer();
             script.onQuery = (s, c, frame, n) -> {
@@ -335,12 +257,9 @@ public class QwpQueryClientQueryTimeoutTest {
                 Assert.assertTrue("the replay must complete", h.execDone);
                 Assert.assertEquals(1, h.failoverResets.get());
 
-                long firstTimeout = trailerOf(script.queries.take())[1];
-                long replayTimeout = trailerOf(script.queries.take())[1];
-                Assert.assertTrue("the first attempt carries about the whole budget: " + firstTimeout,
-                        firstTimeout > 9_000 && firstTimeout <= 10_000);
-                Assert.assertTrue("the replay must carry only the remaining budget, not a fresh one: "
-                        + replayTimeout, replayTimeout > 0 && replayTimeout <= firstTimeout - 150);
+                Assert.assertEquals(10_000, trailerOf(script.queries.take())[1]);
+                Assert.assertEquals("the replay overrides the server default with the same timeout",
+                        10_000, trailerOf(script.queries.take())[1]);
             } finally {
                 script.close();
             }
@@ -526,52 +445,6 @@ public class QwpQueryClientQueryTimeoutTest {
     }
 
     @Test(timeout = 30_000)
-    public void testLeftoversOfAnAbandonedQueryDoNotPostponeTheNextTimeout() throws Exception {
-        TestUtils.assertMemoryLeak(() -> {
-            final long timeoutMs = 100;
-            final long graceMs = 200;
-            ScriptedServer script = new ScriptedServer();
-            script.onQuery = (s, c, frame, n) -> {
-                long id = requestIdOf(frame);
-                if (n == 1) {
-                    send(c, firstBatch(id, "a"));
-                    // Streams on, ignoring the CANCEL, for 3 seconds: far past the
-                    // next query's deadline and grace period.
-                    for (int i = 1; i <= 150; i++) {
-                        s.sendLater(c, 20L * i, nextBatch(id, i, "b"));
-                    }
-                } else {
-                    send(c, execDone(id));
-                }
-            };
-            try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
-                 QwpQueryClient client = connect(server, "")) {
-                client.withQueryTimeoutGrace(graceMs);
-                try {
-                    client.execute("SELECT s FROM t", null, failingOnBatch(new IllegalStateException("handler failed")), false, 0);
-                    Assert.fail("the handler's exception must propagate out of execute()");
-                } catch (IllegalStateException expected) {
-                    // the first query is abandoned and keeps streaming
-                }
-
-                RecordingHandler next = new RecordingHandler();
-                long start = System.nanoTime();
-                client.execute("INSERT INTO t VALUES (1)", null, next, false, timeoutMs);
-                long elapsed = elapsedMs(start);
-
-                next.assertTimedOut();
-                Assert.assertEquals("the abandoned query's rows must not reach the next statement", 0, next.batches.get());
-                Assert.assertTrue("the leftovers must not postpone the timeout, took " + elapsed + "ms",
-                        elapsed < 1_500);
-                Assert.assertTrue("a connection still busy with the abandoned query is given up",
-                        client.hasTerminalFailure());
-            } finally {
-                script.close();
-            }
-        });
-    }
-
-    @Test(timeout = 30_000)
     public void testNoTimeoutFieldWithoutTheCapabilityOrTimeout() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             ScriptedServer script = new ScriptedServer();
@@ -599,171 +472,22 @@ public class QwpQueryClientQueryTimeoutTest {
     }
 
     @Test(timeout = 30_000)
-    public void testOlderServerIsCancelledAtTheDeadlineAndTheConnectionIsKept() throws Exception {
+    public void testOlderServerGetsNoTimeoutAndNoCancel() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             ScriptedServer script = new ScriptedServer();
-            script.onQuery = (s, c, frame, n) -> {
-                if (n > 1) {
-                    send(c, execDone(requestIdOf(frame)));
-                }
-                // n == 1: hold the query; only a CANCEL ends it.
-            };
-            script.onCancel = (s, c, frame, n) -> s.replyOnce(c, requestIdOf(frame), 0,
-                    queryError(requestIdOf(frame), QwpConstants.STATUS_CANCELLED, "cancelled by client"));
+            script.onQuery = (s, c, frame, n) -> s.sendLater(c, 500, execDone(requestIdOf(frame)));
             try (TestWebSocketServer server = startServer(script, CAPS_FLAGS_ONLY);
                  QwpQueryClient client = connect(server, "")) {
                 RecordingHandler h = new RecordingHandler();
-                long start = System.nanoTime();
-                client.execute("SELECT slow()", null, h, false, 150);
-                long elapsed = elapsedMs(start);
+                client.execute("INSERT INTO t SELECT slow()", null, h, false, 100);
 
-                h.assertTimedOut();
-                Assert.assertTrue("the timeout cannot fire early, fired after " + elapsed + "ms", elapsed >= 150);
-                Assert.assertTrue("the cancelled query must end promptly, took " + elapsed + "ms",
-                        elapsed < QwpQueryClient.DEFAULT_QUERY_TIMEOUT_GRACE_MS);
-                byte[] cancel = script.cancels.poll(5, TimeUnit.SECONDS);
-                Assert.assertNotNull("an older server must be sent a CANCEL at the deadline", cancel);
-                Assert.assertEquals("the CANCEL must target the timed-out query",
-                        requestIdOf(script.queries.take()), requestIdOf(cancel));
+                // A server without CAP_QUERY_TIMEOUT applies its own default; the
+                // client does not stand in for it.
+                Assert.assertTrue("got status=" + h.errorStatus + ", message=" + h.errorMessage, h.execDone);
+                Assert.assertNull("the timeout must not go on the wire", trailerOf(script.queries.take()));
+                Assert.assertTrue("the client must not cancel in the server's place", script.cancels.isEmpty());
                 Assert.assertFalse(client.hasTerminalFailure());
-
-                RecordingHandler next = new RecordingHandler();
-                client.execute("INSERT INTO t VALUES (1)", null, next, false, 0);
-                Assert.assertTrue(next.execDone);
-                Assert.assertEquals("the connection must be reused, not replaced", 1, server.handshakeCount());
-            } finally {
-                script.close();
-            }
-        });
-    }
-
-    @Test(timeout = 30_000)
-    public void testQueryEndingWhileTheConnectionDrainsIsNotReportedAgain() throws Exception {
-        // The caller is told about the timeout when the grace period ends. Whatever
-        // then ends the drained query must not reach the handler too: on the pool, a
-        // second outcome would complete the submission queued behind the drain.
-        TestUtils.assertMemoryLeak(() -> {
-            final long timeoutMs = 100;
-            final long graceMs = 500;
-            final ConcurrentHashMap<Long, byte[]> endOnCancel = new ConcurrentHashMap<>();
-            ScriptedServer script = new ScriptedServer();
-            script.onQuery = (s, c, frame, n) -> {
-                long id = requestIdOf(frame);
-                if (n == 1) {
-                    endOnCancel.put(id, resultEnd(id, 0));
-                } else if (n == 2) {
-                    endOnCancel.put(id, execDone(id));
-                } else if (n == 3) {
-                    endOnCancel.put(id, closeFrame());
-                } else {
-                    send(c, execDone(id));
-                }
-            };
-            // A server that enforces the timeout is sent its first CANCEL when the
-            // grace period ends, so this end always reaches a draining connection.
-            script.onCancel = (s, c, frame, n) -> {
-                byte[] end = endOnCancel.remove(requestIdOf(frame));
-                if (end != null) {
-                    send(c, end);
-                }
-            };
-            try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
-                 QwpQueryClient client = connect(server, "")) {
-                client.withQueryTimeoutGrace(graceMs);
-                RecordingHandler select = new RecordingHandler();
-                client.execute("SELECT slow()", null, select, false, timeoutMs);
-                select.assertReleasedOnlyByTheGracePeriod();
-                Assert.assertFalse("the RESULT_END must have ended the drain", client.hasTerminalFailure());
-
-                RecordingHandler insert = new RecordingHandler();
-                client.execute("INSERT INTO t SELECT slow()", null, insert, false, timeoutMs);
-                insert.assertReleasedOnlyByTheGracePeriod();
-                Assert.assertFalse("the EXEC_DONE must have ended the drain", client.hasTerminalFailure());
-
-                RecordingHandler failed = new RecordingHandler();
-                client.execute("SELECT slow()", null, failed, false, timeoutMs);
-                failed.assertReleasedOnlyByTheGracePeriod();
-                Assert.assertTrue("the connection failure must have ended the drain", client.hasTerminalFailure());
-                Assert.assertEquals(ConnectionHealth.State.RECONNECTING, client.health().getState());
-
-                RecordingHandler next = new RecordingHandler();
-                client.execute("INSERT INTO t VALUES (1)", null, next, false, 0);
-                Assert.assertTrue(next.execDone);
-                Assert.assertEquals("only the failed connection may be replaced", 2, server.handshakeCount());
-            } finally {
-                script.close();
-            }
-        });
-    }
-
-    @Test
-    public void testReconnectStepBoundOutlastsTheQueryDeadline() throws Exception {
-        // A reconnect step counts whole milliseconds and may give up to 1ms before
-        // its bound: the native connect truncates its remaining time. A step the
-        // query deadline cuts short must still end past that deadline, or the
-        // failure reads as a failed reconnect instead of the query's timeout.
-        try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=localhost:1;")) {
-            Field active = QwpQueryClient.class.getDeclaredField("connectDeadlineActive");
-            active.setAccessible(true);
-            Field deadline = QwpQueryClient.class.getDeclaredField("connectDeadlineNanos");
-            deadline.setAccessible(true);
-            Method bound = QwpQueryClient.class.getDeclaredMethod("boundToConnectDeadline", long.class);
-            bound.setAccessible(true);
-            active.setBoolean(client, true);
-            for (long leftMicros : new long[]{1, 100, 500, 999, 1_000, 1_001, 1_500, 2_999}) {
-                for (long configuredMs : new long[]{0, 5_000}) {
-                    long deadlineNanos = System.nanoTime() + TimeUnit.MICROSECONDS.toNanos(leftMicros);
-                    deadline.setLong(client, deadlineNanos);
-                    int boundMs = (int) bound.invoke(client, configuredMs);
-                    long afterNanos = System.nanoTime();
-                    Assert.assertTrue("left=" + leftMicros + "us, configured=" + configuredMs
-                                    + "ms: a step that gives up 1ms early must still end past the deadline, bound="
-                                    + boundMs + "ms",
-                            afterNanos + TimeUnit.MILLISECONDS.toNanos(boundMs - 1) - deadlineNanos >= 0);
-                    Assert.assertTrue("the bound must stay near the time left, bound=" + boundMs + "ms",
-                            boundMs <= TimeUnit.MICROSECONDS.toMillis(leftMicros) + 2);
-                }
-            }
-        }
-    }
-
-    @Test(timeout = 30_000)
-    public void testReconnectWalkIsBoundedByTheQueryDeadline() throws Exception {
-        TestUtils.assertMemoryLeak(() -> {
-            ScriptedServer script = new ScriptedServer();
-            script.onQuery = (s, c, frame, n) -> {
-                if (n == 1) {
-                    send(c, closeFrame());
-                } else {
-                    send(c, execDone(requestIdOf(frame)));
-                }
-            };
-            try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
-                 BlackHole blackHole = new BlackHole()) {
-                // The failover prefers the never-tried black hole over the endpoint
-                // that just failed. It accepts TCP but never answers the upgrade, so
-                // without the query deadline the walk would wait out auth_timeout_ms.
-                try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=localhost:" + server.getPort()
-                        + ",localhost:" + blackHole.port() + ";auth_timeout_ms=5000;"
-                        + "failover_backoff_initial_ms=0;failover_backoff_max_ms=0;")) {
-                    client.connect();
-                    RecordingHandler h = new RecordingHandler();
-                    long start = System.nanoTime();
-                    client.execute("INSERT INTO t VALUES (1)", null, h, false, 500);
-                    long elapsed = elapsedMs(start);
-
-                    h.assertTimedOut();
-                    Assert.assertTrue("the reconnect must stop at the query deadline, took " + elapsed + "ms",
-                            elapsed < 3_000);
-                    Assert.assertEquals(1, blackHole.accepted());
-
-                    // The cut-short reconnect left the client disconnected; the next
-                    // query reconnects instead of failing with "not connected".
-                    RecordingHandler next = new RecordingHandler();
-                    client.execute("INSERT INTO t VALUES (2)", null, next, false, 0);
-                    Assert.assertTrue("the next query must reconnect and complete: " + next.errorMessage, next.execDone);
-                    Assert.assertTrue(client.isConnected());
-                }
+                Assert.assertEquals(1, server.handshakeCount());
             } finally {
                 script.close();
             }
@@ -799,6 +523,43 @@ public class QwpQueryClientQueryTimeoutTest {
                 client.execute("INSERT INTO t VALUES (1)", null, next, false, 0);
                 Assert.assertTrue(next.execDone);
                 Assert.assertEquals("the authenticated connection must be reused", 1, server.handshakeCount());
+            } finally {
+                script.close();
+            }
+        });
+    }
+
+    @Test(timeout = 30_000)
+    public void testSlowHandlerPastTheTimeoutGetsTheWholeResult() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final long timeoutMs = 100;
+            ScriptedServer script = new ScriptedServer();
+            script.onQuery = (s, c, frame, n) -> {
+                long id = requestIdOf(frame);
+                if (n == 1) {
+                    send(c, firstBatch(id, "a"));
+                    send(c, nextBatch(id, 1, "b"));
+                    send(c, resultEnd(id, 2));
+                } else {
+                    send(c, execDone(id));
+                }
+            };
+            try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
+                 QwpQueryClient client = connect(server, "")) {
+                // The handler holds its first batch far past the timeout.
+                RecordingHandler h = new RecordingHandler(1_200);
+                client.execute("SELECT s FROM t", null, h, false, timeoutMs);
+
+                Assert.assertTrue("got status=" + h.errorStatus + ", message=" + h.errorMessage, h.ended);
+                Assert.assertEquals("every batch the server sent must reach the handler", 2, h.batches.get());
+                Assert.assertEquals(1, h.terminals.get());
+                Assert.assertTrue(script.cancels.isEmpty());
+                Assert.assertFalse(client.hasTerminalFailure());
+
+                RecordingHandler next = new RecordingHandler();
+                client.execute("INSERT INTO t VALUES (1)", null, next, false, 0);
+                Assert.assertTrue(next.execDone);
+                Assert.assertEquals("the connection must be reused, not replaced", 1, server.handshakeCount());
             } finally {
                 script.close();
             }
@@ -847,120 +608,7 @@ public class QwpQueryClientQueryTimeoutTest {
     }
 
     @Test(timeout = 30_000)
-    public void testThrowingHandlerIsRethrownWhenTheConnectionIsGivenUp() throws Exception {
-        TestUtils.assertMemoryLeak(() -> {
-            final long timeoutMs = 100;
-            final long graceMs = 200;
-            ScriptedServer script = new ScriptedServer();
-            script.onQuery = (s, c, frame, n) -> {
-                if (n > 1) {
-                    send(c, execDone(requestIdOf(frame)));
-                }
-                // n == 1: never answered, not even after a CANCEL.
-            };
-            try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
-                 QwpQueryClient client = connect(server, "")) {
-                client.withQueryTimeoutGrace(graceMs);
-                // An Error, not an exception: the handler's throwable must come back as is.
-                final Error failure = new Error("handler failed");
-                QwpColumnBatchHandler throwing = new QwpColumnBatchHandler() {
-                    @Override
-                    public void onBatch(QwpColumnBatch batch) {
-                    }
-
-                    @Override
-                    public void onEnd(long totalRows) {
-                    }
-
-                    @Override
-                    public void onError(byte status, String message) {
-                        throw failure;
-                    }
-                };
-                Throwable thrown = null;
-                long start = System.nanoTime();
-                try {
-                    client.execute("SELECT slow()", null, throwing, false, timeoutMs);
-                } catch (Throwable t) {
-                    thrown = t;
-                }
-                long elapsed = elapsedMs(start);
-
-                Assert.assertSame("the handler's throwable must propagate unwrapped", failure, thrown);
-                Assert.assertTrue("execute() must give up on the connection before rethrowing, took " + elapsed + "ms",
-                        elapsed >= timeoutMs + 2 * graceMs);
-                Assert.assertTrue("a silent connection must be marked failed", client.hasTerminalFailure());
-
-                RecordingHandler next = new RecordingHandler();
-                client.execute("INSERT INTO t VALUES (1)", null, next, false, 0);
-                Assert.assertTrue(next.execDone);
-                Assert.assertEquals("a replacement connection must have been opened", 2, server.handshakeCount());
-                Assert.assertEquals(ConnectionHealth.State.CONNECTED, client.health().getState());
-            } finally {
-                script.close();
-            }
-        });
-    }
-
-    @Test(timeout = 30_000)
-    public void testThrowingHandlerStillDrainsTheTimedOutQuery() throws Exception {
-        // The handler contract lets any callback throw and keeps the connection
-        // usable. At the end of the grace period onError fires while the aborted
-        // query is still running, so a throw there must not skip the drain:
-        // otherwise the aborted query's late reply answers the next query.
-        TestUtils.assertMemoryLeak(() -> {
-            final long timeoutMs = 100;
-            final long graceMs = 1_000;
-            ScriptedServer script = new ScriptedServer();
-            script.onQuery = (s, c, frame, n) -> {
-                long id = requestIdOf(frame);
-                if (n == 1) {
-                    // Ends the query halfway through the second grace period: after the
-                    // handler is told about the timeout, before the connection is given up.
-                    s.sendLater(c, timeoutMs + graceMs + graceMs / 2,
-                            queryError(id, QwpConstants.STATUS_QUERY_TIMEOUT, "timeout, query aborted"));
-                } else {
-                    send(c, execDone(id));
-                }
-            };
-            try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
-                 QwpQueryClient client = connect(server, "")) {
-                client.withQueryTimeoutGrace(graceMs);
-                QwpColumnBatchHandler throwing = new QwpColumnBatchHandler() {
-                    @Override
-                    public void onBatch(QwpColumnBatch batch) {
-                    }
-
-                    @Override
-                    public void onEnd(long totalRows) {
-                    }
-
-                    @Override
-                    public void onError(byte status, String message) {
-                        throw new IllegalStateException(message);
-                    }
-                };
-                try {
-                    client.execute("SELECT slow()", null, throwing, false, timeoutMs);
-                    Assert.fail("the handler's exception must propagate out of execute()");
-                } catch (IllegalStateException e) {
-                    Assert.assertTrue("the handler must throw at the end of the grace period, while the query "
-                            + "is still running: " + e.getMessage(), e.getMessage().contains("grace period"));
-                }
-
-                RecordingHandler next = new RecordingHandler();
-                client.execute("INSERT INTO t VALUES (1)", null, next, false, 0);
-                Assert.assertTrue("the next statement must get its own reply, not the aborted query's: status="
-                        + next.errorStatus + ", message=" + next.errorMessage, next.execDone);
-                Assert.assertEquals("the drained connection must be reused", 1, server.handshakeCount());
-            } finally {
-                script.close();
-            }
-        });
-    }
-
-    @Test(timeout = 30_000)
-    public void testTimeoutFieldCarriesTheBudget() throws Exception {
+    public void testTimeoutFieldCarriesTheTimeout() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             ScriptedServer script = new ScriptedServer();
             script.onQuery = (s, c, frame, n) -> send(c, execDone(requestIdOf(frame)));
@@ -968,12 +616,14 @@ public class QwpQueryClientQueryTimeoutTest {
                  QwpQueryClient client = connect(server, "query_timeout_ms=20000;")) {
                 Assert.assertEquals(20_000, client.getQueryTimeoutMs());
 
-                client.execute("SELECT 1", null, new RecordingHandler(), false, 30_000);
+                // A bind setter that takes a while: the timeout is not a budget the
+                // client spends, so the server gets the value as given.
+                client.execute("SELECT 1", binds -> LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(50)),
+                        new RecordingHandler(), false, 30_000);
                 long[] trailer = trailerOf(script.queries.take());
                 Assert.assertNotNull(trailer);
                 Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_TIMEOUT, trailer[0]);
-                Assert.assertTrue("timeout_ms must carry the budget left: " + trailer[1],
-                        trailer[1] > 29_000 && trailer[1] <= 30_000);
+                Assert.assertEquals(30_000, trailer[1]);
 
                 // The overloads without a timeout apply the configured default, and
                 // the field composes with the other query flags.
@@ -982,8 +632,7 @@ public class QwpQueryClientQueryTimeoutTest {
                 Assert.assertNotNull(trailer);
                 Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_RESET_DICT | QwpEgressMsgKind.QUERY_FLAG_TIMEOUT,
                         trailer[0]);
-                Assert.assertTrue("the configured default must apply: " + trailer[1],
-                        trailer[1] > 19_000 && trailer[1] <= 20_000);
+                Assert.assertEquals("the configured default must apply", 20_000, trailer[1]);
             } finally {
                 script.close();
             }
@@ -991,101 +640,13 @@ public class QwpQueryClientQueryTimeoutTest {
     }
 
     @Test(timeout = 30_000)
-    public void testTimeoutWhileFailingOverIsReportedAsTimeout() throws Exception {
-        TestUtils.assertMemoryLeak(() -> {
-            ScriptedServer script = new ScriptedServer();
-            // Every attempt fails at the transport level.
-            script.onQuery = (s, c, frame, n) -> send(c, closeFrame());
-            try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
-                 QwpQueryClient client = connect(server,
-                         "failover_max_attempts=1000000;failover_backoff_initial_ms=10;failover_backoff_max_ms=20;")) {
-                RecordingHandler h = new RecordingHandler();
-                long start = System.nanoTime();
-                client.execute("INSERT INTO t VALUES (1)", null, h, false, 300);
-                long elapsed = elapsedMs(start);
-
-                h.assertTimedOut();
-                Assert.assertTrue("failover must stop at the deadline, took " + elapsed + "ms",
-                        elapsed >= 300 && elapsed < 3_000);
-                Assert.assertTrue("there must have been replays", script.queryCount.get() > 1);
-            } finally {
-                script.close();
-            }
-        });
-    }
-
-    @Test(timeout = 30_000)
-    public void testUnresponsiveConnectionIsReplaced() throws Exception {
-        TestUtils.assertMemoryLeak(() -> {
-            ScriptedServer script = new ScriptedServer();
-            script.onQuery = (s, c, frame, n) -> {
-                if (n > 1) {
-                    send(c, execDone(requestIdOf(frame)));
-                }
-                // n == 1: never answered, not even after a CANCEL.
-            };
-            try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
-                 QwpQueryClient client = connect(server, "")) {
-                client.withQueryTimeoutGrace(200);
-                RecordingHandler h = new RecordingHandler();
-                long start = System.nanoTime();
-                client.execute("SELECT slow()", null, h, false, 100);
-                long elapsed = elapsedMs(start);
-
-                h.assertTimedOut();
-                Assert.assertEquals(1, h.terminals.get());
-                Assert.assertTrue("execute() must give up after two grace periods, took " + elapsed + "ms",
-                        elapsed >= 100 + 2 * 200 && elapsed < 5_000);
-                Assert.assertTrue("a silent connection must be marked failed", client.hasTerminalFailure());
-                Assert.assertEquals(ConnectionHealth.State.RECONNECTING, client.health().getState());
-
-                // failover=on (the default) replaces the connection for the next query.
-                RecordingHandler next = new RecordingHandler();
-                client.execute("INSERT INTO t VALUES (1)", null, next, false, 0);
-                Assert.assertTrue(next.execDone);
-                Assert.assertEquals("a replacement connection must have been opened", 2, server.handshakeCount());
-                Assert.assertEquals(ConnectionHealth.State.CONNECTED, client.health().getState());
-                Assert.assertFalse(client.hasTerminalFailure());
-            } finally {
-                script.close();
-            }
-        });
-    }
-
-    @Test(timeout = 30_000)
-    public void testUnresponsiveConnectionWithFailoverOffReportsTheFailure() throws Exception {
-        TestUtils.assertMemoryLeak(() -> {
-            ScriptedServer script = new ScriptedServer();
-            script.onQuery = (s, c, frame, n) -> {
-                // never answered
-            };
-            try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
-                 QwpQueryClient client = connect(server, "failover=off;")) {
-                client.withQueryTimeoutGrace(100);
-                RecordingHandler h = new RecordingHandler();
-                client.execute("SELECT slow()", null, h, false, 100);
-                h.assertTimedOut();
-                Assert.assertTrue(client.hasTerminalFailure());
-                Assert.assertEquals(ConnectionHealth.State.FAILED, client.health().getState());
-
-                RecordingHandler next = new RecordingHandler();
-                client.execute("SELECT 1", null, next, false, 0);
-                Assert.assertEquals(WebSocketResponse.STATUS_INTERNAL_ERROR, next.errorStatus);
-                Assert.assertTrue(next.errorMessage, next.errorMessage.contains("stopped responding"));
-            } finally {
-                script.close();
-            }
-        });
-    }
-
-    @Test(timeout = 30_000)
-    public void testUserCancelBeforeTheDeadlineIsReportedAsCancel() throws Exception {
+    public void testUserCancelIsReportedAsCancel() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             ScriptedServer script = new ScriptedServer();
             script.onQuery = (s, c, frame, n) -> {
                 // held until cancelled
             };
-            // The cancel is acknowledged only after the deadline has passed.
+            // The cancel is acknowledged only after the timeout has passed.
             script.onCancel = (s, c, frame, n) -> s.replyOnce(c, requestIdOf(frame), 400,
                     queryError(requestIdOf(frame), QwpConstants.STATUS_CANCELLED, "cancelled by client"));
             try (TestWebSocketServer server = startServer(script, CAPS_FLAGS_ONLY);
@@ -1321,55 +882,6 @@ public class QwpQueryClientQueryTimeoutTest {
     }
 
     /**
-     * A TCP listener that accepts connections and never answers them -- an
-     * endpoint whose WebSocket upgrade hangs.
-     */
-    private static final class BlackHole implements AutoCloseable {
-        private final List<Socket> accepted = Collections.synchronizedList(new ArrayList<>());
-        private final ServerSocket socket;
-        private final Thread thread;
-        private volatile boolean running = true;
-
-        BlackHole() throws IOException {
-            socket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
-            socket.setSoTimeout(50);
-            thread = new Thread(() -> {
-                while (running) {
-                    try {
-                        accepted.add(socket.accept());
-                    } catch (SocketTimeoutException ignore) {
-                        // poll the running flag
-                    } catch (IOException e) {
-                        return;
-                    }
-                }
-            }, "black-hole-accept");
-            thread.setDaemon(true);
-            thread.start();
-        }
-
-        int accepted() {
-            return accepted.size();
-        }
-
-        @Override
-        public void close() throws Exception {
-            running = false;
-            thread.join(5_000);
-            socket.close();
-            synchronized (accepted) {
-                for (Socket s : accepted) {
-                    s.close();
-                }
-            }
-        }
-
-        int port() {
-            return socket.getLocalPort();
-        }
-    }
-
-    /**
      * SQL text that holds up whoever reads its first character -- the I/O
      * thread, which reads it while encoding the request -- until released or
      * interrupted.
@@ -1422,7 +934,6 @@ public class QwpQueryClientQueryTimeoutTest {
         volatile String errorMessage;
         volatile byte errorStatus;
         volatile boolean execDone;
-        volatile long terminalNanos;
         private final long firstBatchHoldNanos;
 
         RecordingHandler() {
@@ -1440,8 +951,6 @@ public class QwpQueryClientQueryTimeoutTest {
         @Override
         public void onBatch(QwpColumnBatch batch) {
             if (batches.incrementAndGet() == 1 && firstBatchHoldNanos > 0) {
-                // execute() sets its deadline on entry, before this call, so a hold
-                // as long as the timeout always ends past the deadline.
                 final long holdEndNanos = System.nanoTime() + firstBatchHoldNanos;
                 long left;
                 while ((left = holdEndNanos - System.nanoTime()) > 0) {
@@ -1474,14 +983,6 @@ public class QwpQueryClientQueryTimeoutTest {
             failoverResets.incrementAndGet();
         }
 
-        void assertReleasedOnlyByTheGracePeriod() {
-            Assert.assertEquals("the query's end, drained after the caller was released, must not be reported",
-                    1, terminals.get());
-            assertTimedOut();
-            Assert.assertTrue("the caller must be released at the end of the grace period: " + errorMessage,
-                    errorMessage.contains("grace period"));
-        }
-
         void assertTimedOut() {
             Assert.assertEquals("expected a query timeout, got status=" + errorStatus + ", message=" + errorMessage,
                     QwpConstants.STATUS_QUERY_TIMEOUT, errorStatus);
@@ -1489,7 +990,6 @@ public class QwpQueryClientQueryTimeoutTest {
         }
 
         private void terminal() {
-            terminalNanos = System.nanoTime();
             terminals.incrementAndGet();
         }
     }
@@ -1509,7 +1009,6 @@ public class QwpQueryClientQueryTimeoutTest {
             t.setDaemon(true);
             return t;
         });
-        volatile long lastSendNanos;
         volatile Script onCancel;
         volatile Script onQuery;
 
@@ -1552,7 +1051,6 @@ public class QwpQueryClientQueryTimeoutTest {
 
         void sendLater(TestWebSocketServer.ClientHandler client, long delayMs, byte[]... frames) {
             scheduler.schedule(() -> {
-                lastSendNanos = System.nanoTime();
                 for (byte[] frame : frames) {
                     send(client, frame);
                 }

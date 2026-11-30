@@ -95,22 +95,20 @@ import java.util.concurrent.locks.LockSupport;
  * remains usable for the next query.
  * <p>
  * Query timeout: {@code query_timeout_ms=} (or {@link #withQueryTimeout} /
- * the {@code timeoutMs} argument of {@link #execute}) bounds each query. A
- * server advertising {@link QwpEgressMsgKind#CAP_QUERY_TIMEOUT} enforces the
- * timeout itself; otherwise the client cancels the query when its deadline
- * expires. Either way the handler sees
- * {@link QwpConstants#STATUS_QUERY_TIMEOUT} and the connection, still
- * authenticated, stays open for the next query. Only a connection that does not
- * answer at all within the grace period ({@link #withQueryTimeoutGrace}) is
- * replaced.
+ * the {@code timeoutMs} argument of {@link #execute}) overrides the server's
+ * default query timeout ({@code query.timeout}) for each query. The client
+ * only sends it; the server stops the query when it can and reports
+ * {@link QwpConstants#STATUS_QUERY_TIMEOUT}, and the connection stays open for
+ * the next query. The client keeps no deadline of its own: it waits for the
+ * server's answer however long that takes. A server that does not advertise
+ * {@link QwpEgressMsgKind#CAP_QUERY_TIMEOUT} never receives the timeout and
+ * applies its own default.
  * <p>
  * Status byte convention on {@link QwpColumnBatchHandler#onError}: server-
  * emitted {@code QUERY_ERROR} frames surface with the server's status code
  * ({@link WebSocketResponse#STATUS_PARSE_ERROR}, {@code STATUS_INTERNAL_ERROR},
  * {@link QwpConstants#STATUS_CANCELLED}, {@link QwpConstants#STATUS_LIMIT_EXCEEDED},
- * {@link QwpConstants#STATUS_QUERY_TIMEOUT}, etc.). A query timeout reports
- * {@code STATUS_QUERY_TIMEOUT} whether the server or the client detected it.
- * Failures detected client-side (closed client, bind encoding error,
+ * {@link QwpConstants#STATUS_QUERY_TIMEOUT}, etc.). Failures detected client-side (closed client, bind encoding error,
  * truncated / unknown frame, decoder out of sync, I/O thread interrupt) all
  * surface with {@link WebSocketResponse#STATUS_INTERNAL_ERROR} and the
  * specific cause in the message.
@@ -125,16 +123,6 @@ import java.util.concurrent.locks.LockSupport;
 public class QwpQueryClient implements QuietCloseable {
 
     public static final String DEFAULT_ENDPOINT_PATH = "/read/v1";
-    /**
-     * Default grace period of the query timeout, in milliseconds: how long the
-     * client waits past an expired query timeout for the server to end the
-     * query before it releases the caller, and again before it gives up on an
-     * unresponsive connection. Matches the {@code QuestDB} facade's
-     * {@code query_close_timeout_ms} default, which the facade passes per query.
-     *
-     * @see #withQueryTimeoutGrace(long)
-     */
-    public static final long DEFAULT_QUERY_TIMEOUT_GRACE_MS = 5_000L;
     public static final int DEFAULT_WS_PORT = 9000;
     /**
      * Hard ceiling on {@link #withMaxBatchRows}. Matches the client decoder's
@@ -187,10 +175,6 @@ public class QwpQueryClient implements QuietCloseable {
     // Warn once per process when an application-supplied token provider is used over ws:: (spec section 9).
     private static final AtomicBoolean CLEARTEXT_PROVIDER_WARNED = new AtomicBoolean();
     private static final Logger LOG = LoggerFactory.getLogger(QwpQueryClient.class);
-    // Upper bound on any timeout or grace period converted to nanoseconds. Keeps
-    // deadline arithmetic (deadline + 2 * grace) on System.nanoTime() values
-    // clear of overflow; ~73 years is "no limit" for every practical purpose.
-    private static final long MAX_TIMEOUT_NANOS = Long.MAX_VALUE / 8;
     // query_flags bits a server honours only when it advertises CAP_QUERY_DETAILS
     private static final int QUERY_DETAILS_FLAGS = QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION
             | QwpEgressMsgKind.QUERY_FLAG_STATS
@@ -203,15 +187,6 @@ public class QwpQueryClient implements QuietCloseable {
     // query_flags bits of the row window, which change what the server streams
     private static final int ROW_WINDOW_QUERY_FLAGS = QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS
             | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS;
-    // States of a query running under a timeout (see executeOnce).
-    // RUNNING: before the deadline, events are delivered normally.
-    private static final int TIMEOUT_PHASE_RUNNING = 0;
-    // TIMED_OUT: the deadline passed. Result batches are discarded while waiting,
-    // up to one grace period, for the server to end the query.
-    private static final int TIMEOUT_PHASE_TIMED_OUT = 1;
-    // DRAINING: the caller has been told about the timeout; the connection keeps
-    // draining the aborted query, up to one more grace period, so it can be reused.
-    private static final int TIMEOUT_PHASE_DRAINING = 2;
     // Reusable typed bind-value sink. Populated on the user thread by the
     // {@link QwpBindSetter} passed to execute(); the pre-encoded bytes are
     // handed to the I/O thread via QueryRequest. Allocated once per client to
@@ -257,12 +232,6 @@ public class QwpQueryClient implements QuietCloseable {
     // across zones).
     private String clientZone;
     private int compressionLevel = 1;
-    // Absolute System.nanoTime() deadline bounding the endpoint walk of a failover
-    // reconnect performed on behalf of a query that has a timeout. Honoured only
-    // while connectDeadlineActive is set, which reconnectViaTracker() does for the
-    // duration of the walk. Accessed only by the executing thread.
-    private boolean connectDeadlineActive;
-    private long connectDeadlineNanos;
     // User-facing compression preference from the connection string. "raw" is
     // the library default -- no compression, no handshake header, no server-
     // side CPU burn on payloads where the network isn't the bottleneck
@@ -293,11 +262,6 @@ public class QwpQueryClient implements QuietCloseable {
     // user thread's write is visible to a concurrent cancel caller; 64-bit writes
     // are atomic under {@code volatile long}.
     private volatile long currentRequestId = -1L;
-    // True while execute() drains a timed-out query whose handler already had its
-    // terminal callback (TIMEOUT_PHASE_DRAINING). Written on the user thread only
-    // when a drain starts and ends, never on the per-query path; read from any
-    // thread through isDrainingTimedOutQuery().
-    private volatile boolean drainingTimedOutQuery;
     // True by default: on transport failure during execute(), reconnect to
     // another endpoint and replay the query. Callers that prefer to see the
     // error themselves opt out via {@code failover=off} in the connection
@@ -351,11 +315,10 @@ public class QwpQueryClient implements QuietCloseable {
     private int negotiatedZstdLevel;
     private long nextRequestId = 1;
     // Default per-query timeout, in milliseconds, applied by the execute()
-    // overloads that take no explicit timeout. 0 (the default) means no timeout.
-    // Set via query_timeout_ms or withQueryTimeout(); read once per execute().
+    // overloads that take no explicit timeout. 0 (the default) sends none, so the
+    // server's own query.timeout applies. Set via query_timeout_ms or
+    // withQueryTimeout(); read once per execute().
     private volatile long queryTimeoutMs;
-    // Grace period of the query timeout; see DEFAULT_QUERY_TIMEOUT_GRACE_MS.
-    private volatile long queryTimeoutGraceMs = DEFAULT_QUERY_TIMEOUT_GRACE_MS;
     // Cancel intent latched between {@link #cancel} and the point where
     // {@link #executeOnce} assigns {@link #currentRequestId}. Without this
     // latch, a cancel arriving in the dispatch window (after the user thread's
@@ -434,7 +397,8 @@ public class QwpQueryClient implements QuietCloseable {
      *       replayed batches begin arriving (batch_seq restarts at 0 on the new node).</li>
      *   <li>{@code query_timeout_ms=N} -- default per-query timeout in milliseconds,
      *       applied by every {@link #execute} overload that takes no explicit timeout.
-     *       {@code 0} (the default) means no timeout. See {@link #withQueryTimeout(long)}.</li>
+     *       {@code 0} (the default) sends none, so the server's default applies.
+     *       See {@link #withQueryTimeout(long)}.</li>
      *   <li>{@code username=<name>;password=<secret>} -- HTTP Basic authentication. The client builds the
      *       {@code Authorization: Basic <base64>} header from these. Server verifies the credentials
      *       against the same user store the Postgres wire protocol uses, so a user created via
@@ -886,32 +850,21 @@ public class QwpQueryClient implements QuietCloseable {
      * with an explicit query timeout that overrides the client default
      * ({@link #withQueryTimeout(long)}, {@code query_timeout_ms}).
      * <p>
-     * The timeout bounds the whole call, measured from entry: binding, every
-     * failover reconnect and replay, server execution, and the time spent in
-     * the handler's own callbacks. It is checked between result batches, so a
-     * handler that blocks inside {@code onBatch} is not interrupted.
+     * The timeout overrides the server's default query timeout
+     * ({@code query.timeout}) for this query. When the server advertises
+     * {@link QwpEgressMsgKind#CAP_QUERY_TIMEOUT}, the timeout travels with the
+     * query, and every failover replay sends it again. The server stops the
+     * query when it can and ends it with a {@code QUERY_ERROR} carrying
+     * {@link QwpConstants#STATUS_QUERY_TIMEOUT}; the connection stays open for
+     * the next query. Some statements cannot be stopped and run to completion.
+     * An older server never receives the timeout and applies its own default.
      * <p>
-     * When the server advertises {@link QwpEgressMsgKind#CAP_QUERY_TIMEOUT}, the
-     * timeout travels with the query and the server ends an over-budget query
-     * itself with a {@code QUERY_ERROR} carrying
-     * {@link QwpConstants#STATUS_QUERY_TIMEOUT}; the connection stays open and is
-     * reused by the next query. Against an older server the client cancels the
-     * query when its deadline expires and reports the cancellation as the same
-     * status. Either way, once the deadline has passed no further result batch
-     * reaches the handler.
-     * <p>
-     * If the server has not ended the query within the grace period
-     * ({@link #withQueryTimeoutGrace(long)}) after the deadline, the handler is
-     * told about the timeout anyway and this call keeps draining the aborted
-     * query for up to one more grace period, so the connection can still be
-     * reused. That drain happens even if the handler's {@code onError} throws;
-     * the exception then propagates once the drain ends. Only a connection that
-     * stays silent through both grace periods is treated as failed (see
-     * {@link #hasTerminalFailure()}). Unless a handler callback blocks, this call
-     * therefore returns about two grace periods after the timeout at the latest.
+     * The client does not enforce the timeout: this call waits for the server's
+     * answer however long it takes. Use {@link #cancel()} to stop a query from
+     * the client side.
      *
-     * @param timeoutMs query timeout in milliseconds; {@code 0} runs the query
-     *                  without a timeout
+     * @param timeoutMs query timeout in milliseconds; {@code 0} sends none, so
+     *                  the server's default applies
      * @throws IllegalArgumentException when {@code timeoutMs} is negative
      */
     public void execute(
@@ -955,8 +908,8 @@ public class QwpQueryClient implements QuietCloseable {
      * {@link #execute(CharSequence, QwpBindSetter, QwpColumnBatchHandler, boolean, long)}
      * for how the timeout works.
      *
-     * @param timeoutMs query timeout in milliseconds; {@code 0} runs the query
-     *                  without a timeout
+     * @param timeoutMs query timeout in milliseconds; {@code 0} sends none, so
+     *                  the server's default applies
      * @throws IllegalArgumentException when {@code timeoutMs} is negative
      */
     public void execute(
@@ -1086,17 +1039,8 @@ public class QwpQueryClient implements QuietCloseable {
     }
 
     /**
-     * Returns the grace period of the query timeout, in milliseconds.
-     *
-     * @see #withQueryTimeoutGrace(long)
-     */
-    public long getQueryTimeoutGraceMs() {
-        return queryTimeoutGraceMs;
-    }
-
-    /**
      * Returns the default per-query timeout in milliseconds, {@code 0} when
-     * queries run without a timeout.
+     * queries send none and the server's default applies.
      *
      * @see #withQueryTimeout(long)
      */
@@ -1115,8 +1059,8 @@ public class QwpQueryClient implements QuietCloseable {
 
     /**
      * Returns {@code true} when the bound connection has latched a terminal
-     * transport failure: the server closed it, a protocol fault occurred, or it
-     * stopped responding after a query timeout. The next {@link #execute} then
+     * transport failure: the server closed it, a protocol fault occurred, or the
+     * I/O thread stopped responding. The next {@link #execute} then
      * reconnects ({@code failover=on}) or reports the stored failure
      * ({@code failover=off}). A query error reported by the server, including a
      * query timeout, is not a terminal failure: the connection stays usable.
@@ -1137,21 +1081,6 @@ public class QwpQueryClient implements QuietCloseable {
 
     public boolean isConnected() {
         return connected;
-    }
-
-    /**
-     * Returns {@code true} while {@link #execute} drains a timed-out query whose
-     * handler has already had its terminal callback: the server did not end the
-     * query within the grace period, so the caller was released with the timeout
-     * while this client keeps waiting, up to one more grace period, for the
-     * query's last frame. The connection carries one query at a time, so it is
-     * not free for the next query until this returns {@code false}. Set before
-     * that callback runs: a thread that has seen the callback sees the drain too.
-     * When the drain ends with the connection given up on,
-     * {@link #hasTerminalFailure()} already holds once this returns {@code false}.
-     */
-    public boolean isDrainingTimedOutQuery() {
-        return drainingTimedOutQuery;
     }
 
     /**
@@ -1490,8 +1419,8 @@ public class QwpQueryClient implements QuietCloseable {
 
     /**
      * Sets the default per-query timeout, in milliseconds, applied by every
-     * {@link #execute} overload that takes no explicit timeout; {@code 0}
-     * disables it (the default). Programmatic equivalent of the
+     * {@link #execute} overload that takes no explicit timeout; {@code 0} (the
+     * default) sends none, so the server's default applies. Programmatic equivalent of the
      * {@code query_timeout_ms=} connection-string key. Unlike the connection
      * settings it may be changed at any time; it applies to subsequent
      * {@code execute()} calls. See
@@ -1503,24 +1432,6 @@ public class QwpQueryClient implements QuietCloseable {
             throw new IllegalArgumentException("query timeout must be >= 0");
         }
         this.queryTimeoutMs = timeoutMs;
-        return this;
-    }
-
-    /**
-     * Sets the grace period of the query timeout, in milliseconds (default
-     * {@value #DEFAULT_QUERY_TIMEOUT_GRACE_MS}). After a query's timeout
-     * expires, the client waits up to this long for the server to end the
-     * query before it reports the timeout to the handler, then up to this long
-     * again for the connection to drain the aborted query before it gives up on
-     * the connection. The {@code QuestDB} facade sets it from
-     * {@code query_close_timeout_ms}. May be changed at any time; it applies to
-     * subsequent {@code execute()} calls.
-     */
-    public QwpQueryClient withQueryTimeoutGrace(long graceMs) {
-        if (graceMs < 0) {
-            throw new IllegalArgumentException("query timeout grace must be >= 0");
-        }
-        this.queryTimeoutGraceMs = graceMs;
         return this;
     }
 
@@ -1668,17 +1579,6 @@ public class QwpQueryClient implements QuietCloseable {
         return true;
     }
 
-    private static String queryTimeoutMessage(long timeoutMs) {
-        return "query timeout of " + timeoutMs + "ms exceeded";
-    }
-
-    // Milliseconds left until deadlineNanos, rounded up so a sub-millisecond
-    // remainder still counts as 1; 0 once the deadline has passed.
-    private static long remainingMillisCeil(long deadlineNanos) {
-        long remainingNanos = deadlineNanos - System.nanoTime();
-        return remainingNanos <= 0L ? 0L : (remainingNanos + 999_999L) / 1_000_000L;
-    }
-
     /**
      * Returns the bits of {@code queryFlags} a server with {@code capabilities}
      * honours: {@link QwpEgressMsgKind#QUERY_FLAG_RESET_DICT} needs
@@ -1699,21 +1599,6 @@ public class QwpQueryClient implements QuietCloseable {
             resolved &= ~QUERY_DETAILS_FLAGS;
         }
         return resolved;
-    }
-
-    /**
-     * Throws {@code t} as is, without wrapping it. Callbacks of
-     * {@link QwpColumnBatchHandler} declare no checked exceptions, so this only
-     * matters for a handler that throws one anyway: it reaches the caller of
-     * {@link #execute} unchanged, as it does when it is not held back.
-     */
-    @SuppressWarnings("unchecked")
-    private static <T extends Throwable> void throwUnchecked(Throwable t) throws T {
-        throw (T) t;
-    }
-
-    private static long toBoundedNanos(long millis) {
-        return Math.min(TimeUnit.MILLISECONDS.toNanos(millis), MAX_TIMEOUT_NANOS);
     }
 
     /**
@@ -1762,40 +1647,6 @@ public class QwpQueryClient implements QuietCloseable {
         if (interrupted) {
             Thread.currentThread().interrupt();
         }
-    }
-
-    /**
-     * Gives up on a connection that left a timed-out query unanswered through
-     * both grace periods (hung server, black-holed network), or whose I/O thread
-     * never even sent the query. See {@link #abandonConnection}.
-     */
-    private void abandonUnresponsiveConnection(QwpEgressIoThread io) {
-        LOG.warn("QwpQueryClient connection did not end a timed-out query within two grace periods of {}ms; "
-                + "closing it", queryTimeoutGraceMs);
-        abandonConnection(io, "connection stopped responding after a query timeout");
-    }
-
-    /**
-     * Applies the deadline of a failover reconnect made on behalf of a query
-     * with a timeout (see {@link #connectDeadlineActive}) to one endpoint step's
-     * configured timeout. {@code configuredMs <= 0} means the step has no bound
-     * of its own ({@code connect_timeout}'s OS-default sentinel) and passes
-     * through unchanged when no reconnect deadline is active.
-     * <p>
-     * The bound is the time left plus 1ms. The steps count whole milliseconds
-     * and can give up to 1ms before their budget runs out: the native connect
-     * truncates its remaining time, the {@code SERVER_INFO} wait reads
-     * {@link System#currentTimeMillis()}. Without the extra millisecond, a step
-     * the deadline cuts short could fail just before the deadline, and the
-     * failure would read as a failed reconnect rather than the query's timeout.
-     */
-    private int boundToConnectDeadline(long configuredMs) {
-        long boundedMs = configuredMs;
-        if (connectDeadlineActive) {
-            long remainingMs = remainingMillisCeil(connectDeadlineNanos) + 1L;
-            boundedMs = configuredMs > 0L ? Math.min(configuredMs, remainingMs) : remainingMs;
-        }
-        return (int) Math.min(boundedMs, Integer.MAX_VALUE);
     }
 
     private static TokenProviderSpec validateConfigAndResolveTokenProvider(ConfigView view, boolean tls) {
@@ -1977,7 +1828,7 @@ public class QwpQueryClient implements QuietCloseable {
         webSocketClient.setQwpClientId(clientId != null ? clientId : defaultClientId());
         webSocketClient.setQwpAcceptEncoding(buildAcceptEncodingHeader());
         webSocketClient.setQwpMaxBatchRows(maxBatchRows);
-        webSocketClient.setConnectTimeout(boundToConnectDeadline(connectTimeoutMs));
+        webSocketClient.setConnectTimeout(connectTimeoutMs);
         runUpgradeWithTimeout(ep, authHeader);
         negotiatedQwpVersion = webSocketClient.getServerQwpVersion();
         negotiatedZstdLevel = webSocketClient.getServerNegotiatedZstdLevel();
@@ -2148,9 +1999,6 @@ public class QwpQueryClient implements QuietCloseable {
         if (timeoutMs < 0) {
             throw new IllegalArgumentException("timeoutMs must be >= 0");
         }
-        // The clock starts on entry, so binding, dispatch and any failover all
-        // count against the timeout.
-        final long deadlineNanos = System.nanoTime() + toBoundedNanos(timeoutMs);
         if (!executing.compareAndSet(false, true)) {
             throw new IllegalStateException(
                     "QwpQueryClient.execute called while another execute is in flight; one query at a time per client");
@@ -2162,7 +2010,7 @@ public class QwpQueryClient implements QuietCloseable {
         // is intentionally NOT cleared inside executeOnce().
         pendingCancel = false;
         try {
-            executeImpl(sql, binds, handler, queryFlags, skipRows, maxRows, timeoutMs, deadlineNanos);
+            executeImpl(sql, binds, handler, queryFlags, skipRows, maxRows, timeoutMs);
         } finally {
             executing.set(false);
         }
@@ -2175,20 +2023,24 @@ public class QwpQueryClient implements QuietCloseable {
             long queryFlags,
             long skipRows,
             long maxRows,
-            long timeoutMs,
-            long deadlineNanos
+            long timeoutMs
     ) {
         if (closedFlag.get() || isShutdownRequested) {
             throw new IllegalStateException("QwpQueryClient is closed");
         }
-        final boolean timed = timeoutMs > 0;
         if (!connected) {
             if (!isReconnectOnNextExecute) {
                 throw new IllegalStateException("QwpQueryClient not connected; call connect() first");
             }
-            // An earlier failover reconnect did not complete. Retry it for this
-            // query instead of leaving the client unusable.
-            if (!reconnectForQuery(handler, timed, timeoutMs, deadlineNanos)) {
+            // A previous failover reconnect failed. Reconnect on this operation rather than leave the client
+            // permanently unusable (design/qwp-token-provider-spec.md, section 8.3, "Egress recovery") -- a
+            // pooled client is never discarded by its pool on its own, so without this a single failed
+            // failover (say, a token outage) would poison the slot for the life of the pool.
+            try {
+                connect();
+            } catch (RuntimeException e) {
+                deliverClientError(handler, -1L, WebSocketResponse.STATUS_INTERNAL_ERROR,
+                        "reconnect failed: " + e.getMessage());
                 return;
             }
         }
@@ -2213,18 +2065,14 @@ public class QwpQueryClient implements QuietCloseable {
             }
             attempt++;
             FailoverProbeHandler probe = new FailoverProbeHandler(handler);
-            executeOnce(sql, binds, probe, queryFlags, skipRows, maxRows, timeoutMs, deadlineNanos);
-            // A timeout can end the attempt without a failover after losing or abandoning the connection.
+            executeOnce(sql, binds, probe, queryFlags, skipRows, maxRows, timeoutMs);
+            // An interrupted attempt can end without a failover after giving up on a stuck I/O thread.
             if (probe.transportFailureIntercepted || hasTerminalFailure()) {
                 healthTracker.connectionLost();
                 if (!failoverEnabled || failoverMaxAttempts <= 1) {
                     healthTracker.failed();
                 }
             }
-            // A handler failure held back while the attempt drained a timed-out
-            // query propagates now: the query has ended, or the connection was
-            // given up on.
-            probe.rethrowDeferredFailure();
             if (!probe.transportFailureIntercepted) {
                 return;
             }
@@ -2239,12 +2087,6 @@ public class QwpQueryClient implements QuietCloseable {
             if (!failoverEnabled) {
                 // With failover off the transport failure stays latched: every later execute() reports it.
                 deliverClientError(handler, probe.interceptedRequestId, probe.interceptedStatus, probe.interceptedMessage);
-                return;
-            }
-            if (timed && isPast(deadlineNanos)) {
-                deliverClientError(handler, probe.interceptedRequestId, QwpConstants.STATUS_QUERY_TIMEOUT,
-                        queryTimeoutMessage(timeoutMs) + " before failover could replay the query; last error: "
-                                + probe.interceptedMessage);
                 return;
             }
             if (attempt >= failoverMaxAttempts || System.nanoTime() - failoverDeadlineNanos >= 0) {
@@ -2297,13 +2139,6 @@ public class QwpQueryClient implements QuietCloseable {
                 if (delay > remaining) {
                     delay = remaining;
                 }
-                if (timed) {
-                    // Never back off past the query's own deadline.
-                    long queryRemaining = (deadlineNanos - System.nanoTime()) / 1_000_000L;
-                    if (delay > queryRemaining) {
-                        delay = Math.max(0L, queryRemaining);
-                    }
-                }
                 if (delay > 0L) {
                     try {
                         Thread.sleep(delay);
@@ -2317,7 +2152,13 @@ public class QwpQueryClient implements QuietCloseable {
                 }
             }
             try {
-                reconnectViaTracker(timed, deadlineNanos);
+                try {
+                    reconnectViaTracker();
+                    healthTracker.upgraded();
+                } catch (RuntimeException e) {
+                    healthTracker.roundFailed(e);
+                    throw e;
+                }
             } catch (QwpAuthFailedException authErr) {
                 // failover.md S6: AuthError is terminal across all hosts.
                 // Credentials are cluster-wide, so retrying floods server logs
@@ -2337,13 +2178,6 @@ public class QwpQueryClient implements QuietCloseable {
                                 + " [last error: " + probe.interceptedMessage + ']');
                 return;
             } catch (RuntimeException reconnectErr) {
-                if (timed && isPast(deadlineNanos)) {
-                    deliverClientError(handler, probe.interceptedRequestId, QwpConstants.STATUS_QUERY_TIMEOUT,
-                            queryTimeoutMessage(timeoutMs) + " while reconnecting for failover [last error: "
-                                    + probe.interceptedMessage + ", reconnect error: "
-                                    + reconnectErr.getMessage() + ']');
-                    return;
-                }
                 deliverClientError(handler, probe.interceptedRequestId, probe.interceptedStatus,
                         "failover reconnect failed after " + attempt + " attempt"
                                 + (attempt == 1 ? "" : "s") + " [last error: "
@@ -2355,14 +2189,6 @@ public class QwpQueryClient implements QuietCloseable {
                 deliverClientError(handler, probe.interceptedRequestId, probe.interceptedStatus, "query client shut down");
                 return;
             }
-            if (timed && isPast(deadlineNanos)) {
-                // Reconnected, but no budget is left to replay the query. The new
-                // connection is idle and serves the next query.
-                deliverClientError(handler, probe.interceptedRequestId, QwpConstants.STATUS_QUERY_TIMEOUT,
-                        queryTimeoutMessage(timeoutMs) + " before failover could replay the query; last error: "
-                                + probe.interceptedMessage);
-                return;
-            }
             handler.onFailoverReset(probe.interceptedRequestId, serverInfo);
         }
     }
@@ -2372,18 +2198,9 @@ public class QwpQueryClient implements QuietCloseable {
      * the user's handler in a {@link FailoverProbeHandler} so that the outer
      * loop can intercept transport failures before they reach the user.
      * <p>
-     * With a timeout ({@code timeoutMs > 0}) the attempt runs the
-     * {@code TIMEOUT_PHASE_*} state machine. Before {@code deadlineNanos}
-     * (RUNNING) events are delivered as usual. Once it passes (TIMED_OUT),
-     * result batches are discarded -- releasing them keeps the server streaming
-     * toward its next timeout or cancel check -- and the server gets up to one
-     * grace period to end the query, cancelled by the client unless the server
-     * enforces the timeout itself. The caller learns about the timeout from that
-     * terminal frame, or, failing it, at the end of the grace period; the attempt
-     * then keeps draining (DRAINING) for up to one more grace period, so that the
-     * connection, which carries one query at a time, can serve the next query.
-     * A connection still silent after that is abandoned. The handler sees
-     * exactly one terminal callback in every case.
+     * A timeout ({@code timeoutMs > 0}) only goes on the wire, to a server that
+     * advertises {@link QwpEgressMsgKind#CAP_QUERY_TIMEOUT}. The attempt keeps
+     * no deadline of its own and waits for the query's last frame.
      * <p>
      * An attempt that ends before its query's last frame -- the handler threw
      * from {@code onBatch}, or the thread was interrupted -- leaves the query
@@ -2401,8 +2218,7 @@ public class QwpQueryClient implements QuietCloseable {
             long queryFlags,
             long skipRows,
             long maxRows,
-            long timeoutMs,
-            long deadlineNanos
+            long timeoutMs
     ) {
         // Cache the I/O thread reference at entry: close() may null the field while
         // we are inside this loop, so reading the field per-iteration would NPE
@@ -2426,11 +2242,13 @@ public class QwpQueryClient implements QuietCloseable {
         // could clear it, and then no flag goes out.
         final QwpServerInfo info = serverInfo;
         final int capabilities = info != null ? info.getCapabilities() : 0;
-        final boolean timed = timeoutMs > 0;
-        final long requestedQueryFlags = timed
+        // A server without CAP_QUERY_TIMEOUT never sees the timeout and applies
+        // its own default (see resolveQueryFlags).
+        final long requestedQueryFlags = timeoutMs > 0
                 ? queryFlags | QwpEgressMsgKind.QUERY_FLAG_TIMEOUT
                 : queryFlags & ~QwpEgressMsgKind.QUERY_FLAG_TIMEOUT;
         final long wireQueryFlags = resolveQueryFlags(requestedQueryFlags, capabilities);
+        final long wireTimeoutMs = (wireQueryFlags & QwpEgressMsgKind.QUERY_FLAG_TIMEOUT) != 0 ? timeoutMs : 0L;
         if ((wireQueryFlags & ROW_WINDOW_QUERY_FLAGS) != (queryFlags & ROW_WINDOW_QUERY_FLAGS)) {
             // A server that does not know the row window would stream every
             // row of the result set. Like a bind error, this is deterministic
@@ -2460,25 +2278,6 @@ public class QwpQueryClient implements QuietCloseable {
             probe.deliverFinal(-1L, "query client shut down");
             return;
         }
-        long wireTimeoutMs = 0L;
-        if (timed) {
-            wireTimeoutMs = remainingMillisCeil(deadlineNanos);
-            if (wireTimeoutMs == 0L) {
-                // The budget ran out before the query could be sent (a slow bind
-                // setter, or a failover reconnect that used it up). Nothing is on
-                // the wire, so the connection is untouched.
-                bindValues.reset();
-                deliverClientError(probe, -1L, QwpConstants.STATUS_QUERY_TIMEOUT,
-                        queryTimeoutMessage(timeoutMs) + " before the query was sent");
-                return;
-            }
-        }
-        // A server that advertised CAP_QUERY_TIMEOUT receives the remaining budget
-        // with the query and ends it itself with STATUS_QUERY_TIMEOUT. The
-        // client-side deadline is then only a backstop and must not race the
-        // server's own report with a CANCEL.
-        final boolean serverEnforcesTimeout = (wireQueryFlags & QwpEgressMsgKind.QUERY_FLAG_TIMEOUT) != 0;
-        final long graceNanos = timed ? toBoundedNanos(queryTimeoutGraceMs) : 0L;
         long requestId = nextRequestId++;
         currentRequestId = requestId;
         // Honor a cancel that arrived during the dispatch window. The latch
@@ -2488,14 +2287,6 @@ public class QwpQueryClient implements QuietCloseable {
         if (pendingCancel) {
             io.requestCancel(requestId);
         }
-        int phase = TIMEOUT_PHASE_RUNNING;
-        // Set once a result batch is withheld from the handler because the
-        // deadline had passed; a later RESULT_END is then not a success.
-        boolean discardedBatch = false;
-        // Whether the user had already cancelled when the deadline passed. A
-        // STATUS_CANCELLED reply then reports that cancel, not the timeout.
-        boolean cancelledByUser = false;
-        long waitDeadlineNanos = deadlineNanos;
         boolean submitted = false;
         // Set once the attempt has taken its query's last event, or given up on
         // the connection: the query no longer runs on it.
@@ -2506,55 +2297,12 @@ public class QwpQueryClient implements QuietCloseable {
             submitted = true;
             boolean isBatchSkipped = false;
             while (true) {
-                QueryEvent ev = timed ? io.takeEvent(waitDeadlineNanos) : io.takeEvent();
-                if (ev != null && ev.isForOtherRequest(requestId)) {
+                QueryEvent ev = io.takeEvent();
+                if (ev.isForOtherRequest(requestId)) {
                     // A leftover of an earlier query whose attempt ended before that
                     // query did. Not this query's; skip it.
                     discardEvent(io, ev);
-                    if (!timed || !isPast(waitDeadlineNanos)) {
-                        continue;
-                    }
-                    // Leftovers can keep coming past the wait deadline, and the
-                    // queue still returns them then: handle the deadline now.
-                    ev = null;
-                }
-                if (ev == null) {
-                    // waitDeadlineNanos passed without an event.
-                    if (phase == TIMEOUT_PHASE_RUNNING) {
-                        cancelledByUser = pendingCancel;
-                        phase = TIMEOUT_PHASE_TIMED_OUT;
-                        if (!serverEnforcesTimeout) {
-                            io.requestCancel(requestId);
-                        }
-                        waitDeadlineNanos = deadlineNanos + graceNanos;
-                        continue;
-                    }
-                    // A request the I/O thread never encoded means the thread is
-                    // wedged; it may still read the caller's SQL and bind buffers,
-                    // so the caller must not be released before it is stopped.
-                    if (phase == TIMEOUT_PHASE_TIMED_OUT && io.isRequestEncoded(requestId)) {
-                        // The server has not ended the query within the grace
-                        // period. Tell the caller now; keep draining the aborted
-                        // query so the connection can serve the next one.
-                        io.requestCancel(requestId);
-                        phase = TIMEOUT_PHASE_DRAINING;
-                        // Before the callback that releases the caller, so whoever
-                        // has seen that callback also sees the drain.
-                        drainingTimedOutQuery = true;
-                        waitDeadlineNanos = deadlineNanos + 2 * graceNanos;
-                        probe.onErrorWhileDraining(requestId, QwpConstants.STATUS_QUERY_TIMEOUT, queryTimeoutMessage(timeoutMs)
-                                + "; the server did not end the query within the " + queryTimeoutGraceMs
-                                + "ms grace period");
-                        continue;
-                    }
-                    final boolean callerWaiting = phase != TIMEOUT_PHASE_DRAINING;
-                    abandonUnresponsiveConnection(io);
-                    settled = true;
-                    if (callerWaiting) {
-                        deliverClientError(probe, requestId, QwpConstants.STATUS_QUERY_TIMEOUT, queryTimeoutMessage(timeoutMs)
-                                + "; the connection did not respond and was closed");
-                    }
-                    return;
+                    continue;
                 }
                 if (ev.kind != QueryEvent.KIND_BATCH) {
                     // Every other event ends the query on the connection, and the
@@ -2565,25 +2313,10 @@ public class QwpQueryClient implements QuietCloseable {
                     switch (ev.kind) {
                         case QueryEvent.KIND_BATCH:
                             try {
-                                if (phase == TIMEOUT_PHASE_RUNNING && timed && isPast(deadlineNanos)) {
-                                    // The deadline passed while this batch was queued,
-                                    // or while the handler worked on the previous one.
-                                    cancelledByUser = pendingCancel;
-                                    phase = TIMEOUT_PHASE_TIMED_OUT;
-                                    if (!serverEnforcesTimeout) {
-                                        io.requestCancel(requestId);
-                                    }
-                                    waitDeadlineNanos = deadlineNanos + graceNanos;
-                                }
                                 if (isShutdownRequested) {
                                     isBatchSkipped = true;
-                                } else if (phase == TIMEOUT_PHASE_RUNNING) {
-                                    probe.onBatch(ev.buffer.batch);
                                 } else {
-                                    // Still decoded by the I/O thread, which keeps the
-                                    // connection-scoped SYMBOL dict in step with the
-                                    // server; just never shown to the handler.
-                                    discardedBatch = true;
+                                    probe.onBatch(ev.buffer.batch);
                                 }
                             } finally {
                                 // Even during shutdown, drain and release a queued batch: the I/O thread
@@ -2592,56 +2325,28 @@ public class QwpQueryClient implements QuietCloseable {
                             }
                             break;
                         case QueryEvent.KIND_END:
-                            if (phase == TIMEOUT_PHASE_DRAINING) {
-                                return;
-                            }
-                            // Shutdown may have withheld rows even before the query deadline.
+                            // The I/O thread can reach END before requestShutdown() stops it. Never report
+                            // success after shutdown made us release a batch without delivering its rows.
                             if (isBatchSkipped) {
                                 probe.deliverFinal(requestId, "query client shut down");
-                            } else if (phase == TIMEOUT_PHASE_RUNNING
-                                    || (phase == TIMEOUT_PHASE_TIMED_OUT && !discardedBatch)) {
-                                // Past the deadline, a complete result that withheld
-                                // nothing from the handler still counts as success.
+                            } else {
                                 probe.onEnd(requestId, ev.totalRows, ev.details);
-                            } else if (phase == TIMEOUT_PHASE_TIMED_OUT) {
-                                deliverClientError(probe, requestId, QwpConstants.STATUS_QUERY_TIMEOUT, queryTimeoutMessage(timeoutMs));
                             }
                             return;
                         case QueryEvent.KIND_EXEC_DONE:
-                            if (phase != TIMEOUT_PHASE_DRAINING) {
-                                // A statement that completed took effect; report it as
-                                // done even when the reply came past the deadline.
-                                probe.onExecDone(requestId, ev.opType, ev.rowsAffected, ev.details);
-                            }
+                            probe.onExecDone(requestId, ev.opType, ev.rowsAffected, ev.details);
                             return;
                         case QueryEvent.KIND_ERROR:
-                            if (phase == TIMEOUT_PHASE_TIMED_OUT
-                                    && ev.errorStatus == QwpConstants.STATUS_CANCELLED
-                                    && !cancelledByUser) {
-                                // The server honoured the cancel the deadline sent.
-                                deliverClientError(probe, requestId, QwpConstants.STATUS_QUERY_TIMEOUT, queryTimeoutMessage(timeoutMs));
-                            } else if (phase != TIMEOUT_PHASE_DRAINING) {
-                                // Includes the server's own STATUS_QUERY_TIMEOUT report.
-                                probe.onError(requestId, ev.errorStatus, ev.errorMessage, ev.errorPosition);
-                            }
+                            // Includes the server's own STATUS_QUERY_TIMEOUT report.
+                            probe.onError(requestId, ev.errorStatus, ev.errorMessage, ev.errorPosition);
                             return;
                         case QueryEvent.KIND_TRANSPORT_ERROR:
-                            if (phase == TIMEOUT_PHASE_RUNNING) {
-                                probe.markTransportFailure(requestId, ev.errorStatus, ev.errorMessage);
-                            } else if (phase == TIMEOUT_PHASE_TIMED_OUT) {
-                                // Past the deadline there is nothing left to fail over
-                                // for. The I/O thread latched the failure, so the next
-                                // execute() replaces the connection.
-                                deliverClientError(probe, requestId, QwpConstants.STATUS_QUERY_TIMEOUT, queryTimeoutMessage(timeoutMs)
-                                        + "; the connection then failed: " + ev.errorMessage);
-                            }
+                            probe.markTransportFailure(requestId, ev.errorStatus, ev.errorMessage);
                             return;
                         default:
                             // Unreachable: the I/O thread emits only the kinds above.
                             assert false : "unknown event kind " + ev.kind;
-                            if (phase != TIMEOUT_PHASE_DRAINING) {
-                                probe.deliverFinal(requestId, "unknown event kind " + ev.kind);
-                            }
+                            probe.deliverFinal(requestId, "unknown event kind " + ev.kind);
                             return;
                     }
                 } finally {
@@ -2660,10 +2365,7 @@ public class QwpQueryClient implements QuietCloseable {
                 settled = true;
             }
             // Interrupt on the user thread is not a transport failure; surface directly.
-            // A draining attempt has already given the handler its terminal callback.
-            if (phase != TIMEOUT_PHASE_DRAINING) {
-                probe.deliverFinal(requestId, "interrupted while waiting for server response");
-            }
+            probe.deliverFinal(requestId, "interrupted while waiting for server response");
         } finally {
             if (submitted && !settled) {
                 // The attempt ends while its query still runs: the handler threw,
@@ -2672,11 +2374,6 @@ public class QwpQueryClient implements QuietCloseable {
                 io.requestCancel(requestId);
             }
             currentRequestId = -1L;
-            if (phase == TIMEOUT_PHASE_DRAINING) {
-                // The drain is over: the query ended, or the connection was given
-                // up on, which has already latched its terminal failure.
-                drainingTimedOutQuery = false;
-            }
         }
     }
 
@@ -2723,7 +2420,7 @@ public class QwpQueryClient implements QuietCloseable {
 
     private QwpServerInfo receiveServerInfoSync() {
         ServerInfoReceiver receiver = new ServerInfoReceiver();
-        long deadlineMs = System.currentTimeMillis() + boundToConnectDeadline(serverInfoTimeoutMs);
+        long deadlineMs = System.currentTimeMillis() + serverInfoTimeoutMs;
         while (receiver.info == null
                 && receiver.decodeError == null
                 && receiver.closeCode < 0
@@ -2745,30 +2442,6 @@ public class QwpQueryClient implements QuietCloseable {
             throw new HttpClientException("unexpected frame before SERVER_INFO: " + receiver.unexpectedFrame);
         }
         return receiver.info;
-    }
-
-    /**
-     * Retries, on behalf of the query about to run, a failover reconnect that an
-     * earlier {@code execute()} could not complete. On failure the handler gets
-     * the query's single terminal callback and the reconnect stays pending.
-     *
-     * @return {@code true} when the client is connected again
-     */
-    private boolean reconnectForQuery(QwpColumnBatchHandler handler, boolean timed, long timeoutMs, long deadlineNanos) {
-        try {
-            reconnectViaTracker(timed, deadlineNanos);
-            return true;
-        } catch (RuntimeException e) {
-            if (timed && isPast(deadlineNanos)) {
-                deliverClientError(handler, -1L, QwpConstants.STATUS_QUERY_TIMEOUT,
-                        queryTimeoutMessage(timeoutMs) + " while reconnecting [reconnect error: "
-                                + e.getMessage() + ']');
-            } else {
-                deliverClientError(handler, -1L, WebSocketResponse.STATUS_INTERNAL_ERROR,
-                        "reconnect failed: " + e.getMessage());
-            }
-        }
-        return false;
     }
 
     /**
@@ -2800,12 +2473,6 @@ public class QwpQueryClient implements QuietCloseable {
         boolean isAuthRetryAvailable = tokenProvider != null;
         int retryIdx = -1;
         while (true) {
-            if (connectDeadlineActive && isPast(connectDeadlineNanos)) {
-                // The query this reconnect serves has run out of time. The walk
-                // resumes on the next execute() (see isReconnectOnNextExecute).
-                throw new HttpClientException("query timeout expired during the failover reconnect [lastError="
-                        + (lastError == null ? "<none>" : lastError.getMessage()) + ']');
-            }
             int i;
             if (retryIdx >= 0) {
                 i = retryIdx;
@@ -2906,27 +2573,6 @@ public class QwpQueryClient implements QuietCloseable {
         }
     }
 
-    /**
-     * {@link #reconnectViaTracker()} on behalf of a query. When the query has a
-     * timeout ({@code timed}), every endpoint step -- TCP connect, upgrade,
-     * {@code SERVER_INFO} wait -- is bounded by the query's remaining budget and
-     * the walk stops once {@code deadlineNanos} passes, so a black-holed endpoint
-     * cannot hold the caller past the timeout.
-     */
-    private void reconnectViaTracker(boolean timed, long deadlineNanos) {
-        connectDeadlineActive = timed;
-        connectDeadlineNanos = deadlineNanos;
-        try {
-            reconnectViaTracker();
-            healthTracker.upgraded();
-        } catch (RuntimeException e) {
-            healthTracker.roundFailed(e);
-            throw e;
-        } finally {
-            connectDeadlineActive = false;
-        }
-    }
-
     private String resolveAuthorizationHeader() {
         // With a token provider, query it once per connect()/reconnect (the caller resolves before the
         // endpoint walk) so a reconnect presents a freshly refreshed token; validateToken rejects a
@@ -3012,7 +2658,7 @@ public class QwpQueryClient implements QuietCloseable {
         // as a transport error and moves on to the next endpoint.
         webSocketClient.connect(ep.host, ep.port);
 
-        int timeoutMs = boundToConnectDeadline(authTimeoutMs);
+        int timeoutMs = (int) Math.min(authTimeoutMs, Integer.MAX_VALUE);
         try {
             webSocketClient.upgrade(DEFAULT_ENDPOINT_PATH, timeoutMs, authHeader);
         } catch (HttpClientException ex) {
@@ -3082,9 +2728,6 @@ public class QwpQueryClient implements QuietCloseable {
      */
     private static final class FailoverProbeHandler implements QwpColumnBatchHandler {
         final QwpColumnBatchHandler delegate;
-        // Thrown by the handler while its query was still running; see
-        // onErrorWhileDraining().
-        Throwable deferredFailure;
         String interceptedMessage;
         long interceptedRequestId = -1L;
         byte interceptedStatus;
@@ -3179,35 +2822,6 @@ public class QwpQueryClient implements QuietCloseable {
             interceptedMessage = message;
         }
 
-        /**
-         * Delivers the error that ends a query for the caller while the query is
-         * still running on the connection: the timeout reported at the end of the
-         * grace period, before the aborted query has drained. The connection
-         * carries one query at a time, so a throw from the handler must not cut
-         * that drain short -- the next query would read this query's remaining
-         * frames as its own. The throw is held instead, and
-         * {@link #rethrowDeferredFailure()} raises it once the attempt is over.
-         */
-        void onErrorWhileDraining(long requestId, byte status, String message) {
-            try {
-                deliverClientError(delegate, requestId, status, message);
-            } catch (Throwable t) {
-                deferredFailure = t;
-            }
-        }
-
-        /**
-         * Raises the handler failure held back by {@link #onErrorWhileDraining},
-         * if any. Called once the attempt has drained its query, or given up on
-         * the connection.
-         */
-        void rethrowDeferredFailure() {
-            Throwable t = deferredFailure;
-            if (t != null) {
-                deferredFailure = null;
-                QwpQueryClient.<RuntimeException>throwUnchecked(t);
-            }
-        }
     }
 
     /**

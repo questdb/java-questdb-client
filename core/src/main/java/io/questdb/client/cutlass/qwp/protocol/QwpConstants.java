@@ -124,8 +124,7 @@ public final class QwpConstants {
     /**
      * Status byte on a {@code QUERY_ERROR} frame: the query ran past its
      * per-query timeout. Sent by a server that enforces the timeout carried on
-     * {@code QUERY_REQUEST} (see {@code QwpEgressMsgKind#CAP_QUERY_TIMEOUT}), and
-     * synthesized by the client when its own deadline for the query expires.
+     * {@code QUERY_REQUEST} (see {@code QwpEgressMsgKind#CAP_QUERY_TIMEOUT}).
      * The connection stays usable for the next query. Egress extension of the
      * ingress {@code STATUS_*} namespace; the next free value after
      * {@code STATUS_DICTIONARY_GAP} (0x0D).

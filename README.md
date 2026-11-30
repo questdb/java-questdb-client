@@ -220,8 +220,9 @@ try (Query q = db.borrowQuery()) {
 ### Cancel or Time Out a Query
 
 Give a query a timeout with `timeout(...)`, or every query a default with `query_timeout_ms` in the configuration
-string. The timeout bounds the whole query, measured from `submit()`. When it expires the query is stopped, `await()`
-throws a `QueryException` whose `isTimeout()` is `true`, and the pooled connection stays open for the next query.
+string. It overrides the server's default query timeout (`query.timeout`) for that query: the client sends it with the
+query, and the server stops the query when it can. `await()` then throws a `QueryException` whose `isTimeout()` is
+`true`, and the pooled connection stays open for the next query.
 
 ```java
 import io.questdb.client.QueryException;
@@ -236,14 +237,13 @@ try (Query q = db.borrowQuery()) {
         if (!e.isTimeout()) {
             throw e;
         }
-        // the query ran longer than 5 seconds and was stopped
+        // the server stopped the query after 5 seconds
     }
 }
 ```
 
-Servers that support per-query timeouts stop the query themselves; against older servers the client cancels it. If
-the server does not end the query within `query_close_timeout_ms` of the timeout, `await()` throws anyway while the
-connection finishes the aborted query in the background.
+The client keeps no deadline of its own: it waits for the server's answer however long it takes. Some statements
+cannot be stopped and run to completion. A server that does not support per-query timeouts applies its own default.
 
 `submit()` returns a `Completion`. `await(timeout, unit)` only bounds the wait: it returns `false` while the query keeps
 running. `cancel()` stops the query.
@@ -739,7 +739,7 @@ schema::key1=value1;key2=value2;
 | `query_pool_min`         | `1`     | Minimum query connections kept warm (`0` under `lazy_connect`)                 |
 | `query_pool_max`         | `4`     | Maximum query connections                                                      |
 | `acquire_timeout_ms`     | `5000`  | How long `borrowSender()`/`borrowQuery()` waits for a free slot                |
-| `query_close_timeout_ms` | `5000`  | How long `Query.close()` waits for a running query; grace of `query_timeout_ms` |
+| `query_close_timeout_ms` | `5000`  | How long `Query.close()` waits for a running query                             |
 | `idle_timeout_ms`        | `60000` | How long a pooled connection may stay idle before it is reaped                 |
 | `max_lifetime_ms`        | `1800000` | Maximum lifetime of a pooled connection before it is recycled                |
 
@@ -758,7 +758,7 @@ Applied by the query pool to select and fail over between the nodes in the `addr
 
 | Key                | Default | Description                                                                                |
 | ------------------ | ------- | ------------------------------------------------------------------------------------------ |
-| `query_timeout_ms` | `0`     | Default per-query timeout in milliseconds (`0` = none); override per query with `timeout()` |
+| `query_timeout_ms` | `0`     | Default per-query server timeout in milliseconds (`0` = server default); override per query with `timeout()` |
 
 The ingest side also accepts store-and-forward and reconnection tuning keys (`auto_flush_*`, `initial_connect_retry`,
 `reconnect_*`, `request_durable_ack`, `sf_*`, `max_frame_rejections`, `poison_min_escalation_window_millis`, …).

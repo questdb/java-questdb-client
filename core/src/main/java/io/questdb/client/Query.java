@@ -87,13 +87,8 @@ public interface Query extends Closeable {
      * therefore never blocks the caller unbounded, even when the server is slow
      * to honor the cancel.
      * <p>
-     * After a query timeout the server did not honor within the grace period
-     * (see {@link #timeout}), the client may still be draining the aborted query
-     * when {@code close()} runs. {@code close()} then waits for that drain in the
-     * same way: within the same budget, interruptibly, and discarding the client
-     * if the drain does not finish. A client whose connection failed is discarded
-     * as well. Any other client whose query has ended is returned to the pool at
-     * once.
+     * A client whose connection failed is discarded. Any other client whose
+     * query has ended is returned to the pool at once.
      * <p>
      * Must NOT be called from a result handler: handlers run on the worker
      * thread, so {@code close()} would block waiting for a terminal event that
@@ -163,33 +158,26 @@ public interface Query extends Closeable {
     /**
      * Sets the query timeout for subsequent {@link #submit()} calls on this
      * handle, overriding the {@code query_timeout_ms} default from the
-     * connection string; {@code 0} runs queries without a timeout. It stays in
-     * effect until changed, and every borrow starts from the configured
-     * default.
+     * connection string. It stays in effect until changed, and every borrow
+     * starts from the configured default.
      * <p>
-     * The timeout is measured from {@code submit()} and bounds the whole query:
-     * server execution, any failover, and the time the handler spends in its
-     * callbacks (it is checked between result batches, so a handler blocked
-     * inside {@code onBatch} is not interrupted). When it expires, the query is
-     * stopped -- by the server when it supports per-query timeouts, otherwise by
-     * a client-side cancel -- no further result batch reaches the handler, the
-     * handler's {@code onError} receives
-     * {@link QwpConstants#STATUS_QUERY_TIMEOUT}, and {@link Completion#await()}
+     * The timeout overrides the server's default query timeout
+     * ({@code query.timeout}) for this query; the client sends it with the query
+     * and keeps no deadline of its own. The server stops the query when it can:
+     * the handler's {@code onError} then receives
+     * {@link QwpConstants#STATUS_QUERY_TIMEOUT}, {@link Completion#await()}
      * throws a {@link QueryException} whose {@link QueryException#isTimeout()}
-     * is {@code true}. The pooled connection stays open and authenticated, and
-     * serves the next query.
+     * is {@code true}, and the pooled connection serves the next query. Some
+     * statements cannot be stopped and run to completion. A server that does
+     * not support per-query timeouts applies its own default.
      * <p>
-     * Should the server not end the query within {@code query_close_timeout_ms}
-     * (see {@link QuestDBBuilder#queryCloseTimeoutMillis(long)}) of the timeout,
-     * the caller is released with the timeout anyway while the connection
-     * finishes draining the aborted query; only a connection that stays silent
-     * for that long once more is closed and replaced.
-     * <p>
-     * Unlike {@link Completion#await(long, TimeUnit)}, which only bounds how
-     * long the caller waits, the query timeout stops the query.
+     * To bound how long the caller waits, use
+     * {@link Completion#await(long, TimeUnit)}, and {@link Completion#cancel()}
+     * to stop the query from the client side.
      *
-     * @param timeout the timeout, {@code 0} for none; a positive value below
-     *                one millisecond counts as one millisecond
+     * @param timeout the timeout, {@code 0} to send none so the server's default
+     *                applies; a positive value below one millisecond counts as
+     *                one millisecond
      * @param unit    the unit of {@code timeout}
      * @return this handle
      * @throws IllegalArgumentException when {@code timeout} is negative
