@@ -1896,24 +1896,23 @@ public class QwpLargeTransactionTest {
     @Test
     public void testStrictModeRejectsServerWithoutMaxUncommittedRowsHeader() throws Exception {
         // Servers that predate X-QWP-Max-Uncommitted-Rows also predate FLAG_STRICT and
-        // silently commit deferred rows in parts at their qwp.max.uncommitted.rows. A
-        // strict sender (explicit transaction=strict or no auto-flush triggers) must fail
-        // at connect rather than risk silent partial commits, while transaction=on keeps
-        // working against the same older server.
+        // silently commit deferred rows in parts at their qwp.max.uncommitted.rows. An
+        // explicit transaction=strict sender must fail at connect rather than risk silent
+        // partial commits, while transaction=on keeps working against the same older server.
         assertMemoryLeak(() -> {
             TxnServer h = new TxnServer();
             try (TestWebSocketServer server = start(h, CAP)) {
                 server.setAdvertisedMaxUncommittedRows(0);
                 String[] strictModes = {
                         "transaction=strict;",
-                        "auto_flush=off;",
-                        "auto_flush_rows=off;auto_flush_interval=off;",
+                        "auto_flush=off;transaction=strict;",
+                        "auto_flush_rows=off;auto_flush_interval=off;transaction=strict;",
                         "transaction=strict;initial_connect_retry=sync;reconnect_max_duration_millis=60000;"
                 };
                 for (String mode : strictModes) {
                     long startNanos = System.nanoTime();
                     try (Sender ignored = Sender.fromConfig(conf(server) + mode)) {
-                        Assert.fail("strict mode must reject a server advertising no X-QWP-Max-Uncommitted-Rows: " + mode);
+                        Assert.fail("explicit strict mode must reject a server advertising no X-QWP-Max-Uncommitted-Rows: " + mode);
                     } catch (QwpStrictTransactionMismatchException e) {
                         Assert.assertEquals("localhost", e.getHost());
                         Assert.assertEquals(server.getPort(), e.getPort());
@@ -1929,6 +1928,12 @@ public class QwpLargeTransactionTest {
                     long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
                     Assert.assertTrue("capability mismatch must fail fast, took " + elapsedMs + "ms for " + mode,
                             elapsedMs < 10_000L);
+                }
+                try (QuestDB ignored = QuestDB.connect(conf(server) + "transaction=strict;query_pool_min=0;")) {
+                    Assert.fail("QuestDB.connect with explicit transaction=strict must reject an older server");
+                } catch (QwpStrictTransactionMismatchException e) {
+                    Assert.assertEquals("localhost", e.getHost());
+                    Assert.assertEquals(server.getPort(), e.getPort());
                 }
                 Assert.assertEquals("zero frames must reach an incapable server", 0, h.frames.size());
 
@@ -1954,6 +1959,159 @@ public class QwpLargeTransactionTest {
                     }
                 }
                 Assert.assertEquals(2, h.commitFrames());
+            }
+        });
+    }
+
+    @Test
+    public void testNoAutoFlushTriggerConnectsToServerWithoutMaxUncommittedRowsHeaderWithWarning() throws Exception {
+        // A sender that is strict only because it has no auto-flush trigger (without an
+        // explicit transaction=strict) still connects to pre-#8343 servers that omit
+        // X-QWP-Max-Uncommitted-Rows: it logs a single WARN, keeps client-side strict
+        // semantics (close() discards, client buffer refuses), and commits on flush() in
+        // every connect mode.
+        assertMemoryLeak(() -> {
+            ListAppender<ILoggingEvent> log = captureSenderLog();
+            try {
+                // 1. Every no-trigger spelling connects, warns once, commits on flush(),
+                // discards unflushed rows on close(), and rejects explicit late
+                // setStrictTransactional(true).
+                for (NoTriggerSpelling spelling : noTriggerSpellings()) {
+                    clearLog(log);
+                    TxnServer h = new TxnServer();
+                    List<TxnFrame> committed;
+                    try (TestWebSocketServer server = start(h, CAP)) {
+                        server.setAdvertisedMaxUncommittedRows(0);
+                        try (Sender s = spelling.build(conf(server))) {
+                            QwpWebSocketSender ws = (QwpWebSocketSender) s;
+                            Assert.assertTrue(spelling.name, ws.isStrictTransactional());
+                            Assert.assertEquals(spelling.name, 0, ws.getServerMaxUncommittedRows());
+                            List<String> warns = oldServerStrictWarnings(log);
+                            Assert.assertEquals(spelling.name + ": expected one old-server WARN", 1, warns.size());
+                            TestUtils.assertContains(warns.get(0), "X-QWP-Max-Uncommitted-Rows");
+                            TestUtils.assertContains(warns.get(0), "FLAG_STRICT");
+                            TestUtils.assertContains(warns.get(0), "transaction=strict");
+                            TestUtils.assertContains(warns.get(0), "transaction=on");
+
+                            // Explicit late setStrictTransactional(true) still refuses an older server
+                            // and keeps the sender usable.
+                            try {
+                                ws.setStrictTransactional(true);
+                                Assert.fail(spelling.name + ": explicit setStrictTransactional(true) must reject older server");
+                            } catch (QwpStrictTransactionMismatchException e) {
+                                Assert.assertEquals("localhost", e.getHost());
+                                Assert.assertEquals(server.getPort(), e.getPort());
+                            }
+                            Assert.assertTrue(spelling.name, ws.isStrictTransactional());
+
+                            writeRows(s, "t", 0, 10);
+                            s.flush();
+                            Assert.assertTrue(spelling.name, s.drain(5_000));
+                            committed = h.committedFrames();
+                            Assert.assertEquals(spelling.name, 1, committed.size());
+
+                            // Reconnect must not repeat the one-time warning.
+                            server.dropAllConnections();
+                            writeRows(s, "t", 10, 10);
+                            s.flush();
+                            Assert.assertTrue(spelling.name, s.drain(5_000));
+                            committed = h.committedFrames();
+                            Assert.assertEquals(spelling.name, 2, committed.size());
+                            Assert.assertEquals(spelling.name + ": warning must be logged once per sender",
+                                    1, oldServerStrictWarnings(log).size());
+
+                            // close() without flush() still discards uncommitted rows.
+                            writeRows(s, "t", 20, 1_000);
+                            Assert.assertTrue(spelling.name, h.awaitFrames(committed.size() + 2));
+                        }
+                        Assert.assertEquals(spelling.name + ": close() must discard unflushed rows",
+                                committed, h.committedFrames());
+                    }
+                }
+
+                // 2. auto_flush_rows=off;auto_flush_interval=off; commits across all connect
+                // modes (default, off, sync, async, QuestDB.connect default/sync/lazy/async)
+                // without any SenderError.
+                String noTriggers = "auto_flush_rows=off;auto_flush_interval=off;";
+                String[] senderModes = {
+                        noTriggers,
+                        noTriggers + "initial_connect_retry=off;",
+                        noTriggers + "initial_connect_retry=sync;reconnect_max_duration_millis=5000;",
+                        noTriggers + "initial_connect_retry=async;",
+                        noTriggers + "auto_flush_bytes=off;"
+                };
+                for (String mode : senderModes) {
+                    clearLog(log);
+                    TxnServer h = new TxnServer();
+                    AtomicReference<SenderError> unexpectedErr = new AtomicReference<>();
+                    try (TestWebSocketServer server = start(h, CAP)) {
+                        server.setAdvertisedMaxUncommittedRows(0);
+                        try (Sender s = Sender.builder(conf(server) + mode)
+                                .errorHandler(err -> unexpectedErr.compareAndSet(null, err))
+                                .build()) {
+                            writeRows(s, "t", 0, 10);
+                            s.flush();
+                            Assert.assertTrue(mode, s.drain(5_000));
+                        }
+                    }
+                    Assert.assertNull(mode + ": unexpected async error", unexpectedErr.get());
+                    Assert.assertEquals(mode, 1, h.commitFrames());
+                    Assert.assertEquals(mode, 1, oldServerStrictWarnings(log).size());
+                }
+
+                String[] questDbModes = {
+                        noTriggers,
+                        noTriggers + "initial_connect_retry=sync;reconnect_max_duration_millis=5000;",
+                        noTriggers + "lazy_connect=true;",
+                        noTriggers + "initial_connect_retry=async;"
+                };
+                for (String mode : questDbModes) {
+                    clearLog(log);
+                    TxnServer h = new TxnServer();
+                    AtomicReference<SenderError> unexpectedErr = new AtomicReference<>();
+                    try (TestWebSocketServer server = start(h, CAP)) {
+                        server.setAdvertisedMaxUncommittedRows(0);
+                        server.setSendServerInfo(true);
+                        try (QuestDB db = QuestDB.builder()
+                                .fromConfig(conf(server) + mode)
+                                .errorHandler(err -> unexpectedErr.compareAndSet(null, err))
+                                .build()) {
+                            try (Sender s = db.borrowSender()) {
+                                writeRows(s, "t", 0, 10);
+                                s.flush();
+                                Assert.assertTrue(mode, s.drain(5_000));
+                            }
+                        }
+                    }
+                    Assert.assertNull(mode + ": unexpected async error", unexpectedErr.get());
+                    Assert.assertEquals(mode, 1, h.commitFrames());
+                    Assert.assertEquals(mode, 1, oldServerStrictWarnings(log).size());
+                }
+
+                // 3. Client-side strict buffer limit still refuses oversize transactions
+                // instead of committing in parts.
+                TxnServer h = new TxnServer();
+                try (TestWebSocketServer server = start(h, CAP)) {
+                    server.setAdvertisedMaxUncommittedRows(0);
+                    try (Sender s = Sender.fromConfig(conf(server)
+                            + "auto_flush_rows=off;auto_flush_interval=off;"
+                            + "sf_max_segment_bytes=64k;sf_max_total_bytes=128k;sf_append_deadline_millis=5000;")) {
+                        boolean refused = false;
+                        for (int i = 0; i < 5_000; i++) {
+                            try {
+                                writeRows(s, "t", i, 1);
+                            } catch (TransactionTooLargeException e) {
+                                refused = true;
+                                break;
+                            }
+                        }
+                        Assert.assertTrue("client-side strict buffer cap must still refuse oversize transactions", refused);
+                        Assert.assertEquals("nothing may commit in parts", 0, h.commitFrames());
+                        s.rollback();
+                    }
+                }
+            } finally {
+                releaseSenderLog(log);
             }
         });
     }
@@ -3142,6 +3300,19 @@ public class QwpLargeTransactionTest {
 
     // The warnings reset() logged since the last clearLog() about keeping the rows a
     // transaction=on transaction already sent.
+    private static List<String> oldServerStrictWarnings(ListAppender<ILoggingEvent> log) {
+        List<String> warnings = new ArrayList<>();
+        synchronized (log) {
+            for (ILoggingEvent e : log.list) {
+                String message = e.getFormattedMessage();
+                if (e.getLevel() == Level.WARN && message.startsWith("server does not advertise X-QWP-Max-Uncommitted-Rows")) {
+                    warnings.add(message);
+                }
+            }
+        }
+        return warnings;
+    }
+
     private static List<String> resetKeepsRowsWarnings(ListAppender<ILoggingEvent> log) {
         List<String> warnings = new ArrayList<>();
         synchronized (log) {

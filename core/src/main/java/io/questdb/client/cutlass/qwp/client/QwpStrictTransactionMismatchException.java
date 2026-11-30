@@ -25,9 +25,10 @@
 package io.questdb.client.cutlass.qwp.client;
 
 /**
- * The sender requires strict transactional mode ({@code transaction=strict}, or a
- * WebSocket sender with no auto-flush trigger) but the server completed the
- * WebSocket upgrade without advertising {@code X-QWP-Max-Uncommitted-Rows}.
+ * The sender explicitly requires strict transactional mode ({@code transaction=strict},
+ * {@link io.questdb.client.Sender.LineSenderBuilder#strictTransactional(boolean)}, or
+ * {@link QwpWebSocketSender#setStrictTransactional(boolean)}) but the server completed
+ * the WebSocket upgrade without advertising {@code X-QWP-Max-Uncommitted-Rows}.
  * <p>
  * Servers that omit {@code X-QWP-Max-Uncommitted-Rows} also predate
  * {@code FLAG_STRICT}: they silently ignore the flag and commit a table's

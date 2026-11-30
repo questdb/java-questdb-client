@@ -52,9 +52,12 @@ import io.questdb.client.cutlass.line.LineSenderException;
  * with a lower setting. Then the transaction as a whole cannot commit as one, and the
  * server refuses it rather than commit it in parts: every row, {@code flush()} and
  * {@code drain()} of the transaction throws this exception until {@code rollback()},
- * {@code reset()} or {@code close()} discards the transaction. Servers that predate
- * {@code X-QWP-Max-Uncommitted-Rows} and {@code FLAG_STRICT} are refused at connect
- * with {@link QwpStrictTransactionMismatchException} instead.
+ * {@code reset()} or {@code close()} discards the transaction. Under explicit
+ * {@code transaction=strict}, servers that predate {@code X-QWP-Max-Uncommitted-Rows}
+ * and {@code FLAG_STRICT} are refused at connect with
+ * {@link QwpStrictTransactionMismatchException} instead; a sender that is strict
+ * only because it has no auto-flush trigger connects to such servers with a warning
+ * and client-side limits.
  */
 public class TransactionTooLargeException extends LineSenderException {
 

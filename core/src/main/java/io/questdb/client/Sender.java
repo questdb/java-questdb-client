@@ -2851,12 +2851,15 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * divided by {@code sender_pool_max}, less one segment with {@code sf_dir}.
          * A sender with no auto-flush trigger (see {@link #disableAutoFlush()}) is
          * in this mode unless {@link #transactional(boolean)} selects the mode.
-         * Requires a server that advertises {@code X-QWP-Max-Uncommitted-Rows} (and
-         * honours {@code FLAG_STRICT}); against an older server the sender fails at
-         * connect with
-         * {@link io.questdb.client.cutlass.qwp.client.QwpStrictTransactionMismatchException}
-         * rather than risk a silent partial commit. Use {@link #transactional(boolean)
-         * transaction=on} against older servers.
+         * Explicit {@code transaction=strict} (or calling this method) requires a
+         * server that advertises {@code X-QWP-Max-Uncommitted-Rows} (and honours
+         * {@code FLAG_STRICT}); against an older server the sender fails at connect
+         * with {@link io.questdb.client.cutlass.qwp.client.QwpStrictTransactionMismatchException}
+         * rather than risk a silent partial commit (use {@link #transactional(boolean)
+         * transaction=on} against older servers). A sender that is strict only
+         * because it has no auto-flush trigger connects to older servers with a
+         * warning and client-side limits (assuming 1,000,000 uncommitted rows per
+         * table).
          * WebSocket transport only.
          *
          * @param enabled true to enable strict transactional mode; false leaves
@@ -3874,9 +3877,13 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     wsEndpoints.add(new QwpWebSocketSender.Endpoint(hosts.getQuick(i), ports.getQuick(i)));
                 }
                 // With no auto-flush trigger only flush() commits: a strict transaction of
-                // any size, unless transaction= chose the mode.
+                // any size, unless transaction= chose the mode. Only an explicit
+                // transaction=strict (or strictTransactional(true)) refuses servers that
+                // omit X-QWP-Max-Uncommitted-Rows; an implicit no-trigger sender connects
+                // to older servers with a warning and client-side limits.
                 boolean effectiveStrict = strictTransactional || (!transactionModeSet && !hasAutoFlushTrigger());
                 boolean effectiveTransactional = transactional || effectiveStrict;
+                boolean requireStrictServer = strictTransactional;
                 // The recovery seed inside connect() is the authority on whether a recovered
                 // slot can be replayed: it rebuilds the dictionary from its intact prefix and
                 // then from the surviving frames' own delta sections, and throws
@@ -3914,7 +3921,8 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                                 actualSymbolDictResetMaxWaitMillis,
                                 keepaliveIntervalMillis,
                                 effectiveTransactional,
-                                effectiveStrict
+                                effectiveStrict,
+                                requireStrictServer
                         );
                     } catch (UnreplayableSlotException e) {
                         // The one failure build() recovers from. The slot's frames reference ids

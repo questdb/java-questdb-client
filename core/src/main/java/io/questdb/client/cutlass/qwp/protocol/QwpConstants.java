@@ -39,10 +39,12 @@ public final class QwpConstants {
     /**
      * Default of the server's {@code qwp.max.uncommitted.rows}: the per-table
      * count of rows a deferred-commit group may hold before the server commits
-     * them on its own. A strict transaction assumes this value when the server
-     * does not advertise {@code X-QWP-Max-Uncommitted-Rows}, and before its first
-     * connection. A server whose limit turns out lower refuses a strict transaction
-     * past it rather than commit it in parts (see {@link #FLAG_STRICT}).
+     * them on its own. A strict transaction assumes this value before its first
+     * connection, and when an implicit no-trigger sender connects to a server
+     * that does not advertise {@code X-QWP-Max-Uncommitted-Rows} (explicit
+     * {@code transaction=strict} refuses such servers at connect). A server whose
+     * limit turns out lower refuses a strict transaction past it rather than
+     * commit it in parts (see {@link #FLAG_STRICT}).
      */
     public static final long DEFAULT_SERVER_MAX_UNCOMMITTED_ROWS = 1_000_000L;
     /**
