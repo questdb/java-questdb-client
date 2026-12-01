@@ -11,13 +11,15 @@ import java.util.concurrent.TimeUnit;
 /**
  * Giving a query a timeout.
  * <p>
- * {@link Query#timeout(long, TimeUnit)} bounds the whole query, measured from
- * {@code submit()}; {@code query_timeout_ms} in the connection string sets a
- * default for every query. When the timeout expires the query is stopped --
- * by the server when it supports per-query timeouts, otherwise by a cancel the
- * client sends -- and {@code await()} throws a {@link QueryException} whose
- * {@link QueryException#isTimeout()} is {@code true}. The pooled connection
- * stays open, so the same handle goes on to run the next query on it.
+ * {@link Query#timeout(long, TimeUnit)} overrides the server's default query
+ * timeout ({@code query.timeout}) for one query; {@code query_timeout_ms} in the
+ * connection string sets a default for every query. The client sends the
+ * timeout with the query and keeps no deadline of its own. The server stops
+ * the query when it can, and {@code await()} throws a {@link QueryException}
+ * whose {@link QueryException#isTimeout()} is {@code true}. The pooled
+ * connection stays open, so the same handle goes on to run the next query on
+ * it. Some statements cannot be stopped and run to completion. A server that
+ * does not support per-query timeouts applies its own default.
  * <p>
  * Compare {@link QueryCancellationExample}: {@code await(timeout)} only bounds
  * how long the caller waits, the query keeps running until cancelled.

@@ -2612,7 +2612,7 @@ public class QwpQueryClient implements QuietCloseable {
      * sent. One it has picked up is awaited -- encoding is CPU work, done
      * microseconds after the pick-up -- without regard to interrupts. An I/O
      * thread that is still not done after {@link #shutdownJoinMs} is stuck, and
-     * the connection is given up, as on a query timeout.
+     * the connection is given up.
      *
      * @return {@code true} when the query does not run on the connection: it was
      * withdrawn, or the connection was given up
