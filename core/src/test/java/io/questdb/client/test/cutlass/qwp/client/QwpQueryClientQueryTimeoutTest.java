@@ -500,6 +500,53 @@ public class QwpQueryClientQueryTimeoutTest {
     }
 
     @Test(timeout = 30_000)
+    public void testInterruptedStatementDoesNotAnswerTheNextStatement() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            ScriptedServer script = new ScriptedServer();
+            // Each statement reports a row count of its own, so a reply that answers
+            // the wrong statement shows.
+            script.onQuery = (s, c, frame, n) -> {
+                long id = requestIdOf(frame);
+                if (n == 1) {
+                    // Answers only after its caller has stopped waiting.
+                    s.sendLater(c, 500, QwpEgressFrames.execDone(id, 0, 7).toFrame());
+                } else {
+                    send(c, QwpEgressFrames.execDone(id, 0, n).toFrame());
+                }
+            };
+            try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
+                 QwpQueryClient client = connect(server, "")) {
+                RecordingHandler first = new RecordingHandler();
+                Thread caller = new Thread(() -> client.execute("INSERT INTO t VALUES (1)", null, first, false, 0));
+                caller.start();
+                script.takeQuery();
+                caller.interrupt();
+                caller.join(5_000);
+                Assert.assertFalse("execute() must return when its thread is interrupted", caller.isAlive());
+                Assert.assertEquals(WebSocketResponse.STATUS_INTERNAL_ERROR, first.errorStatus);
+                Assert.assertFalse("the interrupted statement must not complete", first.execDone);
+
+                RecordingHandler second = new RecordingHandler();
+                client.execute("INSERT INTO t VALUES (2)", null, second, false, 0);
+                Assert.assertTrue("the next statement must complete, got status=" + second.errorStatus
+                        + ", message=" + second.errorMessage, second.execDone);
+                Assert.assertEquals("the interrupted statement's reply must not answer the next statement",
+                        2, second.rowsAffected);
+                Assert.assertEquals(1, second.terminals.get());
+
+                RecordingHandler third = new RecordingHandler();
+                client.execute("INSERT INTO t VALUES (3)", null, third, false, 0);
+                Assert.assertTrue(third.execDone);
+                Assert.assertEquals("each statement must get its own reply", 3, third.rowsAffected);
+                Assert.assertEquals(1, third.terminals.get());
+                Assert.assertEquals("the connection must be reused, not replaced", 1, server.handshakeCount());
+            } finally {
+                script.close();
+            }
+        });
+    }
+
+    @Test(timeout = 30_000)
     public void testNoTimeoutFieldWithoutTheCapabilityOrTimeout() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             ScriptedServer script = new ScriptedServer();
@@ -882,6 +929,7 @@ public class QwpQueryClientQueryTimeoutTest {
         volatile String errorMessage;
         volatile byte errorStatus;
         volatile boolean execDone;
+        volatile long rowsAffected = -1;
         private final long firstBatchHoldNanos;
 
         RecordingHandler() {
@@ -922,6 +970,7 @@ public class QwpQueryClientQueryTimeoutTest {
 
         @Override
         public void onExecDone(short opType, long rowsAffected) {
+            this.rowsAffected = rowsAffected;
             execDone = true;
             terminal();
         }
