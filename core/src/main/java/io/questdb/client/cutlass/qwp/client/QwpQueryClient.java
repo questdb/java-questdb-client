@@ -103,10 +103,11 @@ import java.util.concurrent.atomic.AtomicReference;
  * <p>
  * Per-query options:
  * {@link #execute(CharSequence, QwpBindSetter, QwpColumnBatchHandler, QwpQueryOptions)}
- * pages through a result set with a row window, and asks the server for what
- * the {@code /exec} HTTP endpoint reports besides the rows: the row count of
- * the whole result set, execution statistics, the designated timestamp column
- * and the error position. See {@link QwpQueryOptions}.
+ * pages through a result set with a row window, asks the server for what the
+ * {@code /exec} HTTP endpoint reports besides the rows: the row count of the
+ * whole result set, execution statistics, the designated timestamp column and
+ * the error position, and can ask it to leave the bytes of BINARY values out.
+ * See {@link QwpQueryOptions}.
  */
 public class QwpQueryClient implements QuietCloseable {
 
@@ -169,7 +170,8 @@ public class QwpQueryClient implements QuietCloseable {
             | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS
             | QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS
             | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS
-            | QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP;
+            | QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP
+            | QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES;
     // query_flags bits of the row window, which change what the server streams
     private static final int ROW_WINDOW_QUERY_FLAGS = QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS
             | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS;
@@ -821,13 +823,14 @@ public class QwpQueryClient implements QuietCloseable {
     /**
      * As {@link #execute(CharSequence, QwpBindSetter, QwpColumnBatchHandler)},
      * with per-query {@code options}: a row window that pages through the
-     * result set, and what the server reports besides the rows -- the row count
-     * of the whole result set, execution statistics and the designated
-     * timestamp column, which reach
+     * result set, what the server reports besides the rows -- the row count of
+     * the whole result set, execution statistics and the designated timestamp
+     * column, which reach
      * {@link QwpColumnBatchHandler#onEnd(long, long, QwpQueryDetails)} and
      * {@link QwpColumnBatchHandler#onExecDone(long, short, long, QwpQueryDetails)},
      * and the error position, which reaches
-     * {@link QwpColumnBatchHandler#onError(long, byte, String, int)}. The client
+     * {@link QwpColumnBatchHandler#onError(long, byte, String, int)} -- and
+     * whether the server leaves the bytes of BINARY values out. The client
      * reads {@code options} when the call starts; null runs the query without
      * options.
      * <p>

@@ -28,21 +28,22 @@ package io.questdb.client.cutlass.qwp.client;
  * Per-query options of
  * {@link QwpQueryClient#execute(CharSequence, QwpBindSetter, QwpColumnBatchHandler, QwpQueryOptions)}
  * and {@link io.questdb.client.Query#options(QwpQueryOptions)}: a row window
- * that pages through the result set, and what the server reports besides the
- * rows -- the row count of the whole result set, execution statistics, the
- * designated timestamp column and the position of an error in the SQL text. A
- * new instance has every option off, and a query run with it is the same on
- * the wire as one run without options.
+ * that pages through the result set, what the server reports besides the rows
+ * -- the row count of the whole result set, execution statistics, the
+ * designated timestamp column and the position of an error in the SQL text --
+ * and whether it leaves the bytes of BINARY values out. A new instance has
+ * every option off, and a query run with it is the same on the wire as one run
+ * without options.
  * <p>
- * The row window, the row count, the statistics, the designated timestamp and
- * the error position need a server that advertises
+ * The row window, the row count, the statistics, the designated timestamp, the
+ * error position and leaving out BINARY values need a server that advertises
  * {@link QwpEgressMsgKind#CAP_QUERY_DETAILS}. Against a server without it, the
  * client fails a query that sets a row window, since the server would stream
- * every row, and runs a query that asks only for the reports without them: the
- * handler then sees {@link QwpQueryDetails#hasRowCount()},
+ * every row, and runs any other query without those options: the handler then
+ * sees {@link QwpQueryDetails#hasRowCount()},
  * {@link QwpQueryDetails#hasStats()} and
- * {@link QwpQueryDetails#hasDesignatedTimestampIndex()} false and the position
- * {@link QwpEgressMsgKind#NO_ERROR_POSITION}.
+ * {@link QwpQueryDetails#hasDesignatedTimestampIndex()} false, the position
+ * {@link QwpEgressMsgKind#NO_ERROR_POSITION}, and BINARY values in full.
  * <p>
  * The client reads the options when the query starts, so one instance can be
  * reused for any number of queries, and changing it does not affect a query
@@ -50,6 +51,7 @@ package io.questdb.client.cutlass.qwp.client;
  */
 public final class QwpQueryOptions {
 
+    private boolean isBinaryValueOmissionRequested;
     private boolean isDesignatedTimestampRequested;
     private boolean isErrorPositionRequested;
     private boolean isRowCountRequested;
@@ -65,6 +67,7 @@ public final class QwpQueryOptions {
      * @return this instance
      */
     public QwpQueryOptions clear() {
+        isBinaryValueOmissionRequested = false;
         isDesignatedTimestampRequested = false;
         isErrorPositionRequested = false;
         isRowCountRequested = false;
@@ -85,6 +88,7 @@ public final class QwpQueryOptions {
         if (other == null) {
             return clear();
         }
+        isBinaryValueOmissionRequested = other.isBinaryValueOmissionRequested;
         isDesignatedTimestampRequested = other.isDesignatedTimestampRequested;
         isErrorPositionRequested = other.isErrorPositionRequested;
         isRowCountRequested = other.isRowCountRequested;
@@ -156,6 +160,10 @@ public final class QwpQueryOptions {
         return skipRows;
     }
 
+    public boolean isBinaryValueOmissionRequested() {
+        return isBinaryValueOmissionRequested;
+    }
+
     public boolean isDesignatedTimestampRequested() {
         return isDesignatedTimestampRequested;
     }
@@ -192,6 +200,22 @@ public final class QwpQueryOptions {
             throw new IllegalArgumentException("maxRows must be >= 0 [maxRows=" + rows + ']');
         }
         maxRows = rows;
+        return this;
+    }
+
+    /**
+     * Asks the server to leave the bytes of BINARY values out of the result, as
+     * the {@code /exec} HTTP endpoint does, which sends every BINARY value as
+     * {@code []}. Every non-NULL BINARY value then reaches the handler empty,
+     * zero bytes long, and a NULL stays NULL; the other columns are unchanged.
+     * The server neither copies nor sends the bytes. A server that does not
+     * advertise {@link QwpEgressMsgKind#CAP_QUERY_DETAILS} sends the values in
+     * full.
+     *
+     * @return this instance
+     */
+    public QwpQueryOptions omitBinaryValues(boolean isRequested) {
+        isBinaryValueOmissionRequested = isRequested;
         return this;
     }
 
@@ -250,6 +274,7 @@ public final class QwpQueryOptions {
                 + ", stats=" + isStatsRequested
                 + ", errorPosition=" + isErrorPositionRequested
                 + ", designatedTimestamp=" + isDesignatedTimestampRequested
+                + ", omitBinaryValues=" + isBinaryValueOmissionRequested
                 + ", resetSymbolDict=" + isSymbolDictResetRequested
                 + '}';
     }
@@ -280,6 +305,9 @@ public final class QwpQueryOptions {
         }
         if (isDesignatedTimestampRequested) {
             flags |= QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP;
+        }
+        if (isBinaryValueOmissionRequested) {
+            flags |= QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES;
         }
         return flags;
     }

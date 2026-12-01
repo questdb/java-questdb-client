@@ -94,6 +94,48 @@ public final class QwpEgressFrames {
     }
 
     /**
+     * {@code RESULT_BATCH} carrying one BINARY column {@code b}, where a null
+     * value is NULL; the schema rides the first batch of a query only.
+     */
+    public static byte[] resultBatchOfBinaries(long requestId, long batchSeq, byte[]... values) {
+        Body b = body(QwpEgressMsgKind.RESULT_BATCH, requestId)
+                .varint(batchSeq)
+                .varint(0) // table name length
+                .varint(values.length);
+        if (batchSeq == 0) {
+            b.varint(1).varint(1).u8('b').u8(QwpConstants.TYPE_BINARY);
+        }
+        byte[] nullBitmap = new byte[(values.length + 7) >>> 3];
+        boolean hasNulls = false;
+        for (int row = 0; row < values.length; row++) {
+            if (values[row] == null) {
+                nullBitmap[row >>> 3] |= (byte) (1 << (row & 7));
+                hasNulls = true;
+            }
+        }
+        if (hasNulls) {
+            b.u8(1).bytes(nullBitmap);
+        } else {
+            b.u8(0);
+        }
+        // an offset per non-NULL value after the leading zero, then their bytes
+        b.i32(0);
+        int offset = 0;
+        for (byte[] value : values) {
+            if (value != null) {
+                offset += value.length;
+                b.i32(offset);
+            }
+        }
+        for (byte[] value : values) {
+            if (value != null) {
+                b.bytes(value);
+            }
+        }
+        return b.toFrame();
+    }
+
+    /**
      * {@code RESULT_BATCH} carrying one LONG column {@code x}; the schema rides
      * the first batch of a query only.
      */

@@ -67,7 +67,8 @@ public class QwpQueryOptionsTest {
         QwpQueryOptions options = new QwpQueryOptions();
         assertDefaults(options);
         Assert.assertEquals("QwpQueryOptions{skipRows=0, maxRows=9223372036854775807, countRows=false, "
-                + "stats=false, errorPosition=false, designatedTimestamp=false, resetSymbolDict=false}", options.toString());
+                + "stats=false, errorPosition=false, designatedTimestamp=false, omitBinaryValues=false, "
+                + "resetSymbolDict=false}", options.toString());
     }
 
     @Test
@@ -114,12 +115,16 @@ public class QwpQueryOptionsTest {
         Assert.assertTrue(options.isErrorPositionRequested());
         Assert.assertSame(options, options.designatedTimestamp(true));
         Assert.assertTrue(options.isDesignatedTimestampRequested());
+        Assert.assertSame(options, options.omitBinaryValues(true));
+        Assert.assertTrue(options.isBinaryValueOmissionRequested());
         Assert.assertSame(options, options.resetSymbolDict(true));
         Assert.assertTrue(options.isSymbolDictResetRequested());
         Assert.assertEquals("QwpQueryOptions{skipRows=0, maxRows=9223372036854775807, countRows=true, "
-                + "stats=true, errorPosition=true, designatedTimestamp=true, resetSymbolDict=true}", options.toString());
+                + "stats=true, errorPosition=true, designatedTimestamp=true, omitBinaryValues=true, "
+                + "resetSymbolDict=true}", options.toString());
 
-        options.countRows(false).stats(false).errorPosition(false).designatedTimestamp(false).resetSymbolDict(false);
+        options.countRows(false).stats(false).errorPosition(false).designatedTimestamp(false)
+                .omitBinaryValues(false).resetSymbolDict(false);
         assertDefaults(options);
     }
 
@@ -131,6 +136,7 @@ public class QwpQueryOptionsTest {
                 .stats(true)
                 .errorPosition(true)
                 .designatedTimestamp(true)
+                .omitBinaryValues(true)
                 .resetSymbolDict(true);
     }
 
@@ -141,6 +147,7 @@ public class QwpQueryOptionsTest {
         Assert.assertTrue(options.isStatsRequested());
         Assert.assertTrue(options.isErrorPositionRequested());
         Assert.assertTrue(options.isDesignatedTimestampRequested());
+        Assert.assertTrue(options.isBinaryValueOmissionRequested());
         Assert.assertTrue(options.isSymbolDictResetRequested());
     }
 
@@ -151,6 +158,7 @@ public class QwpQueryOptionsTest {
         Assert.assertFalse(options.isStatsRequested());
         Assert.assertFalse(options.isErrorPositionRequested());
         Assert.assertFalse(options.isDesignatedTimestampRequested());
+        Assert.assertFalse(options.isBinaryValueOmissionRequested());
         Assert.assertFalse(options.isSymbolDictResetRequested());
     }
 }

@@ -142,6 +142,27 @@ public class QuestDBQueryOptionsTest {
     }
 
     @Test
+    public void testOmitBinaryValuesReachesTheWire() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QuestDBQueryOptionsTest::model);
+                 QuestDB db = connect(server);
+                 Query q = db.borrowQuery()) {
+                RecordingQueryHandler handler = new RecordingQueryHandler();
+                q.sql("SELECT x").options(new QwpQueryOptions().omitBinaryValues(true)).handler(handler).submit().await();
+                handler.assertNoWrongOverloads();
+                Assert.assertEquals(1, handler.endCount);
+                Assert.assertEquals(10, handler.values.size());
+                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES, server.getRequests().get(0).queryFlags);
+
+                // the next query without the option sends no flags
+                q.options(null).submit().await();
+                Assert.assertFalse(server.getRequests().get(1).hasQueryFlags);
+                server.assertNoFailure();
+            }
+        });
+    }
+
+    @Test
     public void testOptionsAreCopiedAndKeptAcrossSubmits() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QuestDBQueryOptionsTest::model)) {

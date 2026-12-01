@@ -42,8 +42,9 @@ public final class QwpEgressMsgKind {
      * {@code SERVER_INFO.capabilities} bit: the server honours the query-details
      * flags of {@code QUERY_REQUEST.query_flags} -- {@link #QUERY_FLAG_ERROR_POSITION},
      * {@link #QUERY_FLAG_STATS}, {@link #QUERY_FLAG_COUNT_ROWS},
-     * {@link #QUERY_FLAG_SKIP_ROWS}, {@link #QUERY_FLAG_MAX_ROWS} and
-     * {@link #QUERY_FLAG_DESIGNATED_TIMESTAMP}. The client sends those bits only
+     * {@link #QUERY_FLAG_SKIP_ROWS}, {@link #QUERY_FLAG_MAX_ROWS},
+     * {@link #QUERY_FLAG_DESIGNATED_TIMESTAMP} and
+     * {@link #QUERY_FLAG_OMIT_BINARY_VALUES}. The client sends those bits only
      * when this bit is set: a server without it ignores them and answers with
      * the baseline frames. Mirrors the server-side constant
      * {@code io.questdb.cutlass.qwp.codec.QwpEgressMsgKind#CAP_QUERY_DETAILS}.
@@ -136,6 +137,16 @@ public final class QwpEgressMsgKind {
      * Sent only when the server advertised {@link #CAP_QUERY_DETAILS}.
      */
     public static final int QUERY_FLAG_MAX_ROWS = 0x40;
+    /**
+     * {@code QUERY_REQUEST.query_flags} bit: leave the bytes of BINARY values
+     * out of the result, as the {@code /exec} HTTP endpoint does, which sends
+     * every BINARY value as {@code []}. Every {@code RESULT_BATCH} of the query
+     * then carries each non-NULL BINARY value as an empty one, zero bytes long,
+     * and a NULL as NULL, in the usual layout of the column. Statements that do
+     * not produce rows ignore it. Sent only when the server advertised
+     * {@link #CAP_QUERY_DETAILS}; a server without it sends the values.
+     */
+    public static final int QUERY_FLAG_OMIT_BINARY_VALUES = 0x100;
     /**
      * {@code QUERY_REQUEST.query_flags} bit: reset the connection-scoped SYMBOL
      * dict before this query, scoping it to the query. Sent only when the server

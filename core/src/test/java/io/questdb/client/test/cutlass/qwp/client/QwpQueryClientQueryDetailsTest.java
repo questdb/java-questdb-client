@@ -52,11 +52,16 @@ import java.util.Set;
  * for the flags the request carries, where {@code x} is the designated
  * timestamp of a query that ends with {@code TIMESTAMP(x)} and of no other;
  * the bare message and the position of an error only under
- * {@code QUERY_FLAG_ERROR_POSITION}. The questdb repo checks the same against
- * a live server.
+ * {@code QUERY_FLAG_ERROR_POSITION}; and a BINARY column whose non-NULL values
+ * go out empty under {@code QUERY_FLAG_OMIT_BINARY_VALUES}. The questdb repo
+ * checks the same against a live server.
  */
 public class QwpQueryClientQueryDetailsTest {
     private static final int ALL_CAPABILITIES = QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_DETAILS;
+    // a query of the model whose result is one BINARY column of BINARY_VALUES
+    private static final String BINARY_SQL = "SELECT b FROM blobs";
+    // a NULL, an empty value and two values with bytes
+    private static final byte[][] BINARY_VALUES = {{1, 2, 3}, null, {}, {(byte) 0xFF}};
     private static final long CLIENT_WAIT_NANOS = 44;
     private static final long COMPILE_NANOS = 11;
     private static final long COUNT_NANOS = 33;
@@ -125,13 +130,19 @@ public class QwpQueryClientQueryDetailsTest {
                  QwpQueryClient client = newClient(server, "")) {
                 client.connect();
                 QwpQueryOptions options = new QwpQueryOptions().countRows(true).stats(true).errorPosition(true)
-                        .designatedTimestamp(true);
+                        .designatedTimestamp(true).omitBinaryValues(true);
 
                 RecordingQueryHandler select = new RecordingQueryHandler();
                 client.execute(DESIGNATED_SQL, select, options);
                 Assert.assertEquals(1, select.endCount);
                 Assert.assertEquals(TABLE_ROWS, select.totalRows);
                 select.assertNoDetails();
+
+                // the BINARY values arrive in full
+                BinaryCollector binaries = new BinaryCollector();
+                client.execute(BINARY_SQL, binaries, options);
+                binaries.assertBinaries(BINARY_VALUES);
+                binaries.assertNoDetails();
 
                 RecordingQueryHandler insert = new RecordingQueryHandler();
                 client.execute("INSERT INTO t VALUES (1)", insert, options);
@@ -274,13 +285,14 @@ public class QwpQueryClientQueryDetailsTest {
                     client.connect();
                     RecordingQueryHandler handler = new RecordingQueryHandler();
                     client.execute("SELECT x FROM t", handler, new QwpQueryOptions().stats(true).countRows(true)
-                            .designatedTimestamp(true));
+                            .designatedTimestamp(true).omitBinaryValues(true));
                     Assert.assertEquals(1, handler.failoverResetCount);
                     Assert.assertEquals(1, handler.endCount);
                     Assert.assertEquals(TABLE_ROWS, handler.values.size());
                     handler.assertNoDetails();
                     Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_STATS | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS
-                                    | QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP,
+                                    | QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP
+                                    | QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES,
                             dying.getRequests().get(0).queryFlags);
                     Assert.assertFalse(old.getRequests().get(0).hasQueryFlags);
                 }
@@ -477,6 +489,42 @@ public class QwpQueryClientQueryDetailsTest {
     }
 
     @Test
+    public void testOmittedBinaryValuesArriveEmpty() throws Exception {
+        // the server sends each non-NULL BINARY value of a query with the option
+        // empty, and a NULL as NULL: the handler tells the two apart
+        TestUtils.assertMemoryLeak(() -> {
+            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
+                 QwpQueryClient client = newClient(server, "")) {
+                client.connect();
+                BinaryCollector omitted = new BinaryCollector();
+                client.execute(BINARY_SQL, omitted, new QwpQueryOptions().omitBinaryValues(true).countRows(true));
+                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS,
+                        server.getRequests().get(0).queryFlags);
+                omitted.assertBinaries(new byte[0], null, new byte[0], new byte[0]);
+                Assert.assertEquals(1, omitted.endCount);
+                Assert.assertEquals(BINARY_VALUES.length, omitted.totalRows);
+                Assert.assertEquals(BINARY_VALUES.length, omitted.rowCount);
+
+                // a query without the option gets the values in full
+                BinaryCollector full = new BinaryCollector();
+                client.execute(BINARY_SQL, full, new QwpQueryOptions().countRows(true));
+                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS, server.getRequests().get(1).queryFlags);
+                full.assertBinaries(BINARY_VALUES);
+                Assert.assertEquals(BINARY_VALUES.length, full.rowCount);
+
+                // a statement ignores the option
+                RecordingQueryHandler insert = new RecordingQueryHandler();
+                client.execute("INSERT INTO t VALUES (1)", insert, new QwpQueryOptions().omitBinaryValues(true));
+                Assert.assertEquals(1, insert.execDoneCount);
+                Assert.assertEquals(ROWS_AFFECTED, insert.rowsAffected);
+                insert.assertNoDetails();
+                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES, server.getRequests().get(2).queryFlags);
+                server.assertNoFailure();
+            }
+        });
+    }
+
+    @Test
     public void testReentrantExecuteWithOptionsRejected() throws Exception {
         // one query at a time: an execute() from inside a handler fails, its
         // exception leaves the outer execute(), and the client stays usable
@@ -584,7 +632,16 @@ public class QwpQueryClientQueryDetailsTest {
      */
     private static byte[][] model(QwpEgressFrames.QueryRequest r, long trailerFlags) {
         List<byte[]> frames = new ArrayList<>();
-        if (r.sql.startsWith("SELECT")) {
+        if (r.sql.equals(BINARY_SQL)) {
+            // one batch, whose non-NULL values QUERY_FLAG_OMIT_BINARY_VALUES sends empty
+            boolean isOmitted = (r.queryFlags & QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES) != 0;
+            byte[][] values = new byte[BINARY_VALUES.length][];
+            for (int i = 0; i < values.length; i++) {
+                values[i] = isOmitted && BINARY_VALUES[i] != null ? new byte[0] : BINARY_VALUES[i];
+            }
+            frames.add(QwpEgressFrames.resultBatchOfBinaries(r.requestId, 0, values));
+            frames.add(resultEnd(r, trailerFlags, 0, values.length, values.length));
+        } else if (r.sql.startsWith("SELECT")) {
             long skip = r.skipRows < 0 ? 0 : r.skipRows;
             long max = r.maxRows < 0 ? Long.MAX_VALUE : r.maxRows;
             long first = Math.min(skip, TABLE_ROWS);
@@ -599,17 +656,7 @@ public class QwpQueryClientQueryDetailsTest {
                 }
                 frames.add(QwpEgressFrames.resultBatchOfLongs(r.requestId, seq++, values));
             } while (x < end);
-            QwpEgressFrames.Body end0 = QwpEgressFrames.resultEnd(r.requestId, seq - 1, end - first);
-            if ((trailerFlags & QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS) != 0) {
-                end0.varint(TABLE_ROWS);
-            }
-            if ((trailerFlags & QwpEgressMsgKind.QUERY_FLAG_STATS) != 0) {
-                end0.stats(COMPILE_NANOS, EXECUTE_NANOS, COUNT_NANOS, CLIENT_WAIT_NANOS, QwpEgressMsgKind.STATS_FLAG_JIT_COMPILED);
-            }
-            if ((trailerFlags & QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP) != 0) {
-                end0.i32(r.sql.equals(DESIGNATED_SQL) ? 0 : QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP);
-            }
-            frames.add(end0.toFrame());
+            frames.add(resultEnd(r, trailerFlags, seq - 1, end - first, TABLE_ROWS));
         } else if (r.sql.startsWith("INSERT")) {
             QwpEgressFrames.Body done = QwpEgressFrames.execDone(r.requestId, OP_INSERT, ROWS_AFFECTED);
             if ((trailerFlags & QwpEgressMsgKind.QUERY_FLAG_STATS) != 0) {
@@ -628,5 +675,47 @@ public class QwpQueryClientQueryDetailsTest {
 
     private static QwpQueryClient newClient(QwpEgressMockServer server, String extraConfig) {
         return QwpQueryClient.fromConfig("ws::addr=" + server.getAddress() + ";auth_timeout_ms=2000;" + extraConfig);
+    }
+
+    /**
+     * The {@code RESULT_END} of {@code r}, with the trailers of
+     * {@code trailerFlags}: {@code rowCount} is the size of the whole result.
+     */
+    private static byte[] resultEnd(QwpEgressFrames.QueryRequest r, long trailerFlags, long finalSeq, long totalRows, long rowCount) {
+        QwpEgressFrames.Body end = QwpEgressFrames.resultEnd(r.requestId, finalSeq, totalRows);
+        if ((trailerFlags & QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS) != 0) {
+            end.varint(rowCount);
+        }
+        if ((trailerFlags & QwpEgressMsgKind.QUERY_FLAG_STATS) != 0) {
+            end.stats(COMPILE_NANOS, EXECUTE_NANOS, COUNT_NANOS, CLIENT_WAIT_NANOS, QwpEgressMsgKind.STATS_FLAG_JIT_COMPILED);
+        }
+        if ((trailerFlags & QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP) != 0) {
+            end.i32(r.sql.equals(DESIGNATED_SQL) ? 0 : QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP);
+        }
+        return end.toFrame();
+    }
+
+    /**
+     * Collects the values of a single BINARY column, a NULL as null, besides
+     * what {@link RecordingQueryHandler} records of the query's end.
+     */
+    private static final class BinaryCollector extends RecordingQueryHandler {
+        final List<byte[]> binaries = new ArrayList<>();
+
+        @Override
+        public void onBatch(QwpColumnBatch batch) {
+            for (int row = 0; row < batch.getRowCount(); row++) {
+                byte[] value = batch.getBinary(0, row);
+                Assert.assertEquals("row " + row, value == null, batch.isNull(0, row));
+                binaries.add(value);
+            }
+        }
+
+        void assertBinaries(byte[]... expected) {
+            Assert.assertEquals(expected.length, binaries.size());
+            for (int row = 0; row < expected.length; row++) {
+                Assert.assertArrayEquals("row " + row, expected[row], binaries.get(row));
+            }
+        }
     }
 }
