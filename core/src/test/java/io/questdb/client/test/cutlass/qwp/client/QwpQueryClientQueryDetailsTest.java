@@ -49,21 +49,71 @@ import java.util.Set;
  * request asked for and the handler receives them. The mock server models the
  * server's {@code QwpEgressUpgradeProcessor}: a 10-row table {@code x = 0..9}
  * streamed in batches of up to 3 rows, cut by the row window; trailers only
- * for the flags the request carries; the bare message and the position of an
- * error only under {@code QUERY_FLAG_ERROR_POSITION}. The questdb repo checks
- * the same against a live server.
+ * for the flags the request carries, where {@code x} is the designated
+ * timestamp of a query that ends with {@code TIMESTAMP(x)} and of no other;
+ * the bare message and the position of an error only under
+ * {@code QUERY_FLAG_ERROR_POSITION}. The questdb repo checks the same against
+ * a live server.
  */
 public class QwpQueryClientQueryDetailsTest {
     private static final int ALL_CAPABILITIES = QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_DETAILS;
     private static final long CLIENT_WAIT_NANOS = 44;
     private static final long COMPILE_NANOS = 11;
     private static final long COUNT_NANOS = 33;
+    // a query of the model whose result designates x, column 0, as its timestamp
+    private static final String DESIGNATED_SQL = "SELECT x FROM t TIMESTAMP(x)";
     private static final String ERROR_MESSAGE = "Invalid column: nope";
     private static final int ERROR_POSITION = 7;
     private static final long EXECUTE_NANOS = 22;
     private static final int OP_INSERT = 2;
     private static final long ROWS_AFFECTED = 5;
     private static final int TABLE_ROWS = 10;
+
+    @Test
+    public void testDesignatedTimestampReachesOnEnd() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
+                 QwpQueryClient client = newClient(server, "")) {
+                client.connect();
+                QwpQueryOptions options = new QwpQueryOptions().designatedTimestamp(true);
+                RecordingQueryHandler designated = new RecordingQueryHandler();
+                client.execute(DESIGNATED_SQL, designated, options);
+                Assert.assertEquals(1, designated.endCount);
+                Assert.assertEquals(TABLE_ROWS, designated.values.size());
+                Assert.assertTrue(designated.hasDesignatedTimestampIndex);
+                Assert.assertEquals(0, designated.designatedTimestampIndex);
+                Assert.assertFalse(designated.hasRowCount);
+                Assert.assertFalse(designated.hasStats);
+                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP, server.getRequests().get(0).queryFlags);
+
+                // a result without a designated timestamp reports that it has none
+                RecordingQueryHandler none = new RecordingQueryHandler();
+                client.execute("SELECT x FROM t", none, options);
+                Assert.assertTrue(none.hasDesignatedTimestampIndex);
+                Assert.assertEquals(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, none.designatedTimestampIndex);
+
+                // it follows the row count and the statistics, whatever the row window
+                RecordingQueryHandler windowed = new RecordingQueryHandler();
+                client.execute(DESIGNATED_SQL, windowed, new QwpQueryOptions()
+                        .designatedTimestamp(true).countRows(true).stats(true).skipRows(2).maxRows(3));
+                Assert.assertEquals(Arrays.asList(2L, 3L, 4L), windowed.values);
+                Assert.assertEquals(TABLE_ROWS, windowed.rowCount);
+                Assert.assertTrue(windowed.hasStats);
+                Assert.assertEquals(COMPILE_NANOS, windowed.compileNanos);
+                Assert.assertTrue(windowed.hasDesignatedTimestampIndex);
+                Assert.assertEquals(0, windowed.designatedTimestampIndex);
+
+                // a statement reports none
+                RecordingQueryHandler insert = new RecordingQueryHandler();
+                client.execute("INSERT INTO t VALUES (1)", insert, new QwpQueryOptions().designatedTimestamp(true).stats(true));
+                Assert.assertEquals(1, insert.execDoneCount);
+                Assert.assertTrue(insert.hasStats);
+                Assert.assertFalse(insert.hasDesignatedTimestampIndex);
+                Assert.assertEquals(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, insert.designatedTimestampIndex);
+                server.assertNoFailure();
+            }
+        });
+    }
 
     @Test
     public void testDetailsAbsentWithoutCapability() throws Exception {
@@ -74,10 +124,11 @@ public class QwpQueryClientQueryDetailsTest {
                     QwpQueryClientQueryDetailsTest::model);
                  QwpQueryClient client = newClient(server, "")) {
                 client.connect();
-                QwpQueryOptions options = new QwpQueryOptions().countRows(true).stats(true).errorPosition(true);
+                QwpQueryOptions options = new QwpQueryOptions().countRows(true).stats(true).errorPosition(true)
+                        .designatedTimestamp(true);
 
                 RecordingQueryHandler select = new RecordingQueryHandler();
-                client.execute("SELECT x FROM t", select, options);
+                client.execute(DESIGNATED_SQL, select, options);
                 Assert.assertEquals(1, select.endCount);
                 Assert.assertEquals(TABLE_ROWS, select.totalRows);
                 select.assertNoDetails();
@@ -157,13 +208,15 @@ public class QwpQueryClientQueryDetailsTest {
             try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
                  QwpQueryClient client = newClient(server, "")) {
                 client.connect();
-                QwpQueryOptions options = new QwpQueryOptions().countRows(true).stats(true).errorPosition(true).maxRows(2);
+                QwpQueryOptions options = new QwpQueryOptions().countRows(true).stats(true).errorPosition(true)
+                        .designatedTimestamp(true).maxRows(2);
                 for (int i = 0; i < 2; i++) {
                     RecordingQueryHandler detailed = new RecordingQueryHandler();
-                    client.execute("SELECT x FROM t", detailed, options);
+                    client.execute(DESIGNATED_SQL, detailed, options);
                     Assert.assertEquals(Arrays.asList(0L, 1L), detailed.values);
                     Assert.assertEquals(TABLE_ROWS, detailed.rowCount);
                     Assert.assertTrue(detailed.hasStats);
+                    Assert.assertEquals(0, detailed.designatedTimestampIndex);
 
                     RecordingQueryHandler plain = new RecordingQueryHandler();
                     client.execute("SELECT x FROM t", plain);
@@ -220,12 +273,14 @@ public class QwpQueryClientQueryDetailsTest {
                 try (QwpQueryClient client = QwpQueryClient.fromConfig(config)) {
                     client.connect();
                     RecordingQueryHandler handler = new RecordingQueryHandler();
-                    client.execute("SELECT x FROM t", handler, new QwpQueryOptions().stats(true).countRows(true));
+                    client.execute("SELECT x FROM t", handler, new QwpQueryOptions().stats(true).countRows(true)
+                            .designatedTimestamp(true));
                     Assert.assertEquals(1, handler.failoverResetCount);
                     Assert.assertEquals(1, handler.endCount);
                     Assert.assertEquals(TABLE_ROWS, handler.values.size());
                     handler.assertNoDetails();
-                    Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_STATS | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS,
+                    Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_STATS | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS
+                                    | QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP,
                             dying.getRequests().get(0).queryFlags);
                     Assert.assertFalse(old.getRequests().get(0).hasQueryFlags);
                 }
@@ -401,6 +456,7 @@ public class QwpQueryClientQueryDetailsTest {
                 {"SELECT x FROM t", new QwpQueryOptions().countRows(true), "RESULT_END frame truncated mid row_count varint"},
                 {"SELECT x FROM t", new QwpQueryOptions().stats(true), "RESULT_END frame truncated mid compile_ns varint"},
                 {"INSERT INTO t VALUES (1)", new QwpQueryOptions().stats(true), "EXEC_DONE frame truncated mid compile_ns varint"},
+                {DESIGNATED_SQL, new QwpQueryOptions().designatedTimestamp(true), "RESULT_END frame truncated before designated_timestamp"},
         };
         for (Object[] c : cases) {
             TestUtils.assertMemoryLeak(() -> {
@@ -521,8 +577,10 @@ public class QwpQueryClientQueryDetailsTest {
     /**
      * Answers {@code r} the way the server does, with the trailers of
      * {@code trailerFlags}: a {@code SELECT} streams the row window of the
-     * 10-row table, an {@code INSERT} reports {@value #ROWS_AFFECTED} rows, and
-     * anything else fails at position {@value #ERROR_POSITION}.
+     * 10-row table, and designates {@code x} as its timestamp when it is
+     * {@value #DESIGNATED_SQL}, an {@code INSERT} reports
+     * {@value #ROWS_AFFECTED} rows, and anything else fails at position
+     * {@value #ERROR_POSITION}.
      */
     private static byte[][] model(QwpEgressFrames.QueryRequest r, long trailerFlags) {
         List<byte[]> frames = new ArrayList<>();
@@ -547,6 +605,9 @@ public class QwpQueryClientQueryDetailsTest {
             }
             if ((trailerFlags & QwpEgressMsgKind.QUERY_FLAG_STATS) != 0) {
                 end0.stats(COMPILE_NANOS, EXECUTE_NANOS, COUNT_NANOS, CLIENT_WAIT_NANOS, QwpEgressMsgKind.STATS_FLAG_JIT_COMPILED);
+            }
+            if ((trailerFlags & QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP) != 0) {
+                end0.i32(r.sql.equals(DESIGNATED_SQL) ? 0 : QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP);
             }
             frames.add(end0.toFrame());
         } else if (r.sql.startsWith("INSERT")) {

@@ -42,9 +42,10 @@ public final class QwpEgressMsgKind {
      * {@code SERVER_INFO.capabilities} bit: the server honours the query-details
      * flags of {@code QUERY_REQUEST.query_flags} -- {@link #QUERY_FLAG_ERROR_POSITION},
      * {@link #QUERY_FLAG_STATS}, {@link #QUERY_FLAG_COUNT_ROWS},
-     * {@link #QUERY_FLAG_SKIP_ROWS} and {@link #QUERY_FLAG_MAX_ROWS}. The client
-     * sends those bits only when this bit is set: a server without it ignores
-     * them and answers with the baseline frames. Mirrors the server-side constant
+     * {@link #QUERY_FLAG_SKIP_ROWS}, {@link #QUERY_FLAG_MAX_ROWS} and
+     * {@link #QUERY_FLAG_DESIGNATED_TIMESTAMP}. The client sends those bits only
+     * when this bit is set: a server without it ignores them and answers with
+     * the baseline frames. Mirrors the server-side constant
      * {@code io.questdb.cutlass.qwp.codec.QwpEgressMsgKind#CAP_QUERY_DETAILS}.
      */
     public static final int CAP_QUERY_DETAILS = 0x00000010;
@@ -80,6 +81,14 @@ public final class QwpEgressMsgKind {
      */
     public static final byte EXEC_DONE = 0x16;
     /**
+     * Designated timestamp index of a result whose columns include no
+     * designated timestamp, as the {@code timestamp} of the {@code /exec} HTTP
+     * endpoint reports it, and of every result when the index was not requested
+     * or not reported. Mirrors the server-side constant
+     * {@code io.questdb.cutlass.qwp.codec.QwpEgressMsgKind#NO_DESIGNATED_TIMESTAMP}.
+     */
+    public static final int NO_DESIGNATED_TIMESTAMP = -1;
+    /**
      * Error position that points nowhere in the SQL text: the position of an
      * error that does not come from the SQL text, such as a {@code CANCEL} the
      * client sent, and of every error when the position was not requested or
@@ -98,6 +107,16 @@ public final class QwpEgressMsgKind {
      * {@link #CAP_QUERY_DETAILS}.
      */
     public static final int QUERY_FLAG_COUNT_ROWS = 0x10;
+    /**
+     * {@code QUERY_REQUEST.query_flags} bit: report which column of the result
+     * is its designated timestamp. {@code RESULT_END} then ends with
+     * {@code designated_timestamp:i32}, after the statistics block when
+     * {@link #QUERY_FLAG_STATS} is set too: the index of that column in the
+     * schema of the result's batches, or {@link #NO_DESIGNATED_TIMESTAMP}.
+     * Statements that do not produce rows ignore it. Sent only when the server
+     * advertised {@link #CAP_QUERY_DETAILS}.
+     */
+    public static final int QUERY_FLAG_DESIGNATED_TIMESTAMP = 0x80;
     /**
      * {@code QUERY_REQUEST.query_flags} bit: report the error position. A
      * {@code QUERY_ERROR} then carries the bare message, without the

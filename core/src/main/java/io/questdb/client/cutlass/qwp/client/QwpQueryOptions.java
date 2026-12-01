@@ -29,17 +29,19 @@ package io.questdb.client.cutlass.qwp.client;
  * {@link QwpQueryClient#execute(CharSequence, QwpBindSetter, QwpColumnBatchHandler, QwpQueryOptions)}
  * and {@link io.questdb.client.Query#options(QwpQueryOptions)}: a row window
  * that pages through the result set, and what the server reports besides the
- * rows -- the row count of the whole result set, execution statistics and the
- * position of an error in the SQL text. A new instance has every option off,
- * and a query run with it is the same on the wire as one run without options.
+ * rows -- the row count of the whole result set, execution statistics, the
+ * designated timestamp column and the position of an error in the SQL text. A
+ * new instance has every option off, and a query run with it is the same on
+ * the wire as one run without options.
  * <p>
- * The row window, the row count, the statistics and the error position need a
- * server that advertises {@link QwpEgressMsgKind#CAP_QUERY_DETAILS}. Against a
- * server without it, the client fails a query that sets a row window, since the
- * server would stream every row, and runs a query that asks only for the row
- * count, the statistics or the error position without them: the handler then
- * sees {@link QwpQueryDetails#hasRowCount()} and
- * {@link QwpQueryDetails#hasStats()} false and the position
+ * The row window, the row count, the statistics, the designated timestamp and
+ * the error position need a server that advertises
+ * {@link QwpEgressMsgKind#CAP_QUERY_DETAILS}. Against a server without it, the
+ * client fails a query that sets a row window, since the server would stream
+ * every row, and runs a query that asks only for the reports without them: the
+ * handler then sees {@link QwpQueryDetails#hasRowCount()},
+ * {@link QwpQueryDetails#hasStats()} and
+ * {@link QwpQueryDetails#hasDesignatedTimestampIndex()} false and the position
  * {@link QwpEgressMsgKind#NO_ERROR_POSITION}.
  * <p>
  * The client reads the options when the query starts, so one instance can be
@@ -48,6 +50,7 @@ package io.questdb.client.cutlass.qwp.client;
  */
 public final class QwpQueryOptions {
 
+    private boolean isDesignatedTimestampRequested;
     private boolean isErrorPositionRequested;
     private boolean isRowCountRequested;
     private boolean isStatsRequested;
@@ -62,6 +65,7 @@ public final class QwpQueryOptions {
      * @return this instance
      */
     public QwpQueryOptions clear() {
+        isDesignatedTimestampRequested = false;
         isErrorPositionRequested = false;
         isRowCountRequested = false;
         isStatsRequested = false;
@@ -81,6 +85,7 @@ public final class QwpQueryOptions {
         if (other == null) {
             return clear();
         }
+        isDesignatedTimestampRequested = other.isDesignatedTimestampRequested;
         isErrorPositionRequested = other.isErrorPositionRequested;
         isRowCountRequested = other.isRowCountRequested;
         isStatsRequested = other.isStatsRequested;
@@ -103,6 +108,21 @@ public final class QwpQueryOptions {
      */
     public QwpQueryOptions countRows(boolean isRequested) {
         isRowCountRequested = isRequested;
+        return this;
+    }
+
+    /**
+     * Asks the server which column of the result is its designated timestamp,
+     * as the {@code timestamp} of the {@code /exec} HTTP endpoint reports it.
+     * The column's index, in the schema of the result's batches, or
+     * {@link QwpEgressMsgKind#NO_DESIGNATED_TIMESTAMP} when the result has none,
+     * reaches {@link QwpColumnBatchHandler#onEnd(long, long, QwpQueryDetails)}.
+     * Statements that do not produce rows report none.
+     *
+     * @return this instance
+     */
+    public QwpQueryOptions designatedTimestamp(boolean isRequested) {
+        isDesignatedTimestampRequested = isRequested;
         return this;
     }
 
@@ -134,6 +154,10 @@ public final class QwpQueryOptions {
      */
     public long getSkipRows() {
         return skipRows;
+    }
+
+    public boolean isDesignatedTimestampRequested() {
+        return isDesignatedTimestampRequested;
     }
 
     public boolean isErrorPositionRequested() {
@@ -225,6 +249,7 @@ public final class QwpQueryOptions {
                 + ", countRows=" + isRowCountRequested
                 + ", stats=" + isStatsRequested
                 + ", errorPosition=" + isErrorPositionRequested
+                + ", designatedTimestamp=" + isDesignatedTimestampRequested
                 + ", resetSymbolDict=" + isSymbolDictResetRequested
                 + '}';
     }
@@ -252,6 +277,9 @@ public final class QwpQueryOptions {
         }
         if (maxRows != Long.MAX_VALUE) {
             flags |= QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS;
+        }
+        if (isDesignatedTimestampRequested) {
+            flags |= QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP;
         }
         return flags;
     }

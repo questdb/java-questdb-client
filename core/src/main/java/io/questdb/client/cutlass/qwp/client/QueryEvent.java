@@ -45,7 +45,8 @@ public class QueryEvent {
      */
     public static final int KIND_TRANSPORT_ERROR = 4;
 
-    // valid for KIND_END and KIND_EXEC_DONE: the row count and statistics trailers
+    // valid for KIND_END and KIND_EXEC_DONE: the row count, statistics and
+    // designated timestamp trailers
     public final QwpQueryDetails details = new QwpQueryDetails();
     public QwpBatchBuffer buffer;     // valid for KIND_BATCH (must be released to pool by consumer)
     public String errorMessage;       // valid for KIND_ERROR
@@ -120,6 +121,15 @@ public class QueryEvent {
         this.rowsAffected = 0;
         this.totalRows = 0;
         this.details.clear();
+    }
+
+    /**
+     * Records the {@code designated_timestamp} trailer of a {@code RESULT_END}
+     * on {@link #details}. Call after {@link #asEnd(long)}.
+     */
+    public QueryEvent withDesignatedTimestampIndex(int designatedTimestampIndex) {
+        this.details.setDesignatedTimestampIndex(designatedTimestampIndex);
+        return this;
     }
 
     /**

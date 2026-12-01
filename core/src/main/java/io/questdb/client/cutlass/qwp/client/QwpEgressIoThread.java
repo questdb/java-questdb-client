@@ -252,11 +252,14 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
      * {@code msg_kind(1) + request_id(8) + final_seq(varint) + total_rows(varint)},
      * then {@code row_count(varint)} when {@code queryFlags} has
      * {@link QwpEgressMsgKind#QUERY_FLAG_COUNT_ROWS}, then the statistics block
-     * when it has {@link QwpEgressMsgKind#QUERY_FLAG_STATS}. Bytes after the
+     * when it has {@link QwpEgressMsgKind#QUERY_FLAG_STATS}, then
+     * {@code designated_timestamp(i32)} when it has
+     * {@link QwpEgressMsgKind#QUERY_FLAG_DESIGNATED_TIMESTAMP}. Bytes after the
      * known fields are ignored.
      *
      * @throws QwpDecodeException if the frame ends inside a field the flags call
-     *                            for, or a varint does not fit in 64 bits
+     *                            for, a varint does not fit in 64 bits, or the
+     *                            designated timestamp names no result column
      */
     public static QueryEvent decodeResultEnd(QueryEvent ev, long payload, int payloadLen, long queryFlags) throws QwpDecodeException {
         TerminatorReader rd = new TerminatorReader("RESULT_END", payload + QwpConstants.HEADER_SIZE + 1 + 8, payload + payloadLen);
@@ -267,6 +270,15 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
         }
         if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_STATS) != 0) {
             readStats(rd, ev);
+        }
+        if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP) != 0) {
+            int index = rd.int32("designated_timestamp");
+            // a result has at most MAX_COLUMNS_PER_TABLE columns, as the batch
+            // decoder checks: any other value names no column of it
+            if (index < QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP || index >= QwpConstants.MAX_COLUMNS_PER_TABLE) {
+                throw new QwpDecodeException("RESULT_END designated_timestamp out of range: " + index);
+            }
+            ev.withDesignatedTimestampIndex(index);
         }
         return ev;
     }
@@ -852,6 +864,19 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
             this.frame = frame;
             this.p = p;
             this.limit = limit;
+        }
+
+        /**
+         * Reads a little-endian int32, as the server writes the fixed-width
+         * trailers.
+         */
+        int int32(String field) throws QwpDecodeException {
+            if (p + Integer.BYTES > limit) {
+                throw new QwpDecodeException(frame + " frame truncated " + (p < limit ? "mid " : "before ") + field);
+            }
+            int value = Unsafe.getUnsafe().getInt(p);
+            p += Integer.BYTES;
+            return value;
         }
 
         byte int8(String field) throws QwpDecodeException {

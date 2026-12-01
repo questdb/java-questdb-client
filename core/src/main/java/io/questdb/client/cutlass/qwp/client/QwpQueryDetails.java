@@ -26,8 +26,8 @@ package io.questdb.client.cutlass.qwp.client;
 
 /**
  * What a successful query reported besides its rows, on the request of
- * {@link QwpQueryOptions}: the row count of the whole result set and execution
- * statistics. Passed to
+ * {@link QwpQueryOptions}: the row count of the whole result set, execution
+ * statistics and the designated timestamp column. Passed to
  * {@link QwpColumnBatchHandler#onEnd(long, long, QwpQueryDetails)} and
  * {@link QwpColumnBatchHandler#onExecDone(long, short, long, QwpQueryDetails)},
  * never null.
@@ -40,7 +40,9 @@ public final class QwpQueryDetails {
     private long clientWaitNanos = -1;
     private long compileNanos = -1;
     private long countNanos = -1;
+    private int designatedTimestampIndex = QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP;
     private long executeNanos = -1;
+    private boolean hasDesignatedTimestampIndex;
     private boolean hasRowCount;
     private boolean hasStats;
     private boolean isJitCompiled;
@@ -75,6 +77,17 @@ public final class QwpQueryDetails {
     }
 
     /**
+     * Returns the index of the result column that is the designated timestamp,
+     * in the schema of the result's batches, as the {@code timestamp} of the
+     * {@code /exec} HTTP endpoint reports it.
+     * {@link QwpEgressMsgKind#NO_DESIGNATED_TIMESTAMP} when the result has no
+     * designated timestamp, or {@link #hasDesignatedTimestampIndex()} is false.
+     */
+    public int getDesignatedTimestampIndex() {
+        return designatedTimestampIndex;
+    }
+
+    /**
      * Returns how long, in nanoseconds, the query ran on the server, from the
      * arrival of the request to its last frame, or -1 when {@link #hasStats()}
      * is false. Includes the compile, count and client-wait times.
@@ -90,6 +103,18 @@ public final class QwpQueryDetails {
      */
     public long getRowCount() {
         return rowCount;
+    }
+
+    /**
+     * Returns true when the server reported which column of the result is its
+     * designated timestamp: the query asked for it with
+     * {@link QwpQueryOptions#designatedTimestamp(boolean)}, the server advertises
+     * {@link QwpEgressMsgKind#CAP_QUERY_DETAILS}, and the statement produced
+     * rows. {@link #getDesignatedTimestampIndex()} may still be
+     * {@link QwpEgressMsgKind#NO_DESIGNATED_TIMESTAMP}: the result has none.
+     */
+    public boolean hasDesignatedTimestampIndex() {
+        return hasDesignatedTimestampIndex;
     }
 
     /**
@@ -135,6 +160,12 @@ public final class QwpQueryDetails {
                     .append(", clientWaitNanos=").append(clientWaitNanos)
                     .append(", jitCompiled=").append(isJitCompiled);
         }
+        if (hasDesignatedTimestampIndex) {
+            if (hasRowCount || hasStats) {
+                sb.append(", ");
+            }
+            sb.append("designatedTimestampIndex=").append(designatedTimestampIndex);
+        }
         return sb.append('}').toString();
     }
 
@@ -142,11 +173,18 @@ public final class QwpQueryDetails {
         clientWaitNanos = -1;
         compileNanos = -1;
         countNanos = -1;
+        designatedTimestampIndex = QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP;
         executeNanos = -1;
+        hasDesignatedTimestampIndex = false;
         hasRowCount = false;
         hasStats = false;
         isJitCompiled = false;
         rowCount = -1;
+    }
+
+    void setDesignatedTimestampIndex(int designatedTimestampIndex) {
+        this.designatedTimestampIndex = designatedTimestampIndex;
+        this.hasDesignatedTimestampIndex = true;
     }
 
     void setRowCount(long rowCount) {

@@ -107,9 +107,10 @@ public interface Query extends Closeable {
     /**
      * Sets the per-query options: a row window that pages through the result
      * set, and what the server reports besides the rows -- the row count of the
-     * whole result set, execution statistics and the error position. See
-     * {@link QwpQueryOptions}. The handle copies the values, so the instance can
-     * be reused right away; they apply to every {@link #submit()} until changed.
+     * whole result set, execution statistics, the designated timestamp column
+     * and the error position. See {@link QwpQueryOptions}. The handle copies the
+     * values, so the instance can be reused right away; they apply to every
+     * {@link #submit()} until changed.
      * Each {@link #submit()} runs with the options set when it is called, so
      * changing them while a query is in flight affects only the next one. Pass
      * null to drop them.
