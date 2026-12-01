@@ -146,6 +146,19 @@ public class DirectUtf8Sink implements MutableUtf8Sink, BorrowableUtf8Sink, Dire
     }
 
     @Override
+    public DirectUtf8Sink putAscii(char @NotNull [] chars, int start, int len) {
+        if (len > 0) {
+            if (start < 0 || start > chars.length - len) {
+                throw new IndexOutOfBoundsException("putAscii(char[]) range out of bounds [start=" + start + ", len=" + len + ", chars.length=" + chars.length + ']');
+            }
+            final long dest = sink.ensureCapacity(len);
+            Utf8s.strCpyAscii(chars, start, len, dest);
+            sink.advance(len);
+        }
+        return this;
+    }
+
+    @Override
     public DirectUtf8Sink putNonAscii(long lo, long hi) {
         setAscii(false);
         sink.put(lo, hi);

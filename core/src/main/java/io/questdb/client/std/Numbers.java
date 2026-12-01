@@ -39,6 +39,8 @@ public final class Numbers {
     public static final char[] hexDigits = {'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
     public final static int[] hexNumbers;
     public static final long[] pow10;
+    private static final char[] CHARS_INF = {'I', 'n', 'f', 'i', 'n', 'i', 't', 'y'};
+    private static final char[] CHARS_NEG_INF = {'-', 'I', 'n', 'f', 'i', 'n', 'i', 't', 'y'};
     private static final int[] DOUBLE_DIGIT_PAIRS = new int[100];
     private static final long EXP_BIT_MASK = 0x7FF0000000000000L;
     private static final int EXP_SHIFT = SIGNIFICAND_WIDTH - 1;
@@ -62,8 +64,7 @@ public final class Numbers {
     private static final long SIGNIF_BIT_MASK = 0x000FFFFFFFFFFFFFL;
     private static final LongHexAppender[] longHexAppender = new LongHexAppender[Long.SIZE + 1];
     private static final LongHexAppender[] longHexAppenderPad64 = new LongHexAppender[Long.SIZE + 1];
-    // Slot 0 holds RyuDouble.d2d()'s decimal exponent; slots 1-17 hold ASCII digits.
-    private final static ThreadLocal<int[]> tlRyuScratch = new ThreadLocal<>(() -> new int[18]);
+    private static final ThreadLocal<DoubleScratch> tlDoubleScratch = new ThreadLocal<>(DoubleScratch::new);
 
     private Numbers() {
     }
@@ -168,120 +169,12 @@ public final class Numbers {
     }
 
     public static void append(CharSink<?> sink, double value, int scale) {
-        final long doubleBits = Double.doubleToRawLongBits(value);
-        long ieeeMantissa = doubleBits & SIGNIF_BIT_MASK;
-        int ieeeExponent = (int) ((doubleBits & EXP_BIT_MASK) >> EXP_SHIFT);
-
-        // NaN or Infinity
-        if (ieeeExponent == 2047) {
-            if (ieeeMantissa != 0) {
-                sink.putAscii("NaN");
-            } else if ((doubleBits & SIGN_BIT_MASK) != 0) {
-                sink.putAscii("-Infinity");
-            } else {
-                sink.putAscii("Infinity");
-            }
-            return;
-        }
-
-        // Negative sign (including -0.0)
-        if ((doubleBits & SIGN_BIT_MASK) != 0) {
-            sink.putAscii('-');
-        }
-
-        // Zero
-        if (ieeeExponent == 0 && ieeeMantissa == 0) {
-            sink.putAscii("0.0");
-            return;
-        }
-
-        // Short decimals, such as prices and readings, take an exact path that
-        // returns what Ryu would; Ryu decomposes the rest.
-        int[] scratch = tlRyuScratch.get();
-        long output = shortDecimal(Math.abs(value), scratch);
-        if (output == 0) {
-            output = RyuDouble.d2d(ieeeMantissa, ieeeExponent, scratch);
-        }
-        int olength = RyuDouble.decimalLength17(output);
-        int decExp = scratch[0] + olength;
-        int digitsToWrite = olength;
-        if (scale < MAX_DOUBLE_SCALE && decExp > -3 && decExp < 8 && olength > decExp) {
-            // Do not decode fractional digits that the fixed-point scale will discard.
-            digitsToWrite = Math.min(olength, Math.max(Math.max(scale, 1) + decExp, 0));
-            if (digitsToWrite > 0 && digitsToWrite < olength) {
-                output /= pow10[olength - digitsToWrite];
-            }
-        }
-        int digitIndex = digitsToWrite;
-        for (; digitIndex > 2; digitIndex -= 2) {
-            long quotient = output / 100;
-            int pair = DOUBLE_DIGIT_PAIRS[(int) (output - quotient * 100)];
-            scratch[digitIndex - 1] = pair >>> 8;
-            scratch[digitIndex] = pair & 0xff;
-            output = quotient;
-        }
-        if (digitIndex == 2) {
-            int pair = DOUBLE_DIGIT_PAIRS[(int) output];
-            scratch[1] = pair >>> 8;
-            scratch[2] = pair & 0xff;
-        } else if (digitIndex == 1) {
-            scratch[1] = '0' + (int) output;
-        }
-
-        if (decExp > 0 && decExp < 8) {
-            // Fixed-point with integer part: e.g. "1234.567" or "1234000.0"
-            if (olength <= decExp) {
-                for (int i = 0; i < olength; i++) {
-                    sink.putAscii((char) scratch[i + 1]);
-                }
-                for (int i = olength; i < decExp; i++) {
-                    sink.putAscii('0');
-                }
-                sink.putAscii(".0");
-            } else {
-                int fracDigits = olength - decExp;
-                if (scale < MAX_DOUBLE_SCALE && fracDigits > scale) {
-                    fracDigits = Math.max(scale, 1);
-                }
-                for (int i = 0; i < decExp; i++) {
-                    sink.putAscii((char) scratch[i + 1]);
-                }
-                sink.putAscii('.');
-                for (int i = 0; i < fracDigits; i++) {
-                    sink.putAscii((char) scratch[decExp + i + 1]);
-                }
-            }
-        } else if (decExp <= 0 && decExp > -3) {
-            // Leading-zero fixed-point: e.g. "0.00123"
-            int leadingZeros = -decExp;
-            int totalFrac = leadingZeros + olength;
-            int digitsFromOutput = olength;
-            if (scale < MAX_DOUBLE_SCALE && totalFrac > scale) {
-                totalFrac = Math.max(scale, 1);
-                digitsFromOutput = Math.max(totalFrac - leadingZeros, 0);
-            }
-            int zerosToWrite = Math.min(leadingZeros, totalFrac);
-            sink.putAscii("0.");
-            for (int i = 0; i < zerosToWrite; i++) {
-                sink.putAscii('0');
-            }
-            for (int i = 0; i < digitsFromOutput; i++) {
-                sink.putAscii((char) scratch[i + 1]);
-            }
-        } else {
-            // Scientific notation: e.g. "1.23E8" or "1.0E-4"
-            sink.putAscii((char) scratch[1]);
-            sink.putAscii('.');
-            if (olength > 1) {
-                for (int i = 1; i < olength; i++) {
-                    sink.putAscii((char) scratch[i + 1]);
-                }
-            } else {
-                sink.putAscii('0');
-            }
-            sink.putAscii('E');
-            append(sink, decExp - 1);
-        }
+        // Keep this wrapper small so C2 inlines it and keeps sink.putAscii monomorphic
+        // at each call site. Custom sinks must not re-enter append(..., double, ...)
+        // before copying out of the thread-local scratch buffer.
+        final DoubleScratch scratch = tlDoubleScratch.get();
+        final int packed = formatDouble(scratch, value, scale);
+        sink.putAscii(scratch.chars, packed >>> 8, packed & 0xff);
     }
 
     public static void appendHex(CharSink<?> sink, long value, boolean pad) {
@@ -1154,12 +1047,47 @@ public final class Numbers {
         return negative ? val : -val;
     }
 
+    private static void decodeDigits(char[] chars, int start, int count, long output) {
+        int pos = start + count;
+        if (count > 9) {
+            // Split once into an 8-digit low chunk and a <=9-digit high chunk so
+            // per-pair divisions are 32-bit int (avoiding 64-bit idiv on JDK 11/17).
+            long hi = output / 100_000_000L;
+            int lo = (int) (output - hi * 100_000_000L);
+            for (int i = 0; i < 4; i++) {
+                int q = lo / 100;
+                int pair = DOUBLE_DIGIT_PAIRS[lo - q * 100];
+                chars[--pos] = (char) (pair & 0xff);
+                chars[--pos] = (char) (pair >>> 8);
+                lo = q;
+            }
+            output = hi;
+            count -= 8;
+        }
+        int out32 = (int) output;
+        while (count > 2) {
+            int q = out32 / 100;
+            int pair = DOUBLE_DIGIT_PAIRS[out32 - q * 100];
+            chars[--pos] = (char) (pair & 0xff);
+            chars[--pos] = (char) (pair >>> 8);
+            out32 = q;
+            count -= 2;
+        }
+        if (count == 2) {
+            int pair = DOUBLE_DIGIT_PAIRS[out32];
+            chars[--pos] = (char) (pair & 0xff);
+            chars[--pos] = (char) (pair >>> 8);
+        } else if (count == 1) {
+            chars[--pos] = (char) ('0' + out32);
+        }
+    }
+
     /**
-     * Returns the shortest decimal significand of the positive finite
-     * {@code abs}, with its decimal exponent in {@code e10Out[0]}, when
-     * {@code abs} is below 10^7 and is the double nearest to a decimal with at
-     * most 8 fractional digits. Returns 0 otherwise, and then leaves
-     * {@code e10Out} alone.
+     * Returns the shortest decimal significand of the positive, finite,
+     * non-integer {@code abs} ({@code 0 < abs < 10^7}, {@code intVal == (int) abs}),
+     * with its decimal exponent in {@code e10Out[0]}, when {@code abs} is the
+     * double nearest to a decimal with at most 8 fractional digits. Returns 0
+     * otherwise, and then leaves {@code e10Out} alone.
      * <p>
      * The result equals {@code RyuDouble.d2d()}'s at a fraction of its cost: Ryu
      * removes one digit per pass from a 17-digit interval, so a short result
@@ -1178,36 +1106,190 @@ public final class Numbers {
      *   10^-8 as well, so it is {@code m} with its trailing zeros removed.</li>
      * </ul>
      */
-    private static long shortDecimal(double abs, int[] e10Out) {
-        if (abs >= 1e7) {
-            return 0;
+    private static int formatDouble(DoubleScratch scratch, double value, int scale) {
+        final char[] chars = scratch.chars;
+        final long doubleBits = Double.doubleToRawLongBits(value);
+        long ieeeMantissa = doubleBits & SIGNIF_BIT_MASK;
+        int ieeeExponent = (int) ((doubleBits & EXP_BIT_MASK) >> EXP_SHIFT);
+
+        // NaN or Infinity
+        if (ieeeExponent == 2047) {
+            if (ieeeMantissa != 0) {
+                chars[0] = 'N';
+                chars[1] = 'a';
+                chars[2] = 'N';
+                return 3;
+            }
+            if ((doubleBits & SIGN_BIT_MASK) != 0) {
+                System.arraycopy(CHARS_NEG_INF, 0, chars, 0, CHARS_NEG_INF.length);
+                return CHARS_NEG_INF.length;
+            }
+            System.arraycopy(CHARS_INF, 0, chars, 0, CHARS_INF.length);
+            return CHARS_INF.length;
         }
-        // abs * 1e8 < 2^50, so adding 0.5 is exact
+
+        final boolean negative = (doubleBits & SIGN_BIT_MASK) != 0;
+
+        // Zero
+        if (ieeeExponent == 0 && ieeeMantissa == 0) {
+            int pos = 1;
+            chars[1] = '0';
+            chars[2] = '.';
+            chars[3] = '0';
+            if (negative) {
+                chars[--pos] = '-';
+            }
+            return (pos << 8) | (4 - pos);
+        }
+
+        final double abs = Math.abs(value);
+        long output = 0;
+        if (abs < 1e7) {
+            int intVal = (int) abs;
+            if (intVal == abs) {
+                // Exact integer in [1, 9_999_999]: always formats as "<int>.0"
+                // regardless of scale, because decExp is in [1, 7] and olength <= decExp.
+                int pos = 8;
+                chars[8] = '.';
+                chars[9] = '0';
+                while (intVal >= 100) {
+                    int q = intVal / 100;
+                    int pair = DOUBLE_DIGIT_PAIRS[intVal - q * 100];
+                    chars[--pos] = (char) (pair & 0xff);
+                    chars[--pos] = (char) (pair >>> 8);
+                    intVal = q;
+                }
+                if (intVal >= 10) {
+                    int pair = DOUBLE_DIGIT_PAIRS[intVal];
+                    chars[--pos] = (char) (pair & 0xff);
+                    chars[--pos] = (char) (pair >>> 8);
+                } else {
+                    chars[--pos] = (char) ('0' + intVal);
+                }
+                if (negative) {
+                    chars[--pos] = '-';
+                }
+                return (pos << 8) | (10 - pos);
+            }
+            // Short decimals, such as prices and readings, take an exact path that
+            // returns what Ryu would; Ryu decomposes the rest.
+            output = shortDecimal(abs, intVal, scratch.e10);
+        }
+        if (output == 0) {
+            output = RyuDouble.d2d(ieeeMantissa, ieeeExponent, scratch.e10);
+        }
+        int olength = RyuDouble.decimalLength17(output);
+        int decExp = scratch.e10[0] + olength;
+        int digitsToWrite = olength;
+        if (scale < MAX_DOUBLE_SCALE && decExp > -3 && decExp < 8) {
+            // Do not decode fractional digits that the fixed-point scale will discard.
+            digitsToWrite = Math.min(olength, Math.max(Math.max(scale, 1) + decExp, 0));
+            if (digitsToWrite > 0 && digitsToWrite < olength) {
+                output /= pow10[olength - digitsToWrite];
+            }
+        }
+        // Decode ASCII digits into chars[5 .. 5 + digitsToWrite - 1].
+        // Five leading slots accommodate the longest prefix: "-0.00".
+        final int digitsStart = 5;
+        decodeDigits(chars, digitsStart, digitsToWrite, output);
+
+        int start;
+        int end;
+        if (decExp > 0 && decExp < 8) {
+            // Fixed-point with integer and fractional parts: e.g. "1234.567".
+            // Whole numbers < 1e7 already returned above, so olength > decExp here.
+            // Shift the 1..7 integer digits left by one to make room for '.'.
+            start = digitsStart - 1;
+            for (int i = 0; i < decExp; i++) {
+                chars[start + i] = chars[digitsStart + i];
+            }
+            chars[start + decExp] = '.';
+            end = digitsStart + digitsToWrite;
+        } else if (decExp <= 0 && decExp > -3) {
+            // Leading-zero fixed-point: e.g. "0.00123"
+            int zerosToWrite = scale < MAX_DOUBLE_SCALE
+                    ? Math.min(-decExp, Math.max(scale, 1))
+                    : -decExp;
+            start = digitsStart;
+            for (int i = 0; i < zerosToWrite; i++) {
+                chars[--start] = '0';
+            }
+            chars[--start] = '.';
+            chars[--start] = '0';
+            end = digitsStart + digitsToWrite;
+        } else {
+            // Scientific notation: e.g. "1.23E8" or "1.0E-4"
+            start = digitsStart - 1;
+            chars[start] = chars[digitsStart];
+            chars[digitsStart] = '.';
+            if (olength > 1) {
+                end = digitsStart + olength;
+            } else {
+                chars[digitsStart + 1] = '0';
+                end = digitsStart + 2;
+            }
+            chars[end++] = 'E';
+            int exp = decExp - 1;
+            if (exp < 0) {
+                chars[end++] = '-';
+                exp = -exp;
+            }
+            if (exp >= 100) {
+                int q = exp / 100;
+                chars[end++] = (char) ('0' + q);
+                int pair = DOUBLE_DIGIT_PAIRS[exp - q * 100];
+                chars[end++] = (char) (pair >>> 8);
+                chars[end++] = (char) (pair & 0xff);
+            } else if (exp >= 10) {
+                int pair = DOUBLE_DIGIT_PAIRS[exp];
+                chars[end++] = (char) (pair >>> 8);
+                chars[end++] = (char) (pair & 0xff);
+            } else {
+                chars[end++] = (char) ('0' + exp);
+            }
+        }
+        if (negative) {
+            chars[--start] = '-';
+        }
+        return (start << 8) | (end - start);
+    }
+
+    private static long shortDecimal(double abs, int intVal, int[] e10Out) {
+        // abs * 1e8 < 2^50, so ulp <= 0.125 and adding 0.5 is exact at integer boundaries
         long m = (long) (abs * 1e8 + 0.5);
-        // m == 0 fails here too, since abs is positive
-        if ((double) m / 1e8 != abs) {
+        if (m == 0 || (double) m / 1e8 != abs) {
             return 0;
         }
-        // m < 10^15 has at most 14 trailing zeros: strip 8, 4, 2 and 1 of them
+        // abs is not an integer, so m is not a multiple of 10^8 and
+        // frac = m - intVal * 10^8 is in [1, 99_999_999]. Strip its trailing
+        // zeros in 32-bit int arithmetic so JDK 11/17 avoid 64-bit idiv.
+        int frac = (int) (m - intVal * 100_000_000L);
         int e10 = -8;
-        if (m % 100_000_000L == 0) {
-            m /= 100_000_000L;
-            e10 += 8;
-        }
-        if (m % 10_000L == 0) {
-            m /= 10_000L;
+        int scalePow = 100_000_000;
+        if (frac % 10_000 == 0) {
+            frac /= 10_000;
+            scalePow = 10_000;
             e10 += 4;
         }
-        if (m % 100L == 0) {
-            m /= 100L;
+        if (frac % 100 == 0) {
+            frac /= 100;
+            scalePow /= 100;
             e10 += 2;
         }
-        if (m % 10L == 0) {
-            m /= 10L;
+        if (frac % 10 == 0) {
+            frac /= 10;
+            scalePow /= 10;
             e10 += 1;
         }
         e10Out[0] = e10;
-        return m;
+        return (long) intVal * scalePow + frac;
+    }
+
+    private static final class DoubleScratch {
+        // Longest output is 24 chars ("-2.2250738585072014E-308"); digits start
+        // at index 5, so max index is 26.
+        final char[] chars = new char[32];
+        final int[] e10 = new int[1];
     }
 
     @FunctionalInterface

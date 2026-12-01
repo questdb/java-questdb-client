@@ -429,6 +429,23 @@ public abstract class HttpClient implements QuietCloseable {
         }
 
         @Override
+        public Request putAscii(char @NotNull [] chars, int start, int len) {
+            if (len > 0) {
+                if (start < 0 || start > chars.length - len) {
+                    throw new IndexOutOfBoundsException("putAscii(char[]) range out of bounds [start=" + start + ", len=" + len + ", chars.length=" + chars.length + ']');
+                }
+                if (urlEncode) {
+                    Utf8Sink.super.putAscii(chars, start, len);
+                } else {
+                    checkCapacity(len);
+                    Utf8s.strCpyAscii(chars, start, len, ptr);
+                    ptr += len;
+                }
+            }
+            return this;
+        }
+
+        @Override
         public void putBlockOfBytes(long from, long len) {
             checkCapacity(len);
             Vect.memcpy(ptr, from, len);

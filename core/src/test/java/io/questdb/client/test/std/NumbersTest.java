@@ -243,6 +243,41 @@ public class NumbersTest {
         // Scientific notation is not truncated by scale.
         assertFormatDouble("1.23456789E7", 12345678.9, 1);
         assertFormatDouble("1.234E-4", 0.0001234, 1);
+        // High-precision leading-zero values truncated to zero significant digits (digitsToWrite == 0).
+        assertFormatDouble("0.0", 0.00123456789123456, 1);
+        assertFormatDouble("0.00", 0.00123456789123456, 2);
+        assertFormatDouble("0.001", 0.00123456789123456, 3);
+        assertFormatDouble("-0.00", -0.00123456789123456, 2);
+        // decExp == -1 truncated to zero significant digits, and scale <= 0 on short fractions.
+        assertFormatDouble("0.0", 0.05, 1);
+        assertFormatDouble("0.0", 0.05, 0);
+        assertFormatDouble("0.5", 0.5, 0);
+        assertFormatDouble("0.5", 0.5, -1);
+        assertFormatDouble("1.5", 1.5, 0);
+        assertFormatDouble("1.5", 1.5, -1);
+        // Truncation across the 9/10 digit decodeDigits split boundary and scale > MAX_DOUBLE_SCALE.
+        assertFormatDouble("1.23456789", 1.2345678901234567, 8);
+        assertFormatDouble("1.234567890", 1.2345678901234567, 9);
+        assertFormatDouble("0.001234567891234567", 0.0012345678912345678, 18);
+        assertFormatDouble("1.2345678901234567", 1.2345678901234567, Numbers.MAX_DOUBLE_SCALE + 5);
+    }
+
+    @Test
+    public void testFormatDoubleWholeNumbers() {
+        int[] scales = {-1, 0, 1, 2, Numbers.MAX_DOUBLE_SCALE};
+        int[] values = {1, 9, 10, 42, 99, 100, 999, 1000, 9999, 12345, 99999, 100000, 999999, 1000000, 5432100, 9999999};
+        for (int scale : scales) {
+            assertFormatDouble("0.0", 0.0, scale);
+            assertFormatDouble("-0.0", -0.0, scale);
+            for (int v : values) {
+                String pos = v + ".0";
+                String neg = "-" + pos;
+                assertFormatDouble(pos, v, scale);
+                assertFormatDouble(neg, -v, scale);
+            }
+            assertFormatDouble("1.0E7", 1e7, scale);
+            assertFormatDouble("-1.0E7", -1e7, scale);
+        }
     }
 
     @Test

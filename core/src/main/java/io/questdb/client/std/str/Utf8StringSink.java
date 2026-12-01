@@ -117,6 +117,23 @@ public class Utf8StringSink implements MutableUtf8Sink {
     }
 
     @Override
+    public Utf8StringSink putAscii(char @NotNull [] chars, int start, int len) {
+        if (len > 0) {
+            if (start < 0 || start > chars.length - len) {
+                throw new IndexOutOfBoundsException("putAscii(char[]) range out of bounds [start=" + start + ", len=" + len + ", chars.length=" + chars.length + ']');
+            }
+            checkCapacity(len);
+            final byte[] buf = this.buffer;
+            final int p = this.pos;
+            for (int i = 0; i < len; i++) {
+                buf[p + i] = (byte) chars[start + i];
+            }
+            this.pos = p + len;
+        }
+        return this;
+    }
+
+    @Override
     public Utf8StringSink putNonAscii(long lo, long hi) {
         ascii = false;
         checkCapacity(Bytes.checkedLoHiSize(lo, hi, pos));

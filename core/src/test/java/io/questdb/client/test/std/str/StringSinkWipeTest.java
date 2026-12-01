@@ -91,6 +91,38 @@ public class StringSinkWipeTest {
     }
 
     @Test
+    public void testPutAsciiCharArrayAndBounds() throws Exception {
+        final Field bufferField = StringSink.class.getDeclaredField("buffer");
+        bufferField.setAccessible(true);
+
+        StringSink sink = new StringSink(4);
+        char[] chars = "xx0123456789yy".toCharArray();
+        sink.putAscii(chars, 2, 0);
+        sink.putAscii(chars, 2, -3);
+        Assert.assertEquals("", sink.toString());
+
+        sink.putAscii("pre:");
+        final char[] beforeBad = (char[]) bufferField.get(sink);
+        int[][] badRanges = {{-1, 1}, {0, 15}, {12, 3}, {0, 1_000_000_000}, {Integer.MAX_VALUE, 1}};
+        for (int[] range : badRanges) {
+            try {
+                sink.putAscii(chars, range[0], range[1]);
+                Assert.fail("expected IndexOutOfBoundsException for start=" + range[0] + ", len=" + range[1]);
+            } catch (IndexOutOfBoundsException expected) {
+                // expected
+            }
+        }
+        Assert.assertSame("bad bounds must not grow or replace the buffer", beforeBad, bufferField.get(sink));
+        Assert.assertEquals("pre:", sink.toString());
+
+        sink.putAscii(chars, 2, 10);
+        Assert.assertEquals("pre:0123456789", sink.toString());
+        Assert.assertEquals("", new String(beforeBad).replace((char) 0, ' ').trim());
+        sink.wipe();
+        Assert.assertEquals(0, sink.length());
+    }
+
+    @Test
     public void testNoGenerationKeepsTheTokenAfterAFormBodyIsBuiltAndWiped() throws Exception {
         // The shape that matters: OidcDeviceAuth's formSink is a default 16-char sink that builds the
         // refresh POST body. It is already holding the whole refresh token by the time the later parameters
