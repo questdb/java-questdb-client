@@ -25,6 +25,7 @@
 
 package io.questdb.client.test;
 
+import io.questdb.client.Completion;
 import io.questdb.client.Query;
 import io.questdb.client.QueryException;
 import io.questdb.client.QuestDB;
@@ -32,6 +33,7 @@ import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
+import io.questdb.client.impl.QuestDBImpl;
 import io.questdb.client.test.cutlass.qwp.client.QwpEgressFrames;
 import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 import io.questdb.client.test.tools.TestUtils;
@@ -39,10 +41,14 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -58,6 +64,25 @@ import java.util.concurrent.atomic.AtomicInteger;
  * submission.
  */
 public class QueryTimeoutFacadeTest {
+
+    @Test(timeout = 30_000)
+    public void testAbandonRestoresTheDefaultTimeout() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Script script = new Script();
+            script.onQuery = (s, c, id, n) -> s.send(c, QwpEgressFrames.resultEnd(id, 0, 0).toFrame());
+            try (TestWebSocketServer server = startServer(script, QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_TIMEOUT);
+                 QuestDB db = QuestDB.connect(config(server) + "query_timeout_ms=100;")) {
+                try (Query q = db.borrowQuery()) {
+                    q.sql("SELECT a()").handler(new NoopHandler()).timeout(7, TimeUnit.MILLISECONDS);
+                    q.abandon();
+                    q.sql("SELECT b()").handler(new NoopHandler()).submit().await();
+                    Assert.assertEquals("abandon() must drop the handle's timeout", 100L, (long) script.timeouts.take());
+                }
+            } finally {
+                script.close();
+            }
+        });
+    }
 
     @Test(timeout = 30_000)
     public void testAwaitWaitsForTheServerPastTheTimeout() throws Exception {
@@ -91,6 +116,56 @@ public class QueryTimeoutFacadeTest {
                     assertOwnOutcome(q);
                 }
                 Assert.assertEquals("a slow query must not cost the connection", 1, server.handshakeCount());
+            } finally {
+                script.close();
+            }
+        });
+    }
+
+    @Test(timeout = 30_000)
+    public void testCancelOfASubmissionWaitingForTheWorkerIsNotLost() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Script script = new Script();
+            script.onQuery = (s, c, id, n) -> {
+                if (n == 1) {
+                    s.send(c, QwpEgressFrames.resultEnd(id, 0, 0).toFrame());
+                }
+                // n == 2: held; only a CANCEL ends it
+            };
+            script.onCancel = (s, c, id) -> s.send(c,
+                    QwpEgressFrames.queryError(id, QwpConstants.STATUS_CANCELLED, "cancelled by client").toFrame());
+            try (TestWebSocketServer server = startServer(script, QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_TIMEOUT);
+                 QuestDB db = QuestDB.connect(config(server));
+                 Query q = db.borrowQuery()) {
+                // Park the worker thread once, after the first query, so the second
+                // submission waits for it and is cancelled before execute() starts.
+                CountDownLatch release = new CountDownLatch(1);
+                AtomicBoolean isParkPending = new AtomicBoolean(true);
+                ((QuestDBImpl) db).getQueryPoolForTesting().setBusyWorkerHookForTesting(() -> {
+                    if (isParkPending.compareAndSet(true, false)) {
+                        try {
+                            release.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                });
+                q.sql("SELECT s FROM t").handler(new NoopHandler());
+                Completion waiting;
+                try {
+                    q.submit().await();
+                    waiting = q.submit();
+                    waiting.cancel();
+                } finally {
+                    release.countDown();
+                }
+                try {
+                    Assert.assertTrue("the cancelled query must end", waiting.await(10, TimeUnit.SECONDS));
+                    Assert.fail("the cancelled query must not complete");
+                } catch (QueryException e) {
+                    Assert.assertEquals("the cancel must reach the query: " + e.getMessage(),
+                            QwpConstants.STATUS_CANCELLED, e.getStatus());
+                }
             } finally {
                 script.close();
             }
@@ -388,6 +463,11 @@ public class QueryTimeoutFacadeTest {
     }
 
     @FunctionalInterface
+    private interface OnCancel {
+        void run(Script script, TestWebSocketServer.ClientHandler client, long requestId);
+    }
+
+    @FunctionalInterface
     private interface OnQuery {
         void run(Script script, TestWebSocketServer.ClientHandler client, long requestId, int queryNumber);
     }
@@ -431,7 +511,7 @@ public class QueryTimeoutFacadeTest {
 
     /**
      * Scripted egress server. Records the {@code timeout_ms} of every
-     * {@code QUERY_REQUEST} and replies as each test scripts.
+     * {@code QUERY_REQUEST} and answers queries and cancels as each test scripts.
      */
     private static final class Script implements TestWebSocketServer.WebSocketServerHandler, AutoCloseable {
         // timeout_ms of each QUERY_REQUEST, in order; -1 when the request carries none.
@@ -442,6 +522,7 @@ public class QueryTimeoutFacadeTest {
             t.setDaemon(true);
             return t;
         });
+        volatile OnCancel onCancel;
         volatile OnQuery onQuery;
 
         @Override
@@ -451,7 +532,17 @@ public class QueryTimeoutFacadeTest {
 
         @Override
         public void onBinaryMessage(TestWebSocketServer.ClientHandler client, byte[] data) {
-            if (data.length == 0 || data[0] != QwpEgressMsgKind.QUERY_REQUEST) {
+            if (data.length == 0) {
+                return;
+            }
+            if (data[0] == QwpEgressMsgKind.CANCEL) {
+                OnCancel cancelScript = onCancel;
+                if (cancelScript != null) {
+                    cancelScript.run(this, client, ByteBuffer.wrap(data, 1, 8).order(ByteOrder.LITTLE_ENDIAN).getLong());
+                }
+                return;
+            }
+            if (data[0] != QwpEgressMsgKind.QUERY_REQUEST) {
                 return;
             }
             QwpEgressFrames.QueryRequest request = QwpEgressFrames.parseQueryRequest(data);

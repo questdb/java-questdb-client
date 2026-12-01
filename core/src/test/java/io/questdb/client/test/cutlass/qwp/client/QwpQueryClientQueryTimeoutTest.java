@@ -162,6 +162,51 @@ public class QwpQueryClientQueryTimeoutTest {
     }
 
     @Test(timeout = 30_000)
+    public void testCancelledLeftoverDoesNotAnswerTheNextQuery() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            ScriptedServer script = new ScriptedServer();
+            script.onQuery = (s, c, frame, n) -> {
+                long id = requestIdOf(frame);
+                if (n == 1) {
+                    // Streams one batch; only a CANCEL ends it.
+                    send(c, QwpEgressFrames.resultBatchOfLongs(id, 0, 1));
+                } else {
+                    send(c, QwpEgressFrames.execDone(id, 0, 0).toFrame());
+                }
+            };
+            // Like a real server, answers the CANCEL of the abandoned query with STATUS_CANCELLED.
+            script.onCancel = (s, c, frame, n) -> {
+                long id = requestIdOf(frame);
+                s.replyOnce(c, id, 0, QwpEgressFrames.queryError(id, QwpConstants.STATUS_CANCELLED,
+                        "cancelled by client").toFrame());
+            };
+            try (TestWebSocketServer server = startServer(script, CAPS_WITH_TIMEOUT);
+                 QwpQueryClient client = connect(server, "")) {
+                final IllegalStateException failure = new IllegalStateException("handler failed");
+                try {
+                    client.execute("SELECT s FROM t", null, failingOnBatch(failure), false, 0);
+                    Assert.fail("the handler's exception must propagate out of execute()");
+                } catch (IllegalStateException e) {
+                    Assert.assertSame(failure, e);
+                }
+                long firstId = script.takeQuery().requestId;
+                byte[] cancel = script.cancels.poll(5, TimeUnit.SECONDS);
+                Assert.assertNotNull("the abandoned query must be cancelled", cancel);
+                Assert.assertEquals(firstId, requestIdOf(cancel));
+
+                RecordingHandler next = new RecordingHandler();
+                client.execute("INSERT INTO t VALUES (1)", null, next, false, 0);
+                Assert.assertTrue("the next statement must get its own reply, got status=" + next.errorStatus
+                        + ", message=" + next.errorMessage, next.execDone);
+                Assert.assertEquals("the abandoned query's error must not reach the next statement", 1, next.terminals.get());
+                Assert.assertEquals("the connection must be reused, not replaced", 1, server.handshakeCount());
+            } finally {
+                script.close();
+            }
+        });
+    }
+
+    @Test(timeout = 30_000)
     public void testClientWaitsForTheServerPastTheTimeout() throws Exception {
         // The timeout only overrides the server's default: the client has no
         // deadline of its own, so a server that ends the query long after the

@@ -102,7 +102,7 @@ final class QueryImpl {
     private long submitTimeoutMillis;
     // Query timeout set on this handle, in milliseconds: -1 = the pooled client's
     // default (query_timeout_ms), 0 = none. Kept across submits like the other
-    // builder state; resetForBorrow() restores -1.
+    // builder state; abandon() and resetForBorrow() restore -1.
     private long timeoutMillis = -1;
     private volatile Throwable unexpectedError;
     private QwpBindSetter userBinds;
@@ -122,6 +122,7 @@ final class QueryImpl {
         userHandler = null;
         options.clear();
         sqlBuffer.clear();
+        timeoutMillis = -1;
     }
 
     void await(long gen) throws InterruptedException {
