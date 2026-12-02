@@ -938,6 +938,32 @@ public class NumbersTest {
         }
     }
 
+    @Test
+    public void testAppendDoubleLargeRoundAndBoundaryValues() {
+        double[] values = {
+                1e7, 1e10, 1e12, 1.5e15, 6.49e14, 9e15,
+                1.0e16, 6.49e16, 1.5e17, 1.730592031e18, 1.0e18,
+                5_000_000_003_000_000_512.0, // even mantissa with exact round vm
+                1.5e20, 1.0e22, 6.49e21, 1.5e100, 1.0e-50
+        };
+        for (double base : values) {
+            long bits = Double.doubleToRawLongBits(base);
+            for (int delta = -4; delta <= 4; delta++) {
+                double v = Double.longBitsToDouble(bits + delta);
+                assertShortestNearest(v);
+                assertShortestNearest(-v);
+            }
+        }
+        for (int exp = 52; exp <= 64; exp++) {
+            long bits = Double.doubleToRawLongBits(Math.scalb(1.0, exp));
+            for (int delta = -4; delta <= 4; delta++) {
+                double v = Double.longBitsToDouble(bits + delta);
+                assertShortestNearest(v);
+                assertShortestNearest(-v);
+            }
+        }
+    }
+
     private void assertShortestNearest(double value) {
         sink.clear();
         Numbers.append(sink, value);

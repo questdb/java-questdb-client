@@ -44,6 +44,20 @@ class RyuDouble {
     private static final long[] DOUBLE_POW5_INV_SPLIT = initPow5InvSplit();
     // Upper 128 bits of 5^i for i in [0, 325], stored as (hi64, lo64) pairs.
     private static final long[] DOUBLE_POW5_SPLIT = initPow5Split();
+    // Multiplicative inverses mod 2^64 and unsigned division bounds for 5^p, p in [0, 21].
+    private static final long[] POW5_INV = new long[22];
+    private static final long[] POW5_MAX = new long[22];
+
+    static {
+        long pow5 = 1L;
+        long inv = 1L;
+        for (int p = 0; p < 22; p++) {
+            POW5_INV[p] = inv;
+            POW5_MAX[p] = Long.divideUnsigned(-1L, pow5);
+            pow5 *= 5L;
+            inv *= 0xCCCC_CCCC_CCCC_CCCDL; // 5^-1 mod 2^64
+        }
+    }
 
     private static long[] initPow5InvSplit() {
         return new long[]{
@@ -394,20 +408,11 @@ class RyuDouble {
         return (value & ((1L << p) - 1)) == 0;
     }
 
+    // Granlund-Montgomery exact divisibility test: value is divisible by odd 5^p
+    // iff (value * (5^p)^-1 mod 2^64) <= floor((2^64 - 1) / 5^p) unsigned.
     private static boolean multipleOfPowerOf5(long value, int p) {
-        return pow5Factor(value) >= p;
-    }
-
-    private static int pow5Factor(long value) {
-        int count = 0;
-        while (value > 0) {
-            if (value % 5 != 0) {
-                return count;
-            }
-            value /= 5;
-            count++;
-        }
-        return count;
+        assert p >= 0 && p < POW5_INV.length;
+        return Long.compareUnsigned(value * POW5_INV[p], POW5_MAX[p]) <= 0;
     }
 
     private static int pow5bits(int e) {
@@ -441,19 +446,12 @@ class RyuDouble {
             long mask = (1L << -e2) - 1;
             if ((m2 & mask) == 0) {
                 long mantissa = m2 >>> -e2;
-                int exp = 0;
-                // Strip trailing decimal zeros
-                while (mantissa > 0) {
-                    long q = mantissa / 10;
-                    long r = mantissa - 10 * q;
-                    if (r != 0) {
-                        break;
-                    }
-                    mantissa = q;
-                    exp++;
+                long q = mantissa / 10;
+                if (mantissa != 10 * q) {
+                    e10Out[0] = 0;
+                    return mantissa;
                 }
-                e10Out[0] = exp;
-                return mantissa;
+                return stripSmallIntZeros(q, e10Out);
             }
         }
 
@@ -477,27 +475,54 @@ class RyuDouble {
         boolean vrIsTrailingZeros = false;
 
         if (e2 >= 0) {
-            int q = Math.max(0, ((e2 * 78913) >>> 18) - 1);
-            e10 = q;
-            int k = DOUBLE_POW5_INV_BITCOUNT + pow5bits(q) - 1;
-            int i = -e2 + q + k;
-            int idx = 2 * q;
-            long mul0 = DOUBLE_POW5_INV_SPLIT[idx];
-            long mul1 = DOUBLE_POW5_INV_SPLIT[idx + 1];
-            vr = mulShift64(mv, mul0, mul1, i);
-            vp = mulShift64(mp, mul0, mul1, i);
-            vm = mulShift64(mm, mul0, mul1, i);
-
-            if (q <= 21) {
-                if (mv % 5 == 0) {
-                    vrIsTrailingZeros = multipleOfPowerOf5(mv, q);
-                } else if (acceptBounds) {
-                    vmIsTrailingZeros = multipleOfPowerOf5(mm, q);
+            if (e2 <= 8) {
+                // Value in [2^54, 2^63): mv, mp, mm < 2^55, so << e2 fits in signed long
+                // with q = 0 (exact integer endpoints, no 128-bit multiply or pow5 check).
+                vr = mv << e2;
+                vp = mp << e2;
+                vm = mm << e2;
+                e10 = 0;
+                vrIsTrailingZeros = true;
+                if (acceptBounds) {
+                    vmIsTrailingZeros = true;
                 } else {
-                    if (multipleOfPowerOf5(mp, q)) {
-                        vp--;
+                    vp--;
+                }
+            } else {
+                int q = ((e2 * 78913) >>> 18) - 1;
+                e10 = q;
+                int k = DOUBLE_POW5_INV_BITCOUNT + pow5bits(q) - 1;
+                int i = -e2 + q + k;
+                int idx = 2 * q;
+                long mul0 = DOUBLE_POW5_INV_SPLIT[idx];
+                long mul1 = DOUBLE_POW5_INV_SPLIT[idx + 1];
+                vr = mulShift64(mv, mul0, mul1, i);
+                vp = mulShift64(mp, mul0, mul1, i);
+                vm = mulShift64(mm, mul0, mul1, i);
+
+                if (q <= 21) {
+                    if (mv % 5 == 0) {
+                        vrIsTrailingZeros = multipleOfPowerOf5(mv, q);
+                    } else if (acceptBounds) {
+                        vmIsTrailingZeros = multipleOfPowerOf5(mm, q);
+                    } else {
+                        if (multipleOfPowerOf5(mp, q)) {
+                            vp--;
+                        }
                     }
                 }
+            }
+        } else if (e2 == -1) {
+            // Value in [2^53, 2^54): dividing by 2 is exact as (* 5) * 10^-1.
+            vr = mv * 5;
+            vp = mp * 5;
+            vm = mm * 5;
+            e10 = -1;
+            vrIsTrailingZeros = true;
+            if (acceptBounds) {
+                vmIsTrailingZeros = true;
+            } else {
+                vp--;
             }
         } else {
             int q = Math.max(0, ((-e2 * 732923) >>> 20) - 1);
@@ -525,20 +550,200 @@ class RyuDouble {
         }
 
         // Step 4: Find the shortest decimal representation in the interval.
+        if (vmIsTrailingZeros || vrIsTrailingZeros) {
+            return d2dWithTrailingZeros(vr, vp, vm, e10, acceptBounds, vrIsTrailingZeros, vmIsTrailingZeros, e10Out);
+        }
+
+        // No trailing zeros: typical doubles strip 1-3 digits; delegate to d2dStripRound when >= 4.
+        int removed = 0;
+        boolean roundUp = false;
+        long vpDiv = vp / 100;
+        long vmDiv = vm / 100;
+        if (vpDiv > vmDiv) {
+            long vrDiv = vr / 100;
+            roundUp = vr - 100 * vrDiv >= 50;
+            vr = vrDiv;
+            vp = vpDiv;
+            vm = vmDiv;
+            removed = 2;
+        }
+        vpDiv = vp / 10;
+        vmDiv = vm / 10;
+        if (vpDiv > vmDiv) {
+            long vrDiv = vr / 10;
+            roundUp = vr - 10 * vrDiv >= 5;
+            vr = vrDiv;
+            vp = vpDiv;
+            vm = vmDiv;
+            removed++;
+            if (removed == 3) {
+                vpDiv = vp / 10;
+                vmDiv = vm / 10;
+                if (vpDiv > vmDiv) {
+                    return d2dStripRound(vr, vpDiv, vmDiv, e10, e10Out);
+                }
+            }
+        }
+
+        long output = vr + (vr == vm || roundUp ? 1 : 0);
+        e10Out[0] = e10 + removed;
+        return output;
+    }
+
+    private static long d2dStripRound(
+            long vr,
+            long vp,
+            long vm,
+            int e10,
+            int[] e10Out
+    ) {
+        // Caller already stripped 3 digits and divided vp, vm by 10 for the 4th;
+        // at most 14 digits remain (vp < 10^15), covered by 8+4+2+1.
+        long vrDiv = vr / 10;
+        boolean roundUp = vr - 10 * vrDiv >= 5;
+        vr = vrDiv;
+        int removed = 4;
+
+        long vpDiv = vp / 100_000_000L;
+        long vmDiv = vm / 100_000_000L;
+        if (vpDiv > vmDiv) {
+            vrDiv = vr / 100_000_000L;
+            roundUp = vr - 100_000_000L * vrDiv >= 50_000_000L;
+            vr = vrDiv;
+            vp = vpDiv;
+            vm = vmDiv;
+            removed += 8;
+        }
+        vpDiv = vp / 10_000L;
+        vmDiv = vm / 10_000L;
+        if (vpDiv > vmDiv) {
+            vrDiv = vr / 10_000L;
+            roundUp = vr - 10_000L * vrDiv >= 5_000L;
+            vr = vrDiv;
+            vp = vpDiv;
+            vm = vmDiv;
+            removed += 4;
+        }
+        vpDiv = vp / 100L;
+        vmDiv = vm / 100L;
+        if (vpDiv > vmDiv) {
+            vrDiv = vr / 100L;
+            roundUp = vr - 100L * vrDiv >= 50L;
+            vr = vrDiv;
+            vp = vpDiv;
+            vm = vmDiv;
+            removed += 2;
+        }
+        vpDiv = vp / 10;
+        vmDiv = vm / 10;
+        if (vpDiv > vmDiv) {
+            vrDiv = vr / 10;
+            roundUp = vr - 10 * vrDiv >= 5;
+            vr = vrDiv;
+            vp = vpDiv;
+            vm = vmDiv;
+            removed++;
+        }
+
+        long output = vr + (vr == vm || roundUp ? 1 : 0);
+        e10Out[0] = e10 + removed;
+        return output;
+    }
+
+    private static long d2dWithTrailingZeros(
+            long vr,
+            long vp,
+            long vm,
+            int e10,
+            boolean acceptBounds,
+            boolean vrIsTrailingZeros,
+            boolean vmIsTrailingZeros,
+            int[] e10Out
+    ) {
         int removed = 0;
         int lastRemovedDigit = 0;
 
-        if (vmIsTrailingZeros || vrIsTrailingZeros) {
-            // General case with trailing zeros handling
+        long vpDiv = vp / 100;
+        long vmDiv = vm / 100;
+        if (vpDiv > vmDiv) {
+            long vrDiv = vr / 100;
+            int vrMod = (int) (vr - 100 * vrDiv);
+            int top = vrMod / 10;
+            vmIsTrailingZeros &= vm - 100 * vmDiv == 0;
+            vrIsTrailingZeros &= vrMod == 10 * top;
+            lastRemovedDigit = top;
+            vr = vrDiv;
+            vp = vpDiv;
+            vm = vmDiv;
+            removed = 2;
+
             for (; ; ) {
-                long vpDiv10 = vp / 10;
-                long vmDiv10 = vm / 10;
-                if (vpDiv10 <= vmDiv10) {
+                vpDiv = vp / 100_000_000L;
+                vmDiv = vm / 100_000_000L;
+                if (vpDiv <= vmDiv) {
                     break;
                 }
+                vrDiv = vr / 100_000_000L;
+                vrMod = (int) (vr - 100_000_000L * vrDiv);
+                top = vrMod / 10_000_000;
+                vmIsTrailingZeros &= vm - 100_000_000L * vmDiv == 0;
+                vrIsTrailingZeros &= lastRemovedDigit == 0 && vrMod == 10_000_000 * top;
+                lastRemovedDigit = top;
+                vr = vrDiv;
+                vp = vpDiv;
+                vm = vmDiv;
+                removed += 8;
+            }
+            vpDiv = vp / 10_000L;
+            vmDiv = vm / 10_000L;
+            if (vpDiv > vmDiv) {
+                vrDiv = vr / 10_000L;
+                vrMod = (int) (vr - 10_000L * vrDiv);
+                top = vrMod / 1_000;
+                vmIsTrailingZeros &= vm - 10_000L * vmDiv == 0;
+                vrIsTrailingZeros &= lastRemovedDigit == 0 && vrMod == 1_000 * top;
+                lastRemovedDigit = top;
+                vr = vrDiv;
+                vp = vpDiv;
+                vm = vmDiv;
+                removed += 4;
+            }
+            vpDiv = vp / 100L;
+            vmDiv = vm / 100L;
+            if (vpDiv > vmDiv) {
+                vrDiv = vr / 100L;
+                vrMod = (int) (vr - 100L * vrDiv);
+                top = vrMod / 10;
+                vmIsTrailingZeros &= vm - 100L * vmDiv == 0;
+                vrIsTrailingZeros &= lastRemovedDigit == 0 && vrMod == 10 * top;
+                lastRemovedDigit = top;
+                vr = vrDiv;
+                vp = vpDiv;
+                vm = vmDiv;
+                removed += 2;
+            }
+        }
+        vpDiv = vp / 10;
+        vmDiv = vm / 10;
+        if (vpDiv > vmDiv) {
+            long vrDiv = vr / 10;
+            vmIsTrailingZeros &= vm - 10 * vmDiv == 0;
+            vrIsTrailingZeros &= lastRemovedDigit == 0;
+            lastRemovedDigit = (int) (vr - 10 * vrDiv);
+            vr = vrDiv;
+            vp = vpDiv;
+            vm = vmDiv;
+            removed++;
+        }
+
+        if (vmIsTrailingZeros) {
+            for (; ; ) {
+                long vmDiv10 = vm / 10;
+                if (vm - 10 * vmDiv10 != 0) {
+                    break;
+                }
+                long vpDiv10 = vp / 10;
                 long vrDiv10 = vr / 10;
-                boolean vmMod10IsZero = vm - 10 * vmDiv10 == 0;
-                vmIsTrailingZeros &= vmMod10IsZero;
                 vrIsTrailingZeros &= lastRemovedDigit == 0;
                 lastRemovedDigit = (int) (vr - 10 * vrDiv10);
                 vr = vrDiv10;
@@ -546,68 +751,46 @@ class RyuDouble {
                 vm = vmDiv10;
                 removed++;
             }
-
-            if (vmIsTrailingZeros) {
-                for (; ; ) {
-                    long vmDiv10 = vm / 10;
-                    if (vm - 10 * vmDiv10 != 0) {
-                        break;
-                    }
-                    long vpDiv10 = vp / 10;
-                    long vrDiv10 = vr / 10;
-                    vrIsTrailingZeros &= lastRemovedDigit == 0;
-                    lastRemovedDigit = (int) (vr - 10 * vrDiv10);
-                    vr = vrDiv10;
-                    vp = vpDiv10;
-                    vm = vmDiv10;
-                    removed++;
-                }
-            }
-
-            if (vrIsTrailingZeros && lastRemovedDigit == 5 && (vr & 1) == 0) {
-                // Round even
-                lastRemovedDigit = 4;
-            }
-
-            long output = vr;
-            if ((vr == vm && (!acceptBounds || !vmIsTrailingZeros)) || lastRemovedDigit >= 5) {
-                output++;
-            }
-            e10Out[0] = e10 + removed;
-            return output;
-        } else {
-            // Optimized loop when no trailing zeros
-            boolean roundUp = false;
-            long vpDiv100 = vp / 100;
-            long vmDiv100 = vm / 100;
-            if (vpDiv100 > vmDiv100) {
-                long vrDiv100 = vr / 100;
-                long vrMod100 = vr - 100 * vrDiv100;
-                roundUp = vrMod100 >= 50;
-                vr = vrDiv100;
-                vp = vpDiv100;
-                vm = vmDiv100;
-                removed += 2;
-            }
-
-            for (; ; ) {
-                long vpDiv10 = vp / 10;
-                long vmDiv10 = vm / 10;
-                if (vpDiv10 <= vmDiv10) {
-                    break;
-                }
-                long vrDiv10 = vr / 10;
-                roundUp = (vr - 10 * vrDiv10) >= 5;
-                vr = vrDiv10;
-                vp = vpDiv10;
-                vm = vmDiv10;
-                removed++;
-            }
-
-            long output = vr + (vr == vm || roundUp ? 1 : 0);
-            e10Out[0] = e10 + removed;
-            return output;
         }
+
+        if (vrIsTrailingZeros && lastRemovedDigit == 5 && (vr & 1) == 0) {
+            // Round even
+            lastRemovedDigit = 4;
+        }
+
+        long output = vr;
+        if ((vr == vm && (!acceptBounds || !vmIsTrailingZeros)) || lastRemovedDigit >= 5) {
+            output++;
+        }
+        e10Out[0] = e10 + removed;
+        return output;
+    }
+
+    private static long stripSmallIntZeros(long mantissa, int[] e10Out) {
+        // Caller already stripped 1 trailing zero; at most 14 remain for < 2^53.
+        int exp = 1;
+        long q = mantissa / 100_000_000L;
+        if (mantissa == 100_000_000L * q) {
+            mantissa = q;
+            exp += 8;
+        }
+        q = mantissa / 10_000L;
+        if (mantissa == 10_000L * q) {
+            mantissa = q;
+            exp += 4;
+        }
+        q = mantissa / 100L;
+        if (mantissa == 100L * q) {
+            mantissa = q;
+            exp += 2;
+        }
+        q = mantissa / 10L;
+        if (mantissa == 10L * q) {
+            mantissa = q;
+            exp += 1;
+        }
+        e10Out[0] = exp;
+        return mantissa;
     }
 
     /**
