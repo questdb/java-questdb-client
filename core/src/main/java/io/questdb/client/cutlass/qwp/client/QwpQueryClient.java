@@ -134,9 +134,12 @@ public class QwpQueryClient implements QuietCloseable {
      */
     public static final int MAX_BATCH_ROWS_UPPER_BOUND = 1_048_576;
     /**
-     * The highest QWP version the query client asks for. Version 2 adds INTERVAL
+     * The highest QWP version the query client asks for. Version 3 adds INTERVAL
      * and NULL result columns; a server that only speaks version 1 negotiates
-     * that, and fails a query whose result has a column of either type.
+     * that, and fails a query whose result has a column of either type. A
+     * server that negotiates version 2, QuestDB 9.4.0 to 9.4.2, speaks an
+     * earlier wire format: the upgrade fails, see
+     * {@link QwpConstants#VERSION_2_RETIRED}.
      */
     public static final int QWP_MAX_VERSION = QwpConstants.EGRESS_MAX_VERSION;
     public static final String TARGET_ANY = "any";

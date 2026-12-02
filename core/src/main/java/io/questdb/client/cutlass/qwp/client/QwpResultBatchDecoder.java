@@ -366,7 +366,7 @@ public class QwpResultBatchDecoder implements QuietCloseable {
         }
         int version = Unsafe.getUnsafe().getByte(payload + 4) & 0xFF;
         if (version != negotiatedVersion) {
-            throw version >= QwpConstants.VERSION && version <= QwpConstants.EGRESS_MAX_VERSION
+            throw QwpConstants.isSupportedVersion(version, QwpConstants.EGRESS_MAX_VERSION)
                     ? QwpProtocolVersionException.mismatch(version, negotiatedVersion)
                     : QwpProtocolVersionException.unsupported(version);
         }

@@ -37,10 +37,10 @@ public final class QwpConstants {
      */
     public static final String CLIENT_ID = "java/1.0.2";
     /**
-     * The highest QWP version the query client speaks, {@link #VERSION_2}. The
+     * The highest QWP version the query client speaks, {@link #VERSION_3}. The
      * sender stays at {@link #VERSION}.
      */
-    public static final byte EGRESS_MAX_VERSION = 2;
+    public static final byte EGRESS_MAX_VERSION = 3;
     /**
      * Flag bit: defer WAL commit. The server appends rows to WAL writers
      * but skips the commit until a subsequent message without this flag.
@@ -210,7 +210,7 @@ public final class QwpConstants {
     /**
      * Column type: INTERVAL, two int64 bounds, both inclusive, in the unit
      * {@code QwpColumnBatch.getIntervalUnit} names. Query results carry it on a
-     * connection that negotiated {@link #VERSION_2}. Wire format: the null flag
+     * connection that negotiated {@link #VERSION_3}. Wire format: the null flag
      * and bitmap, a 1-byte unit ({@link #INTERVAL_UNIT_RAW},
      * {@link #INTERVAL_UNIT_MICROS} or {@link #INTERVAL_UNIT_NANOS}), then lo
      * and hi, little-endian, for each non-null value.
@@ -237,7 +237,7 @@ public final class QwpConstants {
     /**
      * Column type: NULL, the type of an untyped NULL such as the {@code NULL}
      * and {@code NaN} literals, whose every value is NULL. Query results carry
-     * it on a connection that negotiated {@link #VERSION_2}. Wire format:
+     * it on a connection that negotiated {@link #VERSION_3}. Wire format:
      * nothing, the column has no data in a table block, not even the null flag.
      */
     public static final byte TYPE_NULL = 0x1A;
@@ -276,12 +276,22 @@ public final class QwpConstants {
      */
     public static final byte VERSION = 1;
     /**
-     * QWP version 2, which only the query endpoint negotiates. Its query
+     * QWP version 2, which the client does not speak. QuestDB 9.4.0 to 9.4.2
+     * negotiate it on the query endpoint for an earlier wire format: version 1
+     * with the {@code SERVER_INFO} frame, and table blocks that carry a schema
+     * mode and a schema id. The client rejects it at the upgrade, see
+     * {@link #isSupportedVersion}, so it fails to connect to those servers
+     * rather than misread their frames. The version after {@link #VERSION} is
+     * {@link #VERSION_3}.
+     */
+    public static final byte VERSION_2_RETIRED = 2;
+    /**
+     * QWP version 3, which only the query endpoint negotiates. Its query
      * results may carry INTERVAL and NULL columns, {@link #TYPE_INTERVAL} and
      * {@link #TYPE_NULL}. On a version 1 connection a query whose result has a
      * column of either type fails.
      */
-    public static final byte VERSION_2 = 2;
+    public static final byte VERSION_3 = 3;
 
     private QwpConstants() {
         // utility class
@@ -440,5 +450,19 @@ public final class QwpConstants {
                 (int) typeCode == TYPE_DECIMAL128 ||
                 (int) typeCode == TYPE_DECIMAL256 ||
                 (int) typeCode == TYPE_INTERVAL;
+    }
+
+    /**
+     * Returns true if the client speaks QWP {@code version} on a connection
+     * whose upgrade asked for {@code maxVersion} at most: a version from
+     * {@link #VERSION} to {@code maxVersion}, other than
+     * {@link #VERSION_2_RETIRED}.
+     *
+     * @param version    the version a server negotiated, or a frame carries
+     * @param maxVersion the highest version the client asked for
+     * @return true if the client speaks the version
+     */
+    public static boolean isSupportedVersion(int version, int maxVersion) {
+        return version >= VERSION && version <= maxVersion && version != VERSION_2_RETIRED;
     }
 }

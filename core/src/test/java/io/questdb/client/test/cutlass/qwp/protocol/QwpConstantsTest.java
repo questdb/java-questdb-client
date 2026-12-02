@@ -33,11 +33,13 @@ import static io.questdb.client.cutlass.qwp.protocol.QwpConstants.*;
 public class QwpConstantsTest {
 
     @Test
-    public void testEgressVersion2Constants() {
-        // Wire constants: the server sends these values to a version 2 query client.
+    public void testEgressVersion3Constants() {
+        // Wire constants: the server sends these values to a version 3 query client.
         Assert.assertEquals(1, VERSION);
-        Assert.assertEquals(2, VERSION_2);
-        Assert.assertEquals(VERSION_2, EGRESS_MAX_VERSION);
+        // QuestDB 9.4.0 to 9.4.2 negotiate version 2 for another wire format
+        Assert.assertEquals(2, VERSION_2_RETIRED);
+        Assert.assertEquals(3, VERSION_3);
+        Assert.assertEquals(VERSION_3, EGRESS_MAX_VERSION);
         Assert.assertEquals(0x19, TYPE_INTERVAL);
         Assert.assertEquals(0x1A, TYPE_NULL);
         Assert.assertEquals(0, INTERVAL_UNIT_RAW);
@@ -131,6 +133,28 @@ public class QwpConstantsTest {
         Assert.assertFalse(QwpConstants.isFixedWidthType(TYPE_VARCHAR));
         Assert.assertFalse(QwpConstants.isFixedWidthType(TYPE_DOUBLE_ARRAY));
         Assert.assertFalse(QwpConstants.isFixedWidthType(TYPE_LONG_ARRAY));
+    }
+
+    @Test
+    public void testIsSupportedVersion() {
+        // the query client asks for version 3 and speaks versions 1 and 3:
+        // QuestDB 9.4.0 to 9.4.2 negotiate version 2 for an earlier wire format
+        Assert.assertFalse(QwpConstants.isSupportedVersion(Integer.MIN_VALUE, 3));
+        Assert.assertFalse(QwpConstants.isSupportedVersion(-1, 3));
+        Assert.assertFalse(QwpConstants.isSupportedVersion(0, 3));
+        Assert.assertTrue(QwpConstants.isSupportedVersion(1, 3));
+        Assert.assertFalse(QwpConstants.isSupportedVersion(2, 3));
+        Assert.assertTrue(QwpConstants.isSupportedVersion(3, 3));
+        Assert.assertFalse(QwpConstants.isSupportedVersion(4, 3));
+        Assert.assertFalse(QwpConstants.isSupportedVersion(Integer.MAX_VALUE, 3));
+        // the sender asks for version 1, and speaks only that
+        Assert.assertFalse(QwpConstants.isSupportedVersion(0, 1));
+        Assert.assertTrue(QwpConstants.isSupportedVersion(1, 1));
+        Assert.assertFalse(QwpConstants.isSupportedVersion(2, 1));
+        Assert.assertFalse(QwpConstants.isSupportedVersion(3, 1));
+        // asking for version 2 at most does not make the client speak it
+        Assert.assertTrue(QwpConstants.isSupportedVersion(1, 2));
+        Assert.assertFalse(QwpConstants.isSupportedVersion(2, 2));
     }
 
     @Test

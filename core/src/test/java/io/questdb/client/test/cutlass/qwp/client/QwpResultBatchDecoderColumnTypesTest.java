@@ -331,10 +331,10 @@ public class QwpResultBatchDecoderColumnTypesTest {
     @Test
     public void testIntervalColumnDecodesBoundsAndNulls() throws Exception {
         TestUtils.assertMemoryLeak(() -> withDecoder(256, (decoder, buffer, staging) -> {
-            decoder.setNegotiatedVersion(QwpConstants.VERSION_2);
+            decoder.setNegotiatedVersion(QwpConstants.VERSION_3);
             // 4 rows, rows 1 and 3 NULL: bitmap 0b1010, the unit, then lo and
             // hi of rows 0 and 2.
-            long p = startSingleColumnFrame(staging, QwpConstants.VERSION_2, "i", QwpConstants.TYPE_INTERVAL, 4);
+            long p = startSingleColumnFrame(staging, QwpConstants.VERSION_3, "i", QwpConstants.TYPE_INTERVAL, 4);
             p = putByte(p, (byte) 1);
             p = putByte(p, (byte) 0x0A);
             p = putByte(p, QwpConstants.INTERVAL_UNIT_NANOS);
@@ -381,10 +381,10 @@ public class QwpResultBatchDecoderColumnTypesTest {
     @Test
     public void testIntervalColumnDecodesEveryUnit() throws Exception {
         TestUtils.assertMemoryLeak(() -> withDecoder(256, (decoder, buffer, staging) -> {
-            decoder.setNegotiatedVersion(QwpConstants.VERSION_2);
+            decoder.setNegotiatedVersion(QwpConstants.VERSION_3);
             byte[] units = {QwpConstants.INTERVAL_UNIT_RAW, QwpConstants.INTERVAL_UNIT_MICROS, QwpConstants.INTERVAL_UNIT_NANOS};
             for (byte unit : units) {
-                long p = startSingleColumnFrame(staging, QwpConstants.VERSION_2, "i", QwpConstants.TYPE_INTERVAL, 1);
+                long p = startSingleColumnFrame(staging, QwpConstants.VERSION_3, "i", QwpConstants.TYPE_INTERVAL, 1);
                 p = putByte(p, (byte) 0);
                 p = putByte(p, unit);
                 p = putLong(p, 1L);
@@ -402,16 +402,16 @@ public class QwpResultBatchDecoderColumnTypesTest {
     @Test
     public void testIntervalColumnRejectsUnknownUnitAndTruncation() throws Exception {
         TestUtils.assertMemoryLeak(() -> withDecoder(256, (decoder, buffer, staging) -> {
-            decoder.setNegotiatedVersion(QwpConstants.VERSION_2);
+            decoder.setNegotiatedVersion(QwpConstants.VERSION_3);
             // A unit the protocol does not define.
-            long p = startSingleColumnFrame(staging, QwpConstants.VERSION_2, "i", QwpConstants.TYPE_INTERVAL, 1);
+            long p = startSingleColumnFrame(staging, QwpConstants.VERSION_3, "i", QwpConstants.TYPE_INTERVAL, 1);
             p = putByte(p, (byte) 0);
             p = putByte(p, (byte) 3);
             p = putLong(p, 1L);
             p = putLong(p, 3L);
             assertDecodeFails(decoder, buffer, staging, p, "INTERVAL unit out of range (0..2): 3");
 
-            p = startSingleColumnFrame(staging, QwpConstants.VERSION_2, "i", QwpConstants.TYPE_INTERVAL, 1);
+            p = startSingleColumnFrame(staging, QwpConstants.VERSION_3, "i", QwpConstants.TYPE_INTERVAL, 1);
             p = putByte(p, (byte) 0);
             p = putByte(p, (byte) 0xFF);
             p = putLong(p, 1L);
@@ -419,12 +419,12 @@ public class QwpResultBatchDecoderColumnTypesTest {
             assertDecodeFails(decoder, buffer, staging, p, "INTERVAL unit out of range (0..2): 255");
 
             // The frame ends before the unit.
-            p = startSingleColumnFrame(staging, QwpConstants.VERSION_2, "i", QwpConstants.TYPE_INTERVAL, 1);
+            p = startSingleColumnFrame(staging, QwpConstants.VERSION_3, "i", QwpConstants.TYPE_INTERVAL, 1);
             p = putByte(p, (byte) 0);
             assertDecodeFails(decoder, buffer, staging, p, "truncated INTERVAL unit");
 
             // The frame ends inside the hi bound of the only value.
-            p = startSingleColumnFrame(staging, QwpConstants.VERSION_2, "i", QwpConstants.TYPE_INTERVAL, 1);
+            p = startSingleColumnFrame(staging, QwpConstants.VERSION_3, "i", QwpConstants.TYPE_INTERVAL, 1);
             p = putByte(p, (byte) 0);
             p = putByte(p, QwpConstants.INTERVAL_UNIT_MICROS);
             p = putLong(p, 1L);
@@ -542,11 +542,11 @@ public class QwpResultBatchDecoderColumnTypesTest {
                 {16_384, 2_048}, {3, 2_048}, {600_000, 75_000}, {1_048_576, 131_072}, {100_000, 131_072}
         };
         TestUtils.assertMemoryLeak(() -> withDecoder(256, (decoder, buffer, staging) -> {
-            decoder.setNegotiatedVersion(QwpConstants.VERSION_2);
+            decoder.setNegotiatedVersion(QwpConstants.VERSION_3);
             long nativeBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
             for (int[] c : cases) {
                 int rows = c[0];
-                long p = startSingleColumnFrame(staging, QwpConstants.VERSION_2, "n", QwpConstants.TYPE_NULL, rows);
+                long p = startSingleColumnFrame(staging, QwpConstants.VERSION_3, "n", QwpConstants.TYPE_NULL, rows);
                 buffer.copyFromPayload(staging, (int) (p - staging));
                 decoder.decode(buffer);
                 QwpColumnBatch batch = batchOf(buffer);
@@ -567,11 +567,11 @@ public class QwpResultBatchDecoderColumnTypesTest {
     @Test
     public void testNullColumnCarriesNoData() throws Exception {
         TestUtils.assertMemoryLeak(() -> withDecoder(256, (decoder, buffer, staging) -> {
-            decoder.setNegotiatedVersion(QwpConstants.VERSION_2);
+            decoder.setNegotiatedVersion(QwpConstants.VERSION_3);
             // LONG, NULL, LONG. The NULL column has no data at all, so the
             // second LONG column's null flag follows the first one's values.
             int rows = 3;
-            long p = writeHeader(staging, (byte) 0, QwpConstants.VERSION_2);
+            long p = writeHeader(staging, (byte) 0, QwpConstants.VERSION_3);
             p = putByte(p, (byte) 0x11);
             p = putLong(p, 1L);
             p = putVarint(p, 0L);                      // batch_seq
@@ -618,17 +618,17 @@ public class QwpResultBatchDecoderColumnTypesTest {
     @Test
     public void testNullColumnIndexSurvivesLayoutReuse() throws Exception {
         TestUtils.assertMemoryLeak(() -> withDecoder(256, (decoder, buffer, staging) -> {
-            decoder.setNegotiatedVersion(QwpConstants.VERSION_2);
+            decoder.setNegotiatedVersion(QwpConstants.VERSION_3);
             // A NULL column, then a LONG column with NULLs in the same layout
             // slot, then the NULL column again: the LONG column's dense
             // indexes must not land in the table the NULL column reads.
-            long p = startSingleColumnFrame(staging, QwpConstants.VERSION_2, "n", QwpConstants.TYPE_NULL, 4);
+            long p = startSingleColumnFrame(staging, QwpConstants.VERSION_3, "n", QwpConstants.TYPE_NULL, 4);
             buffer.copyFromPayload(staging, (int) (p - staging));
             decoder.decode(buffer);
             assertAllNull(batchOf(buffer), 0, 4);
 
             decoder.resetQuerySchema();
-            p = startSingleColumnFrame(staging, QwpConstants.VERSION_2, "v", QwpConstants.TYPE_LONG, 4);
+            p = startSingleColumnFrame(staging, QwpConstants.VERSION_3, "v", QwpConstants.TYPE_LONG, 4);
             p = putByte(p, (byte) 1);
             p = putByte(p, (byte) 0b0100);            // row 2 NULL
             p = putLong(p, 1L);
@@ -640,7 +640,7 @@ public class QwpResultBatchDecoderColumnTypesTest {
             Assert.assertEquals(4L, batchOf(buffer).getLongValue(0, 3));
 
             decoder.resetQuerySchema();
-            p = startSingleColumnFrame(staging, QwpConstants.VERSION_2, "n", QwpConstants.TYPE_NULL, 4);
+            p = startSingleColumnFrame(staging, QwpConstants.VERSION_3, "n", QwpConstants.TYPE_NULL, 4);
             buffer.copyFromPayload(staging, (int) (p - staging));
             decoder.decode(buffer);
             assertAllNull(batchOf(buffer), 0, 4);
@@ -673,8 +673,8 @@ public class QwpResultBatchDecoderColumnTypesTest {
             for (boolean isGrowthInOtherBuffer : new boolean[]{false, true}) {
                 withDecoder(256, (decoder, buffer, staging) -> {
                     try (QwpBatchBuffer otherBuffer = new QwpBatchBuffer(256)) {
-                        decoder.setNegotiatedVersion(QwpConstants.VERSION_2);
-                        long p = startFrame(staging, QwpConstants.VERSION_2, 4, names, nullTypes);
+                        decoder.setNegotiatedVersion(QwpConstants.VERSION_3);
+                        long p = startFrame(staging, QwpConstants.VERSION_3, 4, names, nullTypes);
                         buffer.copyFromPayload(staging, (int) (p - staging));
                         decoder.decode(buffer);
                         for (int col = 0; col < names.length; col++) {
@@ -684,13 +684,13 @@ public class QwpResultBatchDecoderColumnTypesTest {
                         // a NULL batch with more rows than the table holds
                         decoder.resetQuerySchema();
                         QwpBatchBuffer growthBuffer = isGrowthInOtherBuffer ? otherBuffer : buffer;
-                        p = startSingleColumnFrame(staging, QwpConstants.VERSION_2, "n", QwpConstants.TYPE_NULL, 100);
+                        p = startSingleColumnFrame(staging, QwpConstants.VERSION_3, "n", QwpConstants.TYPE_NULL, 100);
                         growthBuffer.copyFromPayload(staging, (int) (p - staging));
                         decoder.decode(growthBuffer);
                         assertAllNull(batchOf(growthBuffer), 0, 100);
 
                         decoder.resetQuerySchema();
-                        p = startFrame(staging, QwpConstants.VERSION_2, 4, names, longTypes);
+                        p = startFrame(staging, QwpConstants.VERSION_3, 4, names, longTypes);
                         for (Long[] column : values) {
                             p = putLongColumn(p, column);
                         }
@@ -712,7 +712,7 @@ public class QwpResultBatchDecoderColumnTypesTest {
 
                         // the table NULL columns share holds no dense index
                         decoder.resetQuerySchema();
-                        p = startFrame(staging, QwpConstants.VERSION_2, 100, names, nullTypes);
+                        p = startFrame(staging, QwpConstants.VERSION_3, 100, names, nullTypes);
                         buffer.copyFromPayload(staging, (int) (p - staging));
                         decoder.decode(buffer);
                         for (int col = 0; col < names.length; col++) {

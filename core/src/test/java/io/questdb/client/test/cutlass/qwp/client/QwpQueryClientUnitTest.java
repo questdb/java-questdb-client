@@ -255,10 +255,10 @@ public class QwpQueryClientUnitTest {
 
     @Test
     public void testQwpMaxVersionConstant() {
-        // The query client asks for version 2, which adds INTERVAL and NULL
+        // The query client asks for version 3, which adds INTERVAL and NULL
         // result columns. Pin it so a future version bump must explicitly
         // update both the constant and any callers asserting the cap.
-        Assert.assertEquals(2, QwpQueryClient.QWP_MAX_VERSION);
+        Assert.assertEquals(3, QwpQueryClient.QWP_MAX_VERSION);
     }
 
     @Test
