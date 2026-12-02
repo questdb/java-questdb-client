@@ -424,6 +424,39 @@ public class QwpColumnBatch {
     }
 
     /**
+     * Returns the upper bound of an INTERVAL value, inclusive, in the unit
+     * {@link #getIntervalUnit} names. A bound of {@code Long.MIN_VALUE} is NULL.
+     * Caller must know the column is INTERVAL.
+     */
+    public long getIntervalHi(int col, int row) {
+        QwpColumnLayout l = columnLayouts.getQuick(col);
+        if (isLayoutNull(l, row)) return 0L;
+        return Unsafe.getUnsafe().getLong(l.valuesAddr + 16L * l.denseIndex(row) + 8L);
+    }
+
+    /**
+     * Returns the lower bound of an INTERVAL value, inclusive, in the unit
+     * {@link #getIntervalUnit} names. A bound of {@code Long.MIN_VALUE} is NULL.
+     * Caller must know the column is INTERVAL.
+     */
+    public long getIntervalLo(int col, int row) {
+        QwpColumnLayout l = columnLayouts.getQuick(col);
+        if (isLayoutNull(l, row)) return 0L;
+        return Unsafe.getUnsafe().getLong(l.valuesAddr + 16L * l.denseIndex(row));
+    }
+
+    /**
+     * Unit of the bounds of an INTERVAL column:
+     * {@link QwpConstants#INTERVAL_UNIT_MICROS} for TIMESTAMP bounds,
+     * {@link QwpConstants#INTERVAL_UNIT_NANOS} for TIMESTAMP_NS bounds, or
+     * {@link QwpConstants#INTERVAL_UNIT_RAW} for plain integers. Same across
+     * every row in the batch. Undefined for non-INTERVAL columns.
+     */
+    public byte getIntervalUnit(int col) {
+        return columns.getQuick(col).intervalUnit;
+    }
+
+    /**
      * Zero-allocation read of a LONG256 or DECIMAL256 value. Copies all four
      * 64-bit words into {@code sink} in a single call. Returns {@code true}
      * on a hit, {@code false} for NULL rows (the sink is left untouched).
@@ -712,6 +745,8 @@ public class QwpColumnBatch {
      *   <li>STRING / VARCHAR: points to the (N+1) x uint32 offsets array; use  for the bytes region.</li>
      *   <li>GEOHASH: {@code ceil(precisionBits / 8)} bytes per value; index by {@code nonNullIndex(col)[row] * bytesPerValue}.</li>
      *   <li>DECIMAL64/128/256: the scale byte has already been consumed; this is the first unscaled value.</li>
+     *   <li>INTERVAL: 16 bytes per value, lo then hi; the unit byte has already been consumed.</li>
+     *   <li>NULL: 0 -- the column carries no values.</li>
      *   <li>SYMBOL: not meaningful -- use {@link #getStrA} / {@link #getStrB} instead.</li>
      *   <li>ARRAY: not meaningful -- use the per-row {@code arrayRowAddr} accessors (forthcoming).</li>
      * </ul>

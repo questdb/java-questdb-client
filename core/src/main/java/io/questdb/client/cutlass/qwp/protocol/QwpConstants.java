@@ -37,6 +37,11 @@ public final class QwpConstants {
      */
     public static final String CLIENT_ID = "java/1.0.2";
     /**
+     * The highest QWP version the query client speaks, {@link #VERSION_2}. The
+     * sender stays at {@link #VERSION}.
+     */
+    public static final byte EGRESS_MAX_VERSION = 2;
+    /**
      * Flag bit: defer WAL commit. The server appends rows to WAL writers
      * but skips the commit until a subsequent message without this flag.
      */
@@ -64,6 +69,21 @@ public final class QwpConstants {
      * Size of the message header in bytes.
      */
     public static final int HEADER_SIZE = 12;
+    /**
+     * {@link #TYPE_INTERVAL} unit: the bounds are TIMESTAMP values, microseconds
+     * since the epoch.
+     */
+    public static final byte INTERVAL_UNIT_MICROS = 1;
+    /**
+     * {@link #TYPE_INTERVAL} unit: the bounds are TIMESTAMP_NS values,
+     * nanoseconds since the epoch.
+     */
+    public static final byte INTERVAL_UNIT_NANOS = 2;
+    /**
+     * {@link #TYPE_INTERVAL} unit: the bounds are plain integers, as the
+     * {@code lo:hi} range that slices arrays makes them.
+     */
+    public static final byte INTERVAL_UNIT_RAW = 0;
     /**
      * Magic bytes for QWP v1 message: "QWP1" (ASCII).
      */
@@ -179,6 +199,15 @@ public final class QwpConstants {
      */
     public static final byte TYPE_INT = 0x04;
     /**
+     * Column type: INTERVAL, two int64 bounds, both inclusive, in the unit
+     * {@code QwpColumnBatch.getIntervalUnit} names. Query results carry it on a
+     * connection that negotiated {@link #VERSION_2}. Wire format: the null flag
+     * and bitmap, a 1-byte unit ({@link #INTERVAL_UNIT_RAW},
+     * {@link #INTERVAL_UNIT_MICROS} or {@link #INTERVAL_UNIT_NANOS}), then lo
+     * and hi, little-endian, for each non-null value.
+     */
+    public static final byte TYPE_INTERVAL = 0x19;
+    /**
      * Column type: IPv4 (32-bit address). Wire format: 4 bytes LE, identical to INT.
      * NULL is signalled via the standard null bitmap.
      */
@@ -196,6 +225,13 @@ public final class QwpConstants {
      * Wire format: [nDims (1B)] [dim1_len (4B)]...[dimN_len (4B)] [flattened values (LE)]
      */
     public static final byte TYPE_LONG_ARRAY = 0x12;
+    /**
+     * Column type: NULL, the type of an untyped NULL such as the {@code NULL}
+     * and {@code NaN} literals, whose every value is NULL. Query results carry
+     * it on a connection that negotiated {@link #VERSION_2}. Wire format:
+     * nothing, the column has no data in a table block, not even the null flag.
+     */
+    public static final byte TYPE_NULL = 0x1A;
     /**
      * Column type: SHORT (int16, little-endian).
      */
@@ -223,12 +259,20 @@ public final class QwpConstants {
      */
     public static final byte TYPE_VARCHAR = 0x0F;
     /**
-     * The QWP protocol version. The wire carries it in the per-frame header at
-     * offset 4; both directions write {@code 1} and validate {@code == 1}. The
-     * {@code X-QWP-Max-Version} handshake header still negotiates the version,
-     * leaving room for a future bump.
+     * The first QWP protocol version, and the only one ingress speaks. The wire
+     * carries the version in the per-frame header at offset 4; on ingress both
+     * directions write {@code 1} and validate {@code == 1}. The
+     * {@code X-QWP-Max-Version} handshake header negotiates it; the query
+     * endpoint goes up to {@link #EGRESS_MAX_VERSION}.
      */
     public static final byte VERSION = 1;
+    /**
+     * QWP version 2, which only the query endpoint negotiates. Its query
+     * results may carry INTERVAL and NULL columns, {@link #TYPE_INTERVAL} and
+     * {@link #TYPE_NULL}. On a version 1 connection a query whose result has a
+     * column of either type fails.
+     */
+    public static final byte VERSION_2 = 2;
 
     private QwpConstants() {
         // utility class
@@ -266,6 +310,7 @@ public final class QwpConstants {
                 return 8;
             case TYPE_UUID:
             case TYPE_DECIMAL128:
+            case TYPE_INTERVAL:
                 return 16;
             case TYPE_LONG256:
             case TYPE_DECIMAL256:
@@ -349,6 +394,12 @@ public final class QwpConstants {
             case TYPE_DECIMAL256:
                 name = "DECIMAL256";
                 break;
+            case TYPE_INTERVAL:
+                name = "INTERVAL";
+                break;
+            case TYPE_NULL:
+                name = "NULL";
+                break;
             default:
                 name = "UNKNOWN(" + (int) typeCode + ")";
                 break;
@@ -378,6 +429,7 @@ public final class QwpConstants {
                 (int) typeCode == TYPE_LONG256 ||
                 (int) typeCode == TYPE_DECIMAL64 ||
                 (int) typeCode == TYPE_DECIMAL128 ||
-                (int) typeCode == TYPE_DECIMAL256;
+                (int) typeCode == TYPE_DECIMAL256 ||
+                (int) typeCode == TYPE_INTERVAL;
     }
 }

@@ -139,6 +139,13 @@ public class TypedResultExample {
                         .append(batch.getDecimal128Low(col, row)).append(',')
                         .append(batch.getDecimal128High(col, row)).append(')');
                 break;
+            case QwpConstants.TYPE_INTERVAL:
+                // both bounds included, in the unit getIntervalUnit(col) names
+                out.append('[').append(batch.getIntervalLo(col, row))
+                        .append(", ").append(batch.getIntervalHi(col, row)).append(']');
+                break;
+            // A TYPE_NULL column, the type of an untyped NULL such as SELECT NULL,
+            // never gets here: isNull() is true for its every cell.
             default:
                 out.append("(type 0x").append(Integer.toHexString(type & 0xFF)).append(")");
                 break;

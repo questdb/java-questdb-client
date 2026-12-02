@@ -103,7 +103,8 @@ public class ColumnView {
      * Per-value stride in bytes for fixed-width types, including GEOHASH (where
      * stride is {@code ceil(precisionBits / 8)}). Returns 0 for BOOLEAN
      * (bit-packed, 8 values per byte) and -1 for variable-width types
-     * (STRING, VARCHAR, BINARY, SYMBOL, ARRAY, DOUBLE_ARRAY, LONG_ARRAY).
+     * (STRING, VARCHAR, BINARY, SYMBOL, ARRAY, DOUBLE_ARRAY, LONG_ARRAY) and
+     * for NULL, which carries no values.
      * Combine with {@link #valuesAddr()} and {@link #nonNullCount()} to walk
      * the dense values array directly.
      */
@@ -262,6 +263,22 @@ public class ColumnView {
     public int getIntValue(int row) {
         if (QwpColumnBatch.isLayoutNull(layout, row)) return 0;
         return Unsafe.getUnsafe().getInt(layout.valuesAddr + 4L * layout.denseIndex(row));
+    }
+
+    /**
+     * @see QwpColumnBatch#getIntervalHi(int, int)
+     */
+    public long getIntervalHi(int row) {
+        if (QwpColumnBatch.isLayoutNull(layout, row)) return 0L;
+        return Unsafe.getUnsafe().getLong(layout.valuesAddr + 16L * layout.denseIndex(row) + 8L);
+    }
+
+    /**
+     * @see QwpColumnBatch#getIntervalLo(int, int)
+     */
+    public long getIntervalLo(int row) {
+        if (QwpColumnBatch.isLayoutNull(layout, row)) return 0L;
+        return Unsafe.getUnsafe().getLong(layout.valuesAddr + 16L * layout.denseIndex(row));
     }
 
     /**

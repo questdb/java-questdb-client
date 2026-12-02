@@ -34,6 +34,7 @@ import io.questdb.client.std.Unsafe;
 import io.questdb.client.std.Zstd;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 /**
  * Zero-alloc (after warmup) decoder for inbound QWP egress {@code RESULT_BATCH} frames.
@@ -51,6 +52,8 @@ import java.nio.charset.StandardCharsets;
  */
 public class QwpResultBatchDecoder implements QuietCloseable {
 
+    // A null bitmap of the largest batch, see allNullBitmapAddr.
+    private static final int ALL_NULL_BITMAP_BYTES = (QwpResultBatchDecoder.MAX_ROWS_PER_BATCH + 7) >>> 3;
     private static final int CONN_DICT_INITIAL_BYTES = 4096;
     private static final int CONN_DICT_INITIAL_ENTRIES = 512;
     /**
@@ -134,6 +137,14 @@ public class QwpResultBatchDecoder implements QuietCloseable {
     // interleave, this must become a map keyed by request_id; the single
     // querySchemaValid flag would otherwise mis-bind rows across queries.
     private final ObjList<QwpEgressColumnInfo> querySchema = new ObjList<>();
+    // NULL columns: a null bitmap with every bit set, sized for the largest
+    // batch, and a dense-index table of -1s, which every NULL column of a batch
+    // shares, so a batch of many NULL columns, which carry no bytes on the wire,
+    // costs one bitmap and one table rather than one per column. The bitmap is
+    // allocated once and never moves; the table grows by replacement, so a
+    // batch still holding the previous one keeps reading valid memory.
+    private long allNullBitmapAddr;
+    private int[] allNullIdx;
     private long connDictEntriesAddr;
     private int connDictEntriesCapacity;
     // Monotonic generation counter for the connection-scoped dict. Incremented
@@ -161,6 +172,9 @@ public class QwpResultBatchDecoder implements QuietCloseable {
     // TIMESTAMP / TIMESTAMP_NANOS / DATE columns are prefixed by a 1-byte
     // encoding discriminator (0x00 raw, 0x01 Gorilla).
     private boolean gorillaMode;
+    // QWP version the connection negotiated at the upgrade. Every RESULT_BATCH
+    // header must carry it; see setNegotiatedVersion().
+    private int negotiatedVersion = QwpConstants.VERSION;
     // True once the schema-bearing batch_seq == 0 of the current query has been
     // parsed into {@link #querySchema}. Reset by {@link #resetQuerySchema()} when
     // a new query starts, so a continuation batch can never bind to a stale schema.
@@ -194,6 +208,11 @@ public class QwpResultBatchDecoder implements QuietCloseable {
 
     @Override
     public void close() {
+        if (allNullBitmapAddr != 0) {
+            Unsafe.free(allNullBitmapAddr, ALL_NULL_BITMAP_BYTES, MemoryTag.NATIVE_DEFAULT);
+            allNullBitmapAddr = 0;
+        }
+        allNullIdx = null;
         if (connDictHeapAddr != 0) {
             Unsafe.free(connDictHeapAddr, connDictHeapCapacity, MemoryTag.NATIVE_DEFAULT);
             connDictHeapAddr = 0;
@@ -249,6 +268,15 @@ public class QwpResultBatchDecoder implements QuietCloseable {
      */
     public void resetQuerySchema() {
         querySchemaValid = false;
+    }
+
+    /**
+     * Sets the QWP version the connection negotiated at the upgrade, which
+     * every RESULT_BATCH header must carry. The I/O thread sets it before
+     * reading the first frame; it defaults to version 1.
+     */
+    public void setNegotiatedVersion(int negotiatedVersion) {
+        this.negotiatedVersion = negotiatedVersion;
     }
 
     // Pool helpers
@@ -325,9 +353,11 @@ public class QwpResultBatchDecoder implements QuietCloseable {
         if (magic != QwpConstants.MAGIC_MESSAGE) {
             throw new QwpDecodeException("bad magic 0x" + Integer.toHexString(magic));
         }
-        byte version = Unsafe.getUnsafe().getByte(payload + 4);
-        if (version != QwpConstants.VERSION) {
-            throw QwpProtocolVersionException.unsupported(version & 0xFF);
+        int version = Unsafe.getUnsafe().getByte(payload + 4) & 0xFF;
+        if (version != negotiatedVersion) {
+            throw version >= QwpConstants.VERSION && version <= QwpConstants.EGRESS_MAX_VERSION
+                    ? QwpProtocolVersionException.mismatch(version, negotiatedVersion)
+                    : QwpProtocolVersionException.unsupported(version);
         }
         byte flags = Unsafe.getUnsafe().getByte(payload + QwpConstants.HEADER_OFFSET_FLAGS);
         deltaMode = (flags & QwpConstants.FLAG_DELTA_SYMBOL_DICT) != 0;
@@ -643,8 +673,11 @@ public class QwpResultBatchDecoder implements QuietCloseable {
     }
 
     private long parseColumn(QwpColumnLayout layout, int rowCount, long p, long limit) throws QwpDecodeException {
-        p = parseNullSection(layout, rowCount, p, limit);
         byte wt = layout.info.wireType;
+        if (wt == QwpConstants.TYPE_NULL) {
+            return parseNullTypeColumn(layout, rowCount, p);
+        }
+        p = parseNullSection(layout, rowCount, p, limit);
         if (wt == QwpConstants.TYPE_BOOLEAN) {
             layout.valuesAddr = p;
             int bytes = (layout.nonNullCount + 7) >>> 3;
@@ -707,6 +740,15 @@ public class QwpResultBatchDecoder implements QuietCloseable {
         }
         if (wt == QwpConstants.TYPE_DOUBLE_ARRAY || wt == QwpConstants.TYPE_LONG_ARRAY) {
             return parseArrayColumn(layout, rowCount, p, limit);
+        }
+        if (wt == QwpConstants.TYPE_INTERVAL) {
+            if (p >= limit) throw new QwpDecodeException("truncated INTERVAL unit");
+            int unit = Unsafe.getUnsafe().getByte(p++) & 0xFF;
+            if (unit > QwpConstants.INTERVAL_UNIT_NANOS) {
+                throw new QwpDecodeException("INTERVAL unit out of range (0..2): " + unit);
+            }
+            layout.info.intervalUnit = (byte) unit;
+            return advanceFixed(layout, p, limit, 16);
         }
         throw new QwpDecodeException("unsupported wire type 0x" + Integer.toHexString(wt & 0xFF));
     }
@@ -811,7 +853,9 @@ public class QwpResultBatchDecoder implements QuietCloseable {
         int bitmapBytes = (rowCount + 7) >>> 3;
         if (p + bitmapBytes > limit) throw new QwpDecodeException("truncated null bitmap");
         layout.nullBitmapAddr = p;
-        layout.nonNullIdx = ensureIntArray(layout.nonNullIdx, rowCount);
+        // The NULL columns' shared table must stay all -1: a layout that
+        // served a NULL column before gets a table of its own.
+        layout.nonNullIdx = ensureIntArray(layout.nonNullIdx == allNullIdx ? null : layout.nonNullIdx, rowCount);
         int denseIdx = 0;
         for (int i = 0; i < rowCount; i++) {
             int bi = i >>> 3;
@@ -825,6 +869,27 @@ public class QwpResultBatchDecoder implements QuietCloseable {
         }
         layout.nonNullCount = denseIdx;
         return p + bitmapBytes;
+    }
+
+    /**
+     * NULL: the type of an untyped NULL, whose every row is NULL. The column
+     * has no data on the wire, not even the null flag, so nothing is consumed;
+     * the layout reads as a column whose null bitmap has every bit set.
+     */
+    private long parseNullTypeColumn(QwpColumnLayout layout, int rowCount, long p) {
+        if (allNullBitmapAddr == 0) {
+            allNullBitmapAddr = Unsafe.malloc(ALL_NULL_BITMAP_BYTES, MemoryTag.NATIVE_DEFAULT);
+            Unsafe.getUnsafe().setMemory(allNullBitmapAddr, ALL_NULL_BITMAP_BYTES, (byte) 0xFF);
+        }
+        if (allNullIdx == null || allNullIdx.length < rowCount) {
+            allNullIdx = new int[Math.max(rowCount, allNullIdx == null ? 16 : allNullIdx.length * 2)];
+            Arrays.fill(allNullIdx, -1);
+        }
+        layout.nullBitmapAddr = allNullBitmapAddr;
+        layout.nonNullIdx = allNullIdx;
+        layout.nonNullCount = 0;
+        layout.valuesAddr = 0;
+        return p;
     }
 
     /**

@@ -30,6 +30,7 @@ package io.questdb.client.cutlass.qwp.client;
  * methods on {@link QwpColumnBatch} (for example {@link QwpColumnBatch#getColumnName}).
  */
 class QwpEgressColumnInfo {
+    byte intervalUnit; // valid only for INTERVAL; set per-batch by QwpResultBatchDecoder.parseColumn
     String name;
     int precisionBits; // valid only for GEOHASH; set per-batch by QwpResultBatchDecoder.parseColumn
     int scale;         // valid only for DECIMAL*;  set per-batch by QwpResultBatchDecoder.parseColumn
@@ -38,9 +39,10 @@ class QwpEgressColumnInfo {
     void of(String name, byte wireType) {
         this.name = name;
         this.wireType = wireType;
-        // scale / precisionBits come from the per-batch column data section, not the schema.
-        // Reset here in case a schema slot is reused for a different schema.
+        // scale / precisionBits / intervalUnit come from the per-batch column data section,
+        // not the schema. Reset here in case a schema slot is reused for a different schema.
         this.scale = 0;
         this.precisionBits = 0;
+        this.intervalUnit = 0;
     }
 }

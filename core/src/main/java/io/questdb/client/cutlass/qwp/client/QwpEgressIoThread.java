@@ -413,6 +413,9 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
                 // query; invalidate any schema left from the prior query so a
                 // continuation batch can't bind rows to a stale schema.
                 decoder.resetQuerySchema();
+                // The upgrade fixed the connection's version; every RESULT_BATCH
+                // carries it.
+                decoder.setNegotiatedVersion(wsClient.getServerQwpVersion());
                 sendQueryRequest(req);
 
                 while (!currentQueryDone && !shutdown) {
@@ -669,9 +672,9 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
         try {
             decoder.decode(buf, payloadPtr, payloadLen);
         } catch (QwpDecodeException e) {
-            // Includes QwpProtocolVersionException: an out-of-range version
-            // byte mid-stream is frame corruption (the upgrade-time version
-            // is fixed for the connection), so it routes through the same
+            // Includes QwpProtocolVersionException: a version byte other than
+            // the negotiated one mid-stream is frame corruption (the upgrade-time
+            // version is fixed for the connection), so it routes through the same
             // transient transport-error path as any other decode failure.
             // The connect loop reconnects elsewhere; per failover.md §6 a
             // server that consistently emits garbage will surface as

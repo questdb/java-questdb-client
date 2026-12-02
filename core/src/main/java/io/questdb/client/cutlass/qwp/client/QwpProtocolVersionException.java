@@ -28,13 +28,21 @@ import io.questdb.client.std.Misc;
 import io.questdb.client.std.str.StringSink;
 
 /**
- * Server negotiated a QWP version other than {@code QwpConstants.VERSION}.
- * Terminal: version negotiation is cluster-wide, so failover masks the disagreement.
+ * A server frame carries a QWP version the client does not speak, or one other
+ * than the version the connection negotiated. Terminal: version negotiation is
+ * cluster-wide, so failover masks the disagreement.
  */
 public class QwpProtocolVersionException extends QwpDecodeException {
 
     public QwpProtocolVersionException(String message) {
         super(message);
+    }
+
+    public static QwpProtocolVersionException mismatch(int version, int negotiatedVersion) {
+        StringSink sink = Misc.getThreadLocalSink();
+        sink.put("frame version ").put(version)
+                .put(" does not match the negotiated version ").put(negotiatedVersion);
+        return new QwpProtocolVersionException(sink.toString());
     }
 
     public static QwpProtocolVersionException unsupported(int version) {

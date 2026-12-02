@@ -121,7 +121,12 @@ public class QwpQueryClient implements QuietCloseable {
      * sanity bound.
      */
     public static final int MAX_BATCH_ROWS_UPPER_BOUND = 1_048_576;
-    public static final int QWP_MAX_VERSION = QwpConstants.VERSION;
+    /**
+     * The highest QWP version the query client asks for. Version 2 adds INTERVAL
+     * and NULL result columns; a server that only speaks version 1 negotiates
+     * that, and fails a query whose result has a column of either type.
+     */
+    public static final int QWP_MAX_VERSION = QwpConstants.EGRESS_MAX_VERSION;
     public static final String TARGET_ANY = "any";
     public static final String TARGET_PRIMARY = "primary";
     public static final String TARGET_REPLICA = "replica";
