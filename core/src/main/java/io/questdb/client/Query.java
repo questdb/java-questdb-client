@@ -28,8 +28,10 @@ import io.questdb.client.cutlass.qwp.client.QwpBindSetter;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryOptions;
 import io.questdb.client.cutlass.qwp.client.QwpServerInfo;
+import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 
 import java.io.Closeable;
+import java.util.concurrent.TimeUnit;
 
 /**
  * A query handle leased from the {@link QuestDB} pool via
@@ -44,12 +46,13 @@ import java.io.Closeable;
  * creates one small lease handle per borrow (often scalar-replaced by the JIT
  * when used with try-with-resources).
  * <p>
- * Lifecycle: configure with {@link #sql}, optional {@link #binds} and
- * {@link #options}, and {@link #handler}, then call {@link #submit()} to obtain
- * a {@link Completion} and {@code await()} it before the next {@link #submit()}.
- * The query reads its SQL text, binds and handler while it runs, so do not
- * change them before {@code await()} returns. It takes its options when it is
- * submitted, so {@link #options} may set up the next query in the meantime.
+ * Lifecycle: configure with {@link #sql}, optional {@link #binds},
+ * {@link #timeout} and {@link #options}, and {@link #handler}, then call
+ * {@link #submit()} to obtain a {@link Completion} and {@code await()} it before
+ * the next {@link #submit()}. The query reads its SQL text, binds and handler
+ * while it runs, so do not change them before {@code await()} returns. It takes
+ * its timeout and options when it is submitted, so {@link #timeout} and
+ * {@link #options} may set up the next query in the meantime.
  * <p>
  * Thread safety: not thread-safe and single-flight -- one in-flight query per
  * handle. To run queries concurrently, borrow one handle per concurrent query.
@@ -83,6 +86,9 @@ public interface Query extends Closeable {
      * and the pool grows a fresh one on the next borrow. {@code close()}
      * therefore never blocks the caller unbounded, even when the server is slow
      * to honor the cancel.
+     * <p>
+     * A client whose connection failed is discarded. Any other client whose
+     * query has ended is returned to the pool at once.
      * <p>
      * Must NOT be called from a result handler: handlers run on the worker
      * thread, so {@code close()} would block waiting for a terminal event that
@@ -150,4 +156,33 @@ public interface Query extends Closeable {
      * before the first successful bind
      */
     QwpServerInfo serverInfo();
+
+    /**
+     * Sets the query timeout for subsequent {@link #submit()} calls on this
+     * handle, overriding the {@code query_timeout_ms} default from the
+     * connection string. It stays in effect until changed, and every borrow
+     * starts from the configured default.
+     * <p>
+     * The timeout overrides the server's default query timeout
+     * ({@code query.timeout}) for this query; the client sends it with the query
+     * and keeps no deadline of its own. The server stops the query when it can:
+     * the handler's {@code onError} then receives
+     * {@link QwpConstants#STATUS_QUERY_TIMEOUT}, {@link Completion#await()}
+     * throws a {@link QueryException} whose {@link QueryException#isTimeout()}
+     * is {@code true}, and the pooled connection serves the next query. Some
+     * statements cannot be stopped and run to completion. A server that does
+     * not support per-query timeouts applies its own default.
+     * <p>
+     * To bound how long the caller waits, use
+     * {@link Completion#await(long, TimeUnit)}, and {@link Completion#cancel()}
+     * to stop the query from the client side.
+     *
+     * @param timeout the timeout, {@code 0} to send none so the server's default
+     *                applies; a positive value below one millisecond counts as
+     *                one millisecond
+     * @param unit    the unit of {@code timeout}
+     * @return this handle
+     * @throws IllegalArgumentException when {@code timeout} is negative
+     */
+    Query timeout(long timeout, TimeUnit unit);
 }

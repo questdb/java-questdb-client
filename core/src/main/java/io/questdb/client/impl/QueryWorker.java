@@ -153,6 +153,10 @@ public final class QueryWorker {
      * generation first. Lease code must use {@link #cancelInFlight(long)}.
      */
     void cancelInFlight() {
+        // Remembered on the lease too: a submission still waiting for this worker
+        // (its thread still returning from the previous job) has not reached the
+        // client yet.
+        query.requestCancel();
         try {
             client.cancel();
         } catch (RuntimeException ignored) {
