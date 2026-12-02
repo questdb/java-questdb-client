@@ -52,8 +52,11 @@ import java.util.Arrays;
  */
 public class QwpResultBatchDecoder implements QuietCloseable {
 
-    // A null bitmap of the largest batch, see allNullBitmapAddr.
-    private static final int ALL_NULL_BITMAP_BYTES = (QwpResultBatchDecoder.MAX_ROWS_PER_BATCH + 7) >>> 3;
+    // Bounds of the all-NULL bitmap, see allNullBitmapAddr: it starts at 64
+    // bytes, which cover 512 rows, and grows up to the largest batch the
+    // decoder accepts.
+    private static final int ALL_NULL_BITMAP_MAX_BYTES = (QwpResultBatchDecoder.MAX_ROWS_PER_BATCH + 7) >>> 3;
+    private static final int ALL_NULL_BITMAP_MIN_BYTES = 64;
     private static final int CONN_DICT_INITIAL_BYTES = 4096;
     private static final int CONN_DICT_INITIAL_ENTRIES = 512;
     /**
@@ -137,13 +140,17 @@ public class QwpResultBatchDecoder implements QuietCloseable {
     // interleave, this must become a map keyed by request_id; the single
     // querySchemaValid flag would otherwise mis-bind rows across queries.
     private final ObjList<QwpEgressColumnInfo> querySchema = new ObjList<>();
-    // NULL columns: a null bitmap with every bit set, sized for the largest
-    // batch, and a dense-index table of -1s, which every NULL column of a batch
-    // shares, so a batch of many NULL columns, which carry no bytes on the wire,
-    // costs one bitmap and one table rather than one per column. The bitmap is
-    // allocated once and never moves; the table grows by replacement, so a
-    // batch still holding the previous one keeps reading valid memory.
+    // NULL columns: a null bitmap with every bit set and a dense-index table of
+    // -1s, which every NULL column of a batch shares, so a batch of many NULL
+    // columns, which carry no bytes on the wire, costs one bitmap and one table
+    // rather than one per column. Both grow with the largest NULL batch seen.
+    // The bitmap moves when it grows, as the connection dict and the zstd
+    // scratch do: a batch reads them only until the next decode. The table
+    // grows by replacement, and no layout writes into it, the current one or
+    // one it replaced: a column with NULL rows fills the table its layout owns,
+    // QwpColumnLayout.ownedNonNullIdx.
     private long allNullBitmapAddr;
+    private int allNullBitmapCapacity;
     private int[] allNullIdx;
     private long connDictEntriesAddr;
     private int connDictEntriesCapacity;
@@ -209,8 +216,9 @@ public class QwpResultBatchDecoder implements QuietCloseable {
     @Override
     public void close() {
         if (allNullBitmapAddr != 0) {
-            Unsafe.free(allNullBitmapAddr, ALL_NULL_BITMAP_BYTES, MemoryTag.NATIVE_DEFAULT);
+            Unsafe.free(allNullBitmapAddr, allNullBitmapCapacity, MemoryTag.NATIVE_DEFAULT);
             allNullBitmapAddr = 0;
+            allNullBitmapCapacity = 0;
         }
         allNullIdx = null;
         if (connDictHeapAddr != 0) {
@@ -243,7 +251,10 @@ public class QwpResultBatchDecoder implements QuietCloseable {
     /**
      * Decodes the RESULT_BATCH frame whose payload has been copied into {@code buffer}.
      * Populates {@code buffer.batch} and {@code buffer.layoutPool}. The resulting
-     * batch view stays valid as long as the buffer is not reused.
+     * batch view stays valid until this decoder decodes the next frame, into any
+     * buffer: that decode can move or overwrite the decoder-owned memory the
+     * view reads, such as the connection-scoped SYMBOL dictionary, the zstd
+     * scratch and the all-NULL bitmap.
      */
     public void decode(QwpBatchBuffer buffer) throws QwpDecodeException {
         decodePayload(buffer, buffer.getScratchAddr(), buffer.getPayloadLen());
@@ -845,6 +856,8 @@ public class QwpResultBatchDecoder implements QuietCloseable {
             // raw-API caller of {@code QwpColumnBatch.nonNullIndex(col)} can
             // distinguish "needs identity-fill" from "fully populated by a
             // prior with-nulls batch"; that path lazy-materialises on demand.
+            // The table the layout owns stays in ownedNonNullIdx for the next
+            // batch with NULL rows.
             layout.nullBitmapAddr = 0;
             layout.nonNullIdx = null;
             layout.nonNullCount = rowCount;
@@ -853,18 +866,20 @@ public class QwpResultBatchDecoder implements QuietCloseable {
         int bitmapBytes = (rowCount + 7) >>> 3;
         if (p + bitmapBytes > limit) throw new QwpDecodeException("truncated null bitmap");
         layout.nullBitmapAddr = p;
-        // The NULL columns' shared table must stay all -1: a layout that
-        // served a NULL column before gets a table of its own.
-        layout.nonNullIdx = ensureIntArray(layout.nonNullIdx == allNullIdx ? null : layout.nonNullIdx, rowCount);
+        // Fill the table the layout owns, never nonNullIdx: after a NULL column,
+        // that is a table NULL columns share, which must stay all -1.
+        int[] nonNullIdx = ensureIntArray(layout.ownedNonNullIdx, rowCount);
+        layout.ownedNonNullIdx = nonNullIdx;
+        layout.nonNullIdx = nonNullIdx;
         int denseIdx = 0;
         for (int i = 0; i < rowCount; i++) {
             int bi = i >>> 3;
             int bit = i & 7;
             byte bm = Unsafe.getUnsafe().getByte(p + bi);
             if ((bm & (1 << bit)) != 0) {
-                layout.nonNullIdx[i] = -1;
+                nonNullIdx[i] = -1;
             } else {
-                layout.nonNullIdx[i] = denseIdx++;
+                nonNullIdx[i] = denseIdx++;
             }
         }
         layout.nonNullCount = denseIdx;
@@ -877,9 +892,17 @@ public class QwpResultBatchDecoder implements QuietCloseable {
      * the layout reads as a column whose null bitmap has every bit set.
      */
     private long parseNullTypeColumn(QwpColumnLayout layout, int rowCount, long p) {
-        if (allNullBitmapAddr == 0) {
-            allNullBitmapAddr = Unsafe.malloc(ALL_NULL_BITMAP_BYTES, MemoryTag.NATIVE_DEFAULT);
-            Unsafe.getUnsafe().setMemory(allNullBitmapAddr, ALL_NULL_BITMAP_BYTES, (byte) 0xFF);
+        int bitmapBytes = (rowCount + 7) >>> 3;
+        // Allocated even for an empty batch: a NULL column always has a bitmap.
+        if (allNullBitmapAddr == 0 || allNullBitmapCapacity < bitmapBytes) {
+            int newCapacity = Math.min(
+                    Math.max(bitmapBytes, Math.max(ALL_NULL_BITMAP_MIN_BYTES, allNullBitmapCapacity * 2)),
+                    ALL_NULL_BITMAP_MAX_BYTES
+            );
+            allNullBitmapAddr = Unsafe.realloc(allNullBitmapAddr, allNullBitmapCapacity, newCapacity, MemoryTag.NATIVE_DEFAULT);
+            // realloc keeps the bytes already set
+            Unsafe.getUnsafe().setMemory(allNullBitmapAddr + allNullBitmapCapacity, newCapacity - allNullBitmapCapacity, (byte) 0xFF);
+            allNullBitmapCapacity = newCapacity;
         }
         if (allNullIdx == null || allNullIdx.length < rowCount) {
             allNullIdx = new int[Math.max(rowCount, allNullIdx == null ? 16 : allNullIdx.length * 2)];

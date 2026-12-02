@@ -527,6 +527,44 @@ public class QwpResultBatchDecoderColumnTypesTest {
     }
 
     @Test
+    public void testNullColumnAtEveryBatchSize() throws Exception {
+        // A NULL column frame carries no column data, so its size does not
+        // grow with the row count. NULL columns read the decoder's all-NULL
+        // bitmap and index table, which grow with the largest NULL batch seen.
+        // The sizes cross a bitmap byte (8, 9 rows), the table's first 16
+        // entries (16, 17), the bitmap's first 64 bytes (512, 513), the largest
+        // batch the server sends (16_384) and the largest one the decoder
+        // accepts (1_048_576), whose bitmap caps the growth, with smaller
+        // batches after the larger ones.
+        int[][] cases = {
+                // rows, bytes of bitmap the decoder holds after the batch
+                {0, 64}, {1, 64}, {8, 64}, {9, 64}, {16, 64}, {17, 64}, {512, 64}, {513, 128},
+                {16_384, 2_048}, {3, 2_048}, {600_000, 75_000}, {1_048_576, 131_072}, {100_000, 131_072}
+        };
+        TestUtils.assertMemoryLeak(() -> withDecoder(256, (decoder, buffer, staging) -> {
+            decoder.setNegotiatedVersion(QwpConstants.VERSION_2);
+            long nativeBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+            for (int[] c : cases) {
+                int rows = c[0];
+                long p = startSingleColumnFrame(staging, QwpConstants.VERSION_2, "n", QwpConstants.TYPE_NULL, rows);
+                buffer.copyFromPayload(staging, (int) (p - staging));
+                decoder.decode(buffer);
+                QwpColumnBatch batch = batchOf(buffer);
+                Assert.assertEquals(rows, batch.getRowCount());
+                Assert.assertEquals(0, batch.nonNullCount(0));
+                int[] nonNullIndex = batch.nonNullIndex(0);
+                for (int r = 0; r < rows; r++) {
+                    if (!batch.isNull(0, r) || nonNullIndex[r] != -1) {
+                        Assert.fail("rows " + rows + ", row " + r + " is not NULL");
+                    }
+                }
+                Assert.assertEquals("bitmap after " + rows + " rows", c[1],
+                        Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT) - nativeBefore);
+            }
+        }));
+    }
+
+    @Test
     public void testNullColumnCarriesNoData() throws Exception {
         TestUtils.assertMemoryLeak(() -> withDecoder(256, (decoder, buffer, staging) -> {
             decoder.setNegotiatedVersion(QwpConstants.VERSION_2);
@@ -578,28 +616,6 @@ public class QwpResultBatchDecoderColumnTypesTest {
     }
 
     @Test
-    public void testNullColumnEveryRowIsNullAtAnyBatchSize() throws Exception {
-        TestUtils.assertMemoryLeak(() -> withDecoder(256, (decoder, buffer, staging) -> {
-            decoder.setNegotiatedVersion(QwpConstants.VERSION_2);
-            // A NULL column frame carries no column data, so its size does not
-            // grow with the row count. The sizes cross the boundaries of the
-            // layout's bitmap: a byte, and its first allocation of 64 bytes.
-            int[] rowCounts = {0, 1, 7, 8, 9, 511, 512, 513, 100_000, 3};
-            for (int rows : rowCounts) {
-                long p = startSingleColumnFrame(staging, QwpConstants.VERSION_2, "n", QwpConstants.TYPE_NULL, rows);
-                buffer.copyFromPayload(staging, (int) (p - staging));
-                decoder.decode(buffer);
-                QwpColumnBatch batch = batchOf(buffer);
-                Assert.assertEquals(rows, batch.getRowCount());
-                Assert.assertEquals(0, batch.nonNullCount(0));
-                for (int r = 0; r < rows; r++) {
-                    Assert.assertTrue("rows " + rows + ", row " + r, batch.isNull(0, r));
-                }
-            }
-        }));
-    }
-
-    @Test
     public void testNullColumnIndexSurvivesLayoutReuse() throws Exception {
         TestUtils.assertMemoryLeak(() -> withDecoder(256, (decoder, buffer, staging) -> {
             decoder.setNegotiatedVersion(QwpConstants.VERSION_2);
@@ -629,6 +645,83 @@ public class QwpResultBatchDecoderColumnTypesTest {
             decoder.decode(buffer);
             assertAllNull(batchOf(buffer), 0, 4);
         }));
+    }
+
+    @Test
+    public void testNullColumnTableGrowthLeavesEveryColumnItsOwnIndex() throws Exception {
+        // NULL columns share the decoder's index table, which grows by
+        // replacement. Layout slots that pointed at the replaced table must not
+        // take it as their own: two nullable columns of a later batch would
+        // then fill one table and read each other's dense indexes. The table
+        // grows on a batch that covers only slot 0 of the same buffer, or in
+        // another buffer of the I/O thread's pool.
+        String[] names = {"a", "b", "c"};
+        byte[] nullTypes = {QwpConstants.TYPE_NULL, QwpConstants.TYPE_NULL, QwpConstants.TYPE_NULL};
+        byte[] longTypes = {QwpConstants.TYPE_LONG, QwpConstants.TYPE_LONG, QwpConstants.TYPE_LONG};
+        // each column is NULL in another row
+        Long[][] values = {
+                {null, 11L, 12L, 13L},
+                {20L, null, 22L, 23L},
+                {30L, 31L, null, 33L}
+        };
+        int[][] nonNullIndexes = {
+                {-1, 0, 1, 2},
+                {0, -1, 1, 2},
+                {0, 1, -1, 2}
+        };
+        TestUtils.assertMemoryLeak(() -> {
+            for (boolean isGrowthInOtherBuffer : new boolean[]{false, true}) {
+                withDecoder(256, (decoder, buffer, staging) -> {
+                    try (QwpBatchBuffer otherBuffer = new QwpBatchBuffer(256)) {
+                        decoder.setNegotiatedVersion(QwpConstants.VERSION_2);
+                        long p = startFrame(staging, QwpConstants.VERSION_2, 4, names, nullTypes);
+                        buffer.copyFromPayload(staging, (int) (p - staging));
+                        decoder.decode(buffer);
+                        for (int col = 0; col < names.length; col++) {
+                            assertAllNull(batchOf(buffer), col, 4);
+                        }
+
+                        // a NULL batch with more rows than the table holds
+                        decoder.resetQuerySchema();
+                        QwpBatchBuffer growthBuffer = isGrowthInOtherBuffer ? otherBuffer : buffer;
+                        p = startSingleColumnFrame(staging, QwpConstants.VERSION_2, "n", QwpConstants.TYPE_NULL, 100);
+                        growthBuffer.copyFromPayload(staging, (int) (p - staging));
+                        decoder.decode(growthBuffer);
+                        assertAllNull(batchOf(growthBuffer), 0, 100);
+
+                        decoder.resetQuerySchema();
+                        p = startFrame(staging, QwpConstants.VERSION_2, 4, names, longTypes);
+                        for (Long[] column : values) {
+                            p = putLongColumn(p, column);
+                        }
+                        buffer.copyFromPayload(staging, (int) (p - staging));
+                        decoder.decode(buffer);
+                        QwpColumnBatch batch = batchOf(buffer);
+                        for (int col = 0; col < names.length; col++) {
+                            String label = "growth in " + (isGrowthInOtherBuffer ? "another" : "the same")
+                                    + " buffer, column " + names[col];
+                            Assert.assertArrayEquals(label, nonNullIndexes[col], Arrays.copyOf(batch.nonNullIndex(col), 4));
+                            for (int row = 0; row < 4; row++) {
+                                Long value = values[col][row];
+                                Assert.assertEquals(label + ", row " + row, value == null, batch.isNull(col, row));
+                                if (value != null) {
+                                    Assert.assertEquals(label + ", row " + row, value.longValue(), batch.getLongValue(col, row));
+                                }
+                            }
+                        }
+
+                        // the table NULL columns share holds no dense index
+                        decoder.resetQuerySchema();
+                        p = startFrame(staging, QwpConstants.VERSION_2, 100, names, nullTypes);
+                        buffer.copyFromPayload(staging, (int) (p - staging));
+                        decoder.decode(buffer);
+                        for (int col = 0; col < names.length; col++) {
+                            assertAllNull(batchOf(buffer), col, 100);
+                        }
+                    }
+                });
+            }
+        });
     }
 
     @Test
@@ -1375,6 +1468,30 @@ public class QwpResultBatchDecoderColumnTypesTest {
         return p + 8;
     }
 
+    /**
+     * Writes the body of a LONG column, one value per row, where a null value
+     * is NULL: the null flag, the null bitmap when there are NULLs, then the
+     * non-NULL values.
+     */
+    private static long putLongColumn(long p, Long... values) {
+        byte[] nullBitmap = new byte[(values.length + 7) >>> 3];
+        boolean hasNulls = false;
+        for (int row = 0; row < values.length; row++) {
+            if (values[row] == null) {
+                nullBitmap[row >>> 3] |= (byte) (1 << (row & 7));
+                hasNulls = true;
+            }
+        }
+        p = putByte(p, (byte) (hasNulls ? 1 : 0));
+        if (hasNulls) {
+            for (byte b : nullBitmap) p = putByte(p, b);
+        }
+        for (Long value : values) {
+            if (value != null) p = putLong(p, value);
+        }
+        return p;
+    }
+
     private static long putShort(long p, short v) {
         Unsafe.getUnsafe().putShort(p, v);
         return p + 2;
@@ -1390,6 +1507,28 @@ public class QwpResultBatchDecoderColumnTypesTest {
     }
 
     /**
+     * Begins the RESULT_BATCH frame of the first batch of a query, with the
+     * schema of {@code colNames} and {@code wireTypes}, and writes everything up
+     * to but NOT including the column bodies, which the caller writes in column
+     * order. The returned position points at where the first column body
+     * starts.
+     */
+    private static long startFrame(long buf, byte version, int rowCount, String[] colNames, byte[] wireTypes) {
+        long p = buf;
+        p = writeHeader(p, (byte) 0, version);
+        p = putByte(p, (byte) 0x11);
+        p = putLong(p, 1L);
+        p = putVarint(p, 0L);                      // batch_seq
+        p = putVarint(p, 0L);                      // table_name_len
+        p = putVarint(p, rowCount);
+        p = putVarint(p, colNames.length);         // column_count
+        for (int col = 0; col < colNames.length; col++) {
+            p = putColumnDef(p, colNames[col], wireTypes[col]);
+        }
+        return p;
+    }
+
+    /**
      * Begins a single-column RESULT_BATCH frame and writes everything up to but
      * NOT including the column body (caller writes null_flag + values). The
      * returned position points at where the column body starts.
@@ -1399,19 +1538,7 @@ public class QwpResultBatchDecoderColumnTypesTest {
     }
 
     private static long startSingleColumnFrame(long buf, byte version, String colName, byte wireType, int rowCount) {
-        long p = buf;
-        p = writeHeader(p, (byte) 0, version);
-        p = putByte(p, (byte) 0x11);
-        p = putLong(p, 1L);
-        p = putVarint(p, 0L);                      // batch_seq
-        p = putVarint(p, 0L);                      // table_name_len
-        p = putVarint(p, rowCount);
-        p = putVarint(p, 1L);                      // column_count
-        byte[] nameBytes = colName.getBytes(StandardCharsets.UTF_8);
-        p = putVarint(p, nameBytes.length);
-        for (byte b : nameBytes) p = putByte(p, b);
-        p = putByte(p, wireType);
-        return p;
+        return startFrame(buf, version, rowCount, new String[]{colName}, new byte[]{wireType});
     }
 
     private static void withDecoder(int bufferSize, BatchTest body) throws Exception {
