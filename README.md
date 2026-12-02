@@ -219,8 +219,34 @@ try (Query q = db.borrowQuery()) {
 
 ### Cancel or Time Out a Query
 
-`submit()` returns a `Completion`. `await(timeout, unit)` returns `false` if the query is still in flight; `cancel()`
-stops it.
+Give a query a timeout with `timeout(...)`, or every query a default with `query_timeout_ms` in the configuration
+string. It overrides the server's default query timeout (`query.timeout`) for that query: the client sends it with the
+query, and the server stops the query when it can. `await()` then throws a `QueryException` whose `isTimeout()` is
+`true`, and the pooled connection stays open for the next query.
+
+```java
+import io.questdb.client.QueryException;
+
+try (Query q = db.borrowQuery()) {
+    q.sql("SELECT * FROM big_table ORDER BY ts")
+            .handler(handler)
+            .timeout(5, TimeUnit.SECONDS);
+    try {
+        q.submit().await();
+    } catch (QueryException e) {
+        if (!e.isTimeout()) {
+            throw e;
+        }
+        // the server stopped the query after 5 seconds
+    }
+}
+```
+
+The client keeps no deadline of its own: it waits for the server's answer however long it takes. Some statements
+cannot be stopped and run to completion. A server that does not support per-query timeouts applies its own default.
+
+`submit()` returns a `Completion`. `await(timeout, unit)` only bounds the wait: it returns `false` while the query keeps
+running. `cancel()` stops the query.
 
 ```java
 import io.questdb.client.Completion;
@@ -713,6 +739,7 @@ schema::key1=value1;key2=value2;
 | `query_pool_min`         | `1`     | Minimum query connections kept warm (`0` under `lazy_connect`)                 |
 | `query_pool_max`         | `4`     | Maximum query connections                                                      |
 | `acquire_timeout_ms`     | `5000`  | How long `borrowSender()`/`borrowQuery()` waits for a free slot                |
+| `query_close_timeout_ms` | `5000`  | How long `Query.close()` waits for a running query                             |
 | `idle_timeout_ms`        | `60000` | How long a pooled connection may stay idle before it is reaped                 |
 | `max_lifetime_ms`        | `1800000` | Maximum lifetime of a pooled connection before it is recycled                |
 
@@ -727,6 +754,12 @@ Applied by the query pool to select and fail over between the nodes in the `addr
 | `zone`      |         | Prefer same-zone endpoints for `target=any`/`replica` (opaque, case-insensitive)         |
 | `client_id` |         | Opaque client identifier surfaced server-side for observability                          |
 
+### Query keys
+
+| Key                | Default | Description                                                                                |
+| ------------------ | ------- | ------------------------------------------------------------------------------------------ |
+| `query_timeout_ms` | `0`     | Default per-query server timeout in milliseconds (`0` = server default); override per query with `timeout()` |
+
 The ingest side also accepts store-and-forward and reconnection tuning keys (`auto_flush_*`, `initial_connect_retry`,
 `reconnect_*`, `request_durable_ack`, `sf_*`, `max_frame_rejections`, `poison_min_escalation_window_millis`, …) and
 the schema-aware keys `schema_mode` (`auto`, `strict`, `off`, documented on `Sender.SchemaMode`) and
@@ -736,8 +769,11 @@ the schema-aware keys `schema_mode` (`auto`, `strict`, `off`, documented on `Sen
 is the minimum working set every live sender keeps: two segments (`2 × sf_max_segment_bytes`, 8 MiB by default).
 `sf_durability=periodic` checkpoints mmap-published data in the background; `sf_sync_interval_millis` defaults to `5000`
 in that mode. The interval is a target cadence: JVM scheduling and storage-sync latency add to the actual loss window.
-Use `request_durable_ack=on` when end-to-end server durability is also required. See the
-[QuestDB documentation](https://questdb.com/docs/) for the full reference.
+Use `request_durable_ack=on` when end-to-end server durability is also required. `owned_by=<group>` names the owner
+of the tables and columns the sender auto-creates, like `OWNED BY` in SQL (QuestDB Enterprise): the server grants them to
+that group instead of the authenticated user, and an external user, such as one signed in with OpenID Connect, must name
+one of its groups to auto-create anything. See the [QuestDB documentation](https://questdb.com/docs/) for the full
+reference.
 
 ## Requirements
 

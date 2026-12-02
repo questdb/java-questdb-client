@@ -78,6 +78,7 @@ import io.questdb.client.std.ObjList;
 import io.questdb.client.std.QuietCloseable;
 import io.questdb.client.std.bytes.DirectByteSlice;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -666,6 +667,9 @@ public class QwpWebSocketSender implements Sender {
     private long reconnectMaxDurationMillis =
             CursorWebSocketSendLoop.DEFAULT_RECONNECT_MAX_DURATION_MILLIS;
     private int durableAckTiers;
+    // Owner of the tables and columns this sender auto-creates, sent as X-QWP-Owned-By on every upgrade, or
+    // null. Set once before the first connect, like durableAckTiers.
+    private String ownedBy;
     // nanoClock reading taken before a flush publishes; see recordSchemaFramesAfterFlush().
     private long schemaFlushNanos;
     // Row-encoding contract when a schema is not obtainable; see
@@ -1266,31 +1270,7 @@ public class QwpWebSocketSender implements Sender {
     }
 
     /**
-     * Master connect entry point — also accepts the poison-frame detector
-     * threshold ({@code max_frame_rejections}) and the symbol-dictionary
-     * recycle knobs ({@code symbol_dict_reset}, {@code symbol_dict_reset_threshold},
-     * {@code symbol_dict_reset_max_wait_millis}): consecutive server-active
-     * rejections of the same head-of-line frame, with no ack progress in
-     * between, before the loop escalates to a typed terminal. Also takes the
-     * idle keepalive PING cadence ({@code keepalive_interval_millis}), and the
-     * schema contract ({@code schema_mode}) with its lookup budget
-     * ({@code schema_wait_millis}).
-     * <p>
-     * Named apart from {@code connect} for the reason given on
-     * {@link #connectWithCredentialSupplier(List, ClientTlsConfiguration, int, int, long, Supplier,
-     * int, CursorSendEngine, long, long, long, long, Sender.InitialConnectMode, SenderErrorHandler,
-     * int, long, long, int, SenderConnectionListener, int)}.
-     * <p>
-     * Recycling requires a non-null engine rebuild factory installed via
-     * {@link #setEngineRebuildFactory(EngineRebuildFactory)};
-     * {@link io.questdb.client.Sender.LineSenderBuilder#build() Sender.LineSenderBuilder.build()}
-     * installs one automatically for WebSocket senders.
-     * <p>
-     * {@code symbolDictResetThresholdSymbols} must be between {@code 1} and half of
-     * {@link QwpConstants#MAX_SYMBOL_DICTIONARY_SIZE}, and {@code symbolDictResetMaxWaitMillis} between
-     * {@code 0} (never wait) and {@code Long.MAX_VALUE / 1_000_000}: the ranges the builder enforces.
-     *
-     * @throws LineSenderException if either recycle setting is out of range
+     * As the master overload below, with no {@code owned_by} override.
      */
     public static QwpWebSocketSender connectWithCredentialSupplier(
             List<Endpoint> endpoints,
@@ -1323,6 +1303,110 @@ public class QwpWebSocketSender implements Sender {
             Sender.SchemaMode schemaMode,
             long schemaWaitMillis
     ) {
+        return connectWithCredentialSupplier(endpoints, tlsConfig, autoFlushRows, autoFlushBytes,
+                autoFlushIntervalNanos, authorizationHeaderSupplier, durableAckTiers,
+                cursorEngine, closeFlushTimeoutMillis, reconnectMaxDurationMillis,
+                reconnectInitialBackoffMillis, reconnectMaxBackoffMillis,
+                initialConnectMode, errorHandler, errorInboxCapacity,
+                durableAckKeepaliveIntervalMillis, authTimeoutMs, connectTimeoutMs,
+                connectionListener, connectionListenerInboxCapacity,
+                maxFrameRejections, poisonMinEscalationWindowMillis,
+                catchUpCapGapMinEscalationWindowMillis, symbolDictResetEnabled,
+                symbolDictResetThresholdSymbols, symbolDictResetMaxWaitMillis,
+                keepaliveIntervalMillis, null, schemaMode, schemaWaitMillis);
+    }
+
+    /**
+     * As the master overload below, with the default {@link Sender.SchemaMode#AUTO}
+     * schema contract and default schema wait.
+     */
+    public static QwpWebSocketSender connectWithCredentialSupplier(
+            List<Endpoint> endpoints,
+            ClientTlsConfiguration tlsConfig,
+            int autoFlushRows,
+            int autoFlushBytes,
+            long autoFlushIntervalNanos,
+            Supplier<String> authorizationHeaderSupplier,
+            int durableAckTiers,
+            CursorSendEngine cursorEngine,
+            long closeFlushTimeoutMillis,
+            long reconnectMaxDurationMillis,
+            long reconnectInitialBackoffMillis,
+            long reconnectMaxBackoffMillis,
+            Sender.InitialConnectMode initialConnectMode,
+            SenderErrorHandler errorHandler,
+            int errorInboxCapacity,
+            long durableAckKeepaliveIntervalMillis,
+            long authTimeoutMs,
+            int connectTimeoutMs,
+            SenderConnectionListener connectionListener,
+            int connectionListenerInboxCapacity,
+            int maxFrameRejections,
+            long poisonMinEscalationWindowMillis,
+            long catchUpCapGapMinEscalationWindowMillis,
+            boolean symbolDictResetEnabled,
+            int symbolDictResetThresholdSymbols,
+            long symbolDictResetMaxWaitMillis,
+            long keepaliveIntervalMillis,
+            @Nullable String ownedBy
+    ) {
+        return connectWithCredentialSupplier(endpoints, tlsConfig, autoFlushRows, autoFlushBytes,
+                autoFlushIntervalNanos, authorizationHeaderSupplier, durableAckTiers,
+                cursorEngine, closeFlushTimeoutMillis, reconnectMaxDurationMillis,
+                reconnectInitialBackoffMillis, reconnectMaxBackoffMillis,
+                initialConnectMode, errorHandler, errorInboxCapacity,
+                durableAckKeepaliveIntervalMillis, authTimeoutMs, connectTimeoutMs,
+                connectionListener, connectionListenerInboxCapacity,
+                maxFrameRejections, poisonMinEscalationWindowMillis,
+                catchUpCapGapMinEscalationWindowMillis, symbolDictResetEnabled,
+                symbolDictResetThresholdSymbols, symbolDictResetMaxWaitMillis,
+                keepaliveIntervalMillis, ownedBy, Sender.SchemaMode.AUTO, DEFAULT_SCHEMA_WAIT_MILLIS);
+    }
+
+    /**
+     * Master connect entry point — accepts the poison-frame detector threshold,
+     * symbol-dictionary recycle knobs, idle keepalive PING cadence, auto-create owner
+     * ({@code owned_by}), and schema contract ({@code schema_mode}, {@code schema_wait_millis}).
+     * <p>
+     * Named apart from {@code connect} for the reason given on
+     * {@link #connectWithCredentialSupplier(List, ClientTlsConfiguration, int, int, long, Supplier,
+     * int, CursorSendEngine, long, long, long, long, Sender.InitialConnectMode, SenderErrorHandler,
+     * int, long, long, int, SenderConnectionListener, int)}.
+     *
+     * @throws LineSenderException if a symbol-dictionary recycle setting is out of range
+     */
+    public static QwpWebSocketSender connectWithCredentialSupplier(
+            List<Endpoint> endpoints,
+            ClientTlsConfiguration tlsConfig,
+            int autoFlushRows,
+            int autoFlushBytes,
+            long autoFlushIntervalNanos,
+            Supplier<String> authorizationHeaderSupplier,
+            int durableAckTiers,
+            CursorSendEngine cursorEngine,
+            long closeFlushTimeoutMillis,
+            long reconnectMaxDurationMillis,
+            long reconnectInitialBackoffMillis,
+            long reconnectMaxBackoffMillis,
+            Sender.InitialConnectMode initialConnectMode,
+            SenderErrorHandler errorHandler,
+            int errorInboxCapacity,
+            long durableAckKeepaliveIntervalMillis,
+            long authTimeoutMs,
+            int connectTimeoutMs,
+            SenderConnectionListener connectionListener,
+            int connectionListenerInboxCapacity,
+            int maxFrameRejections,
+            long poisonMinEscalationWindowMillis,
+            long catchUpCapGapMinEscalationWindowMillis,
+            boolean symbolDictResetEnabled,
+            int symbolDictResetThresholdSymbols,
+            long symbolDictResetMaxWaitMillis,
+            long keepaliveIntervalMillis,
+            @Nullable String ownedBy,
+            Sender.SchemaMode schemaMode,
+            long schemaWaitMillis
+    ) {
         if (symbolDictResetThresholdSymbols <= 0
                 || symbolDictResetThresholdSymbols > QwpConstants.MAX_SYMBOL_DICTIONARY_SIZE / 2) {
             throw new LineSenderException("symbol_dict_reset_threshold must be > 0 and <= ")
@@ -1343,6 +1427,7 @@ public class QwpWebSocketSender implements Sender {
         );
         try {
             sender.durableAckTiers = durableAckTiers;
+            sender.ownedBy = ownedBy;
             sender.authTimeoutMs = authTimeoutMs;
             sender.connectTimeoutMs = connectTimeoutMs;
             sender.closeFlushTimeoutMillis = closeFlushTimeoutMillis;
@@ -4429,6 +4514,11 @@ public class QwpWebSocketSender implements Sender {
         // -- they throw immediately because a rejected credential is uniformly
         // rejected across the cluster.
         HttpClientException terminalUpgradeError = null;
+        // The first capability gap of the round: a writable endpoint that answered 101 without the durable ack or the
+        // owner the sender asked for. Usually terminalUpgradeError latches it, but a plain non-421 upgrade error met
+        // earlier takes the latch first, and the epilogue demotes that error when the round also met a 421. The gap
+        // must still stand then, see the epilogue.
+        HttpClientException capabilityGapError = null;
         QwpIngressRoleRejectedException lastRoleReject = null;
         Endpoint lastEndpoint = null;
         // Honor a close/stop that raced this (re)connect before doing any work - a token pull can make a
@@ -4516,6 +4606,7 @@ public class QwpWebSocketSender implements Sender {
                 if (schemaMode != Sender.SchemaMode.OFF) {
                     newClient.requestQwpSchema();
                 }
+                newClient.setQwpOwnedBy(ownedBy);
                 newClient.setConnectTimeout(effectiveConnectTimeoutMs(background, connectTimeoutMs));
                 if (cancellation != null) {
                     // Publish the client we are about to block on so a
@@ -4607,6 +4698,9 @@ public class QwpWebSocketSender implements Sender {
                                 && !((WebSocketUpgradeException) classified).isRoleMismatch()))) {
                     terminalUpgradeError = classified;
                 }
+                if (capabilityGapError == null && classified instanceof QwpOwnedByMismatchException) {
+                    capabilityGapError = classified;
+                }
                 hostTracker.recordTransportError(idx, !background);
                 lastError = classified;
                 if (!background) {
@@ -4664,6 +4758,9 @@ public class QwpWebSocketSender implements Sender {
                             ep.host, ep.port, durableAckTiers, newClient.getServerDurableAckEcho());
                     if (terminalUpgradeError == null) {
                         terminalUpgradeError = ackErr;
+                    }
+                    if (capabilityGapError == null) {
+                        capabilityGapError = ackErr;
                     }
                     lastError = ackErr;
                     if (!background) {
@@ -4751,11 +4848,27 @@ public class QwpWebSocketSender implements Sender {
         // extend HttpClientException directly, so they fall through this
         // check and stay terminal even when replicas role-rejected in the
         // same sweep -- the contract the durable-ack paragraph below
-        // documents and relies on.
+        // documents and relies on. QwpOwnedByMismatchException stays terminal
+        // too: a writable endpoint answered 101 without confirming the owner,
+        // so the round did find a primary, one that cannot set the owner, and
+        // demoting the failure would report a missing primary instead.
         if (terminalUpgradeError != null
                 && !(lastRoleReject != null
-                && terminalUpgradeError instanceof WebSocketUpgradeException)) {
+                && terminalUpgradeError instanceof WebSocketUpgradeException
+                && !(terminalUpgradeError instanceof QwpOwnedByMismatchException))) {
             throw terminalUpgradeError;
+        }
+        if (capabilityGapError != null) {
+            // A plain non-421 upgrade error met before the capability gap took
+            // the latch, and the round's 421 demoted it above. The demotion
+            // holds for that error, which may be part of a failover window,
+            // but not for the gap: the round did find a writable endpoint, one
+            // that lacks the capability, so it reports that rather than a
+            // missing primary, as it does when it meets the gap first. The
+            // demoted error rides along as a suppressed diagnostic.
+            assert lastRoleReject != null && terminalUpgradeError != null;
+            capabilityGapError.addSuppressed(terminalUpgradeError);
+            throw capabilityGapError;
         }
         if (lastRoleReject != null) {
             // Every endpoint either role-rejected the /write/v4 upgrade or

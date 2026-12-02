@@ -57,6 +57,9 @@ import java.util.function.ToIntFunction;
  * Uses plain Java heap buffers - no native memory.
  */
 public class TestWebSocketServer implements Closeable {
+    // Upper bound on how long a connection a handler dropped keeps draining the client, waiting for it to hang
+    // up, before its read thread closes the socket anyway. See ClientHandler.lingerThenClose().
+    private static final long HANDLER_DROP_LINGER_MILLIS = 5_000;
     private static final Logger LOG = LoggerFactory.getLogger(TestWebSocketServer.class);
     private static final String WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     // Number of upgrades the authorization validator rejected, over the server's lifetime.
@@ -70,6 +73,9 @@ public class TestWebSocketServer implements Closeable {
     // ("" when absent), in arrival order. Tests poll this to assert the exact request token
     // the client sent for a configured tier set ("true", "local", "local,replicated", ...).
     private final BlockingQueue<String> capturedDurableAckRequests = new LinkedBlockingQueue<>();
+    // X-QWP-Owned-By header value captured from each well-formed upgrade request ("" when absent), in
+    // arrival order.
+    private final BlockingQueue<String> capturedOwnedByRequests = new LinkedBlockingQueue<>();
     private final List<ClientHandler> clients = new CopyOnWriteArrayList<>();
     private final boolean emitDurableAckHeader;
     private final WebSocketServerHandler handler;
@@ -152,6 +158,18 @@ public class TestWebSocketServer implements Closeable {
     private volatile int advertisedMaxBatchSize;
     private volatile boolean advertiseSchema;
     private volatile boolean hasRequestedSchema;
+    // When true, 101 upgrade responses omit the X-QWP-Owned-By echo -- simulating a server that does not
+    // know the header and ignores it.
+    private volatile boolean isOwnedByEchoSuppressed;
+    // When non-null, 101 upgrade responses to a request that named an owner carry this exact
+    // X-QWP-Owned-By value instead of echoing the request's -- simulating a server that mangled the name.
+    private volatile String ownedByEchoValue;
+    // text/plain body of arbitrary-status rejects (setRejectWithStatus or the validator), or null for none.
+    private volatile String rejectBody;
+    // Content-Length and Content-Type values of the rejects that carry rejectBody, or null for the defaults:
+    // the body's byte length and text/plain. Lets a test send headers that do not describe the body.
+    private volatile String rejectBodyContentLength;
+    private volatile String rejectBodyContentType;
 
     public TestWebSocketServer(WebSocketServerHandler handler) throws IOException {
         this(handler, false);
@@ -405,20 +423,20 @@ public class TestWebSocketServer implements Closeable {
     }
 
     /**
-     * When enabled, 101 upgrade responses omit the {@code X-QWP-Durable-Ack}
-     * header even on a server constructed with {@code emitDurableAckHeader} —
-     * the next opted-in connect ({@code request_durable_ack=on}) observes a
-     * durable-ack capability gap. Pass {@code false} to clear and resume
-     * advertising, the way a rolling upgrade eventually settles. The setting
-     * applies to every new handshake until cleared.
-     */
-    /**
      * Blocks up to {@code timeout} for the next captured X-QWP-Request-Durable-Ack
      * header value ("" when the upgrade request carried none). Values arrive in
      * handshake order, one per well-formed upgrade request.
      */
     public String pollDurableAckRequest(long timeout, TimeUnit unit) throws InterruptedException {
         return capturedDurableAckRequests.poll(timeout, unit);
+    }
+
+    /**
+     * Blocks up to {@code timeout} for the next captured X-QWP-Owned-By header value ("" when the
+     * upgrade request carried none). Values arrive in handshake order, one per well-formed upgrade request.
+     */
+    public String pollOwnedByRequest(long timeout, TimeUnit unit) throws InterruptedException {
+        return capturedOwnedByRequests.poll(timeout, unit);
     }
 
     /**
@@ -431,6 +449,47 @@ public class TestWebSocketServer implements Closeable {
         this.durableAckHeaderValue = value;
     }
 
+    /**
+     * When enabled, 101 upgrade responses omit the {@code X-QWP-Owned-By} echo, as a server that does not
+     * know the header does.
+     */
+    public void setOwnedByEchoSuppressed(boolean isOwnedByEchoSuppressed) {
+        this.isOwnedByEchoSuppressed = isOwnedByEchoSuppressed;
+    }
+
+    /**
+     * Forces 101 upgrade responses to a request that named an owner to echo this exact
+     * {@code X-QWP-Owned-By} value. Pass null to echo the request's value, as a server that accepts it does.
+     */
+    public void setOwnedByEchoValue(String value) {
+        this.ownedByEchoValue = value;
+    }
+
+    /**
+     * Sends {@code body} as the {@code text/plain} body of arbitrary-status rejects, or none when null.
+     */
+    public void setRejectBody(String body) {
+        this.rejectBody = body;
+    }
+
+    /**
+     * Overrides the {@code Content-Type} and {@code Content-Length} values of the rejects that carry a
+     * {@link #setRejectBody body}, so that a test can send headers that do not describe it. A null value
+     * restores its default: {@code text/plain}, and the byte length of the body.
+     */
+    public void setRejectBodyHeaders(String contentType, String contentLength) {
+        this.rejectBodyContentType = contentType;
+        this.rejectBodyContentLength = contentLength;
+    }
+
+    /**
+     * When enabled, 101 upgrade responses omit the {@code X-QWP-Durable-Ack}
+     * header even on a server constructed with {@code emitDurableAckHeader} —
+     * the next opted-in connect ({@code request_durable_ack=on}) observes a
+     * durable-ack capability gap. Pass {@code false} to clear and resume
+     * advertising, the way a rolling upgrade eventually settles. The setting
+     * applies to every new handshake until cleared.
+     */
     public void setSuppressDurableAckHeader(boolean suppressDurableAckHeader) {
         this.suppressDurableAckHeader = suppressDurableAckHeader;
     }
@@ -576,6 +635,9 @@ public class TestWebSocketServer implements Closeable {
         private final ByteBuffer recvBuffer = ByteBuffer.allocate(65_536).order(ByteOrder.BIG_ENDIAN);
         private final AtomicBoolean running = new AtomicBoolean(false);
         private final Socket socket;
+        // Set by close() when a handler drops this connection from inside one of its own callbacks, i.e. on the
+        // read thread. Read only by that thread, which then lingers and closes the socket itself.
+        private boolean droppedByHandler;
         private InputStream in;
         private boolean isClosed;
         private OutputStream out;
@@ -590,9 +652,33 @@ public class TestWebSocketServer implements Closeable {
             recvBuffer.flip(); // start with nothing readable
         }
 
+        /**
+         * Closes this connection. Called from a handler callback -- the scripted mid-stream wire drop -- it
+         * delivers every frame the handler already wrote and then ends the stream with an orderly FIN; called
+         * from any other thread (server teardown) it closes the socket immediately and joins the read thread.
+         */
         @Override
         public void close() {
             running.set(false);
+            if (Thread.currentThread() == readThread) {
+                // A handler is dropping the connection from one of its own callbacks: "ack, then drop the
+                // wire". A plain socket.close() here aborts the connection with an RST whenever the client has
+                // frames in flight that this thread has not read yet - the normal case mid-stream, as clients
+                // pipeline - and the kernel then also discards everything it has not transmitted yet, i.e. the
+                // frames this handler wrote a moment ago. The client sees "connection reset" instead of its
+                // acks, so the script silently degrades to "drop". Half-close instead: the FIN queues behind
+                // every frame already written. The read loop stops once the callback returns, and
+                // lingerThenClose() drains the client until it hangs up before closing the socket. No join
+                // either: it would wait on this very thread for its whole timeout, while the caller may hold a
+                // lock (a synchronized handler) that every other connection's callbacks need.
+                droppedByHandler = true;
+                try {
+                    socket.shutdownOutput();
+                } catch (IOException e) {
+                    // already shut down, or the client is gone; lingerThenClose() still closes the socket
+                }
+                return;
+            }
             try {
                 // FIN after the frames already written, never an RST: closing with unread input
                 // resets the connection and purges anything still queued for the peer.
@@ -779,6 +865,35 @@ public class TestWebSocketServer implements Closeable {
             recvBuffer.flip();
         }
 
+        // Runs on the read thread once a handler has dropped the connection (see close()). The FIN is already
+        // queued behind the frames the handler wrote; keep reading - and discarding - whatever the client still
+        // sends until it closes its side, so the final close() never finds unread input, the condition that turns
+        // it into an RST and throws away frames still on their way out. Bounded, so a client that never hangs up
+        // cannot pin the thread; the server's close() cuts it short by closing the socket under the read.
+        private void lingerThenClose() {
+            final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDLER_DROP_LINGER_MILLIS);
+            final byte[] discard = new byte[8192];
+            try {
+                while (System.nanoTime() < deadline) {
+                    try {
+                        if (in.read(discard) < 0) {
+                            break;
+                        }
+                    } catch (SocketTimeoutException e) {
+                        // the SO_TIMEOUT tick; keep waiting for the client's FIN
+                    }
+                }
+            } catch (IOException e) {
+                // reset by the client, or closed by the server's close(): nothing left to deliver
+            } finally {
+                try {
+                    socket.close();
+                } catch (IOException e) {
+                    // ignore
+                }
+            }
+        }
+
         private boolean performHandshake() throws IOException {
             StringBuilder request = new StringBuilder();
             byte[] buf = new byte[1];
@@ -799,6 +914,7 @@ public class TestWebSocketServer implements Closeable {
             String key = null;
             String authorization = "";
             String durableAckRequest = "";
+            String ownedByRequest = "";
             String[] lines = request.toString().split("\r\n");
             if (lines.length > 0) {
                 // GET <path> HTTP/1.1
@@ -815,6 +931,8 @@ public class TestWebSocketServer implements Closeable {
                     authorization = line.substring("authorization:".length()).trim();
                 } else if (lower.startsWith("x-qwp-request-durable-ack:")) {
                     durableAckRequest = line.substring("x-qwp-request-durable-ack:".length()).trim();
+                } else if (lower.startsWith("x-qwp-owned-by:")) {
+                    ownedByRequest = line.substring("x-qwp-owned-by:".length()).trim();
                 }
             }
 
@@ -826,6 +944,7 @@ public class TestWebSocketServer implements Closeable {
             capturedDurableAckRequests.add(durableAckRequest);
             hasRequestedSchema |= request.toString().toLowerCase(java.util.Locale.ROOT)
                     .contains("x-qwp-request-schema: true\r\n");
+            capturedOwnedByRequests.add(ownedByRequest);
 
             // Read-path reject: drop the egress upgrade before the 101 so the
             // query pool's connect fails fast, while ingest write-path upgrades
@@ -911,6 +1030,10 @@ public class TestWebSocketServer implements Closeable {
             if (maxBatch > 0) {
                 sb.append("X-QWP-Max-Batch-Size: ").append(maxBatch).append("\r\n");
             }
+            if (!ownedByRequest.isEmpty() && !isOwnedByEchoSuppressed) {
+                String echo = ownedByEchoValue;
+                sb.append("X-QWP-Owned-By: ").append(echo != null ? echo : ownedByRequest).append("\r\n");
+            }
             sb.append("\r\n");
             out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
             out.flush();
@@ -919,16 +1042,32 @@ public class TestWebSocketServer implements Closeable {
         }
 
         private void writeStatusReject(int status, String reason) throws IOException {
+            String body = rejectBody;
+            byte[] bodyBytes = body != null ? body.getBytes(StandardCharsets.UTF_8) : new byte[0];
             StringBuilder sb = new StringBuilder()
                     .append("HTTP/1.1 ").append(status).append(' ').append(reason).append("\r\n")
-                    .append("Connection: close\r\n")
-                    .append("Content-Length: 0\r\n");
+                    .append("Connection: close\r\n");
+            String contentLength = Integer.toString(bodyBytes.length);
+            if (body != null) {
+                String contentType = rejectBodyContentType;
+                sb.append("Content-Type: ").append(contentType != null ? contentType : "text/plain").append("\r\n");
+                String contentLengthOverride = rejectBodyContentLength;
+                if (contentLengthOverride != null) {
+                    contentLength = contentLengthOverride;
+                }
+            }
+            sb.append("Content-Length: ").append(contentLength).append("\r\n");
             String challenge = rejectWwwAuthenticate;
             if (status == 401 && challenge != null) {
                 sb.append("WWW-Authenticate: ").append(challenge).append("\r\n");
             }
             sb.append("\r\n");
-            out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
+            // one write, so the body arrives with the headers, as the QuestDB server sends it
+            byte[] head = sb.toString().getBytes(StandardCharsets.US_ASCII);
+            byte[] response = new byte[head.length + bodyBytes.length];
+            System.arraycopy(head, 0, response, 0, head.length);
+            System.arraycopy(bodyBytes, 0, response, head.length, bodyBytes.length);
+            out.write(response);
             out.flush();
         }
 
@@ -1025,6 +1164,10 @@ public class TestWebSocketServer implements Closeable {
                 } catch (IOException e) {
                     if (running.get()) {
                         LOG.error("Client error", e);
+                    }
+                } finally {
+                    if (droppedByHandler) {
+                        lingerThenClose();
                     }
                 }
             }, "WebSocket-Client-" + socket.getPort());
