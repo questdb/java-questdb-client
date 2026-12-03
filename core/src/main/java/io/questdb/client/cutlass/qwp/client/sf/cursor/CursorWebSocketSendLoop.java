@@ -1380,14 +1380,6 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     }
 
     /**
-     * Evicts the cached KNOWN snapshot of {@code tableName} if it still has the
-     * given identity, so the next batch that writes the table looks it up again.
-     */
-    public void evictSchema(CharSequence tableName, int tableId, long metadataVersion) {
-        schemaCoordinator.evictKnown(tableName, tableId, metadataVersion);
-    }
-
-    /**
      * Selects what happens to a schema lookup in flight when the connection
      * drops: {@code true} fails it immediately, {@code false} (the default) keeps
      * it pending with its original deadline for the replacement connection.

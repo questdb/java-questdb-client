@@ -988,16 +988,18 @@ public interface Sender extends Closeable, ArraySender<Sender> {
      * arrives, rows written within that second, and rows written while the
      * connection is down.
      * <p>
-     * A change can also show as rows the cached schema rejects, such as
-     * fractional values for a column just widened from INT to DOUBLE. After two
-     * consecutive rejected rows for a table, the next row of that table looks the
-     * schema up again, waiting at most one second, and at most once a second.
-     * The lookup needs the connection: while it is down, such rows keep failing
-     * until the sender reconnects.
-     * When the schema changed, the sender flushes its pending rows in the old
-     * types, which the server converts as it converts any frame encoded before
-     * the change, and converts the row to the new types. The rejected rows
-     * themselves are not retried.
+     * A change can also show as a row the cached schema rejects, such as a
+     * fractional value for a column just widened from INT to DOUBLE. On a
+     * known-column rejection, the sender rolls back the row and checks the
+     * cache (for already-arrived ACK feedback) or queries the server (waiting
+     * at most one second, at most once per second per table while connected).
+     * If the offending column changed or disappeared (or the table became
+     * missing or too large), the sender throws
+     * {@link LineSenderSchemaException} with
+     * {@link LineSenderSchemaException.Reason#SCHEMA_CHANGED}; retrying the row
+     * flushes any old-typed pending rows and converts the row to the new
+     * schema. While disconnected or rate-limited, the rejection keeps its
+     * original reason and schedules a re-check for the next row once able.
      * <p>
      * The sender parses text written to a DATE or timestamp column itself. It
      * takes a time zone as {@code Z}, {@code UTC}, {@code GMT} or a numeric offset

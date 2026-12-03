@@ -48,7 +48,15 @@ public class LineSenderSchemaException extends LineSenderException {
          * The client does not implement this conversion or target, or the
          * server's schema is too large to return in a discovery response.
          */
-        UNSUPPORTED_FEATURE
+        UNSUPPORTED_FEATURE,
+        /**
+         * The cached schema rejected a value, and verifying against the server
+         * confirmed that the column changed or disappeared (or the table became
+         * missing or too large). The sender rolled back the failed row and
+         * refreshed its cache; retrying the row flushes any old-typed pending
+         * rows and uses the new schema.
+         */
+        SCHEMA_CHANGED
     }
 
     private final Reason reason;

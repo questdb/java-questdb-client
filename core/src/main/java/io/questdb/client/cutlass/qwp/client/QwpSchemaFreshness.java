@@ -44,18 +44,13 @@ package io.questdb.client.cutlass.qwp.client;
  * A column type change can also show as rows the snapshot rejects. While the
  * table holds pending rows, its batch keeps the snapshot, and rows that fail
  * reach no {@code at()} that could flush the batch, so no reply reports the
- * change. A run of {@link #REJECTIONS_BEFORE_RECHECK} rejected rows with no
- * accepted one in between asks for a re-check before the next row; see
- * {@link #takeRecheck}.
+ * change. A rejection triggers an immediate rate-limited check via
+ * {@link #tryTakeRecheck}, and any rejection that could not check (offline or
+ * rate-limited) marks {@link #isRecheckDue()} so the next row checks when able.
  * <p>
  * The producer thread owns this object; it is not thread-safe.
  */
 public final class QwpSchemaFreshness {
-    /**
-     * Consecutive rows the snapshot rejects before the next row re-checks it.
-     * More than one, so a single bad value in a flowing batch costs no lookup.
-     */
-    public static final int REJECTIONS_BEFORE_RECHECK = 2;
     private static final long NO_FRAME = -1L;
     private long confirmedNanos;
     private long failedCheckEpoch;
@@ -64,15 +59,19 @@ public final class QwpSchemaFreshness {
     private long frameNanos;
     private boolean hasConfirmation;
     private boolean hasFailedCheck;
+    private boolean hasPendingSchemaRefresh;
     private boolean hasRechecked;
     private boolean isConsulted;
+    private boolean isRecheckDue;
     private String legacyFallbackReason;
     private long recheckNanos;
-    // Rows the snapshot rejected since the table last accepted one.
-    private int rejectedRows;
 
     public void clearLegacyFallback() {
         legacyFallbackReason = null;
+    }
+
+    public void clearPendingSchemaRefresh() {
+        hasPendingSchemaRefresh = false;
     }
 
     /**
@@ -127,12 +126,16 @@ public final class QwpSchemaFreshness {
                 && !isCheckDeferred(nowNanos, maxAgeNanos, connectionEpoch);
     }
 
+    public boolean hasPendingSchemaRefresh() {
+        return hasPendingSchemaRefresh;
+    }
+
     /**
-     * Reports whether a run of rejected rows asks for a re-check, before the
+     * Reports whether a prior rejection still asks for a re-check, before the
      * interval of {@link #takeRecheck} applies.
      */
     public boolean isRecheckDue() {
-        return rejectedRows >= REJECTIONS_BEFORE_RECHECK;
+        return isRecheckDue;
     }
 
     /**
@@ -140,6 +143,15 @@ public final class QwpSchemaFreshness {
      */
     public void markConsulted() {
         isConsulted = true;
+    }
+
+    /**
+     * Records that a confirmed schema change requires flushing any old-typed
+     * pending rows and rebinding before the next row on this table starts.
+     */
+    public void markPendingSchemaRefresh() {
+        hasPendingSchemaRefresh = true;
+        isRecheckDue = false;
     }
 
     /**
@@ -157,19 +169,18 @@ public final class QwpSchemaFreshness {
     }
 
     /**
-     * Records a row the table accepted, which ends a run of rejected rows.
+     * Records a row the table accepted, which clears any pending re-check.
      */
     public void onRowAccepted() {
-        rejectedRows = 0;
+        isRecheckDue = false;
     }
 
     /**
-     * Records a row the snapshot rejected, for a column it knows.
+     * Records a row the snapshot rejected for a column it knows, when the
+     * failure path could not verify against the server immediately.
      */
     public void onRowRejected() {
-        if (rejectedRows < REJECTIONS_BEFORE_RECHECK) {
-            rejectedRows++;
-        }
+        isRecheckDue = true;
     }
 
     /**
@@ -185,19 +196,28 @@ public final class QwpSchemaFreshness {
     }
 
     /**
-     * Reports whether to re-check the snapshot at {@code nowNanos}: a run of
-     * rejected rows is due, no re-check started within {@code minIntervalNanos},
-     * and no re-check on {@code connectionEpoch} that got no answer ended within
-     * it; see {@link #deferCheck}. Taking the re-check ends the run; a run the
-     * interval defers stays due.
+     * Reports whether to re-check the snapshot at {@code nowNanos} due to an
+     * earlier rejection that could not verify immediately.
      */
     public boolean takeRecheck(long nowNanos, long minIntervalNanos, long connectionEpoch) {
-        if (!isRecheckDue()
-                || (hasRechecked && nowNanos - recheckNanos <= minIntervalNanos)
-                || isCheckDeferred(nowNanos, minIntervalNanos, connectionEpoch)) {
+        if (!isRecheckDue) {
             return false;
         }
-        rejectedRows = 0;
+        return tryTakeRecheck(nowNanos, minIntervalNanos, connectionEpoch);
+    }
+
+    /**
+     * Attempts to claim a rate-limited schema re-check at {@code nowNanos}. If
+     * the interval or a failed check on {@code connectionEpoch} defers it,
+     * marks {@link #isRecheckDue()} so a later row re-checks once allowed.
+     */
+    public boolean tryTakeRecheck(long nowNanos, long minIntervalNanos, long connectionEpoch) {
+        if ((hasRechecked && nowNanos - recheckNanos <= minIntervalNanos)
+                || isCheckDeferred(nowNanos, minIntervalNanos, connectionEpoch)) {
+            isRecheckDue = true;
+            return false;
+        }
+        isRecheckDue = false;
         recheckNanos = nowNanos;
         hasRechecked = true;
         return true;

@@ -5574,10 +5574,10 @@ public class QwpWebSocketSender implements Sender {
      * the cache; the first row after a flush or reset adopts whatever the cache holds
      * by then, which ACK schema feedback keeps current. While the wire is up, a cached
      * snapshot the server has not confirmed for {@link #SCHEMA_MAX_AGE_MILLIS} is looked
-     * up again first; see {@link #resolveConfirmedSchema}. A rejection that a column
-     * type change could explain evicts the snapshot; see {@link #onRowFailure}. A run
-     * of rows the snapshot rejected makes the next row look the table up even while
-     * the batch holds rows; see {@link #recheckRejectingSchema}.
+     * up again first; see {@link #resolveConfirmedSchema}. A known-column rejection
+     * verifies the schema immediately (capped at 1/s) and schedules a deferred flush
+     * and rebind via {@code SCHEMA_CHANGED}; see {@link #onRowFailure} and
+     * {@link #recheckRejectingSchema}.
      * <p>
      * When no snapshot is pinned, the configured {@link Sender.SchemaMode} decides
      * between a schema lookup and the legacy contract; see
@@ -5589,11 +5589,15 @@ public class QwpWebSocketSender implements Sender {
             return pinned;
         }
         ensureConnected();
-        if (pinned != null && recheckRejectingSchema(pinned) && currentTableBuffer.getRowCount() > 0) {
-            // The pending rows carry the old column types, which the server converts
-            // as it converts any frame encoded before the change. Sending them frees
-            // the buffer to take the new schema below.
-            flushPendingRows(transactional);
+        QwpSchemaFreshness freshness = currentTableBuffer.getSchemaFreshness();
+        if (pinned != null && (freshness.hasPendingSchemaRefresh() || recheckRejectingSchema(pinned))) {
+            if (currentTableBuffer.getRowCount() > 0) {
+                // The pending rows carry the old column types, which the server converts
+                // as it converts any frame encoded before the change. Sending them frees
+                // the buffer to take the new schema below.
+                flushPendingRows(transactional);
+            }
+            freshness.clearPendingSchemaRefresh();
         }
         // A table buffer keeps one contract while it holds rows; the first row
         // after the flush consults the schema again.
@@ -5617,8 +5621,9 @@ public class QwpWebSocketSender implements Sender {
     }
 
     /**
-     * Looks the current table up again after a run of rows its pinned snapshot
-     * rejected, and reports whether the server's schema differs from the snapshot.
+     * Looks the current table up again after a prior rejection could not verify
+     * against the server immediately, and reports whether the server's schema
+     * differs from the snapshot.
      * <p>
      * After a column type change, a sender whose rows all fail against the old
      * type never reaches the {@code at()} that could flush its batch, so no reply
@@ -5640,9 +5645,9 @@ public class QwpWebSocketSender implements Sender {
         // The caller ran ensureConnected(), which installs a loop; the lookup after
         // this re-check dereferences it the same way.
         assert cursorSendLoop != null;
-        // A lookup on a wire that is down would wait for the reconnect. A run that
-        // finds the wire down stays due for the next connection.
-        if (!cursorSendLoop.isWireUp()) {
+        // A lookup on a wire that is down would wait for the reconnect. A rejection
+        // that finds the wire down stays due for the next connection.
+        if (!cursorSendLoop.isWireUp() || !cursorSendLoop.isSchemaEnabled()) {
             return false;
         }
         final long nowNanos = nanoClock.getAsLong();
@@ -5842,34 +5847,81 @@ public class QwpWebSocketSender implements Sender {
         cachedTimestampNanosColumn = null;
     }
 
-    // Single home of the row-failure policy: roll the whole row back, then report
-    // the failure as raised. The sender never looks up fresh metadata from a failed
-    // setter. When the snapshot rejected a value for a column it knows, the column
-    // may have changed type since, and no frame may ever reach the server to earn
-    // feedback. When the snapshot type could not take the value at all, the sender
-    // evicts the snapshot, so the next batch looks the table up. Any such rejection
-    // also counts towards a run, after which the next row re-checks the schema even
-    // while the batch holds rows; see recheckRejectingSchema().
+    // Single home of the row-failure policy: roll the whole row back, then verify
+    // known-column rejections against ACK-updated cache or a 1/s bounded DESCRIBE.
+    // When the offending column changed or disappeared (or the table became missing
+    // or too large), mark the table to flush old pending rows on the next row and
+    // throw SCHEMA_CHANGED so the caller can retry without losing data.
     private RuntimeException onRowFailure(Throwable e) {
-        QwpSchemaBinding binding = currentTableBuffer != null ? currentTableBuffer.getSchemaBinding() : null;
+        QwpTableBuffer tableBuffer = currentTableBuffer;
+        QwpSchemaBinding binding = tableBuffer != null ? tableBuffer.getSchemaBinding() : null;
+        int rejectedColumnIndex = -1;
         if (binding != null) {
-            if (binding.hasTargetTypeConflict()) {
-                binding.clearTargetTypeConflict();
-                CursorWebSocketSendLoop loop = cursorSendLoop;
-                if (loop != null) {
-                    loop.evictSchema(currentTableBuffer.getTableName(), binding.getTableId(), binding.getMetadataVersion());
-                }
-            }
-            if (binding.hasRejectedKnownColumn()) {
-                binding.clearRejectedKnownColumn();
-                currentTableBuffer.getSchemaFreshness().onRowRejected();
-            }
+            rejectedColumnIndex = binding.getRejectedColumnIndex();
+            binding.clearRejectedColumnIndex();
         }
         rollbackRow();
         if (e instanceof Error) {
             throw (Error) e;
         }
+        if (e instanceof LineSenderSchemaException && binding != null && rejectedColumnIndex >= 0) {
+            LineSenderSchemaException verified = verifySchemaOnRejection(tableBuffer, binding, rejectedColumnIndex);
+            if (verified != null) {
+                return verified;
+            }
+        }
         return (RuntimeException) e;
+    }
+
+    private LineSenderSchemaException verifySchemaOnRejection(
+            QwpTableBuffer tableBuffer,
+            QwpSchemaBinding binding,
+            int rejectedColumnIndex
+    ) {
+        CursorWebSocketSendLoop loop = cursorSendLoop;
+        assert loop != null;
+        QwpSchemaFreshness freshness = tableBuffer.getSchemaFreshness();
+        String key = tableBuffer.getSchemaKey();
+        QwpSchemaResponse cached = loop.peekSchema(key);
+        if (cached != null && !binding.isColumnUnchangedIn(cached, rejectedColumnIndex)) {
+            freshness.markPendingSchemaRefresh();
+            return schemaChangedException(tableBuffer.getTableName(), binding.getColumnName(rejectedColumnIndex));
+        }
+        if (!loop.isWireUp() || !loop.isSchemaEnabled()) {
+            freshness.onRowRejected();
+            return null;
+        }
+        final long nowNanos = nanoClock.getAsLong();
+        final long connectionEpoch = loop.getConnectionEpoch();
+        if (!freshness.tryTakeRecheck(nowNanos, SCHEMA_MAX_AGE_NANOS, connectionEpoch)) {
+            return null;
+        }
+        final QwpSchemaResponse latest;
+        try {
+            latest = loop.revalidateSchema(key, Math.min(schemaWaitMillis, SCHEMA_RECHECK_WAIT_MILLIS));
+        } catch (LineSenderSchemaException lookupError) {
+            if (lookupError.getReason() == LineSenderSchemaException.Reason.ACCESS_DENIED) {
+                return lookupError;
+            }
+            freshness.deferCheck(nanoClock.getAsLong(), connectionEpoch);
+            freshness.onRowRejected();
+            return null;
+        }
+        freshness.confirm(nowNanos);
+        if (!binding.isColumnUnchangedIn(latest, rejectedColumnIndex)) {
+            freshness.markPendingSchemaRefresh();
+            return schemaChangedException(tableBuffer.getTableName(), binding.getColumnName(rejectedColumnIndex));
+        }
+        return null;
+    }
+
+    private static LineSenderSchemaException schemaChangedException(String tableName, String columnName) {
+        return new LineSenderSchemaException(
+                LineSenderSchemaException.Reason.SCHEMA_CHANGED,
+                "schema changed [reason=SCHEMA_CHANGED, table=" + tableName
+                        + ", column=" + columnName
+                        + ", detail=cached column schema is stale; retry the row]"
+        );
     }
 
     /**

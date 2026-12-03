@@ -44,19 +44,13 @@ public class QwpSchemaFreshnessTest {
     private static final long MAX_AGE = 1_000;
 
     @Test
-    public void testAcceptedRowEndsRunOfRejectedRows() {
+    public void testAcceptedRowClearsPendingRecheck() {
         QwpSchemaFreshness freshness = new QwpSchemaFreshness();
-        for (int i = 1; i < QwpSchemaFreshness.REJECTIONS_BEFORE_RECHECK; i++) {
-            freshness.onRowRejected();
-        }
-        freshness.onRowAccepted();
-        for (int i = 1; i < QwpSchemaFreshness.REJECTIONS_BEFORE_RECHECK; i++) {
-            freshness.onRowRejected();
-        }
-        Assert.assertFalse(freshness.isRecheckDue());
-        Assert.assertFalse(freshness.takeRecheck(0, MAX_AGE, EPOCH));
         freshness.onRowRejected();
         Assert.assertTrue(freshness.isRecheckDue());
+        freshness.onRowAccepted();
+        Assert.assertFalse(freshness.isRecheckDue());
+        Assert.assertFalse(freshness.takeRecheck(0, MAX_AGE, EPOCH));
     }
 
     @Test
@@ -133,7 +127,7 @@ public class QwpSchemaFreshnessTest {
         Assert.assertFalse(freshness.isExpired(300 + MAX_AGE, MAX_AGE, -1, EPOCH));
         Assert.assertTrue(freshness.isExpired(300, MAX_AGE, -1, EPOCH + 1));
 
-        rejectRun(freshness);
+        freshness.onRowRejected();
         Assert.assertFalse(freshness.takeRecheck(300 + MAX_AGE, MAX_AGE, EPOCH));
         Assert.assertTrue(freshness.takeRecheck(300 + MAX_AGE, MAX_AGE, EPOCH + 1));
     }
@@ -147,6 +141,27 @@ public class QwpSchemaFreshnessTest {
         Assert.assertFalse(freshness.recordLegacyFallback("wire_down"));
         freshness.clearLegacyFallback();
         Assert.assertTrue(freshness.recordLegacyFallback("wire_down"));
+    }
+
+    @Test
+    public void testPendingSchemaRefreshFlagLifecycle() {
+        QwpSchemaFreshness freshness = new QwpSchemaFreshness();
+        Assert.assertFalse(freshness.hasPendingSchemaRefresh());
+        freshness.markPendingSchemaRefresh();
+        Assert.assertTrue(freshness.hasPendingSchemaRefresh());
+        freshness.clearPendingSchemaRefresh();
+        Assert.assertFalse(freshness.hasPendingSchemaRefresh());
+    }
+
+    @Test
+    public void testTryTakeRecheckRateLimitsAndMarksDueWhenDeferred() {
+        QwpSchemaFreshness freshness = new QwpSchemaFreshness();
+        Assert.assertTrue(freshness.tryTakeRecheck(100, MAX_AGE, EPOCH));
+        Assert.assertFalse(freshness.isRecheckDue());
+        Assert.assertFalse(freshness.tryTakeRecheck(100 + MAX_AGE, MAX_AGE, EPOCH));
+        Assert.assertTrue(freshness.isRecheckDue());
+        Assert.assertTrue(freshness.takeRecheck(101 + MAX_AGE, MAX_AGE, EPOCH));
+        Assert.assertFalse(freshness.isRecheckDue());
     }
 
     @Test
@@ -193,29 +208,26 @@ public class QwpSchemaFreshnessTest {
     }
 
     @Test
-    public void testRecheckFollowsRunOfRejectedRows() {
+    public void testRecheckFollowsRejectedRow() {
         QwpSchemaFreshness freshness = new QwpSchemaFreshness();
-        for (int i = 1; i < QwpSchemaFreshness.REJECTIONS_BEFORE_RECHECK; i++) {
-            freshness.onRowRejected();
-            Assert.assertFalse(freshness.isRecheckDue());
-            Assert.assertFalse(freshness.takeRecheck(0, MAX_AGE, EPOCH));
-        }
+        Assert.assertFalse(freshness.isRecheckDue());
+        Assert.assertFalse(freshness.takeRecheck(0, MAX_AGE, EPOCH));
         freshness.onRowRejected();
         Assert.assertTrue(freshness.isRecheckDue());
         Assert.assertTrue(freshness.takeRecheck(0, MAX_AGE, EPOCH));
-        Assert.assertFalse("taking the re-check ends the run", freshness.isRecheckDue());
+        Assert.assertFalse("taking the re-check clears the due flag", freshness.isRecheckDue());
         Assert.assertFalse(freshness.takeRecheck(0, MAX_AGE, EPOCH));
     }
 
     @Test
     public void testRecheckRunsAtMostOncePerInterval() {
         QwpSchemaFreshness freshness = new QwpSchemaFreshness();
-        rejectRun(freshness);
+        freshness.onRowRejected();
         Assert.assertTrue(freshness.takeRecheck(Long.MAX_VALUE - 10, MAX_AGE, EPOCH));
-        rejectRun(freshness);
+        freshness.onRowRejected();
         // Differences only, so the interval holds across a clock wrap.
         Assert.assertFalse(freshness.takeRecheck(Long.MAX_VALUE - 10 + MAX_AGE, MAX_AGE, EPOCH));
-        Assert.assertTrue("a run deferred by the interval stays due", freshness.isRecheckDue());
+        Assert.assertTrue("a rejection deferred by the interval stays due", freshness.isRecheckDue());
         Assert.assertTrue(freshness.takeRecheck(Long.MAX_VALUE - 9 + MAX_AGE, MAX_AGE, EPOCH));
         Assert.assertFalse(freshness.isRecheckDue());
     }
@@ -223,27 +235,14 @@ public class QwpSchemaFreshnessTest {
     @Test
     public void testRecheckWaitsIntervalAfterUnansweredCheck() {
         QwpSchemaFreshness freshness = new QwpSchemaFreshness();
-        rejectRun(freshness);
+        freshness.onRowRejected();
         Assert.assertTrue(freshness.takeRecheck(0, MAX_AGE, EPOCH));
         // The lookup waited past the interval and got no answer.
         freshness.deferCheck(MAX_AGE + 1, EPOCH);
-        rejectRun(freshness);
+        freshness.onRowRejected();
         Assert.assertFalse(freshness.takeRecheck(2 * MAX_AGE + 1, MAX_AGE, EPOCH));
         Assert.assertTrue(freshness.isRecheckDue());
         Assert.assertTrue(freshness.takeRecheck(2 * MAX_AGE + 2, MAX_AGE, EPOCH));
-    }
-
-    @Test
-    public void testRunOfRejectedRowsOutlastsIntRange() {
-        // A sender that keeps rejecting rows while the wire is down takes no re-check,
-        // so the run grows until a connection comes back. It must still be due then.
-        QwpSchemaFreshness freshness = new QwpSchemaFreshness();
-        for (long i = 0; i <= Integer.MAX_VALUE; i++) {
-            freshness.onRowRejected();
-        }
-        Assert.assertTrue(freshness.isRecheckDue());
-        Assert.assertTrue(freshness.takeRecheck(0, MAX_AGE, EPOCH));
-        Assert.assertFalse(freshness.isRecheckDue());
     }
 
     @Test
@@ -316,11 +315,5 @@ public class QwpSchemaFreshnessTest {
             }
         }
         return false;
-    }
-
-    private static void rejectRun(QwpSchemaFreshness freshness) {
-        for (int i = 0; i < QwpSchemaFreshness.REJECTIONS_BEFORE_RECHECK; i++) {
-            freshness.onRowRejected();
-        }
     }
 }

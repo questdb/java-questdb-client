@@ -17,7 +17,6 @@ import io.questdb.client.SenderErrorHandler;
 import io.questdb.client.cairo.ColumnType;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.line.array.LongArray;
-import io.questdb.client.cutlass.qwp.client.QwpSchemaFreshness;
 import io.questdb.client.cutlass.qwp.client.QwpSchemaMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
@@ -57,6 +56,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static io.questdb.client.test.tools.TestUtils.assertMemoryLeak;
 
@@ -92,7 +92,7 @@ public class QwpSchemaSenderIntegrationTest {
 
                 new FrameReader(handler.awaitDataFrame()).decimal64Table(
                         "events", 2, 120, 250);
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                         handler.describeRequests.get());
             }
         });
@@ -159,7 +159,7 @@ public class QwpSchemaSenderIntegrationTest {
 
                     new FrameReader(handler.awaitDataFrame()).smallIntegerNumericTable(
                             "events", numericWireType(target));
-                    Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                    Assert.assertEquals("first rejected setter verifies schema once", 2,
                             handler.describeRequests.get());
                 }
             }
@@ -180,9 +180,9 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.stringColumn("value", "1970-01-01T00:00:00.000001Z");
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
@@ -191,7 +191,7 @@ public class QwpSchemaSenderIntegrationTest {
 
                 new FrameReader(handler.awaitDataFrames(2))
                         .twoDateAndTimestampBlocks("events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -223,7 +223,7 @@ public class QwpSchemaSenderIntegrationTest {
 
                     new FrameReader(handler.awaitDataFrame()).integerTemporalTable(
                             "events", temporalWireType(target));
-                    Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                    Assert.assertEquals("first rejected setter verifies schema once", 2,
                             handler.describeRequests.get());
                 }
             }
@@ -244,9 +244,9 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.uuidColumn("value", 1, 2);
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
@@ -255,7 +255,7 @@ public class QwpSchemaSenderIntegrationTest {
 
                 new FrameReader(handler.awaitDataFrames(2))
                         .twoSymbolAndVarcharBlocks("events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -286,7 +286,7 @@ public class QwpSchemaSenderIntegrationTest {
 
                     new FrameReader(handler.awaitDataFrame()).smallIntegerTextTable(
                             "events", target);
-                    Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                    Assert.assertEquals("first rejected setter verifies schema once", 2,
                             handler.describeRequests.get());
                 }
             }
@@ -308,9 +308,9 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.shortColumn("value", (short) 1_000);
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
@@ -319,7 +319,7 @@ public class QwpSchemaSenderIntegrationTest {
 
                 new FrameReader(handler.awaitDataFrames(2)).twoSmallIntegerDecimalBlocks(
                         "events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -348,7 +348,7 @@ public class QwpSchemaSenderIntegrationTest {
 
                 new FrameReader(handler.awaitDataFrame()).smallIntegerDecimalTable(
                         "events");
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                         handler.describeRequests.get());
             }
         });
@@ -369,9 +369,9 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.intColumn("value", 1_000);
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
@@ -380,7 +380,7 @@ public class QwpSchemaSenderIntegrationTest {
 
                 new FrameReader(handler.awaitDataFrames(2)).twoIntDecimalAndIpv4Blocks(
                         "events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -407,7 +407,7 @@ public class QwpSchemaSenderIntegrationTest {
                 sender.flush();
 
                 new FrameReader(handler.awaitDataFrame()).intToIpv4Table("events");
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                         handler.describeRequests.get());
             }
         });
@@ -555,16 +555,16 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.decimalColumn("value", Decimal128.fromLong(1_000, 0));
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
                 sender.table("events").decimalColumn("value", Decimal128.fromLong(1_000, 0)).atNow();
                 sender.flush();
                 new FrameReader(handler.awaitDataFrames(2)).twoDecimalBlocks("events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -584,9 +584,9 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.decimalColumn("value", new Decimal64(12_345, 4));
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
@@ -594,7 +594,7 @@ public class QwpSchemaSenderIntegrationTest {
                 sender.flush();
                 new FrameReader(handler.awaitDataFrames(2)).twoDecimal64ScaleBlocks(
                         "events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -614,16 +614,16 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.longColumn("value", 100_000_000_000_000L);
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
                 sender.table("events").longColumn("value", 100_000_000_000_000L).atNow();
                 sender.flush();
                 new FrameReader(handler.awaitDataFrames(2)).twoDecimalWidthAndScaleBlocks("events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -643,16 +643,16 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.stringColumn("value", "100000000000000");
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
                 sender.table("events").stringColumn("value", "100000000000000").atNow();
                 sender.flush();
                 new FrameReader(handler.awaitDataFrames(2)).twoDecimalWidthAndScaleBlocks("events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -672,16 +672,16 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.doubleColumn("value", 100_000_000_000_000.0);
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
                 sender.table("events").doubleColumn("value", 100_000_000_000_000.0).atNow();
                 sender.flush();
                 new FrameReader(handler.awaitDataFrames(2)).twoDecimalWidthAndScaleBlocks("events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -701,9 +701,9 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.decimalColumn("value", new Decimal64(250_000, 4));
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
@@ -711,7 +711,7 @@ public class QwpSchemaSenderIntegrationTest {
                 sender.flush();
                 new FrameReader(handler.awaitDataFrames(2)).twoDecimal64AndVarcharBlocks(
                         "events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -762,16 +762,16 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.stringColumn("value", "z");
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
                 sender.table("events").stringColumn("value", "z").atNow();
                 sender.flush();
                 new FrameReader(handler.awaitDataFrames(2)).twoGeoHashBlocks("events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -813,16 +813,16 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.stringColumn("value", "not-long256");
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
                 sender.table("events").stringColumn("value", "not-long256").atNow();
                 sender.flush();
                 new FrameReader(handler.awaitDataFrames(2)).twoLong256AndVarcharBlocks("events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -861,16 +861,16 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.binaryColumn("value", new byte[]{1});
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
                 sender.table("events").charColumn("value", '\uffff').atNow();
                 sender.flush();
                 new FrameReader(handler.awaitDataFrames(2)).twoVarcharAndCharBlocks("events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -912,9 +912,9 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.uuidColumn("value", 1, 0);
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
@@ -922,7 +922,7 @@ public class QwpSchemaSenderIntegrationTest {
                 sender.flush();
                 new FrameReader(handler.awaitDataFrames(2)).twoTimestampAndVarcharBlocks(
                         "events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -977,7 +977,7 @@ public class QwpSchemaSenderIntegrationTest {
                 sender.flush();
                 new FrameReader(handler.awaitDataFrame())
                         .stringDateTable("events", -86_400_000L);
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                         handler.describeRequests.get());
             }
         });
@@ -996,9 +996,9 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.stringColumn("value", "native-a");
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
@@ -1006,7 +1006,7 @@ public class QwpSchemaSenderIntegrationTest {
                 sender.flush();
                 new FrameReader(handler.awaitDataFrames(2))
                         .twoDateAndVarcharBlocks("events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -1032,7 +1032,7 @@ public class QwpSchemaSenderIntegrationTest {
                 sender.flush();
                 new FrameReader(handler.awaitDataFrame())
                         .doubleArrayTable("events");
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                         handler.describeRequests.get());
             }
         });
@@ -1053,9 +1053,9 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.doubleArray("value", new double[]{3.0, 4.0});
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
@@ -1063,7 +1063,7 @@ public class QwpSchemaSenderIntegrationTest {
                 sender.flush();
                 new FrameReader(handler.awaitDataFrames(2))
                         .twoDoubleArrayRankBlocks("events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -1140,9 +1140,9 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.doubleArray("value", new double[]{3.0, 4.0});
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                         handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
@@ -1152,7 +1152,7 @@ public class QwpSchemaSenderIntegrationTest {
                 // failed_b with the rejected row.
                 new FrameReader(handler.awaitDataFrames(2))
                         .twoDoubleArrayRankBlocks("events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -1195,7 +1195,7 @@ public class QwpSchemaSenderIntegrationTest {
                 } catch (LineSenderSchemaException e) {
                     Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                         handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
@@ -1203,7 +1203,7 @@ public class QwpSchemaSenderIntegrationTest {
                 sender.flush();
                 new FrameReader(handler.awaitDataFrames(2)).twoVarcharAndTimestampBlocks(
                         "events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -1228,7 +1228,7 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.flush();
                     new FrameReader(handler.awaitDataFrame())
                             .longTimestampTable("events", target, Long.MAX_VALUE);
-                    Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                    Assert.assertEquals("first rejected setter verifies schema once", 2,
                         handler.describeRequests.get());
                 }
             }
@@ -1248,16 +1248,16 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.stringColumn("value", "not-a-long");
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
                 sender.table("events").longColumn("value", 12).atNow();
                 sender.flush();
                 new FrameReader(handler.awaitDataFrames(2)).twoLongAndTimestampBlocks("events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -1276,23 +1276,23 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.stringColumn("value", "not-a-double");
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
                 sender.table("events").doubleColumn("value", 1e23).atNow();
                 sender.flush();
                 new FrameReader(handler.awaitDataFrames(2)).twoDoubleAndVarcharBlocks("events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
     }
 
     @Test
-    public void testRunOfRejectedRowsFlushesPendingRowsAndAdoptsChangedSchema() throws Exception {
+    public void testRejectionAfterAlterThrowsSchemaChangedAndDefersFlushUntilRetry() throws Exception {
         assertMemoryLeak(() -> {
             for (String mode : new String[]{"auto", "strict"}) {
                 for (String transaction : new String[]{"off", "on"}) {
@@ -1305,27 +1305,25 @@ public class QwpSchemaSenderIntegrationTest {
                                      + ";auto_flush_rows=2147483647;auto_flush_bytes=0;"
                                      + "auto_flush_interval=2147483646;close_flush_timeout_millis=0;"))) {
                             sender.table("events").longColumn("value", 7).atNow();
-                            // ALTER COLUMN value TYPE DOUBLE, or DROP TABLE and CREATE TABLE with
-                            // a DOUBLE column, which gives the table a new id. No frame of the
-                            // open batch reaches the server, so no reply reports the change.
                             handler.targetType = ColumnType.DOUBLE;
                             if (isRecreated) {
                                 handler.tableId = 252;
                             } else {
                                 handler.version = 262;
                             }
-                            rejectRun(sender);
-                            Assert.assertEquals(run, 1, handler.describeRequests.get());
-                            // The run of rejected rows makes the next row look the table up. The
-                            // server reports the change, so the sender flushes the pending INT row
-                            // and converts this row to DOUBLE.
+                            LineSenderSchemaException changed = Assert.assertThrows(LineSenderSchemaException.class,
+                                    () -> sender.table("events").doubleColumn("value", 2.5));
+                            Assert.assertEquals(run, LineSenderSchemaException.Reason.SCHEMA_CHANGED, changed.getReason());
+                            Assert.assertEquals(run, 2, handler.describeRequests.get());
+                            // onRowFailure() defers the flush until the next row starts.
+                            Assert.assertEquals(run, 0, handler.dataFrameCount());
+
+                            // Retrying flushes the pending INT row and adopts DOUBLE without another DESCRIBE.
                             sender.table("events").doubleColumn("value", 2.5).atNow();
                             Assert.assertEquals(run, 2, handler.describeRequests.get());
                             Assert.assertEquals(run, 1, handler.awaitDataFrames(1).size());
                             sender.flush();
                             List<byte[]> frames = handler.awaitDataFrames(2);
-                            // Like an auto-flush, the sender's flush leaves a transaction open:
-                            // only the application's flush() commits it.
                             Assert.assertEquals(run, transaction.equals("on") ? QwpConstants.FLAG_DEFER_COMMIT : 0,
                                     frames.get(0)[QwpConstants.HEADER_OFFSET_FLAGS] & QwpConstants.FLAG_DEFER_COMMIT);
                             Assert.assertEquals(run, 0,
@@ -1339,20 +1337,21 @@ public class QwpSchemaSenderIntegrationTest {
     }
 
     @Test
-    public void testRunOfRejectedRowsAdoptsChangedSchemaWithEmptyBatch() throws Exception {
+    public void testRejectionAfterAlterThrowsSchemaChangedWithEmptyBatch() throws Exception {
         assertMemoryLeak(() -> {
             LongTextSchemaHandler handler = new LongTextSchemaHandler(253, 263, ColumnType.INT);
             try (TestWebSocketServer server = schemaServer(handler); Sender sender = sender(server)) {
                 sender.table("events").longColumn("value", 7).atNow();
                 sender.flush();
                 handler.awaitDataFrames(1);
-                // ALTER COLUMN value TYPE DOUBLE. The frozen clock keeps the cached
-                // schema within the age limit, so each new batch takes it unchanged.
                 handler.targetType = ColumnType.DOUBLE;
                 handler.version = 264;
-                rejectRun(sender);
-                Assert.assertEquals(1, handler.describeRequests.get());
-                // Nothing is pending, so the sender adopts the new schema without a flush.
+                LineSenderSchemaException changed = Assert.assertThrows(LineSenderSchemaException.class,
+                        () -> sender.table("events").doubleColumn("value", 2.5));
+                Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, changed.getReason());
+                Assert.assertEquals(2, handler.describeRequests.get());
+
+                // Nothing is pending, so the retry adopts DOUBLE without a flush or extra DESCRIBE.
                 sender.table("events").doubleColumn("value", 2.5).atNow();
                 Assert.assertEquals(2, handler.describeRequests.get());
                 Assert.assertEquals(1, handler.dataFrameCount());
@@ -1362,12 +1361,91 @@ public class QwpSchemaSenderIntegrationTest {
         });
     }
 
+    @Test
+    public void testRejectionUsesAckUpdatedCacheWithoutExtraDescribe() throws Exception {
+        assertMemoryLeak(() -> {
+            LongTextSchemaHandler delayed = new LongTextSchemaHandler(254, 264, ColumnType.INT);
+            CountDownLatch releaseAck = new CountDownLatch(1);
+            delayed.beforeAck = () -> {
+                try {
+                    releaseAck.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+            try (TestWebSocketServer server = schemaServer(delayed); Sender sender = sender(server)) {
+                sender.table("events").longColumn("value", 7).atNow();
+                delayed.targetType = ColumnType.DOUBLE;
+                delayed.version = 265;
+                long fsn1 = sender.flushAndGetSequence();
+                delayed.awaitDataFrames(1);
+
+                // Batch 2 pins INT while batch 1's ACK (carrying DOUBLE feedback) is still held.
+                sender.table("events").longColumn("value", 8).atNow();
+                releaseAck.countDown();
+                Assert.assertTrue(sender.awaitAckedFsn(fsn1, 5_000));
+                Assert.assertEquals(1, delayed.describeRequests.get());
+
+                // Batch 2 rejects 2.5 against pinned INT, sees DOUBLE in cache from ACK,
+                // and throws SCHEMA_CHANGED with zero extra DESCRIBE requests.
+                LineSenderSchemaException changed = Assert.assertThrows(LineSenderSchemaException.class,
+                        () -> sender.table("events").doubleColumn("value", 2.5));
+                Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, changed.getReason());
+                Assert.assertEquals(1, delayed.describeRequests.get());
+
+                sender.table("events").doubleColumn("value", 2.5).atNow();
+                Assert.assertEquals(1, delayed.describeRequests.get());
+                sender.flush();
+                List<byte[]> frames = delayed.awaitDataFrames(3);
+                new FrameReader(frames.subList(1, 3)).intThenDoubleBlocks("events", 8, 2.5);
+            }
+        });
+    }
+
+    @Test
+    public void testRejectionWithUnrelatedAlterStillThrowsInvalidValue() throws Exception {
+        assertMemoryLeak(() -> {
+            LongTextSchemaHandler handler = new LongTextSchemaHandler(256, 266, ColumnType.INT);
+            try (TestWebSocketServer server = schemaServer(handler); Sender sender = sender(server)) {
+                sender.table("events").longColumn("value", 7).atNow();
+                // Unrelated ADD COLUMN bumps metadataVersion while "value" stays INT.
+                handler.hasExtraColumn = true;
+                handler.version = 267;
+
+                LineSenderSchemaException e = Assert.assertThrows(LineSenderSchemaException.class,
+                        () -> sender.table("events").doubleColumn("value", 2.5));
+                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                Assert.assertEquals(2, handler.describeRequests.get());
+                Assert.assertEquals(0, handler.dataFrameCount());
+
+                sender.table("events").longColumn("value", 8).atNow();
+                sender.flush();
+                new FrameReader(handler.awaitDataFrame()).intTable("events", 7, 8);
+            }
+        });
+    }
+
+    @Test
+    public void testRejectionSchemaChangedOnColumnDropParamsMissingTooLargeAndDenied() throws Exception {
+        assertMemoryLeak(() -> {
+            assertRejectionAfterSchemaMutation(258, 268, h -> h.isValueDropped = true,
+                    LineSenderSchemaException.Reason.SCHEMA_CHANGED, true);
+            assertRejectionAfterSchemaMutation(259, 269, h -> h.hasValueParams = true,
+                    LineSenderSchemaException.Reason.SCHEMA_CHANGED, false);
+            assertRejectionAfterSchemaMutation(260, 270, h -> h.result = QwpSchemaProtocol.RESULT_MISSING,
+                    LineSenderSchemaException.Reason.SCHEMA_CHANGED, true);
+            assertRejectionAfterSchemaMutation(261, 271, h -> h.result = QwpSchemaProtocol.RESULT_TOO_LARGE,
+                    LineSenderSchemaException.Reason.SCHEMA_CHANGED, false);
+            assertRejectionAfterSchemaMutation(262, 272, h -> h.result = QwpSchemaProtocol.RESULT_DENIED,
+                    LineSenderSchemaException.Reason.ACCESS_DENIED, false);
+        });
+    }
+
     @Test(timeout = 20_000)
-    public void testRunOfRejectedRowsKeepsSnapshotWhenLookupFails() throws Exception {
+    public void testRejectionKeepsSnapshotWhenLookupFailsAndDefersForInterval() throws Exception {
         assertMemoryLeak(() -> {
             LongTextSchemaHandler handler = new LongTextSchemaHandler(255, 265, ColumnType.INT);
-            // The schema wait exceeds the test timeout, which proves that a re-check
-            // waits only for SCHEMA_RECHECK_WAIT_MILLIS.
+            // The schema wait exceeds the test timeout, proving re-check waits only SCHEMA_RECHECK_WAIT_MILLIS.
             try (TestWebSocketServer server = schemaServer(handler);
                  Sender sender = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
                          + ";schema_wait_millis=60000;auto_flush_rows=2147483647;auto_flush_bytes=0;"
@@ -1378,22 +1456,19 @@ public class QwpSchemaSenderIntegrationTest {
                 handler.targetType = ColumnType.DOUBLE;
                 handler.version = 266;
                 handler.isDescribeSilent = true;
-                // The wait outlasts the interval between re-checks.
                 handler.onDescribeIgnored = () -> clock.set(SCHEMA_MAX_AGE_NANOS + 1);
-                rejectRun(sender);
-                // The re-check gets no answer, so the row meets the cached schema.
+
+                // First rejection tries DESCRIBE, times out after SCHEMA_RECHECK_WAIT_MILLIS,
+                // defers for 1 s from wait end, and throws the original INVALID_VALUE.
                 assertDoubleRejected(sender, 2.5);
                 Assert.assertEquals(2, handler.describeRequests.get());
                 Assert.assertEquals(0, handler.dataFrameCount());
 
-                // The row rejected after the failed re-check starts the next run. The
-                // interval runs from the end of the failed wait, so a server that never
-                // answers cannot hold the producer all the time.
-                rejectRows(sender, QwpSchemaFreshness.REJECTIONS_BEFORE_RECHECK - 1);
+                // Second rejection within the deferral window sends no DESCRIBE.
                 assertDoubleRejected(sender, 2.5);
                 Assert.assertEquals(2, handler.describeRequests.get());
 
-                // The lookup that got no answer leaves the next one free to run.
+                // After the deferral expires, the next row re-checks and adopts DOUBLE.
                 handler.isDescribeSilent = false;
                 clock.set(2 * (SCHEMA_MAX_AGE_NANOS + 1));
                 sender.table("events").doubleColumn("value", 2.5).atNow();
@@ -1412,7 +1487,7 @@ public class QwpSchemaSenderIntegrationTest {
                 sender.table("events").longColumn("value", 7).atNow();
                 handler.targetType = ColumnType.DOUBLE;
                 handler.version = 268;
-                for (int i = 0; i < QwpSchemaFreshness.REJECTIONS_BEFORE_RECHECK; i++) {
+                for (int i = 0; i < 2; i++) {
                     // A column name no table can have.
                     try {
                         sender.table("events").longColumn("bad\nname", 1);
@@ -1437,36 +1512,32 @@ public class QwpSchemaSenderIntegrationTest {
     }
 
     @Test
-    public void testRunOfRejectedRowsLooksUpUnchangedSchemaOncePerSecond() throws Exception {
+    public void testRejectionBurstLooksUpUnchangedSchemaOncePerSecond() throws Exception {
         assertMemoryLeak(() -> {
             LongTextSchemaHandler handler = new LongTextSchemaHandler(271, 281, ColumnType.INT);
             try (TestWebSocketServer server = schemaServer(handler); Sender sender = sender(server)) {
                 AtomicLong clock = new AtomicLong();
                 ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
                 sender.table("events").longColumn("value", 7).atNow();
-                rejectRun(sender);
-                sender.table("events");
+
+                // First bad row verifies with the server once (unchanged -> INVALID_VALUE).
+                assertDoubleRejected(sender, 1.5);
                 Assert.assertEquals(2, handler.describeRequests.get());
 
-                rejectRun(sender);
-                sender.table("events");
-                Assert.assertEquals("a second run within the age limit looks nothing up", 2,
+                // Burst of further bad rows within 1 s sends no additional DESCRIBE.
+                for (int i = 0; i < 10; i++) {
+                    assertDoubleRejected(sender, 1.5);
+                }
+                Assert.assertEquals("burst within the age limit looks nothing up", 2,
                         handler.describeRequests.get());
+
+                // After 1 s, the pending re-check runs once.
                 clock.set(SCHEMA_MAX_AGE_NANOS + 1);
                 sender.table("events");
                 Assert.assertEquals(3, handler.describeRequests.get());
 
-                // An accepted row ends a run, so rejections on both sides of it look
-                // nothing up even where together they would make a run.
-                clock.set(3 * SCHEMA_MAX_AGE_NANOS);
-                rejectRows(sender, QwpSchemaFreshness.REJECTIONS_BEFORE_RECHECK - 1);
+                // An accepted row clears any pending re-check and keeps the batch intact.
                 sender.table("events").longColumn("value", 8).atNow();
-                rejectRows(sender, QwpSchemaFreshness.REJECTIONS_BEFORE_RECHECK - 1);
-                sender.table("events");
-                Assert.assertEquals(3, handler.describeRequests.get());
-
-                // The schema never changed, so no lookup flushed the open batch: both
-                // rows travel in the one frame of the explicit flush.
                 Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 5_000));
                 List<byte[]> frames = handler.awaitDataFrames(1);
                 Assert.assertEquals(1, frames.size());
@@ -1476,7 +1547,7 @@ public class QwpSchemaSenderIntegrationTest {
     }
 
     @Test(timeout = 10_000)
-    public void testRunOfRejectedRowsWaitsForTheWireBeforeLookingUp() throws Exception {
+    public void testOfflineRejectionKeepsInvalidValueAndRechecksAfterReconnect() throws Exception {
         assertMemoryLeak(() -> {
             int port = TestPorts.findUnusedPort();
             LongTextSchemaHandler first = new LongTextSchemaHandler(291, 301, ColumnType.INT);
@@ -1489,9 +1560,8 @@ public class QwpSchemaSenderIntegrationTest {
                 server.close();
                 Assert.assertTrue("sender did not observe the connection closing",
                         disconnected.await(5, TimeUnit.SECONDS));
-                rejectRun(sender);
-                // The wire is down, so the row neither looks up nor waits; the test
-                // timeout proves the latter. The run stays due for the next connection.
+                // Wire is down: rejection cannot verify with server, throws INVALID_VALUE immediately.
+                assertDoubleRejected(sender, 1.5);
                 sender.table("events");
                 Assert.assertEquals(1, first.describeRequests.get());
 
@@ -1545,7 +1615,7 @@ public class QwpSchemaSenderIntegrationTest {
                                 "FLOAT".equals(input) ? "0.10000000149011612" : "1.0E23",
                                 "FLOAT".equals(input) ? "1.401298464324817E-45" : "5.0E-324"
                         );
-                        Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                        Assert.assertEquals("first rejected setter verifies schema once", 2,
                         handler.describeRequests.get());
                     }
                 }
@@ -1570,9 +1640,9 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.stringColumn("value", "not-a-uuid");
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
@@ -1580,7 +1650,7 @@ public class QwpSchemaSenderIntegrationTest {
                 sender.flush();
 
                 new FrameReader(handler.awaitDataFrames(2)).twoUuidAndVarcharBlocks("events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -1614,7 +1684,7 @@ public class QwpSchemaSenderIntegrationTest {
                             target,
                             "11121314-1516-1718-0102-030405060708"
                     );
-                    Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                    Assert.assertEquals("first rejected setter verifies schema once", 2,
                         handler.describeRequests.get());
                 }
             }
@@ -1680,9 +1750,9 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.ipv4Column("value", "not-an-ip");
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
@@ -1690,7 +1760,7 @@ public class QwpSchemaSenderIntegrationTest {
                 sender.flush();
 
                 new FrameReader(handler.awaitDataFrames(2)).twoIpv4AndVarcharBlocks("events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -1722,7 +1792,7 @@ public class QwpSchemaSenderIntegrationTest {
 
                     new FrameReader(handler.awaitDataFrame()).geoHashTargetTable(
                             "events", target, 0xd0c6c, 0x12345, 20);
-                    Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                    Assert.assertEquals("first rejected setter verifies schema once", 2,
                         handler.describeRequests.get());
                 }
             }
@@ -1745,9 +1815,9 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.stringColumn("value", "not-geohash");
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
@@ -1756,7 +1826,7 @@ public class QwpSchemaSenderIntegrationTest {
 
                 new FrameReader(handler.awaitDataFrames(2)).twoNativeGeoHashAndVarcharBlocks(
                         "events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -1788,7 +1858,7 @@ public class QwpSchemaSenderIntegrationTest {
 
                     new FrameReader(handler.awaitDataFrame()).long256TargetTable(
                             "events", target, 1, 2, 3, 4);
-                    Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                    Assert.assertEquals("first rejected setter verifies schema once", 2,
                         handler.describeRequests.get());
                 }
             }
@@ -1810,9 +1880,9 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.stringColumn("value", "not-long256");
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
@@ -1821,7 +1891,7 @@ public class QwpSchemaSenderIntegrationTest {
 
                 new FrameReader(handler.awaitDataFrames(2)).twoNativeLong256AndVarcharBlocks(
                         "events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -1853,7 +1923,7 @@ public class QwpSchemaSenderIntegrationTest {
 
                     FrameReader reader = new FrameReader(handler.awaitDataFrame());
                     reader.longTextTable("events", target, Long.toString(Long.MAX_VALUE));
-                    Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                    Assert.assertEquals("first rejected setter verifies schema once", 2,
                         handler.describeRequests.get());
                 }
             }
@@ -1875,9 +1945,9 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.uuidColumn("value", 1, 2);
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
                 long fsn = sender.flushAndGetSequence();
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
@@ -1886,7 +1956,7 @@ public class QwpSchemaSenderIntegrationTest {
 
                 new FrameReader(handler.awaitDataFrames(2))
                         .twoSymbolAndVarcharBlocks("events");
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -1918,7 +1988,7 @@ public class QwpSchemaSenderIntegrationTest {
                 Assert.assertEquals(0x2122232425262728L, reader.i64());
                 Assert.assertEquals(0x3132333435363738L, reader.i64());
                 reader.eof();
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                         handler.describeRequests.get());
             }
         });
@@ -2539,7 +2609,7 @@ public class QwpSchemaSenderIntegrationTest {
     }
 
     @Test
-    public void testUnsupportedSetterEvictsSnapshotAndInvalidNameDoesNotRefresh() throws Exception {
+    public void testUnsupportedSetterVerifiesSnapshotAndInvalidNameDoesNotRefresh() throws Exception {
         assertMemoryLeak(() -> {
             SchemaHandler handler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 2, 3);
             try (TestWebSocketServer server = schemaServer(handler);
@@ -2559,11 +2629,9 @@ public class QwpSchemaSenderIntegrationTest {
                 } catch (LineSenderSchemaException e) {
                     Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
                 }
-                Assert.assertEquals("a rejected setter must not look up metadata", 1,
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
                         handler.describeRequests.get());
-                // The snapshot type of a known column rejected the value, which a type
-                // change could explain, so the rejection evicted the snapshot and the
-                // next row looks the table up again.
+                // Verification confirmed the unchanged schema, so the next row reuses the cache.
                 sender.table("events").uuidColumn("id", 1, 2).atNow();
                 Assert.assertEquals(2, handler.describeRequests.get());
             }
@@ -3006,14 +3074,14 @@ public class QwpSchemaSenderIntegrationTest {
                 sender.uuidColumn("id", 3, 4).atNow();
                 long fsn = sender.flushAndGetSequence();
                 new FrameReader(handler.awaitDataFrame()).uuidTable("events", 1, 2, 3, 4);
-                Assert.assertEquals(1, handler.describeRequests.get());
+                Assert.assertEquals(2, handler.describeRequests.get());
 
                 // The stale frame's ACK carries version 53; the next batch adopts it.
                 Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
                 sender.table("events").uuidColumn("id", 5, 6).atNow();
                 sender.flush();
                 new FrameReader(handler.awaitDataFrames(2).get(1)).uuidTable("events", 5, 6);
-                Assert.assertEquals("the ACK feedback replaces a second lookup", 1,
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
         });
@@ -3716,7 +3784,7 @@ public class QwpSchemaSenderIntegrationTest {
                 sender.table("events").uuidColumn("id", 5, 6).atNow();
                 sender.flush();
                 new FrameReader(handler.awaitDataFrames(2).get(1)).uuidTable("events", 5, 6);
-                Assert.assertEquals(1, handler.describeRequests.get());
+                Assert.assertEquals(2, handler.describeRequests.get());
             }
         });
     }
@@ -3741,7 +3809,7 @@ public class QwpSchemaSenderIntegrationTest {
                         Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
                     }
                 }
-                Assert.assertEquals(1, handler.describeRequests.get());
+                Assert.assertEquals(2, handler.describeRequests.get());
             }
         });
     }
@@ -3844,15 +3912,27 @@ public class QwpSchemaSenderIntegrationTest {
         }
     }
 
-    private static void rejectRows(Sender sender, int count) {
-        for (int i = 0; i < count; i++) {
-            assertDoubleRejected(sender, 1.5);
+    private static void assertRejectionAfterSchemaMutation(
+            int tableId,
+            long initialVersion,
+            Consumer<LongTextSchemaHandler> mutate,
+            LineSenderSchemaException.Reason expectedReason,
+            boolean isRetryVerified
+    ) throws Exception {
+        LongTextSchemaHandler handler = new LongTextSchemaHandler(tableId, initialVersion, ColumnType.INT);
+        try (TestWebSocketServer server = schemaServer(handler); Sender sender = sender(server)) {
+            sender.table("events").longColumn("value", 7).atNow();
+            mutate.accept(handler);
+            handler.version = initialVersion + 1;
+            LineSenderSchemaException e = Assert.assertThrows(LineSenderSchemaException.class,
+                    () -> sender.table("events").doubleColumn("value", 2.5));
+            Assert.assertEquals(expectedReason, e.getReason());
+            if (isRetryVerified) {
+                sender.table("events").doubleColumn("value", 2.5).atNow();
+                sender.flush();
+                new FrameReader(handler.awaitDataFrames(2)).intThenDoubleBlocks("events", 7, 2.5);
+            }
         }
-    }
-
-    // Rejects as many consecutive rows as make the next row re-check the schema.
-    private static void rejectRun(Sender sender) {
-        rejectRows(sender, QwpSchemaFreshness.REJECTIONS_BEFORE_RECHECK);
     }
 
     /**
@@ -5493,9 +5573,15 @@ public class QwpSchemaSenderIntegrationTest {
         private final CountDownLatch pong = new CountDownLatch(1);
         private long ackSequence;
         // Counts DESCRIBE requests but answers none of them.
+        private volatile Runnable beforeAck = () -> {
+        };
+        private volatile boolean hasExtraColumn;
+        private volatile boolean hasValueParams;
         private volatile boolean isDescribeSilent;
+        private volatile boolean isValueDropped;
         private volatile Runnable onDescribeIgnored = () -> {
         };
+        private volatile int result = QwpSchemaProtocol.RESULT_KNOWN;
         private volatile int tableId;
         private volatile int targetType;
         private volatile long version;
@@ -5509,28 +5595,35 @@ public class QwpSchemaSenderIntegrationTest {
         }
 
         @Override
-        public synchronized void onBinaryMessage(TestWebSocketServer.ClientHandler client, byte[] data) {
+        public void onBinaryMessage(TestWebSocketServer.ClientHandler client, byte[] data) {
             if (data.length >= QwpConstants.HEADER_SIZE
                     && data[QwpConstants.HEADER_OFFSET_FLAGS] == QwpSchemaProtocol.FLAG_CONTROL) {
-                describeRequests.incrementAndGet();
-                if (isDescribeSilent) {
-                    onDescribeIgnored.run();
-                    return;
+                synchronized (this) {
+                    describeRequests.incrementAndGet();
+                    if (isDescribeSilent) {
+                        onDescribeIgnored.run();
+                        return;
+                    }
+                    ByteBuffer request = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+                    long requestId = request.getLong(QwpConstants.HEADER_SIZE + 1);
+                    deliveredVersion = version;
+                    send(client, schemaControlFrame(schemaPayload(requestId)));
                 }
-                ByteBuffer request = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
-                long requestId = request.getLong(QwpConstants.HEADER_SIZE + 1);
-                deliveredVersion = version;
-                send(client, schemaControlFrame(schemaPayload(requestId)));
                 return;
             }
-            dataFrames.add(data);
-            notifyAll();
-            long sequence = ackSequence++;
-            if (version == deliveredVersion) {
-                send(client, QwpWireTestUtils.buildAck(sequence));
-            } else {
-                deliveredVersion = version;
-                send(client, ackWithSchemaUpdate(sequence, "events", schemaPayload(0)));
+            synchronized (this) {
+                dataFrames.add(data);
+                notifyAll();
+            }
+            beforeAck.run();
+            synchronized (this) {
+                long sequence = ackSequence++;
+                if (version == deliveredVersion) {
+                    send(client, QwpWireTestUtils.buildAck(sequence));
+                } else {
+                    deliveredVersion = version;
+                    send(client, ackWithSchemaUpdate(sequence, "events", schemaPayload(0)));
+                }
             }
         }
 
@@ -5592,20 +5685,38 @@ public class QwpSchemaSenderIntegrationTest {
         }
 
         private byte[] schemaPayload(long requestId) {
+            if (result != QwpSchemaProtocol.RESULT_KNOWN) {
+                return ByteBuffer.allocate(1 + 8 + 1).order(ByteOrder.LITTLE_ENDIAN)
+                        .put(QwpSchemaProtocol.KIND_SCHEMA).putLong(requestId).put((byte) result)
+                        .array();
+            }
             byte[] value = "value".getBytes(StandardCharsets.UTF_8);
             byte[] failed = "failed_b".getBytes(StandardCharsets.UTF_8);
             byte[] ts = "ts".getBytes(StandardCharsets.UTF_8);
+            byte[] extra = "extra".getBytes(StandardCharsets.UTF_8);
+            int valueParamsLen = hasValueParams ? 1 : 0;
+            int colCount = (isValueDropped ? 0 : 1) + 2 + (hasExtraColumn ? 1 : 0);
+            int tsIndex = isValueDropped ? 1 : 2;
             int payloadLength = 1 + 8 + 1 + 4 + 8 + 2 + 2
-                    + 2 + value.length + 4 + 2
+                    + (isValueDropped ? 0 : 2 + value.length + 4 + 2 + valueParamsLen)
                     + 2 + failed.length + 4 + 2
-                    + 2 + ts.length + 4 + 2;
+                    + 2 + ts.length + 4 + 2
+                    + (hasExtraColumn ? 2 + extra.length + 4 + 2 : 0);
             ByteBuffer out = ByteBuffer.allocate(payloadLength).order(ByteOrder.LITTLE_ENDIAN);
             out.put(QwpSchemaProtocol.KIND_SCHEMA).putLong(requestId)
                     .put((byte) QwpSchemaProtocol.RESULT_KNOWN)
-                    .putInt(tableId).putLong(version).putShort((short) 2).putShort((short) 3)
-                    .putShort((short) value.length).put(value).putInt(targetType).putShort((short) 0)
-                    .putShort((short) failed.length).put(failed).putInt(ColumnType.UUID).putShort((short) 0)
+                    .putInt(tableId).putLong(version).putShort((short) tsIndex).putShort((short) colCount);
+            if (!isValueDropped) {
+                out.putShort((short) value.length).put(value).putInt(targetType).putShort((short) valueParamsLen);
+                if (hasValueParams) {
+                    out.put((byte) 1);
+                }
+            }
+            out.putShort((short) failed.length).put(failed).putInt(ColumnType.UUID).putShort((short) 0)
                     .putShort((short) ts.length).put(ts).putInt(ColumnType.TIMESTAMP_NANO).putShort((short) 0);
+            if (hasExtraColumn) {
+                out.putShort((short) extra.length).put(extra).putInt(ColumnType.INT).putShort((short) 0);
+            }
             return out.array();
         }
     }

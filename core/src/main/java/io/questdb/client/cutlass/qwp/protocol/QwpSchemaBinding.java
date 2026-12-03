@@ -82,8 +82,7 @@ public final class QwpSchemaBinding {
     private final String designatedName;
     private final QwpSchemaResponse schema;
     private final String tableName;
-    private boolean hasRejectedKnownColumn;
-    private boolean hasTargetTypeConflict;
+    private int rejectedColumnIndex = -1;
     private Decimal256 decimalTextScratch;
     private StringSink charTextSink;
     private StringSink floatingTextSink;
@@ -629,7 +628,7 @@ public final class QwpSchemaBinding {
             }
             try {
                 if (!column.addSchemaStringDecimal(value, targetPrecision, targetScale)) {
-                    throw targetValueConflict(name, "STRING", targetType, "decimal value exceeds target precision");
+                    throw error(INVALID_VALUE, name, "STRING", targetType, "decimal value exceeds target precision");
                 }
             } catch (NumericException e) {
                 throw error(INVALID_VALUE, name, "STRING", targetType, "invalid decimal text");
@@ -795,7 +794,7 @@ public final class QwpSchemaBinding {
                     ? NanosTimestampDriver.INSTANCE.from(value, unit)
                     : MicrosTimestampDriver.INSTANCE.from(value, unit);
         } catch (ArithmeticException e) {
-            throw targetValueConflict(name, "TIMESTAMP", targetType, "value is outside target timestamp range");
+            throw error(INVALID_VALUE, name, "TIMESTAMP", targetType, "value is outside target timestamp range");
         }
         if (targetType == ColumnType.STRING || targetType == ColumnType.VARCHAR) {
             appendTimestampText(column, converted);
@@ -837,7 +836,7 @@ public final class QwpSchemaBinding {
                     ? instantTimestamp(value, 1_000_000_000L, value.getNano())
                     : instantTimestamp(value, 1_000_000L, value.getNano() / 1_000L);
         } catch (ArithmeticException e) {
-            throw targetValueConflict(name, "TIMESTAMP", targetType, "value is outside target timestamp range");
+            throw error(INVALID_VALUE, name, "TIMESTAMP", targetType, "value is outside target timestamp range");
         }
         if (targetType == ColumnType.STRING || targetType == ColumnType.VARCHAR) {
             appendTimestampText(column, converted);
@@ -921,38 +920,41 @@ public final class QwpSchemaBinding {
     }
 
     /**
-     * Clears the rejection that {@link #hasRejectedKnownColumn()} reports, once
-     * the caller has acted on it.
+     * Clears the rejected-column index that {@link #getRejectedColumnIndex()}
+     * reports, once the caller has acted on it.
      */
-    public void clearRejectedKnownColumn() {
-        hasRejectedKnownColumn = false;
+    public void clearRejectedColumnIndex() {
+        rejectedColumnIndex = -1;
+    }
+
+    public String getColumnName(int columnIndex) {
+        return schema.getColumnName(columnIndex);
     }
 
     /**
-     * Clears the conflict that {@link #hasTargetTypeConflict()} reports, once the
-     * caller has acted on it.
+     * Returns the schema column index that rejected the last value, or
+     * {@code -1} when the failure did not target a known column.
      */
-    public void clearTargetTypeConflict() {
-        hasTargetTypeConflict = false;
+    public int getRejectedColumnIndex() {
+        return rejectedColumnIndex;
     }
 
     /**
-     * Reports whether the last rejected value targeted a column the snapshot
-     * knows, as an invalid value or one the snapshot type cannot take. A column
-     * type change after the snapshot can explain either.
+     * Reports whether {@code columnIndex} in this snapshot still exists in
+     * {@code latest} with the same column type and extension-parameter flag.
      */
-    public boolean hasRejectedKnownColumn() {
-        return hasRejectedKnownColumn;
-    }
-
-    /**
-     * Reports whether the last rejected value targeted a schema column whose
-     * snapshot type cannot take it. A column type change after the snapshot
-     * causes exactly this, so the caller evicts the snapshot from its cache.
-     * Input families that no column type can take never set it.
-     */
-    public boolean hasTargetTypeConflict() {
-        return hasTargetTypeConflict;
+    public boolean isColumnUnchangedIn(QwpSchemaResponse latest, int columnIndex) {
+        if (latest.getResult() != QwpSchemaProtocol.RESULT_KNOWN) {
+            return false;
+        }
+        if (latest.getTableId() == schema.getTableId()
+                && latest.getMetadataVersion() == schema.getMetadataVersion()) {
+            return true;
+        }
+        int newIndex = latest.getColumnIndex(schema.getColumnName(columnIndex));
+        return newIndex >= 0
+                && latest.getColumnType(newIndex) == schema.getColumnType(columnIndex)
+                && latest.hasColumnExtensionParameters(newIndex) == schema.hasColumnExtensionParameters(columnIndex);
     }
 
     private LineSenderSchemaException error(
@@ -964,8 +966,8 @@ public final class QwpSchemaBinding {
     ) {
         // An invalid value may suit the column's type after a change; an input that
         // no column type takes, such as LONG_ARRAY, cannot.
-        if (reason == INVALID_VALUE && column != null && schema.getColumnIndex(column) >= 0) {
-            hasRejectedKnownColumn = true;
+        if (reason == INVALID_VALUE) {
+            recordRejectedColumn(column);
         }
         StringSink message = new StringSink();
         message.put("schema row error [reason=").put(reason.name()).put(", table=").putAsPrintable(tableName);
@@ -982,12 +984,14 @@ public final class QwpSchemaBinding {
         return new LineSenderSchemaException(reason, message);
     }
 
-    // Only a column the snapshot knows records the conflict; an inferred column's
+    // Only a column the snapshot knows records the rejection; an inferred column's
     // type comes from this batch, so a fresh snapshot could not change the outcome.
-    private void recordTargetTypeConflict(CharSequence name) {
-        if (name != null && schema.getColumnIndex(name) >= 0) {
-            hasTargetTypeConflict = true;
-            hasRejectedKnownColumn = true;
+    private void recordRejectedColumn(CharSequence name) {
+        if (name != null) {
+            int idx = schema.getColumnIndex(name);
+            if (idx >= 0) {
+                rejectedColumnIndex = idx;
+            }
         }
     }
 
@@ -1340,10 +1344,10 @@ public final class QwpSchemaBinding {
         int targetScale = ColumnType.getDecimalScale(targetType);
         try {
             if (!column.addSchemaDecimal(value, targetPrecision, targetScale)) {
-                throw targetValueConflict(name, inputType, targetType, "decimal value exceeds target precision");
+                throw error(INVALID_VALUE, name, inputType, targetType, "decimal value exceeds target precision");
             }
         } catch (NumericException e) {
-            throw targetValueConflict(name, inputType, targetType, "decimal value cannot be rescaled exactly");
+            throw error(INVALID_VALUE, name, inputType, targetType, "decimal value cannot be rescaled exactly");
         }
         return this;
     }
@@ -1376,7 +1380,7 @@ public final class QwpSchemaBinding {
     }
 
     private LineSenderSchemaException invalidRange(CharSequence name, String inputType, int targetType) {
-        return targetValueConflict(name, inputType, targetType, "value is outside target type range");
+        return error(INVALID_VALUE, name, inputType, targetType, "value is outside target type range");
     }
 
     private void parseDecimalText(CharSequence name, CharSequence value, Decimal256 scratch, int targetType) {
@@ -1483,10 +1487,10 @@ public final class QwpSchemaBinding {
         }
         try {
             if (!column.addSchemaLongDecimal(value, targetPrecision, targetScale)) {
-                throw targetValueConflict(name, inputType, targetType, "decimal value exceeds target precision");
+                throw error(INVALID_VALUE, name, inputType, targetType, "decimal value exceeds target precision");
             }
         } catch (NumericException e) {
-            throw targetValueConflict(name, inputType, targetType, "decimal value cannot be rescaled exactly");
+            throw error(INVALID_VALUE, name, inputType, targetType, "decimal value cannot be rescaled exactly");
         }
     }
 
@@ -1893,7 +1897,7 @@ public final class QwpSchemaBinding {
             }
             try {
                 if (!column.addSchemaStringDecimal(formatFloating(value), targetPrecision, targetScale)) {
-                    throw targetValueConflict(name, inputType, targetType, "decimal value exceeds target precision");
+                    throw error(INVALID_VALUE, name, inputType, targetType, "decimal value exceeds target precision");
                 }
             } catch (NumericException e) {
                 throw error(INVALID_VALUE, name, inputType, targetType,
@@ -2031,20 +2035,8 @@ public final class QwpSchemaBinding {
             int targetType,
             String detail
     ) {
-        recordTargetTypeConflict(name);
+        recordRejectedColumn(name);
         return unsupported(name, inputType, targetType, detail);
-    }
-
-    // Rejects a value that the snapshot type of the named column cannot hold, such
-    // as an INT overflow after the server widened the column to LONG.
-    private LineSenderSchemaException targetValueConflict(
-            CharSequence name,
-            String inputType,
-            int targetType,
-            String detail
-    ) {
-        recordTargetTypeConflict(name);
-        return error(INVALID_VALUE, name, inputType, targetType, detail);
     }
 
     private LineSenderSchemaException unsupported(CharSequence name, String inputType, int targetType, String detail) {
