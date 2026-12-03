@@ -571,20 +571,15 @@ public class QwpResultBatchDecoderColumnTypesTest {
             // LONG, NULL, LONG. The NULL column has no data at all, so the
             // second LONG column's null flag follows the first one's values.
             int rows = 3;
-            long p = writeHeader(staging, (byte) 0, QwpConstants.VERSION_3);
-            p = putByte(p, (byte) 0x11);
-            p = putLong(p, 1L);
-            p = putVarint(p, 0L);                      // batch_seq
-            p = putVarint(p, 0L);                      // table_name_len
-            p = putVarint(p, rows);
-            p = putVarint(p, 3L);                      // column_count
-            p = putColumnDef(p, "a", QwpConstants.TYPE_LONG);
-            p = putColumnDef(p, "n", QwpConstants.TYPE_NULL);
-            p = putColumnDef(p, "b", QwpConstants.TYPE_LONG);
-            p = putByte(p, (byte) 0);
-            for (int r = 0; r < rows; r++) p = putLong(p, 10L + r);
-            p = putByte(p, (byte) 0);
-            for (int r = 0; r < rows; r++) p = putLong(p, 20L + r);
+            long p = startFrame(
+                    staging,
+                    QwpConstants.VERSION_3,
+                    rows,
+                    new String[]{"a", "n", "b"},
+                    new byte[]{QwpConstants.TYPE_LONG, QwpConstants.TYPE_NULL, QwpConstants.TYPE_LONG}
+            );
+            p = putLongColumn(p, 10L, 11L, 12L);
+            p = putLongColumn(p, 20L, 21L, 22L);
             buffer.copyFromPayload(staging, (int) (p - staging));
             decoder.decode(buffer);
 

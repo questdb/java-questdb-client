@@ -140,9 +140,11 @@ public class TypedResultExample {
                         .append(batch.getDecimal128High(col, row)).append(')');
                 break;
             case QwpConstants.TYPE_INTERVAL:
-                // both bounds included, in the unit getIntervalUnit(col) names
+                // in the unit getIntervalUnit(col) names: TIMESTAMP bounds are both
+                // included, while a raw lo:hi range excludes its upper bound
                 out.append('[').append(batch.getIntervalLo(col, row))
-                        .append(", ").append(batch.getIntervalHi(col, row)).append(']');
+                        .append(", ").append(batch.getIntervalHi(col, row))
+                        .append(batch.getIntervalUnit(col) == QwpConstants.INTERVAL_UNIT_RAW ? ')' : ']');
                 break;
             // A TYPE_NULL column, the type of an untyped NULL such as SELECT NULL,
             // never gets here: isNull() is true for its every cell.

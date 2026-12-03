@@ -424,9 +424,11 @@ public class QwpColumnBatch {
     }
 
     /**
-     * Returns the upper bound of an INTERVAL value, inclusive, in the unit
-     * {@link #getIntervalUnit} names. A bound of {@code Long.MIN_VALUE} is NULL.
-     * Caller must know the column is INTERVAL.
+     * Returns the upper bound of an INTERVAL value in the unit
+     * {@link #getIntervalUnit} names: inclusive for TIMESTAMP and TIMESTAMP_NS
+     * bounds, exclusive for a raw {@code lo:hi} range, see
+     * {@link QwpConstants#INTERVAL_UNIT_RAW}. A bound of {@code Long.MIN_VALUE}
+     * is NULL. Caller must know the column is INTERVAL.
      */
     public long getIntervalHi(int col, int row) {
         QwpColumnLayout l = columnLayouts.getQuick(col);
