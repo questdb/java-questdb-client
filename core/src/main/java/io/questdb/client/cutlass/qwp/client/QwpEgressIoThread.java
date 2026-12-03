@@ -268,7 +268,9 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
      *
      * @throws QwpDecodeException if the frame ends inside a field the flags call
      *                            for, a varint does not fit in 64 bits, or the
-     *                            designated timestamp names no result column
+     *                            designated timestamp is outside -1 to
+     *                            {@link QwpConstants#MAX_COLUMNS_PER_TABLE} - 1,
+     *                            where it can name no column of any result
      */
     public static QueryEvent decodeResultEnd(QueryEvent ev, long payload, int payloadLen, long queryFlags) throws QwpDecodeException {
         TerminatorReader rd = new TerminatorReader("RESULT_END", payload + QwpConstants.HEADER_SIZE + 1 + 8, payload + payloadLen);
