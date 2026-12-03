@@ -5,13 +5,20 @@
  ******************************************************************************/
 package io.questdb.client.test.cutlass.qwp.client;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import io.questdb.client.LineSenderSchemaException;
+import io.questdb.client.LineSenderServerException;
 import io.questdb.client.Sender;
 import io.questdb.client.SenderConnectionEvent;
+import io.questdb.client.SenderError;
+import io.questdb.client.SenderErrorHandler;
 import io.questdb.client.cairo.ColumnType;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.line.array.LongArray;
 import io.questdb.client.cutlass.qwp.client.QwpSchemaFreshness;
+import io.questdb.client.cutlass.qwp.client.QwpSchemaMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
@@ -26,6 +33,7 @@ import org.junit.Assert;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.slf4j.LoggerFactory;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -2565,20 +2573,347 @@ public class QwpSchemaSenderIntegrationTest {
     @Test
     public void testOldPeerUsesLegacyFrameAndNeverDescribes() throws Exception {
         assertMemoryLeak(() -> {
-            for (boolean isStrict : new boolean[]{false, true}) {
+            SchemaHandler handler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 1, 1);
+            try (TestWebSocketServer server = legacyServer(handler);
+                 Sender sender = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
+                         + ";schema_mode=auto;close_flush_timeout_millis=0;")) {
+                sender.table("events").stringColumn("value", "legacy").atNow();
+                sender.flush();
+                byte[] frame = handler.awaitDataFrame();
+                FrameReader reader = new FrameReader(frame);
+                reader.legacyVarcharTable("events", "value", "legacy");
+                Assert.assertEquals(0, handler.describeRequests.get());
+            }
+        });
+    }
+
+    @Test(timeout = 10_000)
+    public void testStrictFailsFastOnLegacyServerInOffAndSyncModes() throws Exception {
+        assertMemoryLeak(() -> {
+            for (String connectMode : new String[]{"off", "sync"}) {
                 SchemaHandler handler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 1, 1);
-                try (TestWebSocketServer server = legacyServer(handler);
-                     Sender sender = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
-                             + ";schema_mode=" + (isStrict ? "strict" : "auto") + ";close_flush_timeout_millis=0;")) {
-                    sender.table("events").stringColumn("value", "legacy").atNow();
-                    sender.flush();
-                    byte[] frame = handler.awaitDataFrame();
-                    FrameReader reader = new FrameReader(frame);
-                    reader.legacyVarcharTable("events", "value", "legacy");
+                try (TestWebSocketServer server = legacyServer(handler)) {
+                    try (Sender ignored = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
+                            + ";schema_mode=strict;initial_connect_retry=" + connectMode
+                            + ";reconnect_max_duration_millis=60000;close_flush_timeout_millis=0;")) {
+                        Assert.fail("STRICT must reject legacy server in initial_connect_retry=" + connectMode);
+                    } catch (QwpSchemaMismatchException e) {
+                        Assert.assertEquals("localhost", e.getHost());
+                        Assert.assertEquals(server.getPort(), e.getPort());
+                        Assert.assertTrue(e.getMessage().contains("schema-aware QWP"));
+                    }
+                    Assert.assertEquals(1, server.handshakeCount());
                     Assert.assertEquals(0, handler.describeRequests.get());
                 }
             }
         });
+    }
+
+    @Test(timeout = 10_000)
+    public void testStrictAsyncFailsFastOnLegacyServerWithoutWaitingSchemaBudget() throws Exception {
+        assertMemoryLeak(() -> {
+            SchemaHandler handler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 1, 1);
+            CountDownLatch terminalSeen = new CountDownLatch(1);
+            AtomicReference<SenderError> terminalError = new AtomicReference<>();
+            try (TestWebSocketServer server = legacyServer(handler);
+                 Sender sender = Sender.builder("ws::addr=localhost:" + server.getPort()
+                                 + ";schema_mode=strict;initial_connect_retry=async;"
+                                 + "schema_wait_millis=60000;close_flush_timeout_millis=0;")
+                         .errorHandler(err -> {
+                             if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                                 terminalError.set(err);
+                                 terminalSeen.countDown();
+                             }
+                         })
+                         .build()) {
+                try {
+                    sender.table("events").stringColumn("value", "x").atNow();
+                    Assert.fail("STRICT ASYNC must fail fast when legacy server omits X-QWP-Schema");
+                } catch (LineSenderServerException e) {
+                    Assert.assertEquals(SenderError.Category.PROTOCOL_VIOLATION, e.getServerError().getCategory());
+                    Assert.assertTrue(e.getMessage().contains("schema-mismatch"));
+                }
+                Assert.assertTrue(terminalSeen.await(5, TimeUnit.SECONDS));
+                Assert.assertEquals(SenderError.Category.PROTOCOL_VIOLATION, terminalError.get().getCategory());
+                Assert.assertEquals(0, handler.describeRequests.get());
+            }
+        });
+    }
+
+    @Test(timeout = 10_000)
+    public void testStrictSkipsLegacyEndpointAndConnectsToSchemaCapableEndpoint() throws Exception {
+        assertMemoryLeak(() -> {
+            SchemaHandler legacyHandler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 1, 1);
+            SchemaHandler schemaHandler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 71, 72);
+            try (TestWebSocketServer legacy = legacyServer(legacyHandler);
+                 TestWebSocketServer schema = schemaServer(schemaHandler);
+                 Sender sender = Sender.fromConfig("ws::addr=localhost:" + legacy.getPort()
+                         + ";addr=localhost:" + schema.getPort()
+                         + ";schema_mode=strict;close_flush_timeout_millis=0;")) {
+                sender.table("events").uuidColumn("id", 5, 6).atNow();
+                sender.flush();
+                FrameReader reader = new FrameReader(schemaHandler.awaitDataFrame());
+                reader.schemaTable("events", 1, "id", QwpConstants.TYPE_UUID);
+                Assert.assertEquals(0, reader.u8());
+                Assert.assertEquals(5, reader.i64());
+                Assert.assertEquals(6, reader.i64());
+                reader.eof();
+                Assert.assertEquals(1, schemaHandler.describeRequests.get());
+                Assert.assertEquals(0, legacyHandler.describeRequests.get());
+            }
+        });
+    }
+
+    @Test(timeout = 10_000)
+    public void testStrictFailsFastWithSchemaMismatchAlongsideRoleReject() throws Exception {
+        assertMemoryLeak(() -> {
+            SchemaHandler replicaHandler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 1, 1);
+            SchemaHandler legacy1Handler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 1, 1);
+            SchemaHandler legacy2Handler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 1, 1);
+            try (TestWebSocketServer replica = legacyServer(replicaHandler);
+                 TestWebSocketServer legacy1 = legacyServer(legacy1Handler);
+                 TestWebSocketServer legacy2 = legacyServer(legacy2Handler)) {
+                replica.setRejectWithRole("replica");
+                try (Sender ignored = Sender.fromConfig("ws::addr=localhost:" + replica.getPort()
+                        + ";addr=localhost:" + legacy1.getPort()
+                        + ";addr=localhost:" + legacy2.getPort()
+                        + ";schema_mode=strict;initial_connect_retry=sync;"
+                        + "reconnect_max_duration_millis=60000;close_flush_timeout_millis=0;")) {
+                    Assert.fail("STRICT must preserve terminal QwpSchemaMismatchException alongside 421 role reject");
+                } catch (QwpSchemaMismatchException e) {
+                    Assert.assertEquals("localhost", e.getHost());
+                    Assert.assertEquals(legacy1.getPort(), e.getPort());
+                }
+                Assert.assertTrue(replica.roleRejectCount() >= 1);
+                Assert.assertEquals(1, legacy1.handshakeCount());
+                Assert.assertEquals(1, legacy2.handshakeCount());
+            }
+        });
+    }
+
+    @Test(timeout = 15_000)
+    public void testStrictReconnectToLegacyServerRetriesWithoutKillingSender() throws Exception {
+        assertMemoryLeak(() -> {
+            int port = TestPorts.findUnusedPort();
+            SchemaHandler firstHandler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 81, 82);
+            TestWebSocketServer first = schemaServer(firstHandler, port);
+            CountDownLatch disconnected = new CountDownLatch(1);
+            CountDownLatch retriedMismatch = new CountDownLatch(1);
+            AtomicBoolean sawTerminal = new AtomicBoolean();
+            Sender sender = outageSender(port, "schema_mode=strict;", disconnected, err -> {
+                if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                    sawTerminal.set(true);
+                } else if (err.getCategory() == SenderError.Category.PROTOCOL_VIOLATION
+                        && err.getServerMessage() != null
+                        && err.getServerMessage().contains("schema-mismatch")) {
+                    retriedMismatch.countDown();
+                }
+            });
+            TestWebSocketServer legacy = null;
+            TestWebSocketServer recovered = null;
+            try {
+                sender.table("events").uuidColumn("id", 1, 2).atNow();
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 5_000));
+                first.close();
+                Assert.assertTrue(disconnected.await(5, TimeUnit.SECONDS));
+
+                SchemaHandler legacyHandler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 81, 82);
+                legacy = start(new TestWebSocketServer(legacyHandler, false, null, port));
+                Assert.assertTrue("expected retried schema-mismatch error on reconnect to legacy server",
+                        retriedMismatch.await(5, TimeUnit.SECONDS));
+                Assert.assertFalse("already-connected STRICT sender must not terminate on reconnect mismatch",
+                        sawTerminal.get());
+
+                // Cached table can still buffer rows offline while waiting for a schema-capable primary.
+                sender.table("events").uuidColumn("id", 3, 4).atNow();
+                long fsn2 = sender.flushAndGetSequence();
+                legacy.close();
+                legacy = null;
+
+                SchemaHandler recoveredHandler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 81, 82);
+                recovered = schemaServer(recoveredHandler, port);
+                Assert.assertTrue(sender.awaitAckedFsn(fsn2, 5_000));
+                Assert.assertFalse(sawTerminal.get());
+                FrameReader reader = new FrameReader(recoveredHandler.awaitDataFrame());
+                reader.schemaTable("events", 1, "id", QwpConstants.TYPE_UUID);
+                Assert.assertEquals(0, reader.u8());
+                Assert.assertEquals(3, reader.i64());
+                Assert.assertEquals(4, reader.i64());
+                reader.eof();
+            } finally {
+                sender.close();
+                first.close();
+                if (legacy != null) {
+                    legacy.close();
+                }
+                if (recovered != null) {
+                    recovered.close();
+                }
+            }
+        });
+    }
+
+    @Test(timeout = 15_000)
+    public void testStrictBackgroundDrainerDrainsOrphanSlotWithoutRequiringSchemaHeader() throws Exception {
+        assertMemoryLeak(() -> {
+            File sfRoot = temporaryFolder.newFolder("strict-bg-drainer");
+            SchemaHandler firstHandler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 91, 92, false);
+            try (TestWebSocketServer first = schemaServer(firstHandler);
+                 Sender orphanWriter = Sender.fromConfig("ws::addr=localhost:" + first.getPort()
+                         + ";sf_dir=" + sfRoot.getAbsolutePath()
+                         + ";sender_id=orphan_strict;schema_mode=strict;close_flush_timeout_millis=0;")) {
+                orphanWriter.table("events").uuidColumn("id", 11, 12).atNow();
+                orphanWriter.flush();
+                firstHandler.awaitDataFrame();
+            }
+
+            SchemaHandler legacyHandler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 91, 92);
+            CountDownLatch foregroundMismatch = new CountDownLatch(1);
+            try (TestWebSocketServer legacy = legacyServer(legacyHandler);
+                 Sender active = Sender.builder("ws::addr=localhost:" + legacy.getPort()
+                                 + ";sf_dir=" + sfRoot.getAbsolutePath()
+                                 + ";sender_id=active_strict;drain_orphans=on;schema_mode=strict;"
+                                 + "initial_connect_retry=async;close_flush_timeout_millis=0;")
+                         .errorHandler(err -> {
+                             if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL
+                                     && err.getCategory() == SenderError.Category.PROTOCOL_VIOLATION
+                                     && err.getServerMessage() != null
+                                     && err.getServerMessage().contains("schema-mismatch")) {
+                                 foregroundMismatch.countDown();
+                             }
+                         })
+                         .build()) {
+                Assert.assertTrue("foreground STRICT loop should fail fast on legacy server",
+                        foregroundMismatch.await(5, TimeUnit.SECONDS));
+                byte[] drained = legacyHandler.awaitDataFrame();
+                FrameReader reader = new FrameReader(drained);
+                reader.schemaTable("events", 1, "id", QwpConstants.TYPE_UUID);
+                Assert.assertEquals(0, reader.u8());
+                Assert.assertEquals(11, reader.i64());
+                Assert.assertEquals(12, reader.i64());
+                reader.eof();
+                Assert.assertEquals("only the foreground connect should request schema control",
+                        1, legacy.getSchemaRequestCount());
+                Assert.assertTrue("background drainer should connect without schema header",
+                        legacy.upgradeRequestCount() >= 2);
+                Assert.assertEquals(0, legacyHandler.describeRequests.get());
+            }
+        });
+    }
+
+    @Test(timeout = 15_000)
+    public void testAutoColdLookupDefersSecondWaitAndClearsOnReconnect() throws Exception {
+        assertMemoryLeak(() -> {
+            int port = TestPorts.findUnusedPort();
+            SchemaHandler silent = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 161, 162);
+            silent.respondToDescribe = false;
+            TestWebSocketServer server = schemaServer(silent, port);
+            AtomicLong nowNanos = new AtomicLong(1_000_000_000L);
+            CountDownLatch disconnected = new CountDownLatch(1);
+            Sender sender = outageSender(port, "schema_mode=auto;schema_wait_millis=150;", disconnected);
+            ((QwpWebSocketSender) sender).setNanoClockForTesting(nowNanos::get);
+            TestWebSocketServer restarted = null;
+            try {
+                // table() times out once and defers; first setter must NOT send a second DESCRIBE.
+                sender.table("events").stringColumn("legacy_value", "A").atNow();
+                Assert.assertEquals(1, silent.describeRequests.get());
+                sender.flush();
+                new FrameReader(silent.awaitDataFrame()).legacyVarcharTable("events", "legacy_value", "A");
+
+                // Next batch within the 1s cooldown skips DESCRIBE on the same connection.
+                nowNanos.addAndGet(SCHEMA_MAX_AGE_NANOS);
+                sender.table("events").stringColumn("legacy_value", "B").atNow();
+                Assert.assertEquals(1, silent.describeRequests.get());
+                sender.flush();
+                new FrameReader(silent.awaitDataFrames(2).get(1)).legacyVarcharTable("events", "legacy_value", "B");
+
+                // Reconnect clears the cooldown immediately even without advancing the clock.
+                server.close();
+                Assert.assertTrue(disconnected.await(5, TimeUnit.SECONDS));
+                SchemaHandler healthy = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 161, 162);
+                restarted = schemaServer(healthy, port);
+                Assert.assertTrue(healthy.awaitPong());
+
+                sender.table("events").uuidColumn("id", 7, 8).atNow();
+                Assert.assertEquals(1, healthy.describeRequests.get());
+                sender.flush();
+                FrameReader reader = new FrameReader(healthy.awaitDataFrame());
+                reader.schemaTable("events", 1, "id", QwpConstants.TYPE_UUID);
+                Assert.assertEquals(0, reader.u8());
+                Assert.assertEquals(7, reader.i64());
+                Assert.assertEquals(8, reader.i64());
+                reader.eof();
+            } finally {
+                sender.close();
+                server.close();
+                if (restarted != null) {
+                    restarted.close();
+                }
+            }
+        });
+    }
+
+    @Test(timeout = 10_000)
+    public void testAutoLogsWarnOncePerFallbackTransitionAndResetsAfterSchemaBind() throws Exception {
+        assertMemoryLeak(() -> {
+            ch.qos.logback.classic.Logger logger =
+                    (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(QwpWebSocketSender.class);
+            ListAppender<ILoggingEvent> appender = new ListAppender<>();
+            appender.start();
+            Level savedLevel = logger.getLevel();
+            logger.addAppender(appender);
+            logger.setLevel(Level.WARN);
+            try {
+                SchemaHandler handler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 171, 172);
+                handler.respondToDescribe = false;
+                AtomicLong nowNanos = new AtomicLong(1_000_000_000L);
+                try (TestWebSocketServer server = schemaServer(handler);
+                     Sender sender = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
+                             + ";schema_mode=auto;schema_wait_millis=100;"
+                             + "auto_flush_rows=2147483647;auto_flush_bytes=0;auto_flush_interval=2147483646;"
+                             + "close_flush_timeout_millis=0;")) {
+                    ((QwpWebSocketSender) sender).setNanoClockForTesting(nowNanos::get);
+                    sender.table("events").stringColumn("legacy_value", "A").atNow();
+                    sender.flush();
+                    sender.table("events").stringColumn("legacy_value", "B").atNow();
+                    sender.flush();
+
+                    Assert.assertEquals(1, countFallbackWarns(appender, "events", "schema_unavailable"));
+
+                    // Recover schema binding, then trigger a new fallback after cooldown expires.
+                    handler.respondToDescribe = true;
+                    nowNanos.addAndGet(SCHEMA_MAX_AGE_NANOS + 1);
+                    sender.table("events").uuidColumn("id", 1, 2).atNow();
+                    sender.flush();
+                    handler.awaitDataFrames(3);
+
+                    handler.result = QwpSchemaProtocol.RESULT_TOO_LARGE;
+                    nowNanos.addAndGet(SCHEMA_MAX_AGE_NANOS + 1);
+                    sender.table("events").stringColumn("legacy_value", "C").atNow();
+                    sender.flush();
+
+                    Assert.assertEquals(1, countFallbackWarns(appender, "events", "too_large"));
+                }
+            } finally {
+                logger.detachAppender(appender);
+                logger.setLevel(savedLevel);
+            }
+        });
+    }
+
+    private static int countFallbackWarns(ListAppender<ILoggingEvent> appender, String table, String reason) {
+        int count = 0;
+        for (ILoggingEvent event : appender.list) {
+            if (event.getLevel() == Level.WARN) {
+                String msg = event.getFormattedMessage();
+                if (msg.contains("fell back to legacy encoding")
+                        && msg.contains("table=" + table)
+                        && msg.contains("reason=" + reason)) {
+                    count++;
+                }
+            }
+        }
+        return count;
     }
 
     @Test
@@ -2687,64 +3022,62 @@ public class QwpSchemaSenderIntegrationTest {
     @Test
     public void testPendingLegacyBatchStaysLegacyAcrossUpgradeAndNextBatchAdoptsSchema() throws Exception {
         assertMemoryLeak(() -> {
-            for (boolean isStrict : new boolean[]{false, true}) {
-                int port = TestPorts.findUnusedPort();
-                SchemaHandler legacyHandler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 1, 1);
-                TestWebSocketServer legacy = new TestWebSocketServer(legacyHandler, false, null, port);
-                legacy.start();
-                Assert.assertTrue(legacy.awaitStart(5, TimeUnit.SECONDS));
-                CountDownLatch disconnected = new CountDownLatch(1);
-                Sender sender = Sender.builder("ws::addr=localhost:" + port
-                        + ";schema_mode=" + (isStrict ? "strict" : "auto") + ";auto_flush_rows=2147483647;auto_flush_bytes=0;auto_flush_interval=2147483646;"
-                        + "reconnect_initial_backoff_millis=10;reconnect_max_backoff_millis=50;"
-                        + "close_flush_timeout_millis=0;")
-                        .connectionListener(event -> {
-                            if (event.getKind() == SenderConnectionEvent.Kind.DISCONNECTED) {
-                                disconnected.countDown();
-                            }
-                        })
-                        .build();
-                TestWebSocketServer upgraded = null;
-                try {
-                    sender.table("events").stringColumn("legacy_value", "A").atNow();
-                    legacy.close();
-                    Assert.assertTrue("sender did not observe the legacy connection closing",
-                            disconnected.await(5, TimeUnit.SECONDS));
-                    sender.table("events").stringColumn("legacy_value", "B");
-                    SchemaHandler schemaHandler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 61, 62);
-                    upgraded = new TestWebSocketServer(schemaHandler, false, null, port);
-                    upgraded.setAdvertiseSchema(true);
-                    upgraded.start();
-                    Assert.assertTrue(upgraded.awaitStart(5, TimeUnit.SECONDS));
-                    Assert.assertTrue("schema-capable connection was not installed and servicing frames",
-                            schemaHandler.awaitPong());
-                    sender.atNow();
-                    // A batch has one wire contract: the pending batch already holds
-                    // legacy rows, so this row stays legacy although the supporting
-                    // connection is up. The first row after the flush adopts schema mode.
-                    sender.table("events").stringColumn("legacy_value", "C").atNow();
-                    sender.flush();
-                    sender.table("events").uuidColumn("id", 3, 4).atNow();
-                    sender.flush();
-                    List<byte[]> frames = schemaHandler.awaitDataFrames(2);
-                    Assert.assertEquals(0, frames.get(0)[QwpConstants.HEADER_OFFSET_FLAGS]
-                            & QwpConstants.FLAG_DEFER_COMMIT);
-                    Assert.assertEquals(0, frames.get(1)[QwpConstants.HEADER_OFFSET_FLAGS]
-                            & QwpConstants.FLAG_DEFER_COMMIT);
-                    new FrameReader(frames.get(0)).legacyVarcharTable("events", "legacy_value", "A", "B", "C");
-                    FrameReader schema = new FrameReader(frames.get(1));
-                    schema.schemaTable("events", 1, "id", QwpConstants.TYPE_UUID);
-                    Assert.assertEquals(0, schema.u8());
-                    Assert.assertEquals(3, schema.i64());
-                    Assert.assertEquals(4, schema.i64());
-                    schema.eof();
-                    Assert.assertEquals(1, schemaHandler.describeRequests.get());
-                } finally {
-                    sender.close();
-                    legacy.close();
-                    if (upgraded != null) {
-                        upgraded.close();
-                    }
+            int port = TestPorts.findUnusedPort();
+            SchemaHandler legacyHandler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 1, 1);
+            TestWebSocketServer legacy = new TestWebSocketServer(legacyHandler, false, null, port);
+            legacy.start();
+            Assert.assertTrue(legacy.awaitStart(5, TimeUnit.SECONDS));
+            CountDownLatch disconnected = new CountDownLatch(1);
+            Sender sender = Sender.builder("ws::addr=localhost:" + port
+                    + ";schema_mode=auto;auto_flush_rows=2147483647;auto_flush_bytes=0;auto_flush_interval=2147483646;"
+                    + "reconnect_initial_backoff_millis=10;reconnect_max_backoff_millis=50;"
+                    + "close_flush_timeout_millis=0;")
+                    .connectionListener(event -> {
+                        if (event.getKind() == SenderConnectionEvent.Kind.DISCONNECTED) {
+                            disconnected.countDown();
+                        }
+                    })
+                    .build();
+            TestWebSocketServer upgraded = null;
+            try {
+                sender.table("events").stringColumn("legacy_value", "A").atNow();
+                legacy.close();
+                Assert.assertTrue("sender did not observe the legacy connection closing",
+                        disconnected.await(5, TimeUnit.SECONDS));
+                sender.table("events").stringColumn("legacy_value", "B");
+                SchemaHandler schemaHandler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 61, 62);
+                upgraded = new TestWebSocketServer(schemaHandler, false, null, port);
+                upgraded.setAdvertiseSchema(true);
+                upgraded.start();
+                Assert.assertTrue(upgraded.awaitStart(5, TimeUnit.SECONDS));
+                Assert.assertTrue("schema-capable connection was not installed and servicing frames",
+                        schemaHandler.awaitPong());
+                sender.atNow();
+                // A batch has one wire contract: the pending batch already holds
+                // legacy rows, so this row stays legacy although the supporting
+                // connection is up. The first row after the flush adopts schema mode.
+                sender.table("events").stringColumn("legacy_value", "C").atNow();
+                sender.flush();
+                sender.table("events").uuidColumn("id", 3, 4).atNow();
+                sender.flush();
+                List<byte[]> frames = schemaHandler.awaitDataFrames(2);
+                Assert.assertEquals(0, frames.get(0)[QwpConstants.HEADER_OFFSET_FLAGS]
+                        & QwpConstants.FLAG_DEFER_COMMIT);
+                Assert.assertEquals(0, frames.get(1)[QwpConstants.HEADER_OFFSET_FLAGS]
+                        & QwpConstants.FLAG_DEFER_COMMIT);
+                new FrameReader(frames.get(0)).legacyVarcharTable("events", "legacy_value", "A", "B", "C");
+                FrameReader schema = new FrameReader(frames.get(1));
+                schema.schemaTable("events", 1, "id", QwpConstants.TYPE_UUID);
+                Assert.assertEquals(0, schema.u8());
+                Assert.assertEquals(3, schema.i64());
+                Assert.assertEquals(4, schema.i64());
+                schema.eof();
+                Assert.assertEquals(1, schemaHandler.describeRequests.get());
+            } finally {
+                sender.close();
+                legacy.close();
+                if (upgraded != null) {
+                    upgraded.close();
                 }
             }
         });
@@ -3220,7 +3553,15 @@ public class QwpSchemaSenderIntegrationTest {
             SchemaHandler first = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 141, 142);
             TestWebSocketServer server = schemaServer(first, port);
             CountDownLatch disconnected = new CountDownLatch(1);
-            Sender sender = outageSender(port, "schema_mode=strict;schema_wait_millis=100;", disconnected);
+            CountDownLatch retriedMismatch = new CountDownLatch(1);
+            Sender sender = outageSender(port, "schema_mode=strict;schema_wait_millis=100;", disconnected, err -> {
+                if (err.getAppliedPolicy() != SenderError.Policy.TERMINAL
+                        && err.getCategory() == SenderError.Category.PROTOCOL_VIOLATION
+                        && err.getServerMessage() != null
+                        && err.getServerMessage().contains("schema-mismatch")) {
+                    retriedMismatch.countDown();
+                }
+            });
             TestWebSocketServer replacement = null;
             try {
                 Assert.assertTrue(first.awaitPong());
@@ -3231,7 +3572,8 @@ public class QwpSchemaSenderIntegrationTest {
                 Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE, outage.getReason());
                 SchemaHandler second = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 141, 142);
                 replacement = start(new TestWebSocketServer(second, false, null, port));
-                Assert.assertTrue("legacy replacement was not installed", second.awaitPong());
+                Assert.assertTrue("sender did not reject legacy replacement at upgrade",
+                        retriedMismatch.await(5, TimeUnit.SECONDS));
                 LineSenderSchemaException downgrade = Assert.assertThrows(LineSenderSchemaException.class,
                         () -> sender.table("other"));
                 Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE, downgrade.getReason());
@@ -3519,7 +3861,16 @@ public class QwpSchemaSenderIntegrationTest {
      * {@code extraConfig} is appended verbatim (e.g. {@code schema_mode=strict;}).
      */
     private static Sender outageSender(int port, String extraConfig, CountDownLatch disconnected) {
-        return frozenClock(Sender.builder("ws::addr=localhost:" + port
+        return outageSender(port, extraConfig, disconnected, null);
+    }
+
+    private static Sender outageSender(
+            int port,
+            String extraConfig,
+            CountDownLatch disconnected,
+            SenderErrorHandler errorHandler
+    ) {
+        Sender.LineSenderBuilder builder = Sender.builder("ws::addr=localhost:" + port
                         + ";auto_flush_rows=2147483647;auto_flush_bytes=0;auto_flush_interval=2147483646;"
                         + "reconnect_initial_backoff_millis=10;reconnect_max_backoff_millis=50;"
                         + "close_flush_timeout_millis=0;" + extraConfig)
@@ -3527,8 +3878,11 @@ public class QwpSchemaSenderIntegrationTest {
                     if (event.getKind() == SenderConnectionEvent.Kind.DISCONNECTED) {
                         disconnected.countDown();
                     }
-                })
-                .build());
+                });
+        if (errorHandler != null) {
+            builder.errorHandler(errorHandler);
+        }
+        return frozenClock(builder.build());
     }
 
     /**

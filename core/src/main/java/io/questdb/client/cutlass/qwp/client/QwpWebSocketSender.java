@@ -447,10 +447,8 @@ public class QwpWebSocketSender implements Sender {
     // wasEverConnected() for the whole post-recycle outage window. Volatile:
     // wasEverConnected() is consulted from the error-dispatcher daemon.
     private volatile boolean hasLoopEverConnected;
-    // The schema counterpart of hasLoopEverConnected. A symbol-dictionary recycle
-    // carries it and recycledSchemaCache into the rebuilt loop; see
-    // CursorWebSocketSendLoop.seedSchemaState(). Producer thread only.
-    private boolean hasLoopNegotiatedSchema;
+    // retireCursorSendLoop() exports and startCursorSendLoop() imports this
+    // cache across a symbol-dictionary recycle. Producer thread only.
     private final HashMap<String, QwpSchemaResponse> recycledSchemaCache = new HashMap<>();
     // FSN of the last commit-bearing (non-FLAG_DEFER_COMMIT) frame this session
     // published, or -1 when none. Frames above it are deferred and uncommitted:
@@ -4603,7 +4601,7 @@ public class QwpWebSocketSender implements Sender {
                 newClient.setQwpMaxVersion(QwpConstants.VERSION);
                 newClient.setQwpClientId(QwpConstants.CLIENT_ID);
                 newClient.setQwpDurableAckTiers(durableAckTiers);
-                if (schemaMode != Sender.SchemaMode.OFF) {
+                if (!background && schemaMode != Sender.SchemaMode.OFF) {
                     newClient.requestQwpSchema();
                 }
                 newClient.setQwpOwnedBy(ownedBy);
@@ -4769,6 +4767,23 @@ public class QwpWebSocketSender implements Sender {
                                 ep.host, ep.port, null, SenderConnectionEvent.NO_PORT,
                                 attemptNumber, roundSeq, ackErr);
                     }
+                    continue;
+                }
+                if (!background && schemaMode == Sender.SchemaMode.STRICT && !newClient.isQwpSchemaEnabled()) {
+                    newClient.close();
+                    hostTracker.recordRoleReject(idx, false, true);
+                    QwpSchemaMismatchException schemaErr = new QwpSchemaMismatchException(ep.host, ep.port);
+                    if (terminalUpgradeError == null) {
+                        terminalUpgradeError = schemaErr;
+                    }
+                    if (capabilityGapError == null) {
+                        capabilityGapError = schemaErr;
+                    }
+                    lastError = schemaErr;
+                    dispatchConnectionEvent(
+                            SenderConnectionEvent.Kind.ENDPOINT_ATTEMPT_FAILED,
+                            ep.host, ep.port, null, SenderConnectionEvent.NO_PORT,
+                            attemptNumber, roundSeq, schemaErr);
                     continue;
                 }
                 hostTracker.recordSuccess(idx, !background);
@@ -5474,7 +5489,7 @@ public class QwpWebSocketSender implements Sender {
             if (hasLoopEverConnected) {
                 cursorSendLoop.markEverConnected();
             }
-            cursorSendLoop.seedSchemaState(hasLoopNegotiatedSchema, recycledSchemaCache);
+            cursorSendLoop.seedSchemaCache(recycledSchemaCache);
             if (loopStartFault != null) {
                 loopStartFault.run();
             }
@@ -5585,16 +5600,11 @@ public class QwpWebSocketSender implements Sender {
         if (currentTableBuffer.getRowCount() > 0) {
             return pinned;
         }
-        // AUTO uses detected connection state to decide whether to attempt lookup.
-        // A silent peer can leave the wire marked up. Each lookup has its own
-        // budget: table() and the first setter can both wait on an empty batch,
-        // and later batches can repeat this (up to 60 s with default settings).
-        // This is an accepted trade-off: transient unavailability is not cached
-        // or latched into legacy mode, so later attempts can adopt schema again.
         QwpSchemaResponse latest = resolveSchemaForCurrentTable();
         if (latest == null) {
             return selectLegacyContract();
         }
+        currentTableBuffer.getSchemaFreshness().clearLegacyFallback();
         if (pinned != null && isSnapshotOf(pinned, latest)) {
             return pinned;
         }
@@ -5636,7 +5646,8 @@ public class QwpWebSocketSender implements Sender {
             return false;
         }
         final long nowNanos = nanoClock.getAsLong();
-        if (!freshness.takeRecheck(nowNanos, SCHEMA_MAX_AGE_NANOS)) {
+        final long connectionEpoch = cursorSendLoop.getConnectionEpoch();
+        if (!freshness.takeRecheck(nowNanos, SCHEMA_MAX_AGE_NANOS, connectionEpoch)) {
             return false;
         }
         final QwpSchemaResponse latest;
@@ -5644,7 +5655,7 @@ public class QwpWebSocketSender implements Sender {
             latest = cursorSendLoop.revalidateSchema(currentTableBuffer.getSchemaKey(),
                     Math.min(schemaWaitMillis, SCHEMA_RECHECK_WAIT_MILLIS));
         } catch (LineSenderSchemaException e) {
-            freshness.deferCheck(nanoClock.getAsLong());
+            freshness.deferCheck(nanoClock.getAsLong(), connectionEpoch);
             return false;
         }
         freshness.confirm(nowNanos);
@@ -5654,17 +5665,20 @@ public class QwpWebSocketSender implements Sender {
     /**
      * Resolves the current table's schema under the configured
      * {@link Sender.SchemaMode}, or returns {@code null} when the row must take the
-     * legacy contract: the mode is OFF, the server negotiated legacy QWP, or, in
-     * AUTO, the schema is not obtainable.
+     * legacy contract: the mode is OFF, or, in AUTO, the server negotiated legacy
+     * QWP or the schema is not obtainable.
      * <p>
-     * STRICT waits for the first upgrade and then for the lookup within one
-     * {@code schemaWaitMillis} budget and lets a lookup failure propagate. AUTO
+     * STRICT enforces {@code X-QWP-Schema: enabled} at WebSocket upgrade, waits
+     * for the first upgrade and then for the lookup within one
+     * {@code schemaWaitMillis} budget, and lets lookup failures propagate. AUTO
      * never waits on a dead wire: before the first upgrade it takes the legacy
      * contract outright, while the wire is down it consults only the cache, and
      * a lookup that ends in {@code SCHEMA_UNAVAILABLE} (a drop under it, a timeout,
      * a server-side unavailability) or {@code UNSUPPORTED_FEATURE} (an oversized
      * or unsupported schema response) selects the legacy contract instead of failing
-     * the row. Access denial still fails the row.
+     * the row. A failed cold lookup in AUTO defers retries on the same connection
+     * epoch by {@link #SCHEMA_MAX_AGE_MILLIS} so a silent peer does not stall both
+     * {@code table()} and the first setter. Access denial still fails the row.
      */
     private QwpSchemaResponse resolveSchemaForCurrentTable() {
         QwpSchemaResponse schema = lookUpSchemaForCurrentTable();
@@ -5677,6 +5691,7 @@ public class QwpWebSocketSender implements Sender {
                     "schema lookup failed [reason=UNSUPPORTED_FEATURE, table=" + currentTableName
                             + ", detail=schema could not be returned within the discovery response limit]");
         }
+        logAutoLegacyFallback("too_large");
         return null;
     }
 
@@ -5688,9 +5703,7 @@ public class QwpWebSocketSender implements Sender {
         final long budgetNanos = TimeUnit.MILLISECONDS.toNanos(schemaWaitMillis);
         final String key = currentTableBuffer.getSchemaKey();
         if (schemaMode == Sender.SchemaMode.STRICT) {
-            if (!cursorSendLoop.awaitInitialSchemaMode(remainingSchemaMillis(startNanos, budgetNanos))) {
-                return null;
-            }
+            cursorSendLoop.awaitInitialConnection(remainingSchemaMillis(startNanos, budgetNanos));
             // STRICT writes no rows to a table it cannot describe, so no ACK feedback
             // ever reports that the table shrank: ask again instead of trusting a
             // cached TOO_LARGE. AUTO keeps the cache hit; its legacy rows earn feedback.
@@ -5698,28 +5711,54 @@ public class QwpWebSocketSender implements Sender {
             if (cached != null && cached.getResult() == QwpSchemaProtocol.RESULT_TOO_LARGE) {
                 return cursorSendLoop.refreshSchema(key, remainingSchemaMillis(startNanos, budgetNanos));
             }
-            return resolveConfirmedSchema(key, cached, startNanos, budgetNanos);
+            return resolveConfirmedSchema(key, cached, startNanos, budgetNanos, cursorSendLoop.getConnectionEpoch());
         }
         if (!cursorSendLoop.hasEverConnected()) {
+            logAutoLegacyFallback("before_initial_connect");
             return null;
         }
         if (!cursorSendLoop.isWireUp()) {
             // Frames of this batch reach the server after the reconnect, and their
             // replies confirm the cache as of their flush.
             currentTableBuffer.getSchemaFreshness().markConsulted();
-            return cursorSendLoop.peekSchema(key);
+            QwpSchemaResponse cached = cursorSendLoop.peekSchema(key);
+            if (cached == null) {
+                logAutoLegacyFallback("wire_down");
+            }
+            return cached;
         }
         if (!cursorSendLoop.isSchemaEnabled()) {
+            logAutoLegacyFallback("legacy_server");
+            return null;
+        }
+        final QwpSchemaResponse cached = cursorSendLoop.peekSchema(key);
+        final long connectionEpoch = cursorSendLoop.getConnectionEpoch();
+        final QwpSchemaFreshness freshness = currentTableBuffer.getSchemaFreshness();
+        if (cached == null
+                && freshness.isCheckDeferred(nanoClock.getAsLong(), SCHEMA_MAX_AGE_NANOS, connectionEpoch)) {
+            logAutoLegacyFallback("schema_unavailable");
             return null;
         }
         try {
-            return resolveConfirmedSchema(key, cursorSendLoop.peekSchema(key), startNanos, budgetNanos);
+            return resolveConfirmedSchema(key, cached, startNanos, budgetNanos, connectionEpoch);
         } catch (LineSenderSchemaException e) {
-            if (e.getReason() == LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE
-                    || e.getReason() == LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE) {
+            if (e.getReason() == LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE) {
+                freshness.deferCheck(nanoClock.getAsLong(), connectionEpoch);
+                logAutoLegacyFallback("schema_unavailable");
+                return null;
+            }
+            if (e.getReason() == LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE) {
+                logAutoLegacyFallback("unsupported_feature");
                 return null;
             }
             throw e;
+        }
+    }
+
+    private void logAutoLegacyFallback(String reason) {
+        if (currentTableBuffer.getSchemaFreshness().recordLegacyFallback(reason)) {
+            LOG.warn("QWP schema_mode=auto fell back to legacy encoding [table={}, reason={}]",
+                    currentTableName, reason);
         }
     }
 
@@ -5730,21 +5769,23 @@ public class QwpWebSocketSender implements Sender {
      * <p>
      * A lookup that fails with {@code SCHEMA_UNAVAILABLE} says nothing about the
      * schema: the batch keeps the cached entry, and the next re-check waits out the
-     * age limit, so {@code table()} and the first setter do not both wait on a
-     * silent server. Other failures, and any failure without a cached entry,
-     * propagate as for a cold lookup.
+     * age limit on the same connection epoch, so {@code table()} and the first setter
+     * do not both wait on a silent server. Other failures, and any failure without a
+     * cached entry, propagate as for a cold lookup.
      */
     private QwpSchemaResponse resolveConfirmedSchema(
             String key,
             QwpSchemaResponse cached,
             long startNanos,
-            long budgetNanos
+            long budgetNanos,
+            long connectionEpoch
     ) {
         QwpSchemaFreshness freshness = currentTableBuffer.getSchemaFreshness();
         freshness.markConsulted();
         final long nowNanos = nanoClock.getAsLong();
         if (cached != null
-                && (!freshness.isExpired(nowNanos, SCHEMA_MAX_AGE_NANOS, schemaOkFsn()) || !cursorSendLoop.isWireUp())) {
+                && (!freshness.isExpired(nowNanos, SCHEMA_MAX_AGE_NANOS, schemaOkFsn(), connectionEpoch)
+                || !cursorSendLoop.isWireUp())) {
             return cached;
         }
         try {
@@ -5756,7 +5797,7 @@ public class QwpWebSocketSender implements Sender {
                 QwpSchemaResponse current = cursorSendLoop.peekSchema(key);
                 if (current != null) {
                     // From the end of the wait, which can outlast the age limit.
-                    freshness.deferCheck(nanoClock.getAsLong());
+                    freshness.deferCheck(nanoClock.getAsLong(), connectionEpoch);
                     return current;
                 }
             }
@@ -7145,7 +7186,6 @@ public class QwpWebSocketSender implements Sender {
         cursorSendLoop.checkError();
         healthTracker.connectionLost();
         hasLoopEverConnected |= cursorSendLoop.hasEverConnected();
-        hasLoopNegotiatedSchema |= cursorSendLoop.hasNegotiatedSchema();
         recycledSchemaCache.clear();
         cursorSendLoop.exportSchemaCache(recycledSchemaCache);
         cursorSendLoop = null;

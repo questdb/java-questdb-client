@@ -58,6 +58,7 @@ public final class QwpSchemaFreshness {
     public static final int REJECTIONS_BEFORE_RECHECK = 2;
     private static final long NO_FRAME = -1L;
     private long confirmedNanos;
+    private long failedCheckEpoch;
     private long failedCheckNanos;
     private long frameFsn = NO_FRAME;
     private long frameNanos;
@@ -65,9 +66,14 @@ public final class QwpSchemaFreshness {
     private boolean hasFailedCheck;
     private boolean hasRechecked;
     private boolean isConsulted;
+    private String legacyFallbackReason;
     private long recheckNanos;
     // Rows the snapshot rejected since the table last accepted one.
     private int rejectedRows;
+
+    public void clearLegacyFallback() {
+        legacyFallbackReason = null;
+    }
 
     /**
      * Records that the server confirmed the snapshot as of {@code nanos}. An
@@ -81,12 +87,24 @@ public final class QwpSchemaFreshness {
     }
 
     /**
-     * Records that a re-check ending at {@code nowNanos} got no answer, which
-     * defers the next re-check by the age limit.
+     * Records that a lookup ending at {@code nowNanos} on {@code connectionEpoch}
+     * got no answer, deferring retries on that same connection epoch by the age
+     * limit. A reconnect advances the epoch and clears the deferral immediately.
      */
-    public void deferCheck(long nowNanos) {
+    public void deferCheck(long nowNanos, long connectionEpoch) {
         failedCheckNanos = nowNanos;
+        failedCheckEpoch = connectionEpoch;
         hasFailedCheck = true;
+    }
+
+    /**
+     * Reports whether a failed check on {@code connectionEpoch} still defers
+     * retries at {@code nowNanos}.
+     */
+    public boolean isCheckDeferred(long nowNanos, long maxAgeNanos, long connectionEpoch) {
+        return hasFailedCheck
+                && failedCheckEpoch == connectionEpoch
+                && nowNanos - failedCheckNanos <= maxAgeNanos;
     }
 
     /**
@@ -99,13 +117,14 @@ public final class QwpSchemaFreshness {
 
     /**
      * Reports whether the snapshot needs a re-check at {@code nowNanos}: no
-     * confirmation and no failed re-check lies within {@code maxAgeNanos}. A
-     * waiting frame that {@code okFsn} covers confirms the snapshot first.
+     * confirmation and no failed re-check on {@code connectionEpoch} lies within
+     * {@code maxAgeNanos}. A waiting frame that {@code okFsn} covers confirms
+     * the snapshot first.
      */
-    public boolean isExpired(long nowNanos, long maxAgeNanos, long okFsn) {
+    public boolean isExpired(long nowNanos, long maxAgeNanos, long okFsn, long connectionEpoch) {
         confirmCoveredFrame(okFsn);
         return (!hasConfirmation || nowNanos - confirmedNanos > maxAgeNanos)
-                && (!hasFailedCheck || nowNanos - failedCheckNanos > maxAgeNanos);
+                && !isCheckDeferred(nowNanos, maxAgeNanos, connectionEpoch);
     }
 
     /**
@@ -154,16 +173,28 @@ public final class QwpSchemaFreshness {
     }
 
     /**
+     * Records a legacy fallback reason and returns {@code true} when this table
+     * transitioned into legacy fallback or its fallback reason changed.
+     */
+    public boolean recordLegacyFallback(String reason) {
+        if (reason.equals(legacyFallbackReason)) {
+            return false;
+        }
+        legacyFallbackReason = reason;
+        return true;
+    }
+
+    /**
      * Reports whether to re-check the snapshot at {@code nowNanos}: a run of
      * rejected rows is due, no re-check started within {@code minIntervalNanos},
-     * and no re-check that got no answer ended within it; see
-     * {@link #deferCheck}. Taking the re-check ends the run; a run the interval
-     * defers stays due.
+     * and no re-check on {@code connectionEpoch} that got no answer ended within
+     * it; see {@link #deferCheck}. Taking the re-check ends the run; a run the
+     * interval defers stays due.
      */
-    public boolean takeRecheck(long nowNanos, long minIntervalNanos) {
+    public boolean takeRecheck(long nowNanos, long minIntervalNanos, long connectionEpoch) {
         if (!isRecheckDue()
                 || (hasRechecked && nowNanos - recheckNanos <= minIntervalNanos)
-                || (hasFailedCheck && nowNanos - failedCheckNanos <= minIntervalNanos)) {
+                || isCheckDeferred(nowNanos, minIntervalNanos, connectionEpoch)) {
             return false;
         }
         rejectedRows = 0;

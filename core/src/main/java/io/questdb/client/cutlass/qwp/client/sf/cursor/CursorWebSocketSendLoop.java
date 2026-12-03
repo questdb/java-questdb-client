@@ -41,6 +41,7 @@ import io.questdb.client.cutlass.qwp.client.QwpDurableAckMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpIngressRoleRejectedException;
 import io.questdb.client.cutlass.qwp.client.QwpOwnedByMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpRoleMismatchException;
+import io.questdb.client.cutlass.qwp.client.QwpSchemaMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpVersionMismatchException;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
@@ -282,6 +283,8 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     // workload. The guard exists so that pathological growth fails loudly instead
     // of overflowing the int capacity math into a heap-corrupting copyMemory.
     private static final int MAX_SENT_DICT_BYTES = Integer.MAX_VALUE - 8;
+    // Unique id per installed WebSocketClient across reconnects and recycles.
+    private static final AtomicLong NEXT_CONNECTION_EPOCH = new AtomicLong(1L);
     /**
      * Throttle "reconnect attempt N failed" WARN logs to one per 5 s.
      */
@@ -505,8 +508,8 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     // foreground sender's transient auth blip becomes a producer-fatal terminal -- the
     // exact failure this policy exists to prevent.
     private volatile boolean hasEverConnected;
-    // STRICT row policy remembers successful schema negotiation independently of replay.
-    private volatile boolean hasNegotiatedSchema;
+    // Epoch of the currently installed client, or 0 before the first connect.
+    private volatile long connectionEpoch;
     // Producer-visible wire state. True from the moment swapClient installs a
     // connection until the I/O thread enters the reconnect loop for it. The
     // sender's schema contract selection reads it to decide between a lookup
@@ -1056,7 +1059,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         // already know we reached the server at least once. ASYNC startup
         // hands null and lets the I/O thread connect — hasEverConnected
         // stays false until swapClient sees its first success.
-        this.hasNegotiatedSchema = client != null && client.isQwpSchemaEnabled();
+        this.connectionEpoch = client != null ? NEXT_CONNECTION_EPOCH.getAndIncrement() : 0L;
         this.hasEverConnected = client != null;
         this.isWireUp = client != null;
         // Adopt the engine's recovered orphaned-deferred-tail range (if any).
@@ -1176,9 +1179,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                     return c;
                 }
             } catch (QwpAuthFailedException | QwpDurableAckMismatchException
-                     | WebSocketUpgradeException e) {
+                     | QwpSchemaMismatchException | WebSocketUpgradeException e) {
                 // Terminal across all configured endpoints per sf-client.md sections
-                // 8.1 (durable-ack mismatch) and 13.3 (auth). Version mismatch is
+                // 8.1 (durable-ack / schema mismatch) and 13.3 (auth). Version mismatch is
                 // NOT terminal here -- it falls through to the Throwable branch and
                 // consumes the per-outage budget so the loop walks the cluster
                 // across rolling-upgrade windows. See the parallel catch in the
@@ -1401,19 +1404,12 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     }
 
     /**
-     * Seeds the schema state of a loop that replaces a retired one in a
-     * symbol-dictionary recycle, the schema counterpart of
-     * {@link #markEverConnected()}. The rebuilt loop starts without a client,
-     * so without this it would report that no connection ever negotiated
-     * schema support, and STRICT would let legacy rows through until the new
-     * connection comes up. The cache spares one blocking DESCRIBE per table
+     * Seeds the schema cache of a loop that replaces a retired one in a
+     * symbol-dictionary recycle. The cache spares one blocking DESCRIBE per table
      * and keeps AUTO on the schema contract while the new connection is
      * still pending. Call before {@link #start()}.
      */
-    public void seedSchemaState(boolean hasNegotiatedSchema, Map<String, QwpSchemaResponse> cache) {
-        if (hasNegotiatedSchema) {
-            this.hasNegotiatedSchema = true;
-        }
+    public void seedSchemaCache(Map<String, QwpSchemaResponse> cache) {
         schemaCoordinator.importCache(cache);
     }
 
@@ -1843,12 +1839,11 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     }
 
     /**
-     * True once any connection this loop installed negotiated schema support,
-     * or once {@link #seedSchemaState} carried that over from a retired loop.
-     * Sticky, like {@link #hasEverConnected()}.
+     * Monotonic identifier of the currently installed connection, or 0 before
+     * the first connection completes. Advances in {@link #swapClient}.
      */
-    public boolean hasNegotiatedSchema() {
-        return hasNegotiatedSchema;
+    public long getConnectionEpoch() {
+        return connectionEpoch;
     }
 
     public boolean isSchemaEnabled() {
@@ -1866,11 +1861,12 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     }
 
     /**
-     * Waits for the first completed WebSocket upgrade and returns whether any
-     * installed connection has selected schema mode. A failed or still-pending
-     * handshake is never interpreted as a legacy peer.
+     * Waits for the first completed WebSocket upgrade. Propagates any terminal
+     * error immediately (including a STRICT schema-capability rejection) and
+     * throws {@link LineSenderSchemaException} ({@code SCHEMA_UNAVAILABLE}) on
+     * timeout, interrupt, or loop stop.
      */
-    public boolean awaitInitialSchemaMode(long timeoutMillis) {
+    public void awaitInitialConnection(long timeoutMillis) {
         long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
         long start = System.nanoTime();
         while (!hasEverConnected) {
@@ -1894,9 +1890,6 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             LockSupport.parkNanos(Math.min(50_000L,
                     timeoutNanos - (System.nanoTime() - start)));
         }
-        // Publish negotiation before hasEverConnected; recovered frames alone
-        // do not establish the first connection's row policy.
-        return hasNegotiatedSchema;
     }
 
     /**
@@ -2433,11 +2426,14 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                             phase, attempts, e.getMessage());
                     lastLogNanos = now;
                 }
-            } catch (QwpDurableAckMismatchException e) {
+            } catch (QwpDurableAckMismatchException | QwpSchemaMismatchException e) {
+                final boolean isSchemaMismatch = e instanceof QwpSchemaMismatchException;
+                final String prefix = isSchemaMismatch ? "schema-mismatch: " : "durable-ack-mismatch: ";
                 if (endpointPolicyFailureIsTerminal()) {
                     // Orphans hand a capability gap back to BackgroundDrainer's
                     // settle budget.
-                    LOG.error("durable-ack mismatch during {} -- won't retry: {}",
+                    LOG.error("{} during {} -- won't retry: {}",
+                            isSchemaMismatch ? "schema mismatch" : "durable-ack mismatch",
                             phase, e.getMessage());
                     if (terminalError == null) {
                         // Publish the marker before terminalError, which is the
@@ -2450,7 +2446,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                             SenderError.Category.PROTOCOL_VIOLATION,
                             SenderError.Policy.TERMINAL,
                             SenderError.NO_STATUS_BYTE,
-                            "durable-ack-mismatch: " + e.getMessage(),
+                            prefix + e.getMessage(),
                             SenderError.NO_MESSAGE_SEQUENCE,
                             fromFsn,
                             toFsn,
@@ -2466,12 +2462,12 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 lastReconnectError = e;
                 dispatchRetriedEndpointPolicyFailure(
                         SenderError.Category.PROTOCOL_VIOLATION,
-                        "durable-ack-mismatch: " + e.getMessage());
+                        prefix + e.getMessage());
                 long now = System.nanoTime();
                 if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
-                    LOG.warn("{} attempt {}: foreground durable-ack capability is temporarily "
+                    LOG.warn("{} attempt {}: foreground {} capability is temporarily "
                                     + "unavailable; retrying while store-and-forward owns the buffered data -- {}",
-                            phase, attempts, e.getMessage());
+                            phase, attempts, isSchemaMismatch ? "schema" : "durable-ack", e.getMessage());
                     lastLogNanos = now;
                 }
             } catch (QwpCredentialUnavailableException e) {
@@ -3385,9 +3381,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         // dies inside the dictionary catch-up above was never fully
         // established, so the sender stays INITIALIZING and a subsequent
         // endpoint-policy rejection still latches the startup terminal.
-        if (newClient.isQwpSchemaEnabled()) {
-            this.hasNegotiatedSchema = true;
-        }
+        this.connectionEpoch = NEXT_CONNECTION_EPOCH.getAndIncrement();
         this.isWireUp = true;
         this.hasEverConnected = true;
     }

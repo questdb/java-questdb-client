@@ -40,6 +40,7 @@ import java.util.List;
  * without a confirmation, or a failed re-check, within the age limit.
  */
 public class QwpSchemaFreshnessTest {
+    private static final long EPOCH = 1L;
     private static final long MAX_AGE = 1_000;
 
     @Test
@@ -53,7 +54,7 @@ public class QwpSchemaFreshnessTest {
             freshness.onRowRejected();
         }
         Assert.assertFalse(freshness.isRecheckDue());
-        Assert.assertFalse(freshness.takeRecheck(0, MAX_AGE));
+        Assert.assertFalse(freshness.takeRecheck(0, MAX_AGE, EPOCH));
         freshness.onRowRejected();
         Assert.assertTrue(freshness.isRecheckDue());
     }
@@ -62,9 +63,9 @@ public class QwpSchemaFreshnessTest {
     public void testConfirmationAtAgeLimitIsFreshAndOneNanoLaterExpired() {
         QwpSchemaFreshness freshness = new QwpSchemaFreshness();
         freshness.confirm(100);
-        Assert.assertFalse(freshness.isExpired(100, MAX_AGE, -1));
-        Assert.assertFalse(freshness.isExpired(100 + MAX_AGE, MAX_AGE, -1));
-        Assert.assertTrue(freshness.isExpired(101 + MAX_AGE, MAX_AGE, -1));
+        Assert.assertFalse(freshness.isExpired(100, MAX_AGE, -1, EPOCH));
+        Assert.assertFalse(freshness.isExpired(100 + MAX_AGE, MAX_AGE, -1, EPOCH));
+        Assert.assertTrue(freshness.isExpired(101 + MAX_AGE, MAX_AGE, -1, EPOCH));
     }
 
     @Test
@@ -72,10 +73,10 @@ public class QwpSchemaFreshnessTest {
         QwpSchemaFreshness freshness = new QwpSchemaFreshness();
         freshness.confirm(Long.MAX_VALUE - 10);
         // System.nanoTime() may wrap; only differences carry meaning.
-        Assert.assertFalse(freshness.isExpired(Long.MIN_VALUE + 10, MAX_AGE, -1));
+        Assert.assertFalse(freshness.isExpired(Long.MIN_VALUE + 10, MAX_AGE, -1, EPOCH));
         freshness.confirm(Long.MIN_VALUE + 5);
-        Assert.assertFalse(freshness.isExpired(Long.MIN_VALUE + 5 + MAX_AGE, MAX_AGE, -1));
-        Assert.assertTrue(freshness.isExpired(Long.MIN_VALUE + 6 + MAX_AGE, MAX_AGE, -1));
+        Assert.assertFalse(freshness.isExpired(Long.MIN_VALUE + 5 + MAX_AGE, MAX_AGE, -1, EPOCH));
+        Assert.assertTrue(freshness.isExpired(Long.MIN_VALUE + 6 + MAX_AGE, MAX_AGE, -1, EPOCH));
     }
 
     @Test
@@ -83,9 +84,9 @@ public class QwpSchemaFreshnessTest {
         QwpSchemaFreshness freshness = new QwpSchemaFreshness();
         freshness.markConsulted();
         freshness.onFramePublished(5, 200, 4);
-        Assert.assertTrue("an unacknowledged frame confirms nothing", freshness.isExpired(200, MAX_AGE, 4));
-        Assert.assertFalse(freshness.isExpired(200 + MAX_AGE, MAX_AGE, 5));
-        Assert.assertTrue(freshness.isExpired(201 + MAX_AGE, MAX_AGE, 5));
+        Assert.assertTrue("an unacknowledged frame confirms nothing", freshness.isExpired(200, MAX_AGE, 4, EPOCH));
+        Assert.assertFalse(freshness.isExpired(200 + MAX_AGE, MAX_AGE, 5, EPOCH));
+        Assert.assertTrue(freshness.isExpired(201 + MAX_AGE, MAX_AGE, 5, EPOCH));
     }
 
     @Test
@@ -93,30 +94,59 @@ public class QwpSchemaFreshnessTest {
         QwpSchemaFreshness freshness = new QwpSchemaFreshness();
         freshness.confirm(500);
         freshness.confirm(100);
-        Assert.assertFalse(freshness.isExpired(500 + MAX_AGE, MAX_AGE, -1));
-        Assert.assertTrue(freshness.isExpired(501 + MAX_AGE, MAX_AGE, -1));
+        Assert.assertFalse(freshness.isExpired(500 + MAX_AGE, MAX_AGE, -1, EPOCH));
+        Assert.assertTrue(freshness.isExpired(501 + MAX_AGE, MAX_AGE, -1, EPOCH));
 
         // A covered frame flushed before the latest confirmation does not age it either.
         freshness.onFramePublished(7, 50, 6);
-        Assert.assertFalse(freshness.isExpired(500 + MAX_AGE, MAX_AGE, 7));
-        Assert.assertTrue(freshness.isExpired(501 + MAX_AGE, MAX_AGE, 7));
+        Assert.assertFalse(freshness.isExpired(500 + MAX_AGE, MAX_AGE, 7, EPOCH));
+        Assert.assertTrue(freshness.isExpired(501 + MAX_AGE, MAX_AGE, 7, EPOCH));
     }
 
     @Test
     public void testFailedCheckDefersNextCheckByAgeLimit() {
         QwpSchemaFreshness freshness = new QwpSchemaFreshness();
-        freshness.deferCheck(300);
-        Assert.assertFalse(freshness.isExpired(300 + MAX_AGE, MAX_AGE, -1));
-        Assert.assertTrue(freshness.isExpired(301 + MAX_AGE, MAX_AGE, -1));
+        freshness.deferCheck(300, EPOCH);
+        Assert.assertFalse(freshness.isExpired(300 + MAX_AGE, MAX_AGE, -1, EPOCH));
+        Assert.assertTrue(freshness.isExpired(301 + MAX_AGE, MAX_AGE, -1, EPOCH));
 
         freshness.confirm(0);
-        freshness.deferCheck(5_000);
-        Assert.assertFalse(freshness.isExpired(5_000 + MAX_AGE, MAX_AGE, -1));
-        Assert.assertTrue(freshness.isExpired(5_001 + MAX_AGE, MAX_AGE, -1));
+        freshness.deferCheck(5_000, EPOCH);
+        Assert.assertFalse(freshness.isExpired(5_000 + MAX_AGE, MAX_AGE, -1, EPOCH));
+        Assert.assertTrue(freshness.isExpired(5_001 + MAX_AGE, MAX_AGE, -1, EPOCH));
         // A confirmation after the failed check counts from its own time.
         freshness.confirm(7_000);
-        Assert.assertFalse(freshness.isExpired(7_000 + MAX_AGE, MAX_AGE, -1));
-        Assert.assertTrue(freshness.isExpired(7_001 + MAX_AGE, MAX_AGE, -1));
+        Assert.assertFalse(freshness.isExpired(7_000 + MAX_AGE, MAX_AGE, -1, EPOCH));
+        Assert.assertTrue(freshness.isExpired(7_001 + MAX_AGE, MAX_AGE, -1, EPOCH));
+    }
+
+    @Test
+    public void testDeferredCheckAppliesOnlyToSameConnectionEpoch() {
+        QwpSchemaFreshness freshness = new QwpSchemaFreshness();
+        Assert.assertFalse(freshness.isCheckDeferred(100, MAX_AGE, EPOCH));
+        freshness.deferCheck(300, EPOCH);
+        Assert.assertTrue(freshness.isCheckDeferred(300, MAX_AGE, EPOCH));
+        Assert.assertTrue(freshness.isCheckDeferred(300 + MAX_AGE, MAX_AGE, EPOCH));
+        Assert.assertFalse(freshness.isCheckDeferred(301 + MAX_AGE, MAX_AGE, EPOCH));
+        Assert.assertFalse(freshness.isCheckDeferred(300, MAX_AGE, EPOCH + 1));
+
+        Assert.assertFalse(freshness.isExpired(300 + MAX_AGE, MAX_AGE, -1, EPOCH));
+        Assert.assertTrue(freshness.isExpired(300, MAX_AGE, -1, EPOCH + 1));
+
+        rejectRun(freshness);
+        Assert.assertFalse(freshness.takeRecheck(300 + MAX_AGE, MAX_AGE, EPOCH));
+        Assert.assertTrue(freshness.takeRecheck(300 + MAX_AGE, MAX_AGE, EPOCH + 1));
+    }
+
+    @Test
+    public void testLegacyFallbackTransitionTracking() {
+        QwpSchemaFreshness freshness = new QwpSchemaFreshness();
+        Assert.assertTrue(freshness.recordLegacyFallback("schema_unavailable"));
+        Assert.assertFalse(freshness.recordLegacyFallback("schema_unavailable"));
+        Assert.assertTrue(freshness.recordLegacyFallback("wire_down"));
+        Assert.assertFalse(freshness.recordLegacyFallback("wire_down"));
+        freshness.clearLegacyFallback();
+        Assert.assertTrue(freshness.recordLegacyFallback("wire_down"));
     }
 
     @Test
@@ -127,17 +157,17 @@ public class QwpSchemaFreshnessTest {
         freshness.markConsulted();
         // Publishing the next frame first confirms the covered one, then waits itself.
         freshness.onFramePublished(6, 300, 5);
-        Assert.assertFalse(freshness.isExpired(200 + MAX_AGE, MAX_AGE, 5));
-        Assert.assertTrue(freshness.isExpired(201 + MAX_AGE, MAX_AGE, 5));
-        Assert.assertFalse(freshness.isExpired(300 + MAX_AGE, MAX_AGE, 6));
-        Assert.assertTrue(freshness.isExpired(301 + MAX_AGE, MAX_AGE, 6));
+        Assert.assertFalse(freshness.isExpired(200 + MAX_AGE, MAX_AGE, 5, EPOCH));
+        Assert.assertTrue(freshness.isExpired(201 + MAX_AGE, MAX_AGE, 5, EPOCH));
+        Assert.assertFalse(freshness.isExpired(300 + MAX_AGE, MAX_AGE, 6, EPOCH));
+        Assert.assertTrue(freshness.isExpired(301 + MAX_AGE, MAX_AGE, 6, EPOCH));
     }
 
     @Test
     public void testNeverConfirmedIsExpired() {
         QwpSchemaFreshness freshness = new QwpSchemaFreshness();
-        Assert.assertTrue(freshness.isExpired(0, MAX_AGE, -1));
-        Assert.assertTrue(freshness.isExpired(0, Long.MAX_VALUE, Long.MAX_VALUE));
+        Assert.assertTrue(freshness.isExpired(0, MAX_AGE, -1, EPOCH));
+        Assert.assertTrue(freshness.isExpired(0, Long.MAX_VALUE, Long.MAX_VALUE, EPOCH));
         Assert.assertFalse(freshness.isConsulted());
     }
 
@@ -149,8 +179,8 @@ public class QwpSchemaFreshnessTest {
         freshness.markConsulted();
         freshness.onFramePublished(6, 300, 4);
         // Frame 6 was published while frame 5 waited, so only frame 5 confirms.
-        Assert.assertFalse(freshness.isExpired(200 + MAX_AGE, MAX_AGE, 6));
-        Assert.assertTrue(freshness.isExpired(201 + MAX_AGE, MAX_AGE, 6));
+        Assert.assertFalse(freshness.isExpired(200 + MAX_AGE, MAX_AGE, 6, EPOCH));
+        Assert.assertTrue(freshness.isExpired(201 + MAX_AGE, MAX_AGE, 6, EPOCH));
     }
 
     @Test
@@ -168,25 +198,25 @@ public class QwpSchemaFreshnessTest {
         for (int i = 1; i < QwpSchemaFreshness.REJECTIONS_BEFORE_RECHECK; i++) {
             freshness.onRowRejected();
             Assert.assertFalse(freshness.isRecheckDue());
-            Assert.assertFalse(freshness.takeRecheck(0, MAX_AGE));
+            Assert.assertFalse(freshness.takeRecheck(0, MAX_AGE, EPOCH));
         }
         freshness.onRowRejected();
         Assert.assertTrue(freshness.isRecheckDue());
-        Assert.assertTrue(freshness.takeRecheck(0, MAX_AGE));
+        Assert.assertTrue(freshness.takeRecheck(0, MAX_AGE, EPOCH));
         Assert.assertFalse("taking the re-check ends the run", freshness.isRecheckDue());
-        Assert.assertFalse(freshness.takeRecheck(0, MAX_AGE));
+        Assert.assertFalse(freshness.takeRecheck(0, MAX_AGE, EPOCH));
     }
 
     @Test
     public void testRecheckRunsAtMostOncePerInterval() {
         QwpSchemaFreshness freshness = new QwpSchemaFreshness();
         rejectRun(freshness);
-        Assert.assertTrue(freshness.takeRecheck(Long.MAX_VALUE - 10, MAX_AGE));
+        Assert.assertTrue(freshness.takeRecheck(Long.MAX_VALUE - 10, MAX_AGE, EPOCH));
         rejectRun(freshness);
         // Differences only, so the interval holds across a clock wrap.
-        Assert.assertFalse(freshness.takeRecheck(Long.MAX_VALUE - 10 + MAX_AGE, MAX_AGE));
+        Assert.assertFalse(freshness.takeRecheck(Long.MAX_VALUE - 10 + MAX_AGE, MAX_AGE, EPOCH));
         Assert.assertTrue("a run deferred by the interval stays due", freshness.isRecheckDue());
-        Assert.assertTrue(freshness.takeRecheck(Long.MAX_VALUE - 9 + MAX_AGE, MAX_AGE));
+        Assert.assertTrue(freshness.takeRecheck(Long.MAX_VALUE - 9 + MAX_AGE, MAX_AGE, EPOCH));
         Assert.assertFalse(freshness.isRecheckDue());
     }
 
@@ -194,13 +224,13 @@ public class QwpSchemaFreshnessTest {
     public void testRecheckWaitsIntervalAfterUnansweredCheck() {
         QwpSchemaFreshness freshness = new QwpSchemaFreshness();
         rejectRun(freshness);
-        Assert.assertTrue(freshness.takeRecheck(0, MAX_AGE));
+        Assert.assertTrue(freshness.takeRecheck(0, MAX_AGE, EPOCH));
         // The lookup waited past the interval and got no answer.
-        freshness.deferCheck(MAX_AGE + 1);
+        freshness.deferCheck(MAX_AGE + 1, EPOCH);
         rejectRun(freshness);
-        Assert.assertFalse(freshness.takeRecheck(2 * MAX_AGE + 1, MAX_AGE));
+        Assert.assertFalse(freshness.takeRecheck(2 * MAX_AGE + 1, MAX_AGE, EPOCH));
         Assert.assertTrue(freshness.isRecheckDue());
-        Assert.assertTrue(freshness.takeRecheck(2 * MAX_AGE + 2, MAX_AGE));
+        Assert.assertTrue(freshness.takeRecheck(2 * MAX_AGE + 2, MAX_AGE, EPOCH));
     }
 
     @Test
@@ -212,7 +242,7 @@ public class QwpSchemaFreshnessTest {
             freshness.onRowRejected();
         }
         Assert.assertTrue(freshness.isRecheckDue());
-        Assert.assertTrue(freshness.takeRecheck(0, MAX_AGE));
+        Assert.assertTrue(freshness.takeRecheck(0, MAX_AGE, EPOCH));
         Assert.assertFalse(freshness.isRecheckDue());
     }
 
@@ -248,13 +278,13 @@ public class QwpSchemaFreshnessTest {
                         okFsn = Math.min(nextFsn, okFsn + rnd.nextInt(4));
                         break;
                     case 3:
-                        freshness.deferCheck(now);
+                        freshness.deferCheck(now, EPOCH);
                         failedChecks.add(now);
                         break;
                     default:
                         break;
                 }
-                if (!freshness.isExpired(now, MAX_AGE, okFsn)) {
+                if (!freshness.isExpired(now, MAX_AGE, okFsn, EPOCH)) {
                     Assert.assertTrue("run " + run + " step " + step + ": reported fresh without a confirmation",
                             isJustified(now, okFsn, frames, confirmations, failedChecks));
                 }

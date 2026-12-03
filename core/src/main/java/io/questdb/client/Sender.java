@@ -950,19 +950,24 @@ public interface Sender extends Closeable, ArraySender<Sender> {
      *       from the cache, or from a lookup that completes within
      *       {@code schema_wait_millis} while the wire is up. Otherwise the row
      *       uses the legacy conversion contract; schema unavailability never
-     *       fails a row. AUTO avoids network schema waits once a disconnect
-     *       is detected. An open but unresponsive connection can still consume
-     *       {@code schema_wait_millis} on each lookup attempt. The server, not
+     *       fails a row. AUTO skips network schema waits while disconnected,
+     *       defers repeated failed cold lookups on the same connection for one
+     *       second (cleared immediately on reconnect), and logs a warning once
+     *       per table when falling back to legacy encoding. The server, not
      *       the client, validates legacy rows, and values such as nanosecond
      *       timestamps use their legacy representation.</li>
-     *   <li>{@link #STRICT} — once the server is known to speak schema-aware
-     *       QWP, no row is ever encoded with the legacy contract. A row whose
+     *   <li>{@link #STRICT} — requires schema-aware QWP and never encodes a row
+     *       with the legacy contract. During the WebSocket upgrade, the sender
+     *       rejects any endpoint that does not confirm schema support: initial
+     *       connect fails fast (or skips old endpoints to connect to an
+     *       upgraded one), and mid-session reconnects retry without killing
+     *       the sender. Background orphan drainers skip schema negotiation
+     *       because persisted QWP frames carry their own encoding. A row whose
      *       schema is not obtainable waits up to {@code schema_wait_millis},
      *       across reconnects, and then fails with
      *       {@link LineSenderSchemaException} ({@code SCHEMA_UNAVAILABLE}).
      *       Under {@link InitialConnectMode#ASYNC} the first row also waits for
-     *       the first upgrade, because the server's capability is unknown until
-     *       then.</li>
+     *       the first upgrade.</li>
      *   <li>{@link #OFF} — every row uses the legacy conversion contract, and
      *       the sender neither requests schema support nor looks up schemas.</li>
      * </ul>
@@ -970,8 +975,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
      * A table keeps one contract while it holds pending rows: later rows of the
      * table use the contract of its first pending row, and the first row after
      * a flush consults the schema again. Tables with different contracts can
-     * share a batch. STRICT permits legacy rows only until a connection
-     * successfully negotiates schema support.
+     * share a batch.
      * <p>
      * The sender converts values to the column types of a cached schema. The
      * server reports a schema change, such as

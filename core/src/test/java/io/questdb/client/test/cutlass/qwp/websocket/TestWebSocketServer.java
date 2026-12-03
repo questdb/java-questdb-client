@@ -157,7 +157,7 @@ public class TestWebSocketServer implements Closeable {
     // several frames. Live-updatable via setAdvertisedMaxBatchSize().
     private volatile int advertisedMaxBatchSize;
     private volatile boolean advertiseSchema;
-    private volatile boolean hasRequestedSchema;
+    private final AtomicInteger schemaRequestCount = new AtomicInteger();
     // When true, 101 upgrade responses omit the X-QWP-Owned-By echo -- simulating a server that does not
     // know the header and ignores it.
     private volatile boolean isOwnedByEchoSuppressed;
@@ -291,8 +291,12 @@ public class TestWebSocketServer implements Closeable {
         return port;
     }
 
+    public int getSchemaRequestCount() {
+        return schemaRequestCount.get();
+    }
+
     public boolean hasRequestedSchema() {
-        return hasRequestedSchema;
+        return schemaRequestCount.get() > 0;
     }
 
     /**
@@ -942,8 +946,10 @@ public class TestWebSocketServer implements Closeable {
             upgradeRequestCount.incrementAndGet();
             capturedAuthHeaders.add(authorization);
             capturedDurableAckRequests.add(durableAckRequest);
-            hasRequestedSchema |= request.toString().toLowerCase(java.util.Locale.ROOT)
-                    .contains("x-qwp-request-schema: true\r\n");
+            if (request.toString().toLowerCase(java.util.Locale.ROOT)
+                    .contains("x-qwp-request-schema: true\r\n")) {
+                schemaRequestCount.incrementAndGet();
+            }
             capturedOwnedByRequests.add(ownedByRequest);
 
             // Read-path reject: drop the egress upgrade before the 101 so the
