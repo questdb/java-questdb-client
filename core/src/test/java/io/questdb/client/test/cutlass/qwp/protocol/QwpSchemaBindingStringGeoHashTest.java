@@ -260,6 +260,48 @@ public class QwpSchemaBindingStringGeoHashTest {
         });
     }
 
+    @Test
+    public void testRollbackAfterNullOnlyPrefixPreservesSchemaGeoHashPrecision() throws Exception {
+        assertMemoryLeak(() -> {
+            int geo20 = ColumnType.getGeoHashTypeWithBits(20);
+            try (QwpTableBuffer buffer = new QwpTableBuffer("t"); QwpWebSocketEncoder encoder = new QwpWebSocketEncoder()) {
+                QwpSchemaBinding binding = new QwpSchemaBinding(buffer,
+                        known(-1, column("value", geo20), column("ts_text", ColumnType.TIMESTAMP_MICRO)));
+                binding.stringColumn("value", null);
+                buffer.nextRow();
+                binding.stringColumn("value", "u33d");
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
+                        () -> binding.stringColumn("ts_text", "2026-01-01T00:00:00.000EST"));
+                buffer.cancelCurrentRow();
+                buffer.rollbackUncommittedColumns();
+                buffer.nextRow();
+
+                int size = encoder.encode(buffer);
+                QwpTestWireReader reader = tableReader(encoder, size, 2);
+                Assert.assertEquals(1, reader.u8());
+                Assert.assertEquals(0b11, reader.u8());
+                Assert.assertEquals(20, reader.varint());
+                Assert.assertEquals(size, reader.position());
+
+                buffer.reset();
+                buffer.nextRow();
+                binding.geoHashColumn("value", "u33d");
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
+                        () -> binding.stringColumn("ts_text", "2026-01-01T00:00:00.000EST"));
+                buffer.cancelCurrentRow();
+                buffer.rollbackUncommittedColumns();
+                buffer.nextRow();
+
+                int size2 = encoder.encode(buffer);
+                QwpTestWireReader reader2 = tableReader(encoder, size2, 2);
+                Assert.assertEquals(1, reader2.u8());
+                Assert.assertEquals(0b11, reader2.u8());
+                Assert.assertEquals(20, reader2.varint());
+                Assert.assertEquals(size2, reader2.position());
+            }
+        });
+    }
+
     private static void assertGeo(QwpTestWireReader reader, int bitmap, int bits, long value) {
         Assert.assertEquals(bitmap < 0 ? 0 : 1, reader.u8());
         if (bitmap >= 0) {

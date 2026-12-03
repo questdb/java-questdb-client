@@ -462,6 +462,9 @@ public class QwpTableBuffer implements QuietCloseable {
         columnAccessCursor = 0;
         for (int i = 0, n = columns.size(); i < n; i++) {
             ColumnBuffer col = fastColumns[i];
+            if (i < committedColumnCount && col.geohashPrecision != -1) {
+                col.isGeoHashPrecisionLocked = true;
+            }
             if (sizeBefore[i] > -1) {
                 col.retainTailRow(
                         sizeBefore[i],
@@ -789,6 +792,7 @@ public class QwpTableBuffer implements QuietCloseable {
         private double[] doubleArrayData;
         // GeoHash precision (number of bits, 1-60)
         private int geohashPrecision = -1;
+        private boolean isGeoHashPrecisionLocked;
         private boolean hasNulls;
         private int index;
         private long[] longArrayData;
@@ -1183,19 +1187,6 @@ public class QwpTableBuffer implements QuietCloseable {
             dataBuffer.putLong(value);
             valueCount++;
             size++;
-        }
-
-        public void initGeoHashPrecision(int precision) {
-            if (precision < 1 || precision > 60) {
-                throw new LineSenderException("invalid GeoHash precision: " + precision + " (must be 1-60)");
-            }
-            if (geohashPrecision == -1) {
-                geohashPrecision = precision;
-            } else if (geohashPrecision != precision) {
-                throw new LineSenderException(
-                        "GeoHash precision mismatch: column has " + geohashPrecision + " bits, got " + precision
-                );
-            }
         }
 
         public void addInt(int value) {
@@ -1744,6 +1735,11 @@ public class QwpTableBuffer implements QuietCloseable {
             return (Unsafe.getUnsafe().getLong(longAddr) & (1L << bitIndex)) != 0;
         }
 
+        public void lockGeoHashPrecision(int precision) {
+            initGeoHashPrecision(precision);
+            isGeoHashPrecisionLocked = true;
+        }
+
         /**
          * Resets the column for the next batch. Work is proportional to what the column held:
          * a bit is set in the null bitmap only while {@code hasNulls} is true ({@code markNull}
@@ -1784,11 +1780,12 @@ public class QwpTableBuffer implements QuietCloseable {
             if (!schemaDecimalScaleLocked) {
                 decimalScale = -1;
             }
-            // geohashPrecision is intentionally NOT cleared here. It is a
-            // schema property, locked on first write and matched by the
-            // server's auto-created GEOHASH(Nb) type, so preserving it across
-            // batches lets a later all-null batch encode the column with the
-            // correct varint instead of falling back to precision=1.
+            // Preserve geohashPrecision across batches and lock it once set so a
+            // later row rollback in an all-null batch cannot wipe the server's
+            // GEOHASH(Nb) precision back to -1 (which would encode as 1 bit).
+            if (geohashPrecision != -1) {
+                isGeoHashPrecisionLocked = true;
+            }
         }
 
         public void retainTailRow(
@@ -1894,24 +1891,8 @@ public class QwpTableBuffer implements QuietCloseable {
                 arrayDataOffset = newDataOffset;
             }
 
-            // When all values are removed, reset type-specific metadata so the
-            // column behaves as freshly created. truncateTo is reached from
-            // cancelCurrentRow, where newly-added in-progress columns must be
-            // free to re-acquire a different precision/scale on the next row
-            // (the server has not seen them yet). The between-batch path goes
-            // through ColumnBuffer.reset() and intentionally preserves
-            // geohashPrecision there to keep its server-locked value.
             if (newValueCount == 0) {
-                if (!schemaDecimalScaleLocked) {
-                    decimalScale = -1;
-                }
-                geohashPrecision = -1;
-                maxGlobalSymbolId = -1;
-                storeGlobalSymbolIdsOnly = false;
-                if (symbolDict != null && symbolList.size() > 0) {
-                    symbolDict.clear();
-                    symbolList.clear();
-                }
+                resetEmptyMetadata();
             }
         }
 
@@ -2143,6 +2124,19 @@ public class QwpTableBuffer implements QuietCloseable {
             return idx;
         }
 
+        private void initGeoHashPrecision(int precision) {
+            if (precision < 1 || precision > 60) {
+                throw new LineSenderException("invalid GeoHash precision: " + precision + " (must be 1-60)");
+            }
+            if (geohashPrecision == -1) {
+                geohashPrecision = precision;
+            } else if (geohashPrecision != precision) {
+                throw new LineSenderException(
+                        "GeoHash precision mismatch: column has " + geohashPrecision + " bits, got " + precision
+                );
+            }
+        }
+
         private void markNull(int index) {
             long longAddr = nullBufPtr + ((long) (index >>> 6)) * 8;
             int bitIndex = index & 63;
@@ -2166,7 +2160,9 @@ public class QwpTableBuffer implements QuietCloseable {
             if (!schemaDecimalScaleLocked) {
                 decimalScale = -1;
             }
-            geohashPrecision = -1;
+            if (!isGeoHashPrecisionLocked) {
+                geohashPrecision = -1;
+            }
             maxGlobalSymbolId = -1;
             storeGlobalSymbolIdsOnly = false;
             if (symbolDict != null && symbolList.size() > 0) {

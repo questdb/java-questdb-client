@@ -613,7 +613,6 @@ public final class QwpSchemaBinding {
         }
         if (!ColumnType.isArray(targetType) && ColumnType.isGeoHash(targetType)) {
             int precision = ColumnType.getGeoHashBits(targetType);
-            column.initGeoHashPrecision(precision);
             if (value == null || value.length() == 0) {
                 column.addNull();
             } else {
@@ -1196,6 +1195,9 @@ public final class QwpSchemaBinding {
         QwpTableBuffer.ColumnBuffer column = buffer.getOrCreateColumn(name, wireType, true);
         if (column != null) {
             column.setSchemaIndex(index);
+            if (wireType == QwpConstants.TYPE_GEOHASH) {
+                column.lockGeoHashPrecision(ColumnType.getGeoHashBits(targetType));
+            }
         }
         return column;
     }
