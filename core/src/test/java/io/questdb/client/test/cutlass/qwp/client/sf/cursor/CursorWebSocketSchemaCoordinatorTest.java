@@ -458,6 +458,9 @@ public class CursorWebSocketSchemaCoordinatorTest {
             Assert.fail("expected schema failure");
         } catch (LineSenderSchemaException e) {
             Assert.assertEquals(reason, e.getReason());
+            boolean expectedRetryable = reason == LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE
+                    || reason == LineSenderSchemaException.Reason.SCHEMA_CHANGED;
+            Assert.assertEquals(expectedRetryable, e.isRetryable());
         }
     }
 

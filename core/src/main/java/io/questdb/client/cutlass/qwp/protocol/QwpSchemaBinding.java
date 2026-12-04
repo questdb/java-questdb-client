@@ -400,7 +400,7 @@ public final class QwpSchemaBinding {
         if (!ColumnType.isArray(targetType) && ColumnType.isGeoHash(targetType)) {
             int targetBits = ColumnType.getGeoHashBits(targetType);
             if (targetBits != precisionBits) {
-                throw unsupported(name, "GEOHASH", targetType,
+                throw targetTypeConflict(name, "GEOHASH", targetType,
                         "GEOHASH precision mismatch [sourceBits=" + precisionBits + ", targetBits=" + targetBits + ']');
             }
             column.addGeoHash(value, precisionBits);
@@ -1138,7 +1138,7 @@ public final class QwpSchemaBinding {
         int targetDimensions = ColumnType.decodeWeakArrayDimensionality(targetType);
         if (targetDimensions < 1
                 || targetType != ColumnType.encodeArrayType(ColumnType.DOUBLE, targetDimensions)) {
-            throw targetTypeConflict(name, "DOUBLE_ARRAY", targetType, "invalid target array type");
+            throw unsupportedTargetType(name, "DOUBLE_ARRAY", targetType, "invalid target array type");
         }
         if (targetDimensions != sourceDimensions) {
             throw targetTypeConflict(name, "DOUBLE_ARRAY", targetType,
@@ -1185,7 +1185,7 @@ public final class QwpSchemaBinding {
                 return null;
             }
             if (wireType == 0) {
-                throw targetTypeConflict(name, inputType, targetType, "conversion is not implemented");
+                throw unsupportedTargetType(name, inputType, targetType, "conversion is not implemented");
             }
             return claimInferred(existing, name, wireType);
         }
@@ -1210,7 +1210,7 @@ public final class QwpSchemaBinding {
         }
         final byte wireType = wireType(targetType, isSymbolWire);
         if (wireType == 0) {
-            throw targetTypeConflict(name, inputType, targetType, "conversion is not implemented");
+            throw unsupportedTargetType(name, inputType, targetType, "conversion is not implemented");
         }
         if (schema.hasColumnExtensionParameters(index)) {
             throw unsupported(name, inputType, targetType, "parameterized target type");
@@ -2047,8 +2047,19 @@ public final class QwpSchemaBinding {
         return index >= 0 ? schema.getColumnType(index) : inferredType;
     }
 
-    // Rejects an input that the snapshot type of the named column cannot take.
+    // Rejects an input whose type cannot go into the snapshot's column type.
     private LineSenderSchemaException targetTypeConflict(
+            CharSequence name,
+            String inputType,
+            int targetType,
+            String detail
+    ) {
+        return error(INVALID_VALUE, name, inputType, targetType, detail);
+    }
+
+    // Rejects a target column type the client does not support, while still
+    // recording the column so a later ALTER to a supported type signals SCHEMA_CHANGED.
+    private LineSenderSchemaException unsupportedTargetType(
             CharSequence name,
             String inputType,
             int targetType,

@@ -114,7 +114,7 @@ public class QwpSchemaBindingTimestampTextTest {
                 binding.timestampColumn("a", Instant.ofEpochSecond(-1, 999_999_999));
                 buffer.nextRow();
                 binding.timestampColumn("a", 1, ChronoUnit.DAYS);
-                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> binding.timestampColumn("bad", 1, ChronoUnit.MICROS));
                 buffer.cancelCurrentRow();
                 buffer.rollbackUncommittedColumns();

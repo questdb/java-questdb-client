@@ -108,7 +108,7 @@ public class QwpSchemaBindingUuidTextTest {
                 binding.uuidColumn("a", 1, 0);
                 buffer.nextRow();
                 binding.uuidColumn("a", 2, 0);
-                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> binding.uuidColumn("bad", 3, 0));
                 buffer.cancelCurrentRow();
                 buffer.rollbackUncommittedColumns();
@@ -187,14 +187,14 @@ public class QwpSchemaBindingUuidTextTest {
             QwpSchemaBinding ordinary = binding(buffer,
                     column("sym", ColumnType.SYMBOL), parameterizedColumn("text", ColumnType.STRING),
                     column("ts", ColumnType.TIMESTAMP));
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                     () -> ordinary.uuidColumn("sym", Long.MIN_VALUE, Long.MIN_VALUE));
             assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
                     () -> ordinary.uuidColumn("text", 1, 0));
         }
         try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
             QwpSchemaBinding designated = new QwpSchemaBinding(buffer, known(0, column("ts", ColumnType.TIMESTAMP)));
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, () -> designated.uuidColumn("ts", 1, 0));
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE, () -> designated.uuidColumn("ts", 1, 0));
         }
     }
 

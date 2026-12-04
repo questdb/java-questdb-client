@@ -119,7 +119,7 @@ public class QwpSchemaBindingLongTimestampTest {
                 binding.longColumn("a", -1);
                 buffer.nextRow();
                 binding.longColumn("a", 2);
-                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> binding.longColumn("bad", 3));
                 buffer.cancelCurrentRow();
                 buffer.rollbackUncommittedColumns();

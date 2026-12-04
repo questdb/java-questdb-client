@@ -214,11 +214,11 @@ public class QwpSchemaBindingBooleanTest {
             QwpSchemaBinding binding = binding(buffer, -1,
                     column("sym", ColumnType.SYMBOL), column("future", ColumnType.BOOLEAN, new byte[]{1}),
                     column("flagged", ColumnType.BOOLEAN | 0x10000), column("plain", ColumnType.BOOLEAN));
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, () -> binding.boolColumn("sym", true));
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE, () -> binding.boolColumn("sym", true));
             rollback(buffer);
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, () -> binding.symbol("plain", null));
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE, () -> binding.symbol("plain", null));
             rollback(buffer);
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, () -> binding.longColumn("plain", Long.MIN_VALUE));
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE, () -> binding.longColumn("plain", Long.MIN_VALUE));
             rollback(buffer);
             assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, () -> binding.boolColumn("future", true));
             rollback(buffer);

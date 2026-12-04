@@ -134,12 +134,15 @@ public class QwpSchemaBindingTest {
                 assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
                         () -> rows.timestampColumn("ts", 1, ChronoUnit.WEEKS));
             }
-            for (int targetType : new int[]{ColumnType.LONG, ColumnType.TIMESTAMP_NANO | 0x10000}) {
-                try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
-                    QwpSchemaBinding rows = rows(buffer, column("ts", targetType));
-                    assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
-                            () -> rows.timestampColumn("ts", (Instant) null));
-                }
+            try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
+                QwpSchemaBinding rows = rows(buffer, column("ts", ColumnType.LONG));
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
+                        () -> rows.timestampColumn("ts", (Instant) null));
+            }
+            try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
+                QwpSchemaBinding rows = rows(buffer, column("ts", ColumnType.TIMESTAMP_NANO | 0x10000));
+                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                        () -> rows.timestampColumn("ts", (Instant) null));
             }
         });
     }
@@ -290,7 +293,7 @@ public class QwpSchemaBindingTest {
             }
             try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
                 QwpSchemaBinding rows = rows(buffer, column("x", ColumnType.LONG));
-                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> rows.timestampColumn("x", Long.MIN_VALUE, ChronoUnit.MICROS));
                 buffer.cancelCurrentRow();
                 buffer.rollbackUncommittedColumns();
@@ -941,13 +944,13 @@ public class QwpSchemaBindingTest {
                     column("future_text", ColumnType.VARCHAR, new byte[]{1}),
                     column("future_decimal", ColumnType.getDecimalType(18, 2), new byte[]{1}),
                     column("future_ipv4", ColumnType.IPv4, new byte[]{1}));
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                     () -> rows.byteColumn("uuid", (byte) 1));
             rollbackCurrentRow(buffer);
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                     () -> rows.byteColumn("ip", (byte) 1));
             rollbackCurrentRow(buffer);
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                     () -> rows.shortColumn("ip", (short) 2));
             rollbackCurrentRow(buffer);
             assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
@@ -965,7 +968,7 @@ public class QwpSchemaBindingTest {
             assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
                     () -> rows.intColumn("future_ipv4", 6));
             rollbackCurrentRow(buffer);
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                     () -> rows.intColumn("uuid", Integer.MIN_VALUE));
         }
         try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
@@ -1108,7 +1111,7 @@ public class QwpSchemaBindingTest {
             try (QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
                  QwpTableBuffer buffer = new QwpTableBuffer("t")) {
                  QwpSchemaBinding rows = rows(buffer, column("u", ColumnType.UUID));
-                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> rows.longColumn("u", Long.MIN_VALUE));
                 rows.uuidColumn("u", 1, 2).longColumn("u", Long.MIN_VALUE);
                 buffer.nextRow();
@@ -1540,7 +1543,7 @@ public class QwpSchemaBindingTest {
                 buffer.nextRow();
 
                 rows.ipv4Column("ip", 0x05060708);
-                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> rows.ipv4Column("bad", 0x090a0b0c));
                 rollbackCurrentRow(buffer);
 
@@ -1598,10 +1601,10 @@ public class QwpSchemaBindingTest {
             QwpSchemaBinding rows = rows(buffer,
                     column("long_value", ColumnType.LONG),
                     column("parameterized", ColumnType.IPv4, new byte[]{1}));
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                     () -> rows.ipv4Column("long_value", 1));
             rollbackCurrentRow(buffer);
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                     () -> rows.ipv4Column("long_value", "not-an-ip"));
             rollbackCurrentRow(buffer);
             assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
@@ -1610,7 +1613,7 @@ public class QwpSchemaBindingTest {
         try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
             QwpSchemaBinding rows = new QwpSchemaBinding(buffer,
                     known(0, column("ts", ColumnType.TIMESTAMP_MICRO)));
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                     () -> rows.ipv4Column("ts", 1));
         }
     }
@@ -1689,7 +1692,7 @@ public class QwpSchemaBindingTest {
                 buffer.nextRow();
                 buffer.nextRow();
                 rows.long256Column("value", 5, 6, 7, 8);
-                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> rows.long256Column("bad", 9, 10, 11, 12));
                 rollbackCurrentRow(buffer);
                 rows.long256Column("value", Long.MIN_VALUE, Long.MIN_VALUE, Long.MIN_VALUE, Long.MIN_VALUE);
@@ -1731,7 +1734,7 @@ public class QwpSchemaBindingTest {
             rows.uuidColumn("bad", 1, 2)
                     .long256Column("bad", 3, 4, 5, 6);
             buffer.nextRow();
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                     () -> rows.long256Column("bad", 3, 4, 5, 6));
             rollbackCurrentRow(buffer);
             assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
@@ -1740,7 +1743,7 @@ public class QwpSchemaBindingTest {
         try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
             QwpSchemaBinding rows = new QwpSchemaBinding(buffer,
                     known(0, column("ts", ColumnType.TIMESTAMP_MICRO)));
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                     () -> rows.long256Column("ts", 1, 2, 3, 4));
         }
     }
@@ -1835,7 +1838,7 @@ public class QwpSchemaBindingTest {
                 buffer.nextRow();
                 buffer.nextRow();
                 rows.geoHashColumn("value", 0x11111, 20);
-                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> rows.geoHashColumn("bad", 1, 20));
                 rollbackCurrentRow(buffer);
                 rows.geoHashColumn("value", 0x12345, 20);
@@ -1880,11 +1883,17 @@ public class QwpSchemaBindingTest {
                         () -> rows.geoHashColumn("mismatch", 1, 0));
                 assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> rows.geoHashColumn("mismatch", 1, 61));
-                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                rows.clearRejectedColumnIndex();
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> rows.geoHashColumn("mismatch", 1, 20));
+                Assert.assertEquals("GEOHASH precision mismatch must record rejected column",
+                        0, rows.getRejectedColumnIndex());
+                rows.clearRejectedColumnIndex();
                 rollbackCurrentRow(buffer);
-                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> rows.geoHashColumn("unsupported", 1, 20));
+                Assert.assertEquals(1, rows.getRejectedColumnIndex());
+                rows.clearRejectedColumnIndex();
                 rollbackCurrentRow(buffer);
                 assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
                         () -> rows.geoHashColumn("parameterized", 1, 20));
@@ -1892,7 +1901,7 @@ public class QwpSchemaBindingTest {
             try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
                 QwpSchemaBinding rows = new QwpSchemaBinding(buffer,
                         known(0, column("ts", ColumnType.TIMESTAMP_MICRO)));
-                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> rows.geoHashColumn("ts", 1, 20));
             }
         });
@@ -1929,8 +1938,11 @@ public class QwpSchemaBindingTest {
             try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
                 QwpSchemaBinding rows = rows(buffer,
                         column("value", ColumnType.getGeoHashTypeWithBits(15)));
-                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                rows.clearRejectedColumnIndex();
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> rows.geoHashColumn("value", "u33d"));
+                Assert.assertEquals("GEOHASH text precision mismatch must record rejected column",
+                        0, rows.getRejectedColumnIndex());
                 rollbackCurrentRow(buffer);
                 assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> rows.geoHashColumn("value", (CharSequence) null));
@@ -1952,7 +1964,9 @@ public class QwpSchemaBindingTest {
                 Assert.fail("expected schema exception");
             } catch (LineSenderSchemaException e) {
                 Assert.assertEquals(reason, e.getReason());
-                Assert.assertFalse(e.isRetryable());
+                boolean expectedRetryable = reason == LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE
+                        || reason == LineSenderSchemaException.Reason.SCHEMA_CHANGED;
+                Assert.assertEquals(expectedRetryable, e.isRetryable());
                 Assert.assertTrue(e.getMessage(), e.getMessage().contains(message));
             }
             QwpSchemaBinding binding = rows(buffer, column("l", ColumnType.LONG));

@@ -24,6 +24,7 @@
 
 package io.questdb.client.test.cutlass.line;
 
+import io.questdb.client.LineSenderSchemaException;
 import io.questdb.client.Sender;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.test.cutlass.auth.MockOidcServer;
@@ -61,6 +62,27 @@ public class LineSenderExceptionRetryableTest {
         LineSenderException built = new LineSenderException("transient", true)
                 .put(" [http-status=").put(503).put(']');
         Assert.assertTrue("building the message must not lose the classification", built.isRetryable());
+    }
+
+    @Test
+    public void testSchemaExceptionRetryabilityMatchesReason() {
+        for (LineSenderSchemaException.Reason reason : LineSenderSchemaException.Reason.values()) {
+            LineSenderSchemaException exception = new LineSenderSchemaException(reason, "schema error: " + reason);
+            Assert.assertEquals(reason, exception.getReason());
+            switch (reason) {
+                case SCHEMA_UNAVAILABLE:
+                case SCHEMA_CHANGED:
+                    Assert.assertTrue(reason + " must be retryable", exception.isRetryable());
+                    break;
+                case INVALID_VALUE:
+                case ACCESS_DENIED:
+                case UNSUPPORTED_FEATURE:
+                    Assert.assertFalse(reason + " must not be retryable", exception.isRetryable());
+                    break;
+                default:
+                    Assert.fail("unexpected reason: " + reason);
+            }
+        }
     }
 
     @Test(timeout = 30_000)

@@ -164,7 +164,7 @@ public class QwpSchemaBindingColumnResolutionTest {
                 assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> binding.longColumn("v", 1L << 40));
                 buffer.cancelCurrentRow();
-                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> binding.binaryColumn("v", new byte[]{1}), "conversion is not implemented");
                 buffer.cancelCurrentRow();
                 Assert.assertEquals(1, buffer.getColumnCount());

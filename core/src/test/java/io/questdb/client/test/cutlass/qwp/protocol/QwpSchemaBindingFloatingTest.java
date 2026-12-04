@@ -181,7 +181,7 @@ public class QwpSchemaBindingFloatingTest {
                     column("flagged", ColumnType.DOUBLE | 0x10000), column("bool", ColumnType.BOOLEAN),
                     column("timestamp", ColumnType.TIMESTAMP), column("binary", ColumnType.BINARY),
                     column("byte", ColumnType.BYTE), column("short", ColumnType.SHORT));
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, () -> binding.floatColumn("uuid", Float.NaN));
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE, () -> binding.floatColumn("uuid", Float.NaN));
             rollback(buffer);
             assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, () -> binding.doubleColumn("future", Double.NaN));
             rollback(buffer);
@@ -191,11 +191,11 @@ public class QwpSchemaBindingFloatingTest {
             Assert.assertEquals(QwpConstants.TYPE_DOUBLE,
                     buffer.getColumnDefs()[buffer.getColumnCount() - 1].getTypeCode());
             rollback(buffer);
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, () -> binding.floatColumn("bool", Float.NaN));
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE, () -> binding.floatColumn("bool", Float.NaN));
             rollback(buffer);
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, () -> binding.doubleColumn("timestamp", Double.NaN));
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE, () -> binding.doubleColumn("timestamp", Double.NaN));
             rollback(buffer);
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, () -> binding.floatColumn("binary", Float.NaN));
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE, () -> binding.floatColumn("binary", Float.NaN));
             rollback(buffer);
             assertInvalidContext(binding, buffer, "byte", true);
             assertInvalidContext(binding, buffer, "short", false);

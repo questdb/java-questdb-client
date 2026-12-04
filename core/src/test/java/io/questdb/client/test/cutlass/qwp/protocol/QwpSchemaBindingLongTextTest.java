@@ -108,7 +108,7 @@ public class QwpSchemaBindingLongTextTest {
                 binding.longColumn("a", 10).stringColumn("a", "ignored");
                 buffer.nextRow();
                 binding.longColumn("sym", 7).longColumn("sym", Long.MIN_VALUE);
-                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> binding.longColumn("bad", 20));
                 buffer.cancelCurrentRow();
                 buffer.rollbackUncommittedColumns();

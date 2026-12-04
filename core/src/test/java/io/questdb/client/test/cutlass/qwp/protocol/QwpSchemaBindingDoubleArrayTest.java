@@ -111,7 +111,7 @@ public class QwpSchemaBindingDoubleArrayTest {
                 binding.doubleArray("v", closedDuplicate); // duplicate: do not inspect an ignored value
                 buffer.nextRow();
 
-                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> binding.doubleArray("v", new double[][]{{2.0}}),
                         "sourceDims=2", "targetDims=1");
                 buffer.cancelCurrentRow();
@@ -225,11 +225,11 @@ public class QwpSchemaBindingDoubleArrayTest {
             for (int dimensions = 1; dimensions <= ColumnType.ARRAY_NDIMS_LIMIT; dimensions++) {
                 try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
                     QwpSchemaBinding binding = binding(buffer, column("a", arrayType(dimensions)));
-                    assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                    assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                             () -> binding.stringColumn("a", "zz"));
                     buffer.cancelCurrentRow();
                     buffer.rollbackUncommittedColumns();
-                    assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                    assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                             () -> binding.stringColumn("a", ""));
                 }
             }
@@ -242,11 +242,11 @@ public class QwpSchemaBindingDoubleArrayTest {
             for (int dimensions = 1; dimensions <= ColumnType.ARRAY_NDIMS_LIMIT; dimensions++) {
                 try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
                     QwpSchemaBinding binding = binding(buffer, column("a", arrayType(dimensions)));
-                    assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                    assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                             () -> binding.geoHashColumn("a", 1023L, 10));
                     buffer.cancelCurrentRow();
                     buffer.rollbackUncommittedColumns();
-                    assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                    assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                             () -> binding.geoHashColumn("a", "zz"));
                 }
             }

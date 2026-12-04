@@ -52,11 +52,13 @@ final class QwpSchemaTestFixtures {
     private QwpSchemaTestFixtures() {
     }
 
-    /** Asserts a non-retryable schema rejection whose message contains every part. */
+    /** Asserts a schema rejection whose retryability matches its reason and whose message contains every part. */
     static void assertReason(LineSenderSchemaException.Reason reason, Runnable action, String... messageParts) {
         LineSenderSchemaException error = Assert.assertThrows(LineSenderSchemaException.class, action::run);
         Assert.assertEquals(error.getMessage(), reason, error.getReason());
-        Assert.assertFalse(error.getMessage(), error.isRetryable());
+        boolean expectedRetryable = reason == LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE
+                || reason == LineSenderSchemaException.Reason.SCHEMA_CHANGED;
+        Assert.assertEquals(error.getMessage(), expectedRetryable, error.isRetryable());
         for (String part : messageParts) {
             Assert.assertTrue(error.getMessage(), error.getMessage().contains(part));
         }

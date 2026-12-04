@@ -149,7 +149,8 @@ public class QwpSchemaSenderIntegrationTest {
                         }
                         Assert.fail("expected unsupported small-integer-to-UUID conversion");
                     } catch (LineSenderSchemaException e) {
-                        Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                        Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                        Assert.assertFalse(e.isRetryable());
                     }
 
                     sender.shortColumn("value", (short) 2).atNow();
@@ -212,7 +213,7 @@ public class QwpSchemaSenderIntegrationTest {
                         sender.intColumn("failed_b", 1);
                         Assert.fail("expected INT-to-UUID conversion rejection");
                     } catch (LineSenderSchemaException e) {
-                        Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                        Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
                     }
 
                     sender.shortColumn("value", (short) 2).atNow();
@@ -276,7 +277,7 @@ public class QwpSchemaSenderIntegrationTest {
                         sender.intColumn("failed_b", 1);
                         Assert.fail("expected INT-to-UUID conversion rejection");
                     } catch (LineSenderSchemaException e) {
-                        Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                        Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
                     }
 
                     sender.shortColumn("value", Short.MAX_VALUE).atNow();
@@ -337,7 +338,7 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.intColumn("failed_b", 1);
                     Assert.fail("expected INT-to-UUID conversion rejection");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
                 }
 
                 sender.shortColumn("value", (short) -7).atNow();
@@ -398,7 +399,7 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.intColumn("failed_b", 1);
                     Assert.fail("expected INT to UUID rejection");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
                 }
 
                 sender.intColumn("value", 1).atNow();
@@ -476,7 +477,7 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.decimalColumn("failed_b", new Decimal64(1, 0));
                     Assert.fail("expected unsupported DECIMAL64-to-UUID conversion");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
                 }
 
                 sender.decimalColumn("value", new Decimal64(-125, 3)).atNow();
@@ -838,7 +839,7 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.binaryColumn("value", new byte[]{1});
                     Assert.fail("expected BINARY to CHAR rejection");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
                 }
                 sender.stringColumn("value", "\ud83d").atNow();
                 sender.flush();
@@ -1024,7 +1025,7 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.doubleArray("value", new double[]{99.0});
                     Assert.fail("expected array rank mismatch");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
                 }
 
                 sender.doubleArray("value", new double[][]{{3.0}, {4.0}}).atNow();
@@ -1221,7 +1222,7 @@ public class QwpSchemaSenderIntegrationTest {
                         sender.longColumn("failed_b", 9);
                         Assert.fail("expected LONG to UUID rejection");
                     } catch (LineSenderSchemaException e) {
-                        Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                        Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
                     }
                     sender.longColumn("value", Long.MAX_VALUE).atNow();
                     sender.flush();
@@ -1601,7 +1602,7 @@ public class QwpSchemaSenderIntegrationTest {
                             sender.longColumn("failed_b", 9);
                             Assert.fail("expected floating row rejection");
                         } catch (LineSenderSchemaException e) {
-                            Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                            Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
                         }
 
                         if ("FLOAT".equals(input)) sender.floatColumn("value", Float.intBitsToFloat(1));
@@ -1670,7 +1671,7 @@ public class QwpSchemaSenderIntegrationTest {
                         sender.longColumn("failed_b", 9);
                         Assert.fail("expected LONG to UUID rejection");
                     } catch (LineSenderSchemaException e) {
-                        Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                        Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
                     }
 
                     sender.uuidColumn("value", 0x0102030405060708L, 0x1112131415161718L).atNow();
@@ -1706,7 +1707,7 @@ public class QwpSchemaSenderIntegrationTest {
                         sender.ipv4Column("failed_b", 0x090a0b0c);
                         Assert.fail("expected IPv4 to UUID rejection");
                     } catch (LineSenderSchemaException e) {
-                        Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                        Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
                     }
 
                     sender.uuidColumn("failed_b", 1, 2);
@@ -1781,7 +1782,7 @@ public class QwpSchemaSenderIntegrationTest {
                         sender.geoHashColumn("failed_b", 1, 20);
                         Assert.fail("expected GEOHASH to UUID rejection");
                     } catch (LineSenderSchemaException e) {
-                        Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                        Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
                     }
 
                     sender.geoHashColumn("value", 0x12345, 20).atNow();
@@ -1813,6 +1814,7 @@ public class QwpSchemaSenderIntegrationTest {
                     Assert.fail("expected rejection against the pinned snapshot");
                 } catch (LineSenderSchemaException e) {
                     Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
+                    Assert.assertTrue(e.isRetryable());
                 }
                 Assert.assertEquals("first rejected setter verifies schema once", 2,
                     handler.describeRequests.get());
@@ -1823,6 +1825,39 @@ public class QwpSchemaSenderIntegrationTest {
 
                 new FrameReader(handler.awaitDataFrames(2)).twoNativeGeoHashAndVarcharBlocks(
                         "events");
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
+                        handler.describeRequests.get());
+            }
+        });
+    }
+
+    @Test
+    public void testGeoHashPrecisionChangeTriggersSchemaChangedAndRetryable() throws Exception {
+        assertMemoryLeak(() -> {
+            int geo15 = ColumnType.getGeoHashTypeWithBits(15);
+            int geo20 = ColumnType.getGeoHashTypeWithBits(20);
+            LongTextSchemaHandler handler = new LongTextSchemaHandler(283, 293, geo15);
+            try (TestWebSocketServer server = schemaServer(handler);
+                 Sender sender = sender(server)) {
+                sender.table("events").geoHashColumn("value", 0x1234, 15).atNow();
+
+                handler.targetType = geo20;
+                handler.version = 294;
+                sender.table("events");
+                try {
+                    sender.geoHashColumn("value", 0xabcde, 20);
+                    Assert.fail("expected SCHEMA_CHANGED on precision mismatch after schema change");
+                } catch (LineSenderSchemaException e) {
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
+                    Assert.assertTrue(e.isRetryable());
+                }
+                Assert.assertEquals("GEOHASH precision mismatch verifies schema once", 2,
+                        handler.describeRequests.get());
+
+                // Retrying the row flushes the old-precision pending row and rebinds to 20-bit GEOHASH.
+                sender.table("events").geoHashColumn("value", 0xabcde, 20).atNow();
+                sender.flush();
+                Assert.assertEquals(2, handler.awaitDataFrames(2).size());
                 Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
@@ -1847,7 +1882,7 @@ public class QwpSchemaSenderIntegrationTest {
                         sender.long256Column("failed_b", 9, 10, 11, 12);
                         Assert.fail("expected LONG256 to UUID rejection");
                     } catch (LineSenderSchemaException e) {
-                        Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                        Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
                     }
 
                     sender.long256Column("value", 1, 2, 3, 4).atNow();
@@ -1911,7 +1946,7 @@ public class QwpSchemaSenderIntegrationTest {
                         sender.longColumn("failed_b", 9);
                         Assert.fail("expected LONG to UUID rejection");
                     } catch (LineSenderSchemaException e) {
-                        Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                        Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
                     }
 
                     // The failed middle row is auto-cancelled; continue without selecting the table again.
@@ -2624,7 +2659,8 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.longColumn("id", 1);
                     Assert.fail("expected UUID target rejection");
                 } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertFalse(e.isRetryable());
                 }
                 Assert.assertEquals("first rejected setter verifies schema once", 2,
                         handler.describeRequests.get());
@@ -3276,6 +3312,7 @@ public class QwpSchemaSenderIntegrationTest {
                     Assert.fail("expected schema negotiation deadline");
                 } catch (LineSenderSchemaException e) {
                     Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE, e.getReason());
+                    Assert.assertTrue(e.isRetryable());
                 }
                 Assert.assertEquals(1, events.getRowCount());
                 Assert.assertEquals(0, b.getRowCount());

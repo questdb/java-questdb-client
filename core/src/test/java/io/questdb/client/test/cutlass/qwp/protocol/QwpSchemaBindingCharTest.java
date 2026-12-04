@@ -122,7 +122,7 @@ public class QwpSchemaBindingCharTest {
             buffer.nextRow();
             buffer.nextRow();
             binding.stringColumn("a", "B");
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                     () -> binding.charColumn("bad", 'C'));
             buffer.cancelCurrentRow();
             buffer.rollbackUncommittedColumns();
@@ -177,12 +177,12 @@ public class QwpSchemaBindingCharTest {
         try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
             QwpSchemaBinding binding = new QwpSchemaBinding(buffer, known(-1,
                     column("value", ColumnType.TIMESTAMP_MICRO)));
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                     () -> binding.charColumn("value", 'A'));
         }
         try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
             QwpSchemaBinding binding = new QwpSchemaBinding(buffer, known(0, column("ts", ColumnType.TIMESTAMP_MICRO)));
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                     () -> binding.charColumn("ts", 'A'));
         }
         for (int targetType : new int[]{ColumnType.STRING, ColumnType.VARCHAR}) {

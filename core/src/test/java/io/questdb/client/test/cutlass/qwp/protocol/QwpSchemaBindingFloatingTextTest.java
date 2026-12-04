@@ -124,7 +124,7 @@ public class QwpSchemaBindingFloatingTextTest {
                         buffer.nextRow();
                         binding.floatColumn("a", 0.1f);
                         assertReason(
-                                LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                                LineSenderSchemaException.Reason.INVALID_VALUE,
                                 () -> binding.doubleColumn("bad", 2.0));
                         buffer.cancelCurrentRow();
                         buffer.rollbackUncommittedColumns();
@@ -198,7 +198,7 @@ public class QwpSchemaBindingFloatingTextTest {
             try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
                 QwpSchemaBinding binding = binding(buffer, column("value", target));
                 assertReason(
-                        LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                        LineSenderSchemaException.Reason.INVALID_VALUE,
                         () ->
                                 binding.doubleColumn(
                                         "value", Double.longBitsToDouble(0x7ff8000000000002L)));

@@ -293,16 +293,20 @@ public class QwpSchemaBindingBinaryTest {
                 Assert.assertThrows(IllegalStateException.class, () -> binding.binaryColumn("value", new byte[]{1}));
             }
             try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
-                assertUnsupported(binding(buffer, -1, column("value", ColumnType.STRING)));
+                assertTargetReason(binding(buffer, -1, column("value", ColumnType.STRING)),
+                        LineSenderSchemaException.Reason.INVALID_VALUE);
             }
             try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
-                assertUnsupported(binding(buffer, -1, column("value", ColumnType.INT)));
+                assertTargetReason(binding(buffer, -1, column("value", ColumnType.INT)),
+                        LineSenderSchemaException.Reason.INVALID_VALUE);
             }
             try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
-                assertUnsupported(binding(buffer, -1, column("value", ColumnType.BINARY, new byte[]{1})));
+                assertTargetReason(binding(buffer, -1, column("value", ColumnType.BINARY, new byte[]{1})),
+                        LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE);
             }
             try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
-                assertUnsupported(binding(buffer, 0, column("value", ColumnType.BINARY)));
+                assertTargetReason(binding(buffer, 0, column("value", ColumnType.BINARY)),
+                        LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE);
             }
         });
     }
@@ -322,10 +326,11 @@ public class QwpSchemaBindingBinaryTest {
         }
     }
 
-    private static void assertUnsupported(QwpSchemaBinding binding) {
+    private static void assertTargetReason(QwpSchemaBinding binding, LineSenderSchemaException.Reason expected) {
         LineSenderSchemaException error = Assert.assertThrows(LineSenderSchemaException.class,
                 () -> binding.binaryColumn("value", new byte[]{1}));
-        Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, error.getReason());
+        Assert.assertEquals(expected, error.getReason());
+        Assert.assertFalse(error.isRetryable());
     }
 
     private static void assertInvalid(String detail, Runnable runnable) {

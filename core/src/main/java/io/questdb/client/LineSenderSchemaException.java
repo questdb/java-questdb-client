@@ -25,13 +25,22 @@ package io.questdb.client;
 
 import io.questdb.client.cutlass.line.LineSenderException;
 
-/** A schema-bound row construction failure with a stable reason. */
+/**
+ * A schema-bound row construction failure with a stable reason.
+ *
+ * <p>{@link #isRetryable()} returns {@code true} for {@link Reason#SCHEMA_UNAVAILABLE}
+ * and {@link Reason#SCHEMA_CHANGED}, and {@code false} for {@link Reason#INVALID_VALUE},
+ * {@link Reason#ACCESS_DENIED}, and {@link Reason#UNSUPPORTED_FEATURE}. When thrown by
+ * a {@link Sender}, the sender has already rolled back the failed row, so retrying means
+ * rebuilding and re-sending that row rather than calling {@link Sender#flush()}.</p>
+ */
 public class LineSenderSchemaException extends LineSenderException {
     public enum Reason {
         /**
          * The value cannot go into the target column: it does not parse, it is
          * outside the column's range, or the column's type does not accept the
-         * setter's input type.
+         * setter's input type (including array dimensionality and GEOHASH
+         * precision mismatches).
          */
         INVALID_VALUE,
         /**
@@ -45,8 +54,9 @@ public class LineSenderSchemaException extends LineSenderException {
          */
         ACCESS_DENIED,
         /**
-         * The client does not implement this conversion or target, or the
-         * server's schema is too large to return in a discovery response.
+         * The client does not support this feature, input family, or target
+         * column type, or the server's schema is too large to return in a
+         * discovery response.
          */
         UNSUPPORTED_FEATURE,
         /**
@@ -62,11 +72,15 @@ public class LineSenderSchemaException extends LineSenderException {
     private final Reason reason;
 
     public LineSenderSchemaException(Reason reason, CharSequence message) {
-        super(message, false);
+        super(message, isRetryable(reason));
         this.reason = reason;
     }
 
     public Reason getReason() {
         return reason;
+    }
+
+    private static boolean isRetryable(Reason reason) {
+        return reason == Reason.SCHEMA_UNAVAILABLE || reason == Reason.SCHEMA_CHANGED;
     }
 }

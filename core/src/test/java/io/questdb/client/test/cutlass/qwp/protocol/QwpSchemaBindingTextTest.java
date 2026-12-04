@@ -136,7 +136,7 @@ public class QwpSchemaBindingTextTest {
                 binding.stringColumn("a", "A");
                 buffer.nextRow();
                 binding.symbol("only_b", "B");
-                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> binding.symbol("bad", "invalid"));
                 buffer.cancelCurrentRow();
                 buffer.rollbackUncommittedColumns();
@@ -181,7 +181,7 @@ public class QwpSchemaBindingTextTest {
             QwpSchemaBinding binding = binding(buffer,
                     column("long", ColumnType.LONG), column("future", ColumnType.SYMBOL, new byte[]{1}),
                     column("flagged", ColumnType.STRING | 0x10000));
-            assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+            assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                     () -> binding.symbol("long", null));
             buffer.cancelCurrentRow();
             buffer.rollbackUncommittedColumns();

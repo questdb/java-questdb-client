@@ -158,7 +158,7 @@ public class QwpSchemaBindingNativeDecimalTest {
                  QwpTableBuffer buffer = new QwpTableBuffer("t")) {
                 QwpSchemaBinding binding = binding(buffer, -1, column("value", ColumnType.UUID));
 
-                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
                         () -> binding.decimalColumn("value", "not-a-decimal", scratch));
                 buffer.cancelCurrentRow();
                 buffer.rollbackUncommittedColumns();
