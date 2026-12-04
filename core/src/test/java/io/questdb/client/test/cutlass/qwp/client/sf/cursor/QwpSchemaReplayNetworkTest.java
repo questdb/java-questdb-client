@@ -23,8 +23,10 @@
 
 package io.questdb.client.test.cutlass.qwp.client.sf.cursor;
 
+import io.questdb.client.LineSenderSchemaException;
 import io.questdb.client.Sender;
 import io.questdb.client.cairo.ColumnType;
+import io.questdb.client.cutlass.qwp.client.DurableAckTiers;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketEncoder;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
@@ -153,6 +155,31 @@ public class QwpSchemaReplayNetworkTest {
         Assert.assertTrue(handler.frames.get() > 0);
         assertRetained(slot, 1);
         assertNoQuarantine(root);
+    }
+
+    @Test(timeout = 5_000)
+    public void testRevalidateSchemaFailsFastWhenWireAlreadyDown() throws Exception {
+        File root = temp.newFolder("wire-down-revalidate");
+        String slot = new File(root, "default").getAbsolutePath();
+        try (CursorSendEngine engine = new CursorSendEngine(slot, SEGMENT_SIZE);
+             CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(
+                     null,
+                     engine,
+                     0,
+                     () -> {
+                         throw new AssertionError("unexpected reconnect");
+                     },
+                     1,
+                     4,
+                     DurableAckTiers.NONE
+             )) {
+            try {
+                loop.revalidateSchema("events", 60_000, true);
+                Assert.fail("expected immediate SCHEMA_UNAVAILABLE when wire is down");
+            } catch (LineSenderSchemaException e) {
+                Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE, e.getReason());
+            }
+        }
     }
 
     private static void assertNoQuarantine(File root) {

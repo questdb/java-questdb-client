@@ -35,6 +35,7 @@ final class QwpSchemaCoordinator {
     private final Runnable ioWakeup;
     private volatile boolean closed;
     private volatile boolean hasPendingRequest;
+    private boolean isWireUp;
     private long nextRequestId = 1;
     private Request request;
 
@@ -52,10 +53,28 @@ final class QwpSchemaCoordinator {
      * evicts it, as for any lookup.
      */
     QwpSchemaResponse revalidate(CharSequence tableName, long timeoutMillis) {
-        return resolve(tableName, timeoutMillis, LOOKUP_REVALIDATE);
+        return revalidate(tableName, timeoutMillis, false);
+    }
+
+    /**
+     * Variant of {@link #revalidate(CharSequence, long)} where
+     * {@code isAbandonOnDisconnect} fails an in-flight lookup immediately on
+     * disconnect even when the connection's default policy rides reconnects.
+     */
+    QwpSchemaResponse revalidate(CharSequence tableName, long timeoutMillis, boolean isAbandonOnDisconnect) {
+        return resolve(tableName, timeoutMillis, LOOKUP_REVALIDATE, isAbandonOnDisconnect);
     }
 
     private QwpSchemaResponse resolve(CharSequence tableName, long timeoutMillis, int lookup) {
+        return resolve(tableName, timeoutMillis, lookup, false);
+    }
+
+    private QwpSchemaResponse resolve(
+            CharSequence tableName,
+            long timeoutMillis,
+            int lookup,
+            boolean isAbandonOnDisconnect
+    ) {
         final long startNanos = System.nanoTime();
         if (timeoutMillis < 0) {
             throw new IllegalArgumentException("timeoutMillis must be non-negative");
@@ -79,6 +98,9 @@ final class QwpSchemaCoordinator {
             } else if (lookup == LOOKUP_REFRESH) {
                 cache.remove(key);
             }
+            if (!isWireUp && (isAbandonOnDisconnect || (lookup == LOOKUP_REVALIDATE && cache.containsKey(key)))) {
+                throw failure(SCHEMA_UNAVAILABLE, key, "connection lost during schema lookup");
+            }
             if (timeoutNanos - (System.nanoTime() - startNanos) <= 0) {
                 throw failure(SCHEMA_UNAVAILABLE, key, "schema lookup timed out");
             }
@@ -86,7 +108,7 @@ final class QwpSchemaCoordinator {
                 throw failure(SCHEMA_UNAVAILABLE, key, "another schema lookup is already in progress");
             }
             Request own = new Request(key, tableName.toString(), startNanos, timeoutNanos,
-                    lookup == LOOKUP_REVALIDATE);
+                    lookup == LOOKUP_REVALIDATE, isAbandonOnDisconnect);
             request = own;
             hasPendingRequest = true;
             // The I/O loop blocks without a timeout when idle. It raises its parked
@@ -212,18 +234,23 @@ final class QwpSchemaCoordinator {
         }
     }
 
+    synchronized void connectionEstablished() {
+        isWireUp = true;
+    }
+
     /**
-     * Records that {@code client} died. With {@code abandon} false the producer's
-     * request keeps its deadline and the replacement connection re-sends it; with
-     * {@code abandon} true the request fails right away, so a producer that can
-     * fall back to the legacy contract does not sit out the rest of its budget on
-     * a wire that is known to be down.
+     * Records that {@code client} died. A cold lookup keeps its deadline for the
+     * replacement connection when {@code abandon} is false; a lookup with
+     * {@code abandon} true, {@code isAbandonOnDisconnect} true, or a
+     * revalidation that still has a cached fallback fails immediately so the
+     * producer does not sit out its budget on a dead wire.
      */
     synchronized void connectionLost(WebSocketClient client, boolean abandon) {
+        isWireUp = false;
         if (request == null || request.done) {
             return;
         }
-        if (abandon) {
+        if (abandon || request.isAbandonOnDisconnect || (request.isRevalidation && cache.containsKey(request.key))) {
             complete(request, null, failure(SCHEMA_UNAVAILABLE, request.key, "connection lost during schema lookup"));
             return;
         }
@@ -353,6 +380,7 @@ final class QwpSchemaCoordinator {
 
 
     static final class Request {
+        final boolean isAbandonOnDisconnect;
         final boolean isRevalidation;
         final long startNanos;
         final long timeoutNanos;
@@ -365,7 +393,15 @@ final class QwpSchemaCoordinator {
         QwpSchemaResponse response;
         WebSocketClient sentClient;
 
-        Request(String key, String tableName, long startNanos, long timeoutNanos, boolean isRevalidation) {
+        Request(
+                String key,
+                String tableName,
+                long startNanos,
+                long timeoutNanos,
+                boolean isRevalidation,
+                boolean isAbandonOnDisconnect
+        ) {
+            this.isAbandonOnDisconnect = isAbandonOnDisconnect;
             this.isRevalidation = isRevalidation;
             this.key = key;
             this.tableName = tableName;

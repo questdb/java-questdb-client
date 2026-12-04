@@ -1061,6 +1061,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         // stays false until swapClient sees its first success.
         this.connectionEpoch = client != null ? NEXT_CONNECTION_EPOCH.getAndIncrement() : 0L;
         this.hasEverConnected = client != null;
+        if (client != null) {
+            schemaCoordinator.connectionEstablished();
+        }
         this.isWireUp = client != null;
         // Adopt the engine's recovered orphaned-deferred-tail range (if any).
         // See the field docs on orphanSkipStartFsn/orphanSkipTipFsn; the
@@ -1422,7 +1425,17 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * Same contract as {@link #resolveSchema} otherwise.
      */
     public QwpSchemaResponse revalidateSchema(CharSequence tableName, long timeoutMillis) {
-        return schemaCoordinator.revalidate(tableName, timeoutMillis);
+        return schemaCoordinator.revalidate(tableName, timeoutMillis, shouldAbandonSchemaLookupOnDisconnect);
+    }
+
+    /**
+     * Variant of {@link #revalidateSchema(CharSequence, long)} where
+     * {@code isAbandonOnDisconnect} fails an in-flight lookup immediately on
+     * disconnect because the caller already holds a fallback snapshot.
+     */
+    public QwpSchemaResponse revalidateSchema(CharSequence tableName, long timeoutMillis, boolean isAbandonOnDisconnect) {
+        return schemaCoordinator.revalidate(tableName, timeoutMillis,
+                isAbandonOnDisconnect || shouldAbandonSchemaLookupOnDisconnect);
     }
 
     /**
@@ -3374,6 +3387,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         // established, so the sender stays INITIALIZING and a subsequent
         // endpoint-policy rejection still latches the startup terminal.
         this.connectionEpoch = NEXT_CONNECTION_EPOCH.getAndIncrement();
+        schemaCoordinator.connectionEstablished();
         this.isWireUp = true;
         this.hasEverConnected = true;
     }

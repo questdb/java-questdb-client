@@ -202,9 +202,6 @@ public class QwpWebSocketSender implements Sender {
     // to survive.
     private static final long RECYCLE_DEFERRED_CLOSE_MAX_WAIT_MILLIS = 30_000L;
     private static final long SCHEMA_MAX_AGE_NANOS = TimeUnit.MILLISECONDS.toNanos(SCHEMA_MAX_AGE_MILLIS);
-    // Longest the row after a run of rejected rows waits for the re-check of its
-    // table's schema; see recheckRejectingSchema().
-    private static final long SCHEMA_RECHECK_WAIT_MILLIS = 1_000L;
     private static final String WRITE_PATH = "/write/v4";
     // Yields the Authorization header value presented on each WebSocket upgrade. A constant for a
     // fixed token or Basic credential; for an httpTokenProvider it pulls a freshly refreshed token,
@@ -5627,14 +5624,14 @@ public class QwpWebSocketSender implements Sender {
      * After a column type change, a sender whose rows all fail against the old
      * type never reaches the {@code at()} that could flush its batch, so no reply
      * reports the change, and the batch keeps the snapshot while it holds rows.
-     * The re-check needs a connected wire, waits at most
-     * {@code SCHEMA_RECHECK_WAIT_MILLIS}, and runs at most once per
+     * The re-check needs a connected wire, waits up to {@code schemaWaitMillis}
+     * (abandoning immediately on disconnect), and runs at most once per
      * {@link #SCHEMA_MAX_AGE_MILLIS} per table, so values that are invalid under
      * the current schema cost little. A failed lookup, including one on a wire
      * without schema support, says nothing about the schema, so it keeps the
-     * snapshot. It defers the table's next lookup from the end of its wait, as a
-     * failed lookup in {@link #resolveConfirmedSchema} does, so a server that never
-     * answers costs each table at most one wait per interval after it.
+     * snapshot. It defers the table's next lookup from the end of its wait by at
+     * least the time it waited, as a failed lookup in {@link #resolveConfirmedSchema}
+     * does, so a server that never answers does not stall every second.
      */
     private boolean recheckRejectingSchema(QwpSchemaBinding pinned) {
         QwpSchemaFreshness freshness = currentTableBuffer.getSchemaFreshness();
@@ -5656,10 +5653,10 @@ public class QwpWebSocketSender implements Sender {
         }
         final QwpSchemaResponse latest;
         try {
-            latest = cursorSendLoop.revalidateSchema(currentTableBuffer.getSchemaKey(),
-                    Math.min(schemaWaitMillis, SCHEMA_RECHECK_WAIT_MILLIS));
+            latest = cursorSendLoop.revalidateSchema(currentTableBuffer.getSchemaKey(), schemaWaitMillis, true);
         } catch (LineSenderSchemaException e) {
-            freshness.deferCheck(nanoClock.getAsLong(), connectionEpoch);
+            long endNanos = nanoClock.getAsLong();
+            freshness.deferCheck(endNanos, failedCheckDeferralNanos(nowNanos, endNanos), connectionEpoch);
             return false;
         }
         freshness.confirm(nowNanos);
@@ -5738,8 +5735,9 @@ public class QwpWebSocketSender implements Sender {
         final QwpSchemaResponse cached = cursorSendLoop.peekSchema(key);
         final long connectionEpoch = cursorSendLoop.getConnectionEpoch();
         final QwpSchemaFreshness freshness = currentTableBuffer.getSchemaFreshness();
+        final long checkStartNanos = nanoClock.getAsLong();
         if (cached == null
-                && freshness.isCheckDeferred(nanoClock.getAsLong(), SCHEMA_MAX_AGE_NANOS, connectionEpoch)) {
+                && freshness.isCheckDeferred(checkStartNanos, SCHEMA_MAX_AGE_NANOS, connectionEpoch)) {
             logAutoLegacyFallback("schema_unavailable");
             return null;
         }
@@ -5747,7 +5745,8 @@ public class QwpWebSocketSender implements Sender {
             return resolveConfirmedSchema(key, cached, startNanos, budgetNanos, connectionEpoch);
         } catch (LineSenderSchemaException e) {
             if (e.getReason() == LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE) {
-                freshness.deferCheck(nanoClock.getAsLong(), connectionEpoch);
+                long endNanos = nanoClock.getAsLong();
+                freshness.deferCheck(endNanos, failedCheckDeferralNanos(checkStartNanos, endNanos), connectionEpoch);
                 logAutoLegacyFallback("schema_unavailable");
                 return null;
             }
@@ -5800,8 +5799,9 @@ public class QwpWebSocketSender implements Sender {
             if (e.getReason() == LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE) {
                 QwpSchemaResponse current = cursorSendLoop.peekSchema(key);
                 if (current != null) {
-                    // From the end of the wait, which can outlast the age limit.
-                    freshness.deferCheck(nanoClock.getAsLong(), connectionEpoch);
+                    // Defer from the end of the wait by at least how long the failed check waited.
+                    long endNanos = nanoClock.getAsLong();
+                    freshness.deferCheck(endNanos, failedCheckDeferralNanos(nowNanos, endNanos), connectionEpoch);
                     return current;
                 }
             }
@@ -5897,12 +5897,13 @@ public class QwpWebSocketSender implements Sender {
         }
         final QwpSchemaResponse latest;
         try {
-            latest = loop.revalidateSchema(key, Math.min(schemaWaitMillis, SCHEMA_RECHECK_WAIT_MILLIS));
+            latest = loop.revalidateSchema(key, schemaWaitMillis, true);
         } catch (LineSenderSchemaException lookupError) {
             if (lookupError.getReason() == LineSenderSchemaException.Reason.ACCESS_DENIED) {
                 return lookupError;
             }
-            freshness.deferCheck(nanoClock.getAsLong(), connectionEpoch);
+            long endNanos = nanoClock.getAsLong();
+            freshness.deferCheck(endNanos, failedCheckDeferralNanos(nowNanos, endNanos), connectionEpoch);
             freshness.onRowRejected();
             return null;
         }
@@ -5912,6 +5913,10 @@ public class QwpWebSocketSender implements Sender {
             return schemaChangedException(tableBuffer.getTableName(), binding.getColumnName(rejectedColumnIndex));
         }
         return null;
+    }
+
+    private static long failedCheckDeferralNanos(long startNanos, long endNanos) {
+        return Math.max(SCHEMA_MAX_AGE_NANOS, endNanos - startNanos);
     }
 
     private static LineSenderSchemaException schemaChangedException(String tableName, String columnName) {

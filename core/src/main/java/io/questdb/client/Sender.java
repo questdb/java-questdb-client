@@ -994,7 +994,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
      * fractional value for a column just widened from INT to DOUBLE. On a
      * known-column rejection, the sender rolls back the row and checks the
      * cache (for already-arrived ACK feedback) or queries the server (waiting
-     * at most one second, at most once per second per table while connected).
+     * up to {@code schema_wait_millis} while the connection stays up, at most
+     * once per second per table, backing off for at least the failed wait after
+     * a timeout).
      * If the offending column changed or disappeared (or the table became
      * missing or too large), the sender throws
      * {@link LineSenderSchemaException} with

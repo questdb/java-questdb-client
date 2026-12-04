@@ -51,6 +51,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1445,10 +1446,9 @@ public class QwpSchemaSenderIntegrationTest {
     public void testRejectionKeepsSnapshotWhenLookupFailsAndDefersForInterval() throws Exception {
         assertMemoryLeak(() -> {
             LongTextSchemaHandler handler = new LongTextSchemaHandler(255, 265, ColumnType.INT);
-            // The schema wait exceeds the test timeout, proving re-check waits only SCHEMA_RECHECK_WAIT_MILLIS.
             try (TestWebSocketServer server = schemaServer(handler);
                  Sender sender = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
-                         + ";schema_wait_millis=60000;auto_flush_rows=2147483647;auto_flush_bytes=0;"
+                         + ";schema_wait_millis=250;auto_flush_rows=2147483647;auto_flush_bytes=0;"
                          + "auto_flush_interval=2147483646;close_flush_timeout_millis=0;")) {
                 AtomicLong clock = new AtomicLong();
                 ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
@@ -1456,25 +1456,176 @@ public class QwpSchemaSenderIntegrationTest {
                 handler.targetType = ColumnType.DOUBLE;
                 handler.version = 266;
                 handler.isDescribeSilent = true;
-                handler.onDescribeIgnored = () -> clock.set(SCHEMA_MAX_AGE_NANOS + 1);
+                // Simulate a 5 s wait on the synthetic clock so backoff scales past 1 s.
+                long simulatedWait = 5 * SCHEMA_MAX_AGE_NANOS;
+                handler.onDescribeIgnored = () -> clock.set(simulatedWait);
 
-                // First rejection tries DESCRIBE, times out after SCHEMA_RECHECK_WAIT_MILLIS,
-                // defers for 1 s from wait end, and throws the original INVALID_VALUE.
+                // First rejection tries DESCRIBE, times out after schema_wait_millis,
+                // defers for at least the waited duration, and throws the original INVALID_VALUE.
                 assertDoubleRejected(sender, 2.5);
                 Assert.assertEquals(2, handler.describeRequests.get());
                 Assert.assertEquals(0, handler.dataFrameCount());
 
-                // Second rejection within the deferral window sends no DESCRIBE.
+                // Past the old 1 s interval, still inside the 5 s scaled deferral: sends no DESCRIBE.
+                clock.set(simulatedWait + SCHEMA_MAX_AGE_NANOS + 1);
                 assertDoubleRejected(sender, 2.5);
                 Assert.assertEquals(2, handler.describeRequests.get());
 
-                // After the deferral expires, the next row re-checks and adopts DOUBLE.
-                handler.isDescribeSilent = false;
-                clock.set(2 * (SCHEMA_MAX_AGE_NANOS + 1));
-                sender.table("events").doubleColumn("value", 2.5).atNow();
+                // At the exact boundary of the scaled deferral: still deferred.
+                clock.set(2 * simulatedWait);
+                assertDoubleRejected(sender, 2.5);
+                Assert.assertEquals(2, handler.describeRequests.get());
+
+                // One nanosecond past the scaled deferral: recheckRejectingSchema() tries again,
+                // times out while DESCRIBE is still silent, and defers again by the waited time.
+                clock.set(2 * simulatedWait + 1);
+                handler.onDescribeIgnored = () -> clock.set(3 * simulatedWait + 1);
+                sender.table("events");
                 Assert.assertEquals(3, handler.describeRequests.get());
+                // Still deferred inside the second scaled deferral window.
+                clock.set(4 * simulatedWait + 1);
+                assertDoubleRejected(sender, 2.5);
+                Assert.assertEquals(3, handler.describeRequests.get());
+
+                // One nanosecond past the second deferral: re-checks and adopts DOUBLE.
+                handler.isDescribeSilent = false;
+                clock.set(4 * simulatedWait + 2);
+                sender.table("events").doubleColumn("value", 2.5).atNow();
+                Assert.assertEquals(4, handler.describeRequests.get());
                 sender.flush();
                 new FrameReader(handler.awaitDataFrames(2)).intThenDoubleBlocks("events", 7, 2.5);
+            }
+        });
+    }
+
+    @Test(timeout = 20_000)
+    public void testRejectionRecheckWaitsBeyondOneSecondWithinSchemaWait() throws Exception {
+        assertMemoryLeak(() -> {
+            ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+            LongTextSchemaHandler handler = new LongTextSchemaHandler(254, 264, ColumnType.INT);
+            try (TestWebSocketServer server = schemaServer(handler);
+                 Sender sender = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
+                         + ";schema_wait_millis=5000;auto_flush_rows=2147483647;auto_flush_bytes=0;"
+                         + "auto_flush_interval=2147483646;close_flush_timeout_millis=0;")) {
+                AtomicLong clock = new AtomicLong();
+                ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
+                sender.table("events").longColumn("value", 7).atNow();
+                handler.targetType = ColumnType.DOUBLE;
+                handler.version = 265;
+                handler.describeDelayMillis = 1_200;
+                handler.delayScheduler = scheduler;
+
+                // Reply arrives after 1.2 s (past the old 1 s cap, inside schema_wait_millis=5000).
+                try {
+                    sender.table("events").doubleColumn("value", 2.5);
+                    Assert.fail("expected SCHEMA_CHANGED");
+                } catch (LineSenderSchemaException e) {
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
+                }
+                Assert.assertEquals(2, handler.describeRequests.get());
+
+                handler.describeDelayMillis = 0;
+                sender.table("events").doubleColumn("value", 2.5).atNow();
+                sender.flush();
+                new FrameReader(handler.awaitDataFrames(2)).intThenDoubleBlocks("events", 7, 2.5);
+            } finally {
+                scheduler.shutdownNow();
+            }
+        });
+    }
+
+    @Test(timeout = 15_000)
+    public void testStrictDisconnectDuringRevalidationAbandonsWithoutWaitingFullBudget() throws Exception {
+        assertMemoryLeak(() -> {
+            // (a) Post-rejection re-check abandons immediately on disconnect in STRICT mode.
+            {
+                int port = TestPorts.findUnusedPort();
+                LongTextSchemaHandler handler = new LongTextSchemaHandler(252, 262, ColumnType.INT);
+                TestWebSocketServer server = schemaServer(handler, port);
+                CountDownLatch disconnected = new CountDownLatch(1);
+                Sender sender = outageSender(port, "schema_mode=strict;schema_wait_millis=60000;", disconnected);
+                try {
+                    AtomicLong clock = new AtomicLong();
+                    ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
+                    sender.table("events").longColumn("value", 7).atNow();
+
+                    handler.targetType = ColumnType.DOUBLE;
+                    handler.version = 263;
+                    handler.isDescribeSilent = true;
+                    handler.onDescribeIgnored = server::close;
+
+                    // Must abandon on disconnect instead of waiting 60 s, returning original INVALID_VALUE.
+                    assertDoubleRejected(sender, 2.5);
+                    Assert.assertEquals(2, handler.describeRequests.get());
+                    // Cached INT schema still accepts valid rows offline.
+                    sender.table("events").longColumn("value", 8).atNow();
+                } finally {
+                    sender.close();
+                    server.close();
+                }
+            }
+
+            // (b) Aged-schema revalidation with a cached fallback also abandons on disconnect in STRICT mode.
+            {
+                int port = TestPorts.findUnusedPort();
+                LongTextSchemaHandler handler = new LongTextSchemaHandler(253, 263, ColumnType.INT);
+                TestWebSocketServer server = schemaServer(handler, port);
+                CountDownLatch disconnected = new CountDownLatch(1);
+                Sender sender = outageSender(port, "schema_mode=strict;schema_wait_millis=60000;", disconnected);
+                try {
+                    AtomicLong clock = new AtomicLong();
+                    ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
+                    sender.table("events").longColumn("value", 7).atNow();
+                    Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 5_000));
+
+                    handler.isDescribeSilent = true;
+                    handler.onDescribeIgnored = server::close;
+                    clock.set(SCHEMA_MAX_AGE_NANOS + 1);
+
+                    // Must abandon on disconnect instead of waiting 60 s, keeping cached INT schema offline.
+                    sender.table("events").longColumn("value", 9).atNow();
+                    Assert.assertEquals(2, handler.describeRequests.get());
+                } finally {
+                    sender.close();
+                    server.close();
+                }
+            }
+
+            // (c) Contrast: a cold lookup in STRICT mode (no cached schema) still rides the
+            // reconnect and succeeds once a replacement server comes up within schema_wait_millis.
+            {
+                int port = TestPorts.findUnusedPort();
+                LongTextSchemaHandler first = new LongTextSchemaHandler(254, 264, ColumnType.INT);
+                LongTextSchemaHandler second = new LongTextSchemaHandler(254, 264, ColumnType.INT);
+                TestWebSocketServer server1 = schemaServer(first, port);
+                AtomicReference<TestWebSocketServer> server2Ref = new AtomicReference<>();
+                CountDownLatch disconnected = new CountDownLatch(1);
+                Sender sender = outageSender(port, "schema_mode=strict;schema_wait_millis=5000;", disconnected);
+                ExecutorService restartExec = Executors.newSingleThreadExecutor();
+                try {
+                    first.isDescribeSilent = true;
+                    first.onDescribeIgnored = () -> restartExec.submit(() -> {
+                        server1.close();
+                        try {
+                            server2Ref.set(schemaServer(second, port));
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    });
+                    sender.table("events").longColumn("value", 42).atNow();
+                    Assert.assertEquals(1, first.describeRequests.get());
+                    Assert.assertEquals(1, second.describeRequests.get());
+                    sender.flush();
+                    new FrameReader(second.awaitDataFrame()).intTable("events", 42);
+                } finally {
+                    sender.close();
+                    server1.close();
+                    TestWebSocketServer server2 = server2Ref.get();
+                    if (server2 != null) {
+                        server2.close();
+                    }
+                    restartExec.shutdownNow();
+                }
             }
         });
     }
@@ -5565,6 +5716,8 @@ public class QwpSchemaSenderIntegrationTest {
         // Counts DESCRIBE requests but answers none of them.
         private volatile Runnable beforeAck = () -> {
         };
+        private volatile ScheduledExecutorService delayScheduler;
+        private volatile long describeDelayMillis;
         private volatile boolean hasExtraColumn;
         private volatile boolean hasValueParams;
         private volatile boolean isDescribeSilent;
@@ -5597,7 +5750,12 @@ public class QwpSchemaSenderIntegrationTest {
                     ByteBuffer request = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
                     long requestId = request.getLong(QwpConstants.HEADER_SIZE + 1);
                     deliveredVersion = version;
-                    send(client, schemaControlFrame(schemaPayload(requestId)));
+                    byte[] reply = schemaControlFrame(schemaPayload(requestId));
+                    if (describeDelayMillis > 0 && delayScheduler != null) {
+                        delayScheduler.schedule(() -> send(client, reply), describeDelayMillis, TimeUnit.MILLISECONDS);
+                    } else {
+                        send(client, reply);
+                    }
                 }
                 return;
             }

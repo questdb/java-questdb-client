@@ -133,6 +133,41 @@ public class QwpSchemaFreshnessTest {
     }
 
     @Test
+    public void testScaledDeferralOutlastsMaxAgeAndClearsOnReconnect() {
+        QwpSchemaFreshness freshness = new QwpSchemaFreshness();
+        long scaled = 5 * MAX_AGE;
+        freshness.deferCheck(300, scaled, EPOCH);
+        Assert.assertTrue(freshness.isCheckDeferred(300 + MAX_AGE + 1, MAX_AGE, EPOCH));
+        Assert.assertFalse(freshness.isExpired(300 + MAX_AGE + 1, MAX_AGE, -1, EPOCH));
+        freshness.onRowRejected();
+        Assert.assertFalse(freshness.takeRecheck(300 + MAX_AGE + 1, MAX_AGE, EPOCH));
+
+        Assert.assertTrue(freshness.isCheckDeferred(300 + scaled, MAX_AGE, EPOCH));
+        Assert.assertFalse(freshness.isCheckDeferred(301 + scaled, MAX_AGE, EPOCH));
+        Assert.assertTrue(freshness.isExpired(301 + scaled, MAX_AGE, -1, EPOCH));
+        Assert.assertTrue(freshness.takeRecheck(301 + scaled, MAX_AGE, EPOCH));
+
+        // Reconnect clears a scaled deferral immediately.
+        freshness.deferCheck(300, scaled, EPOCH);
+        Assert.assertFalse(freshness.isCheckDeferred(300, MAX_AGE, EPOCH + 1));
+        Assert.assertTrue(freshness.isExpired(300, MAX_AGE, -1, EPOCH + 1));
+
+        // Negative or shorter deferrals floor at maxAgeNanos.
+        freshness.deferCheck(500, -100, EPOCH);
+        Assert.assertTrue(freshness.isCheckDeferred(500 + MAX_AGE, MAX_AGE, EPOCH));
+        Assert.assertFalse(freshness.isCheckDeferred(501 + MAX_AGE, MAX_AGE, EPOCH));
+
+        freshness.deferCheck(600, MAX_AGE / 2, EPOCH);
+        Assert.assertTrue(freshness.isCheckDeferred(600 + MAX_AGE, MAX_AGE, EPOCH));
+        Assert.assertFalse(freshness.isCheckDeferred(601 + MAX_AGE, MAX_AGE, EPOCH));
+
+        // Scaled deferral survives System.nanoTime() wraparound.
+        freshness.deferCheck(Long.MAX_VALUE - 10, scaled, EPOCH);
+        Assert.assertTrue(freshness.isCheckDeferred(Long.MAX_VALUE - 10 + scaled, MAX_AGE, EPOCH));
+        Assert.assertFalse(freshness.isCheckDeferred(Long.MAX_VALUE - 9 + scaled, MAX_AGE, EPOCH));
+    }
+
+    @Test
     public void testLegacyFallbackTransitionTracking() {
         QwpSchemaFreshness freshness = new QwpSchemaFreshness();
         Assert.assertTrue(freshness.recordLegacyFallback("schema_unavailable"));

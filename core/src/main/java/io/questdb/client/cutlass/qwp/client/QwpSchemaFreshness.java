@@ -53,6 +53,7 @@ package io.questdb.client.cutlass.qwp.client;
 public final class QwpSchemaFreshness {
     private static final long NO_FRAME = -1L;
     private long confirmedNanos;
+    private long failedCheckDeferralNanos;
     private long failedCheckEpoch;
     private long failedCheckNanos;
     private long frameFsn = NO_FRAME;
@@ -87,11 +88,23 @@ public final class QwpSchemaFreshness {
 
     /**
      * Records that a lookup ending at {@code nowNanos} on {@code connectionEpoch}
-     * got no answer, deferring retries on that same connection epoch by the age
-     * limit. A reconnect advances the epoch and clears the deferral immediately.
+     * got no answer, deferring retries on that same connection epoch by the
+     * caller's age limit. A reconnect advances the epoch and clears the deferral
+     * immediately.
      */
     public void deferCheck(long nowNanos, long connectionEpoch) {
+        deferCheck(nowNanos, 0L, connectionEpoch);
+    }
+
+    /**
+     * Records that a lookup ending at {@code nowNanos} on {@code connectionEpoch}
+     * got no answer, deferring retries on that same connection epoch by at least
+     * {@code deferralNanos}. A reconnect advances the epoch and clears the
+     * deferral immediately.
+     */
+    public void deferCheck(long nowNanos, long deferralNanos, long connectionEpoch) {
         failedCheckNanos = nowNanos;
+        failedCheckDeferralNanos = Math.max(0L, deferralNanos);
         failedCheckEpoch = connectionEpoch;
         hasFailedCheck = true;
     }
@@ -103,7 +116,7 @@ public final class QwpSchemaFreshness {
     public boolean isCheckDeferred(long nowNanos, long maxAgeNanos, long connectionEpoch) {
         return hasFailedCheck
                 && failedCheckEpoch == connectionEpoch
-                && nowNanos - failedCheckNanos <= maxAgeNanos;
+                && nowNanos - failedCheckNanos <= Math.max(maxAgeNanos, failedCheckDeferralNanos);
     }
 
     /**
