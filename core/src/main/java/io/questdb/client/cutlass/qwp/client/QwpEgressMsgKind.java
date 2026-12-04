@@ -42,9 +42,11 @@ public final class QwpEgressMsgKind {
      * {@code SERVER_INFO.capabilities} bit: the server honours the query-details
      * flags of {@code QUERY_REQUEST.query_flags} -- {@link #QUERY_FLAG_ERROR_POSITION},
      * {@link #QUERY_FLAG_STATS}, {@link #QUERY_FLAG_COUNT_ROWS},
-     * {@link #QUERY_FLAG_SKIP_ROWS} and {@link #QUERY_FLAG_MAX_ROWS}. The client
-     * sends those bits only when this bit is set: a server without it ignores
-     * them and answers with the baseline frames. Mirrors the server-side constant
+     * {@link #QUERY_FLAG_SKIP_ROWS}, {@link #QUERY_FLAG_MAX_ROWS},
+     * {@link #QUERY_FLAG_DESIGNATED_TIMESTAMP} and
+     * {@link #QUERY_FLAG_OMIT_BINARY_VALUES}. The client sends those bits only
+     * when this bit is set: a server without it ignores them and answers with
+     * the baseline frames. Mirrors the server-side constant
      * {@code io.questdb.cutlass.qwp.codec.QwpEgressMsgKind#CAP_QUERY_DETAILS}.
      */
     public static final int CAP_QUERY_DETAILS = 0x00000010;
@@ -85,6 +87,14 @@ public final class QwpEgressMsgKind {
      */
     public static final byte EXEC_DONE = 0x16;
     /**
+     * Designated timestamp index of a result whose columns include no
+     * designated timestamp, as the {@code timestamp} of the {@code /exec} HTTP
+     * endpoint reports it, and of every result when the index was not requested
+     * or not reported. Mirrors the server-side constant
+     * {@code io.questdb.cutlass.qwp.codec.QwpEgressMsgKind#NO_DESIGNATED_TIMESTAMP}.
+     */
+    public static final int NO_DESIGNATED_TIMESTAMP = -1;
+    /**
      * Error position that points nowhere in the SQL text: the position of an
      * error that does not come from the SQL text, such as a {@code CANCEL} the
      * client sent, and of every error when the position was not requested or
@@ -104,6 +114,16 @@ public final class QwpEgressMsgKind {
      */
     public static final int QUERY_FLAG_COUNT_ROWS = 0x10;
     /**
+     * {@code QUERY_REQUEST.query_flags} bit: report which column of the result
+     * is its designated timestamp. {@code RESULT_END} then ends with
+     * {@code designated_timestamp:i32}, after the statistics block when
+     * {@link #QUERY_FLAG_STATS} is set too: the index of that column in the
+     * schema of the result's batches, or {@link #NO_DESIGNATED_TIMESTAMP}.
+     * Statements that do not produce rows ignore it. Sent only when the server
+     * advertised {@link #CAP_QUERY_DETAILS}.
+     */
+    public static final int QUERY_FLAG_DESIGNATED_TIMESTAMP = 0x80;
+    /**
      * {@code QUERY_REQUEST.query_flags} bit: report the error position. A
      * {@code QUERY_ERROR} then carries the bare message, without the
      * {@code [n]} prefix of the baseline frame, and ends with
@@ -122,6 +142,16 @@ public final class QwpEgressMsgKind {
      * Sent only when the server advertised {@link #CAP_QUERY_DETAILS}.
      */
     public static final int QUERY_FLAG_MAX_ROWS = 0x40;
+    /**
+     * {@code QUERY_REQUEST.query_flags} bit: leave the bytes of BINARY values
+     * out of the result, as the {@code /exec} HTTP endpoint does, which sends
+     * every BINARY value as {@code []}. Every {@code RESULT_BATCH} of the query
+     * then carries each non-NULL BINARY value as an empty one, zero bytes long,
+     * and a NULL as NULL, in the usual layout of the column. Statements that do
+     * not produce rows ignore it. Sent only when the server advertised
+     * {@link #CAP_QUERY_DETAILS}; a server without it sends the values.
+     */
+    public static final int QUERY_FLAG_OMIT_BINARY_VALUES = 0x100;
     /**
      * {@code QUERY_REQUEST.query_flags} bit: reset the connection-scoped SYMBOL
      * dict before this query, scoping it to the query. Sent only when the server

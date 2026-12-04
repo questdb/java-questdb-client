@@ -51,10 +51,10 @@ public class QueryEventTest {
 
     @Test
     public void testAsEndAndAsExecDoneDropStaleDetails() {
-        QueryEvent ev = new QueryEvent().asEnd(1).withRowCount(9).withStats(1, 2, 3, 4, true);
+        QueryEvent ev = new QueryEvent().asEnd(1).withRowCount(9).withStats(1, 2, 3, 4, true).withDesignatedTimestampIndex(3);
         ev.asEnd(2);
         RecordingQueryHandler.assertNoDetails(ev.details);
-        ev.withRowCount(9).withStats(1, 2, 3, 4, true).asExecDone((short) 1, 2);
+        ev.withRowCount(9).withStats(1, 2, 3, 4, true).withDesignatedTimestampIndex(3).asExecDone((short) 1, 2);
         RecordingQueryHandler.assertNoDetails(ev.details);
     }
 
@@ -197,6 +197,20 @@ public class QueryEventTest {
         Assert.assertEquals(-1, ev.kind);
         Assert.assertEquals(0, ev.opType);
         Assert.assertEquals(0L, ev.rowsAffected);
+    }
+
+    @Test
+    public void testWithDesignatedTimestampIndex() {
+        QueryEvent ev = new QueryEvent().asEnd(5);
+        Assert.assertSame("builder must return this for chaining", ev, ev.withDesignatedTimestampIndex(2));
+        Assert.assertTrue(ev.details.hasDesignatedTimestampIndex());
+        Assert.assertEquals(2, ev.details.getDesignatedTimestampIndex());
+        // a result without a designated timestamp still reports it
+        ev.asEnd(5).withDesignatedTimestampIndex(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP);
+        Assert.assertTrue(ev.details.hasDesignatedTimestampIndex());
+        Assert.assertEquals(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, ev.details.getDesignatedTimestampIndex());
+        ev.withDesignatedTimestampIndex(1).reset();
+        RecordingQueryHandler.assertNoDetails(ev.details);
     }
 
     @Test

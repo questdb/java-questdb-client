@@ -37,6 +37,11 @@ public final class QwpConstants {
      */
     public static final String CLIENT_ID = "java/1.0.2";
     /**
+     * The highest QWP version the query client speaks, {@link #VERSION_3}. The
+     * sender stays at {@link #VERSION}.
+     */
+    public static final byte EGRESS_MAX_VERSION = 3;
+    /**
      * Flag bit: defer WAL commit. The server appends rows to WAL writers
      * but skips the commit until a subsequent message without this flag.
      */
@@ -64,6 +69,23 @@ public final class QwpConstants {
      * Size of the message header in bytes.
      */
     public static final int HEADER_SIZE = 12;
+    /**
+     * {@link #TYPE_INTERVAL} unit: the bounds are TIMESTAMP values, microseconds
+     * since the epoch, both inclusive.
+     */
+    public static final byte INTERVAL_UNIT_MICROS = 1;
+    /**
+     * {@link #TYPE_INTERVAL} unit: the bounds are TIMESTAMP_NS values,
+     * nanoseconds since the epoch, both inclusive.
+     */
+    public static final byte INTERVAL_UNIT_NANOS = 2;
+    /**
+     * {@link #TYPE_INTERVAL} unit: the bounds are plain integers, the operands
+     * of the {@code lo:hi} range that slices arrays. The range includes
+     * {@code lo} and excludes {@code hi}, so {@code arr[1:3]} takes the first
+     * two elements of {@code arr}.
+     */
+    public static final byte INTERVAL_UNIT_RAW = 0;
     /**
      * Magic bytes for QWP v1 message: "QWP1" (ASCII).
      */
@@ -153,17 +175,23 @@ public final class QwpConstants {
     public static final byte TYPE_DATE = 0x0B;
     /**
      * Column type: DECIMAL128 (16 bytes, 38 digits precision).
-     * Wire format: [scale (1B in schema)] + [little-endian unscaled value (16B)]
+     * Wire format: [scale (1B)] + [little-endian unscaled value (16B)]. On a
+     * connection that negotiated {@link #VERSION_3}, the column's descriptor
+     * in the schema adds the precision (1B) after the type code.
      */
     public static final byte TYPE_DECIMAL128 = 0x14;
     /**
      * Column type: DECIMAL256 (32 bytes, 77 digits precision).
-     * Wire format: [scale (1B in schema)] + [little-endian unscaled value (32B)]
+     * Wire format: [scale (1B)] + [little-endian unscaled value (32B)]. On a
+     * connection that negotiated {@link #VERSION_3}, the column's descriptor
+     * in the schema adds the precision (1B) after the type code.
      */
     public static final byte TYPE_DECIMAL256 = 0x15;
     /**
      * Column type: DECIMAL64 (8 bytes, 18 digits precision).
-     * Wire format: [scale (1B in schema)] + [little-endian unscaled value (8B)]
+     * Wire format: [scale (1B)] + [little-endian unscaled value (8B)]. On a
+     * connection that negotiated {@link #VERSION_3}, the column's descriptor
+     * in the schema adds the precision (1B) after the type code.
      */
     public static final byte TYPE_DECIMAL64 = 0x13;
     /**
@@ -172,7 +200,10 @@ public final class QwpConstants {
     public static final byte TYPE_DOUBLE = 0x07;
     /**
      * Column type: DOUBLE_ARRAY (N-dimensional array of IEEE 754 float64).
-     * Wire format: [nDims (1B)] [dim1_len (4B)]...[dimN_len (4B)] [flattened values (LE)]
+     * Wire format: [nDims (1B)] [dim1_len (4B)]...[dimN_len (4B)] [flattened values (LE)].
+     * On a connection that negotiated {@link #VERSION_3}, the column's
+     * descriptor in the schema adds the dimensions of its type (1B) after the
+     * type code, 0 when the type leaves them open.
      */
     public static final byte TYPE_DOUBLE_ARRAY = 0x11;
     /**
@@ -188,6 +219,17 @@ public final class QwpConstants {
      */
     public static final byte TYPE_INT = 0x04;
     /**
+     * Column type: INTERVAL, two int64 bounds in the unit
+     * {@code QwpColumnBatch.getIntervalUnit} names. TIMESTAMP and TIMESTAMP_NS
+     * bounds are both inclusive; a raw {@code lo:hi} range excludes its upper
+     * bound, see {@link #INTERVAL_UNIT_RAW}. Query results carry it on a
+     * connection that negotiated {@link #VERSION_3}. Wire format: the null flag
+     * and bitmap, a 1-byte unit ({@link #INTERVAL_UNIT_RAW},
+     * {@link #INTERVAL_UNIT_MICROS} or {@link #INTERVAL_UNIT_NANOS}), then lo
+     * and hi, little-endian, for each non-null value.
+     */
+    public static final byte TYPE_INTERVAL = 0x19;
+    /**
      * Column type: IPv4 (32-bit address). Wire format: 4 bytes LE, identical to INT.
      * NULL is signalled via the standard null bitmap.
      */
@@ -202,13 +244,31 @@ public final class QwpConstants {
     public static final byte TYPE_LONG256 = 0x0D;
     /**
      * Column type: LONG_ARRAY (N-dimensional array of int64).
-     * Wire format: [nDims (1B)] [dim1_len (4B)]...[dimN_len (4B)] [flattened values (LE)]
+     * Wire format: [nDims (1B)] [dim1_len (4B)]...[dimN_len (4B)] [flattened values (LE)].
+     * On a connection that negotiated {@link #VERSION_3}, the column's
+     * descriptor in the schema adds the dimensions of its type (1B) after the
+     * type code, 0 when the type leaves them open.
      */
     public static final byte TYPE_LONG_ARRAY = 0x12;
+    /**
+     * Column type: NULL, the type of an untyped NULL such as the {@code NULL}
+     * and {@code NaN} literals, whose every value is NULL. Query results carry
+     * it on a connection that negotiated {@link #VERSION_3}. Wire format:
+     * nothing, the column has no data in a table block, not even the null flag.
+     */
+    public static final byte TYPE_NULL = 0x1A;
     /**
      * Column type: SHORT (int16, little-endian).
      */
     public static final byte TYPE_SHORT = 0x03;
+    /**
+     * Column type: STRING, QuestDB's UTF-16 string type, as UTF-8 on the wire.
+     * Query results carry it on a connection that negotiated
+     * {@link #VERSION_3}; a version 1 connection sends a STRING column as
+     * {@link #TYPE_VARCHAR}. Wire format: identical to VARCHAR -- (N+1) x
+     * uint32 offsets + concatenated UTF-8 bytes.
+     */
+    public static final byte TYPE_STRING = 0x1B;
     /**
      * Column type: SYMBOL (dictionary-encoded string).
      */
@@ -232,12 +292,33 @@ public final class QwpConstants {
      */
     public static final byte TYPE_VARCHAR = 0x0F;
     /**
-     * The QWP protocol version. The wire carries it in the per-frame header at
-     * offset 4; both directions write {@code 1} and validate {@code == 1}. The
-     * {@code X-QWP-Max-Version} handshake header still negotiates the version,
-     * leaving room for a future bump.
+     * The first QWP protocol version, and the only one ingress speaks. The wire
+     * carries the version in the per-frame header at offset 4; on ingress both
+     * directions write {@code 1} and validate {@code == 1}. The
+     * {@code X-QWP-Max-Version} handshake header negotiates it; the query
+     * endpoint goes up to {@link #EGRESS_MAX_VERSION}.
      */
     public static final byte VERSION = 1;
+    /**
+     * QWP version 2, which the client does not speak. QuestDB 9.4.0 to 9.4.2
+     * negotiate it on the query endpoint for an earlier wire format: version 1
+     * with the {@code SERVER_INFO} frame, and table blocks that carry a schema
+     * mode and a schema id. The client rejects it at the upgrade, see
+     * {@link #isSupportedVersion}, so it fails to connect to those servers
+     * rather than misread their frames. The version after {@link #VERSION} is
+     * {@link #VERSION_3}.
+     */
+    public static final byte VERSION_2_RETIRED = 2;
+    /**
+     * QWP version 3, which only the query endpoint negotiates. Its query
+     * results may carry INTERVAL and NULL columns, {@link #TYPE_INTERVAL} and
+     * {@link #TYPE_NULL}; on a version 1 connection a query whose result has a
+     * column of either type fails. A STRING column arrives as
+     * {@link #TYPE_STRING}, not as {@link #TYPE_VARCHAR}, and the column
+     * descriptors of the schema name the precision of a DECIMAL column and
+     * the dimensions of an array column, one byte after the type code.
+     */
+    public static final byte VERSION_3 = 3;
 
     private QwpConstants() {
         // utility class
@@ -275,6 +356,7 @@ public final class QwpConstants {
                 return 8;
             case TYPE_UUID:
             case TYPE_DECIMAL128:
+            case TYPE_INTERVAL:
                 return 16;
             case TYPE_LONG256:
             case TYPE_DECIMAL256:
@@ -322,6 +404,9 @@ public final class QwpConstants {
             case TYPE_SYMBOL:
                 name = "SYMBOL";
                 break;
+            case TYPE_STRING:
+                name = "STRING";
+                break;
             case TYPE_TIMESTAMP:
                 name = "TIMESTAMP";
                 break;
@@ -358,6 +443,12 @@ public final class QwpConstants {
             case TYPE_DECIMAL256:
                 name = "DECIMAL256";
                 break;
+            case TYPE_INTERVAL:
+                name = "INTERVAL";
+                break;
+            case TYPE_NULL:
+                name = "NULL";
+                break;
             default:
                 name = "UNKNOWN(" + (int) typeCode + ")";
                 break;
@@ -387,6 +478,21 @@ public final class QwpConstants {
                 (int) typeCode == TYPE_LONG256 ||
                 (int) typeCode == TYPE_DECIMAL64 ||
                 (int) typeCode == TYPE_DECIMAL128 ||
-                (int) typeCode == TYPE_DECIMAL256;
+                (int) typeCode == TYPE_DECIMAL256 ||
+                (int) typeCode == TYPE_INTERVAL;
+    }
+
+    /**
+     * Returns true if the client speaks QWP {@code version} on a connection
+     * whose upgrade asked for {@code maxVersion} at most: a version from
+     * {@link #VERSION} to {@code maxVersion}, other than
+     * {@link #VERSION_2_RETIRED}.
+     *
+     * @param version    the version a server negotiated, or a frame carries
+     * @param maxVersion the highest version the client asked for
+     * @return true if the client speaks the version
+     */
+    public static boolean isSupportedVersion(int version, int maxVersion) {
+        return version >= VERSION && version <= maxVersion && version != VERSION_2_RETIRED;
     }
 }

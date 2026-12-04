@@ -73,6 +73,28 @@ public class QuestDBQueryOptionsTest {
     }
 
     @Test
+    public void testDesignatedTimestampReachesOnEnd() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QuestDBQueryOptionsTest::model);
+                 QuestDB db = connect(server);
+                 Query q = db.borrowQuery()) {
+                RecordingQueryHandler handler = new RecordingQueryHandler();
+                q.sql("SELECT x").options(new QwpQueryOptions().designatedTimestamp(true)).handler(handler).submit().await();
+                handler.assertNoWrongOverloads();
+                Assert.assertEquals(1, handler.endCount);
+                Assert.assertTrue(handler.hasDesignatedTimestampIndex);
+                Assert.assertEquals(0, handler.designatedTimestampIndex);
+                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP, server.getRequests().get(0).queryFlags);
+
+                // the next query without the option reports none
+                q.options(null).submit().await();
+                handler.assertNoDetails();
+                server.assertNoFailure();
+            }
+        });
+    }
+
+    @Test
     public void testErrorPositionReachesQueryException() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QuestDBQueryOptionsTest::model);
@@ -114,6 +136,27 @@ public class QuestDBQueryOptionsTest {
                     Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION, e.getPosition());
                 }
                 handler.assertNoWrongOverloads();
+                server.assertNoFailure();
+            }
+        });
+    }
+
+    @Test
+    public void testOmitBinaryValuesReachesTheWire() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QuestDBQueryOptionsTest::model);
+                 QuestDB db = connect(server);
+                 Query q = db.borrowQuery()) {
+                RecordingQueryHandler handler = new RecordingQueryHandler();
+                q.sql("SELECT x").options(new QwpQueryOptions().omitBinaryValues(true)).handler(handler).submit().await();
+                handler.assertNoWrongOverloads();
+                Assert.assertEquals(1, handler.endCount);
+                Assert.assertEquals(10, handler.values.size());
+                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES, server.getRequests().get(0).queryFlags);
+
+                // the next query without the option sends no flags
+                q.options(null).submit().await();
+                Assert.assertFalse(server.getRequests().get(1).hasQueryFlags);
                 server.assertNoFailure();
             }
         });
@@ -292,9 +335,10 @@ public class QuestDBQueryOptionsTest {
     }
 
     /**
-     * A 10-row table {@code x = 0..9} in one batch per query; an
-     * {@code INSERT} that reports 4 rows; anything else fails at position 7.
-     * Trailers follow the flags of the request, as on the server.
+     * A 10-row table {@code x = 0..9} in one batch per query, whose designated
+     * timestamp is {@code x}; an {@code INSERT} that reports 4 rows; anything
+     * else fails at position 7. Trailers follow the flags of the request, as on
+     * the server.
      */
     private static byte[][] model(QwpEgressFrames.QueryRequest r) {
         boolean hasStats = r.has(QwpEgressMsgKind.QUERY_FLAG_STATS);
@@ -311,6 +355,9 @@ public class QuestDBQueryOptionsTest {
             }
             if (hasStats) {
                 end.stats(123, 456, 0, 0, 0);
+            }
+            if (r.has(QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP)) {
+                end.i32(0);
             }
             return new byte[][]{QwpEgressFrames.resultBatchOfLongs(r.requestId, 0, values), end.toFrame()};
         }

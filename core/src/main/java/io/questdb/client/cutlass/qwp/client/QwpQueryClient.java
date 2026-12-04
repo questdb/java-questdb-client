@@ -115,10 +115,11 @@ import java.util.concurrent.locks.LockSupport;
  * <p>
  * Per-query options:
  * {@link #execute(CharSequence, QwpBindSetter, QwpColumnBatchHandler, QwpQueryOptions)}
- * pages through a result set with a row window, and asks the server for what
- * the {@code /exec} HTTP endpoint reports besides the rows: the row count of
- * the whole result set, execution statistics and the error position. See
- * {@link QwpQueryOptions}.
+ * pages through a result set with a row window, asks the server for what the
+ * {@code /exec} HTTP endpoint reports besides the rows: the row count of the
+ * whole result set, execution statistics, the designated timestamp column and
+ * the error position, and can ask it to leave the bytes of BINARY values out.
+ * See {@link QwpQueryOptions}.
  */
 public class QwpQueryClient implements QuietCloseable {
 
@@ -132,7 +133,15 @@ public class QwpQueryClient implements QuietCloseable {
      * sanity bound.
      */
     public static final int MAX_BATCH_ROWS_UPPER_BOUND = 1_048_576;
-    public static final int QWP_MAX_VERSION = QwpConstants.VERSION;
+    /**
+     * The highest QWP version the query client asks for. Version 3 adds INTERVAL
+     * and NULL result columns; a server that only speaks version 1 negotiates
+     * that, and fails a query whose result has a column of either type. A
+     * server that negotiates version 2, QuestDB 9.4.0 to 9.4.2, speaks an
+     * earlier wire format: the upgrade fails, see
+     * {@link QwpConstants#VERSION_2_RETIRED}.
+     */
+    public static final int QWP_MAX_VERSION = QwpConstants.EGRESS_MAX_VERSION;
     public static final String TARGET_ANY = "any";
     public static final String TARGET_PRIMARY = "primary";
     public static final String TARGET_REPLICA = "replica";
@@ -180,7 +189,9 @@ public class QwpQueryClient implements QuietCloseable {
             | QwpEgressMsgKind.QUERY_FLAG_STATS
             | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS
             | QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS
-            | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS;
+            | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS
+            | QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP
+            | QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES;
     // How often an interrupted execute() checks whether the I/O thread has
     // encoded its request (see retractRequest).
     private static final long REQUEST_ENCODED_POLL_NANOS = TimeUnit.MICROSECONDS.toNanos(100);
@@ -880,12 +891,14 @@ public class QwpQueryClient implements QuietCloseable {
     /**
      * As {@link #execute(CharSequence, QwpBindSetter, QwpColumnBatchHandler)},
      * with per-query {@code options}: a row window that pages through the
-     * result set, and what the server reports besides the rows -- the row count
-     * of the whole result set and execution statistics, which reach
+     * result set, what the server reports besides the rows -- the row count of
+     * the whole result set, execution statistics and the designated timestamp
+     * column, which reach
      * {@link QwpColumnBatchHandler#onEnd(long, long, QwpQueryDetails)} and
      * {@link QwpColumnBatchHandler#onExecDone(long, short, long, QwpQueryDetails)},
      * and the error position, which reaches
-     * {@link QwpColumnBatchHandler#onError(long, byte, String, int)}. The client
+     * {@link QwpColumnBatchHandler#onError(long, byte, String, int)} -- and
+     * whether the server leaves the bytes of BINARY values out. The client
      * reads {@code options} when the call starts; null runs the query without
      * options.
      * <p>

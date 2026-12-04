@@ -198,6 +198,20 @@ public class RowView {
     }
 
     /**
+     * @see QwpColumnBatch#getIntervalHi(int, int)
+     */
+    public long getIntervalHi(int col) {
+        return batch.getIntervalHi(col, row);
+    }
+
+    /**
+     * @see QwpColumnBatch#getIntervalLo(int, int)
+     */
+    public long getIntervalLo(int col) {
+        return batch.getIntervalLo(col, row);
+    }
+
+    /**
      * @see QwpColumnBatch#getLong256(int, int, Long256Sink)
      */
     public boolean getLong256(int col, Long256Sink sink) {

@@ -90,7 +90,8 @@ public class QwpQueryClientQueryFlagsTest {
     @Test
     public void testDetailOptionsDroppedWithoutCapability() throws Exception {
         // the query runs without what the server cannot report
-        QwpQueryOptions options = new QwpQueryOptions().errorPosition(true).stats(true).countRows(true).resetSymbolDict(true);
+        QwpQueryOptions options = new QwpQueryOptions().errorPosition(true).stats(true).countRows(true)
+                .designatedTimestamp(true).omitBinaryValues(true).resetSymbolDict(true);
         QwpEgressFrames.QueryRequest r = executeOnce(QwpEgressMsgKind.CAP_QUERY_FLAGS, options);
         Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_RESET_DICT, r.queryFlags);
         Assert.assertEquals(0, r.trailingBytes);
@@ -111,6 +112,8 @@ public class QwpQueryClientQueryFlagsTest {
                 {new QwpQueryOptions().errorPosition(true), QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION},
                 {new QwpQueryOptions().stats(true), QwpEgressMsgKind.QUERY_FLAG_STATS},
                 {new QwpQueryOptions().countRows(true), QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS},
+                {new QwpQueryOptions().designatedTimestamp(true), QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP},
+                {new QwpQueryOptions().omitBinaryValues(true), QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES},
                 {new QwpQueryOptions().resetSymbolDict(true), QwpEgressMsgKind.QUERY_FLAG_RESET_DICT},
         };
         for (Object[] c : cases) {
@@ -125,16 +128,18 @@ public class QwpQueryClientQueryFlagsTest {
     @Test
     public void testEveryOptionOnTheWire() throws Exception {
         QwpQueryOptions options = new QwpQueryOptions()
-                .resetSymbolDict(true).errorPosition(true).stats(true).countRows(true)
-                .skipRows(300).maxRows(16_384);
+                .resetSymbolDict(true).errorPosition(true).stats(true).countRows(true).designatedTimestamp(true)
+                .omitBinaryValues(true).skipRows(300).maxRows(16_384);
         QwpEgressFrames.QueryRequest r = executeOnce(ALL_CAPABILITIES, options);
         // every bit but 0x02, which per-query timeouts own
-        Assert.assertEquals(0x7D, r.queryFlags);
+        Assert.assertEquals(0x1FD, r.queryFlags);
         Assert.assertEquals(300, r.skipRows);
         Assert.assertEquals(16_384, r.maxRows);
         Assert.assertEquals(0, r.trailingBytes);
-        // flags, skip_rows, max_rows: the last bytes of the request, in that order
-        byte[] tail = new QwpEgressFrames.Body().varint(0x7D).varint(300).varint(16_384).toBody();
+        // flags, skip_rows, max_rows: the last bytes of the request, in that
+        // order; the bits from 0x80 up make the flags two bytes long
+        byte[] tail = new QwpEgressFrames.Body().varint(0x1FD).varint(300).varint(16_384).toBody();
+        Assert.assertArrayEquals(new byte[]{(byte) 0xFD, 0x03}, Arrays.copyOf(tail, 2));
         Assert.assertArrayEquals(tail, Arrays.copyOfRange(r.payload, r.payload.length - tail.length, r.payload.length));
     }
 
@@ -365,7 +370,9 @@ public class QwpQueryClientQueryFlagsTest {
                 QwpEgressMsgKind.QUERY_FLAG_STATS,
                 QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS,
                 QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS,
-                QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS
+                QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS,
+                QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP,
+                QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES
         );
     }
 
