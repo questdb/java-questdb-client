@@ -24,6 +24,7 @@
 package io.questdb.client;
 
 import io.questdb.client.cutlass.line.LineSenderException;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * A schema-bound row construction failure with a stable reason.
@@ -69,15 +70,47 @@ public class LineSenderSchemaException extends LineSenderException {
         SCHEMA_CHANGED
     }
 
+    private final String columnName;
     private final Reason reason;
+    private final String tableName;
 
     public LineSenderSchemaException(Reason reason, CharSequence message) {
+        this(reason, null, null, message);
+    }
+
+    public LineSenderSchemaException(
+            Reason reason,
+            @Nullable String tableName,
+            @Nullable String columnName,
+            CharSequence message
+    ) {
         super(message, isRetryable(reason));
         this.reason = reason;
+        this.tableName = tableName;
+        this.columnName = columnName;
+    }
+
+    /**
+     * Returns the offending column name, or {@code null} when the failure applies
+     * to the table or connection rather than one column (for example, a table-level
+     * lookup timeout or designated-timestamp error).
+     */
+    @Nullable
+    public String getColumnName() {
+        return columnName;
     }
 
     public Reason getReason() {
         return reason;
+    }
+
+    /**
+     * Returns the target table name, or {@code null} when the failure occurred
+     * before a table lookup started (for example, initial connection negotiation).
+     */
+    @Nullable
+    public String getTableName() {
+        return tableName;
     }
 
     private static boolean isRetryable(Reason reason) {

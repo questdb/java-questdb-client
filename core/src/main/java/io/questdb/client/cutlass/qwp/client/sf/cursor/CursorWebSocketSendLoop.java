@@ -515,10 +515,6 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     // sender's schema contract selection reads it to decide between a lookup
     // (wire up) and a cache-only probe (wire down).
     private volatile boolean isWireUp;
-    // When true, connectLoop fails a pending schema lookup immediately instead of
-    // letting the replacement connection re-send it. Set by a sender whose schema
-    // mode can fall back to the legacy contract.
-    private volatile boolean shouldAbandonSchemaLookupOnDisconnect;
     // Cause of the outage the reconnect loop is currently riding out, or null once a
     // connect succeeds. Written by the I/O thread, read by the producer thread so a
     // backpressure or drain-timeout failure can NAME the reason the wire is not draining
@@ -1388,7 +1384,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * it pending with its original deadline for the replacement connection.
      */
     public void setAbandonSchemaLookupOnDisconnect(boolean abandon) {
-        this.shouldAbandonSchemaLookupOnDisconnect = abandon;
+        schemaCoordinator.setAbandonOnDisconnect(abandon);
     }
 
     /**
@@ -1425,7 +1421,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * Same contract as {@link #resolveSchema} otherwise.
      */
     public QwpSchemaResponse revalidateSchema(CharSequence tableName, long timeoutMillis) {
-        return schemaCoordinator.revalidate(tableName, timeoutMillis, shouldAbandonSchemaLookupOnDisconnect);
+        return schemaCoordinator.revalidate(tableName, timeoutMillis, false);
     }
 
     /**
@@ -1434,8 +1430,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * disconnect because the caller already holds a fallback snapshot.
      */
     public QwpSchemaResponse revalidateSchema(CharSequence tableName, long timeoutMillis, boolean isAbandonOnDisconnect) {
-        return schemaCoordinator.revalidate(tableName, timeoutMillis,
-                isAbandonOnDisconnect || shouldAbandonSchemaLookupOnDisconnect);
+        return schemaCoordinator.revalidate(tableName, timeoutMillis, isAbandonOnDisconnect);
     }
 
     /**
@@ -2255,7 +2250,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         isWireUp = false;
         WebSocketClient failedClient = client;
         if (failedClient != null) {
-            schemaCoordinator.connectionLost(failedClient, shouldAbandonSchemaLookupOnDisconnect);
+            schemaCoordinator.connectionLost(failedClient);
         }
         if (reconnectFactory == null) {
             recordFatal(initial);

@@ -1466,7 +1466,7 @@ public class QwpSchemaSenderIntegrationTest {
                 Assert.assertEquals(2, handler.describeRequests.get());
                 Assert.assertEquals(0, handler.dataFrameCount());
 
-                // Past the old 1 s interval, still inside the 5 s scaled deferral: sends no DESCRIBE.
+                // Past SCHEMA_MAX_AGE_NANOS, still inside the 5 s scaled deferral: sends no DESCRIBE.
                 clock.set(simulatedWait + SCHEMA_MAX_AGE_NANOS + 1);
                 assertDoubleRejected(sender, 2.5);
                 Assert.assertEquals(2, handler.describeRequests.get());
@@ -1504,23 +1504,23 @@ public class QwpSchemaSenderIntegrationTest {
             ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
             LongTextSchemaHandler handler = new LongTextSchemaHandler(254, 264, ColumnType.INT);
             try (TestWebSocketServer server = schemaServer(handler);
-                 Sender sender = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
+                 Sender sender = frozenClock(Sender.fromConfig("ws::addr=localhost:" + server.getPort()
                          + ";schema_wait_millis=5000;auto_flush_rows=2147483647;auto_flush_bytes=0;"
-                         + "auto_flush_interval=2147483646;close_flush_timeout_millis=0;")) {
-                AtomicLong clock = new AtomicLong();
-                ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
+                         + "auto_flush_interval=2147483646;close_flush_timeout_millis=0;"))) {
                 sender.table("events").longColumn("value", 7).atNow();
                 handler.targetType = ColumnType.DOUBLE;
                 handler.version = 265;
                 handler.describeDelayMillis = 1_200;
                 handler.delayScheduler = scheduler;
 
-                // Reply arrives after 1.2 s (past the old 1 s cap, inside schema_wait_millis=5000).
+                // Reply arrives after 1.2 s (longer than 1 s, within schema_wait_millis=5000).
                 try {
                     sender.table("events").doubleColumn("value", 2.5);
                     Assert.fail("expected SCHEMA_CHANGED");
                 } catch (LineSenderSchemaException e) {
                     Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
+                    Assert.assertEquals("events", e.getTableName());
+                    Assert.assertEquals("value", e.getColumnName());
                 }
                 Assert.assertEquals(2, handler.describeRequests.get());
 
@@ -1535,97 +1535,94 @@ public class QwpSchemaSenderIntegrationTest {
     }
 
     @Test(timeout = 15_000)
-    public void testStrictDisconnectDuringRevalidationAbandonsWithoutWaitingFullBudget() throws Exception {
+    public void testStrictDisconnectDuringRejectionRecheckAbandonsWithoutWaitingFullBudget() throws Exception {
         assertMemoryLeak(() -> {
-            // (a) Post-rejection re-check abandons immediately on disconnect in STRICT mode.
-            {
-                int port = TestPorts.findUnusedPort();
-                LongTextSchemaHandler handler = new LongTextSchemaHandler(252, 262, ColumnType.INT);
-                TestWebSocketServer server = schemaServer(handler, port);
-                CountDownLatch disconnected = new CountDownLatch(1);
-                Sender sender = outageSender(port, "schema_mode=strict;schema_wait_millis=60000;", disconnected);
-                try {
-                    AtomicLong clock = new AtomicLong();
-                    ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
-                    sender.table("events").longColumn("value", 7).atNow();
+            int port = TestPorts.findUnusedPort();
+            LongTextSchemaHandler handler = new LongTextSchemaHandler(252, 262, ColumnType.INT);
+            TestWebSocketServer server = schemaServer(handler, port);
+            CountDownLatch disconnected = new CountDownLatch(1);
+            Sender sender = outageSender(port, "schema_mode=strict;schema_wait_millis=60000;", disconnected);
+            try {
+                sender.table("events").longColumn("value", 7).atNow();
 
-                    handler.targetType = ColumnType.DOUBLE;
-                    handler.version = 263;
-                    handler.isDescribeSilent = true;
-                    handler.onDescribeIgnored = server::close;
+                handler.targetType = ColumnType.DOUBLE;
+                handler.version = 263;
+                handler.isDescribeSilent = true;
+                handler.onDescribeIgnored = server::close;
 
-                    // Must abandon on disconnect instead of waiting 60 s, returning original INVALID_VALUE.
-                    assertDoubleRejected(sender, 2.5);
-                    Assert.assertEquals(2, handler.describeRequests.get());
-                    // Cached INT schema still accepts valid rows offline.
-                    sender.table("events").longColumn("value", 8).atNow();
-                } finally {
-                    sender.close();
-                    server.close();
-                }
+                // Abandons on disconnect instead of waiting 60 s, returning original INVALID_VALUE.
+                assertDoubleRejected(sender, 2.5);
+                Assert.assertEquals(2, handler.describeRequests.get());
+                sender.table("events").longColumn("value", 8).atNow();
+            } finally {
+                sender.close();
+                server.close();
             }
+        });
+    }
 
-            // (b) Aged-schema revalidation with a cached fallback also abandons on disconnect in STRICT mode.
-            {
-                int port = TestPorts.findUnusedPort();
-                LongTextSchemaHandler handler = new LongTextSchemaHandler(253, 263, ColumnType.INT);
-                TestWebSocketServer server = schemaServer(handler, port);
-                CountDownLatch disconnected = new CountDownLatch(1);
-                Sender sender = outageSender(port, "schema_mode=strict;schema_wait_millis=60000;", disconnected);
-                try {
-                    AtomicLong clock = new AtomicLong();
-                    ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
-                    sender.table("events").longColumn("value", 7).atNow();
-                    Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 5_000));
+    @Test(timeout = 15_000)
+    public void testStrictDisconnectDuringAgedRevalidationAbandonsWithoutWaitingFullBudget() throws Exception {
+        assertMemoryLeak(() -> {
+            int port = TestPorts.findUnusedPort();
+            LongTextSchemaHandler handler = new LongTextSchemaHandler(253, 263, ColumnType.INT);
+            TestWebSocketServer server = schemaServer(handler, port);
+            CountDownLatch disconnected = new CountDownLatch(1);
+            Sender sender = outageSender(port, "schema_mode=strict;schema_wait_millis=60000;", disconnected);
+            try {
+                AtomicLong clock = new AtomicLong();
+                ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
+                sender.table("events").longColumn("value", 7).atNow();
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 5_000));
 
-                    handler.isDescribeSilent = true;
-                    handler.onDescribeIgnored = server::close;
-                    clock.set(SCHEMA_MAX_AGE_NANOS + 1);
+                handler.isDescribeSilent = true;
+                handler.onDescribeIgnored = server::close;
+                clock.set(SCHEMA_MAX_AGE_NANOS + 1);
 
-                    // Must abandon on disconnect instead of waiting 60 s, keeping cached INT schema offline.
-                    sender.table("events").longColumn("value", 9).atNow();
-                    Assert.assertEquals(2, handler.describeRequests.get());
-                } finally {
-                    sender.close();
-                    server.close();
-                }
+                // Abandons on disconnect instead of waiting 60 s, keeping cached INT schema offline.
+                sender.table("events").longColumn("value", 9).atNow();
+                Assert.assertEquals(2, handler.describeRequests.get());
+            } finally {
+                sender.close();
+                server.close();
             }
+        });
+    }
 
-            // (c) Contrast: a cold lookup in STRICT mode (no cached schema) still rides the
-            // reconnect and succeeds once a replacement server comes up within schema_wait_millis.
-            {
-                int port = TestPorts.findUnusedPort();
-                LongTextSchemaHandler first = new LongTextSchemaHandler(254, 264, ColumnType.INT);
-                LongTextSchemaHandler second = new LongTextSchemaHandler(254, 264, ColumnType.INT);
-                TestWebSocketServer server1 = schemaServer(first, port);
-                AtomicReference<TestWebSocketServer> server2Ref = new AtomicReference<>();
-                CountDownLatch disconnected = new CountDownLatch(1);
-                Sender sender = outageSender(port, "schema_mode=strict;schema_wait_millis=5000;", disconnected);
-                ExecutorService restartExec = Executors.newSingleThreadExecutor();
-                try {
-                    first.isDescribeSilent = true;
-                    first.onDescribeIgnored = () -> restartExec.submit(() -> {
-                        server1.close();
-                        try {
-                            server2Ref.set(schemaServer(second, port));
-                        } catch (Exception e) {
-                            throw new RuntimeException(e);
-                        }
-                    });
-                    sender.table("events").longColumn("value", 42).atNow();
-                    Assert.assertEquals(1, first.describeRequests.get());
-                    Assert.assertEquals(1, second.describeRequests.get());
-                    sender.flush();
-                    new FrameReader(second.awaitDataFrame()).intTable("events", 42);
-                } finally {
-                    sender.close();
+    @Test(timeout = 15_000)
+    public void testStrictColdLookupRidesReconnectWithinSchemaWait() throws Exception {
+        assertMemoryLeak(() -> {
+            int port = TestPorts.findUnusedPort();
+            LongTextSchemaHandler first = new LongTextSchemaHandler(254, 264, ColumnType.INT);
+            LongTextSchemaHandler second = new LongTextSchemaHandler(254, 264, ColumnType.INT);
+            TestWebSocketServer server1 = schemaServer(first, port);
+            AtomicReference<TestWebSocketServer> server2Ref = new AtomicReference<>();
+            CountDownLatch disconnected = new CountDownLatch(1);
+            Sender sender = outageSender(port, "schema_mode=strict;schema_wait_millis=5000;", disconnected);
+            ExecutorService restartExec = Executors.newSingleThreadExecutor();
+            try {
+                first.isDescribeSilent = true;
+                first.onDescribeIgnored = () -> restartExec.submit(() -> {
                     server1.close();
-                    TestWebSocketServer server2 = server2Ref.get();
-                    if (server2 != null) {
-                        server2.close();
+                    try {
+                        server2Ref.set(schemaServer(second, port));
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
                     }
-                    restartExec.shutdownNow();
+                });
+                sender.table("events").longColumn("value", 42).atNow();
+                Assert.assertEquals(1, first.describeRequests.get());
+                Assert.assertEquals(1, second.describeRequests.get());
+                sender.flush();
+                new FrameReader(second.awaitDataFrame()).intTable("events", 42);
+            } finally {
+                sender.close();
+                server1.close();
+                TestWebSocketServer server2 = server2Ref.get();
+                if (server2 != null) {
+                    server2.close();
                 }
+                restartExec.shutdownNow();
             }
         });
     }

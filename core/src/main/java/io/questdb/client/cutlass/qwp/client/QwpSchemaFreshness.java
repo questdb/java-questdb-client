@@ -39,7 +39,8 @@ package io.questdb.client.cutlass.qwp.client;
  * One frame at a time waits for confirmation, the oldest uncovered one, since
  * its reply arrives first. Frames published while it waits are not recorded.
  * <p>
- * A re-check the server did not answer defers the next one by the age limit.
+ * A re-check the server did not answer defers the next one by at least the age
+ * limit (or the failed lookup's wait duration when longer).
  * <p>
  * A column type change can also show as rows the snapshot rejects. While the
  * table holds pending rows, its batch keeps the snapshot, and rows that fail
@@ -129,9 +130,9 @@ public final class QwpSchemaFreshness {
 
     /**
      * Reports whether the snapshot needs a re-check at {@code nowNanos}: no
-     * confirmation and no failed re-check on {@code connectionEpoch} lies within
-     * {@code maxAgeNanos}. A waiting frame that {@code okFsn} covers confirms
-     * the snapshot first.
+     * confirmation lies within {@code maxAgeNanos}, and no failed check on
+     * {@code connectionEpoch} still defers retries. A waiting frame that
+     * {@code okFsn} covers confirms the snapshot first.
      */
     public boolean isExpired(long nowNanos, long maxAgeNanos, long okFsn, long connectionEpoch) {
         confirmCoveredFrame(okFsn);

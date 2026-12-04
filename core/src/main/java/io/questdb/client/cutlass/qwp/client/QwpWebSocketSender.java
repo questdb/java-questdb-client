@@ -5655,8 +5655,7 @@ public class QwpWebSocketSender implements Sender {
         try {
             latest = cursorSendLoop.revalidateSchema(currentTableBuffer.getSchemaKey(), schemaWaitMillis, true);
         } catch (LineSenderSchemaException e) {
-            long endNanos = nanoClock.getAsLong();
-            freshness.deferCheck(endNanos, failedCheckDeferralNanos(nowNanos, endNanos), connectionEpoch);
+            deferFailedCheck(freshness, nowNanos, connectionEpoch);
             return false;
         }
         freshness.confirm(nowNanos);
@@ -5689,6 +5688,7 @@ public class QwpWebSocketSender implements Sender {
         // The coordinator caches TOO_LARGE, so this costs no round trip per batch.
         if (schemaMode == Sender.SchemaMode.STRICT) {
             throw new LineSenderSchemaException(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                    currentTableName, null,
                     "schema lookup failed [reason=UNSUPPORTED_FEATURE, table=" + currentTableName
                             + ", detail=schema could not be returned within the discovery response limit]");
         }
@@ -5745,8 +5745,7 @@ public class QwpWebSocketSender implements Sender {
             return resolveConfirmedSchema(key, cached, startNanos, budgetNanos, connectionEpoch);
         } catch (LineSenderSchemaException e) {
             if (e.getReason() == LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE) {
-                long endNanos = nanoClock.getAsLong();
-                freshness.deferCheck(endNanos, failedCheckDeferralNanos(checkStartNanos, endNanos), connectionEpoch);
+                deferFailedCheck(freshness, checkStartNanos, connectionEpoch);
                 logAutoLegacyFallback("schema_unavailable");
                 return null;
             }
@@ -5799,9 +5798,7 @@ public class QwpWebSocketSender implements Sender {
             if (e.getReason() == LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE) {
                 QwpSchemaResponse current = cursorSendLoop.peekSchema(key);
                 if (current != null) {
-                    // Defer from the end of the wait by at least how long the failed check waited.
-                    long endNanos = nanoClock.getAsLong();
-                    freshness.deferCheck(endNanos, failedCheckDeferralNanos(nowNanos, endNanos), connectionEpoch);
+                    deferFailedCheck(freshness, nowNanos, connectionEpoch);
                     return current;
                 }
             }
@@ -5902,8 +5899,7 @@ public class QwpWebSocketSender implements Sender {
             if (lookupError.getReason() == LineSenderSchemaException.Reason.ACCESS_DENIED) {
                 return lookupError;
             }
-            long endNanos = nanoClock.getAsLong();
-            freshness.deferCheck(endNanos, failedCheckDeferralNanos(nowNanos, endNanos), connectionEpoch);
+            deferFailedCheck(freshness, nowNanos, connectionEpoch);
             freshness.onRowRejected();
             return null;
         }
@@ -5915,13 +5911,16 @@ public class QwpWebSocketSender implements Sender {
         return null;
     }
 
-    private static long failedCheckDeferralNanos(long startNanos, long endNanos) {
-        return Math.max(SCHEMA_MAX_AGE_NANOS, endNanos - startNanos);
+    private void deferFailedCheck(QwpSchemaFreshness freshness, long startNanos, long connectionEpoch) {
+        long endNanos = nanoClock.getAsLong();
+        freshness.deferCheck(endNanos, endNanos - startNanos, connectionEpoch);
     }
 
     private static LineSenderSchemaException schemaChangedException(String tableName, String columnName) {
         return new LineSenderSchemaException(
                 LineSenderSchemaException.Reason.SCHEMA_CHANGED,
+                tableName,
+                columnName,
                 "schema changed [reason=SCHEMA_CHANGED, table=" + tableName
                         + ", column=" + columnName
                         + ", detail=cached column schema is stale; retry the row]"

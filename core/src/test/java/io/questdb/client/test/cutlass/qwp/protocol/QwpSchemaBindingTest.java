@@ -1088,19 +1088,65 @@ public class QwpSchemaBindingTest {
     @Test
     public void testLongRangeDiagnosticIsReadableAndDoesNotEchoValue() {
         try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
-            QwpSchemaBinding rows = rows(buffer, column("b", ColumnType.BYTE));
+            QwpSchemaBinding rows = rows(
+                    buffer,
+                    column("b", ColumnType.BYTE),
+                    column("s", ColumnType.SHORT),
+                    column("i", ColumnType.INT)
+            );
+            String[] columns = {"b", "s", "i"};
+            long[] values = {9_876_543_210L, 100_000L, 3_000_000_000L};
+            String[] expectedTargets = {"targetType=BYTE,", "targetType=SHORT,", "targetType=INT,"};
+            String[] expectedRanges = {
+                    "outside target type range [-128, 127]",
+                    "outside target type range [-32768, 32767]",
+                    "outside target type range [-2147483648, 2147483647]"
+            };
+            for (int i = 0; i < columns.length; i++) {
+                try {
+                    rows.longColumn(columns[i], values[i]);
+                    Assert.fail("expected range failure for " + columns[i]);
+                } catch (LineSenderSchemaException e) {
+                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertFalse(e.isRetryable());
+                    Assert.assertEquals("t", e.getTableName());
+                    Assert.assertEquals(columns[i], e.getColumnName());
+                    Assert.assertTrue(e.getMessage(), e.getMessage().contains("table=t"));
+                    Assert.assertTrue(e.getMessage(), e.getMessage().contains("column=" + columns[i]));
+                    Assert.assertTrue(e.getMessage(), e.getMessage().contains("inputType=LONG"));
+                    Assert.assertTrue(e.getMessage(), e.getMessage().contains(expectedTargets[i]));
+                    Assert.assertTrue(e.getMessage(), e.getMessage().contains(expectedRanges[i]));
+                    Assert.assertFalse(e.getMessage(), e.getMessage().contains(Long.toString(values[i])));
+                }
+                buffer.cancelCurrentRow();
+                buffer.rollbackUncommittedColumns();
+            }
+        }
+    }
+
+    @Test
+    public void testSchemaExceptionIncludesUnknownTargetTagAndNullColumnOnDesignatedTimestamp() {
+        try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
+            QwpSchemaBinding rows = rows(buffer, column("u", 999));
             try {
-                rows.longColumn("b", 9_876_543_210L);
-                Assert.fail("expected range failure");
+                rows.longColumn("u", 1L);
+                Assert.fail("expected unknown target type failure");
             } catch (LineSenderSchemaException e) {
-                Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
-                Assert.assertFalse(e.isRetryable());
-                Assert.assertTrue(e.getMessage(), e.getMessage().contains("table=t"));
-                Assert.assertTrue(e.getMessage(), e.getMessage().contains("column=b"));
-                Assert.assertTrue(e.getMessage(), e.getMessage().contains("inputType=LONG"));
-                Assert.assertTrue(e.getMessage(), e.getMessage().contains("targetType=BYTE(" + ColumnType.BYTE + ")"));
-                Assert.assertTrue(e.getMessage(), e.getMessage().contains("outside target type range"));
-                Assert.assertFalse(e.getMessage(), e.getMessage().contains("9876543210"));
+                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                Assert.assertEquals("t", e.getTableName());
+                Assert.assertEquals("u", e.getColumnName());
+                Assert.assertTrue(e.getMessage(), e.getMessage().contains("targetType=unknown(999),"));
+            }
+            buffer.cancelCurrentRow();
+            buffer.rollbackUncommittedColumns();
+
+            try {
+                rows.designatedTimestamp(1L, ChronoUnit.MICROS);
+                Assert.fail("expected missing designated timestamp failure");
+            } catch (LineSenderSchemaException e) {
+                Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
+                Assert.assertEquals("t", e.getTableName());
+                Assert.assertNull(e.getColumnName());
             }
         }
     }

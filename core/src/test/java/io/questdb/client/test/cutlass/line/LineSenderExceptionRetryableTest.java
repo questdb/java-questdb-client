@@ -69,6 +69,8 @@ public class LineSenderExceptionRetryableTest {
         for (LineSenderSchemaException.Reason reason : LineSenderSchemaException.Reason.values()) {
             LineSenderSchemaException exception = new LineSenderSchemaException(reason, "schema error: " + reason);
             Assert.assertEquals(reason, exception.getReason());
+            Assert.assertNull(exception.getTableName());
+            Assert.assertNull(exception.getColumnName());
             switch (reason) {
                 case SCHEMA_UNAVAILABLE:
                 case SCHEMA_CHANGED:
@@ -83,6 +85,16 @@ public class LineSenderExceptionRetryableTest {
                     Assert.fail("unexpected reason: " + reason);
             }
         }
+        LineSenderSchemaException scoped = new LineSenderSchemaException(
+                LineSenderSchemaException.Reason.INVALID_VALUE,
+                "trades",
+                "qty",
+                "range error"
+        );
+        Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, scoped.getReason());
+        Assert.assertEquals("trades", scoped.getTableName());
+        Assert.assertEquals("qty", scoped.getColumnName());
+        Assert.assertFalse(scoped.isRetryable());
     }
 
     @Test(timeout = 30_000)

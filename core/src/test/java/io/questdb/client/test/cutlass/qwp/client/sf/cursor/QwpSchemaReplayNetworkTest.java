@@ -178,6 +178,8 @@ public class QwpSchemaReplayNetworkTest {
                 Assert.fail("expected immediate SCHEMA_UNAVAILABLE when wire is down");
             } catch (LineSenderSchemaException e) {
                 Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE, e.getReason());
+                Assert.assertEquals("events", e.getTableName());
+                Assert.assertNull(e.getColumnName());
             }
         }
     }

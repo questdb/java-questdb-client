@@ -986,10 +986,14 @@ public final class QwpSchemaBinding {
             message.put(", inputType=").put(inputType);
         }
         if (targetType != null) {
-            message.put(", targetType=").put(ColumnType.nameOf(targetType)).put('(').put(targetType).put(')');
+            String typeName = ColumnType.nameOf(targetType);
+            message.put(", targetType=").put(typeName);
+            if ("unknown".equals(typeName)) {
+                message.put('(').put(targetType).put(')');
+            }
         }
         message.put(", detail=").put(detail).put(']');
-        return new LineSenderSchemaException(reason, message);
+        return new LineSenderSchemaException(reason, tableName, column != null ? column.toString() : null, message);
     }
 
     // Only a column the snapshot knows records the rejection; an inferred column's
@@ -1399,7 +1403,21 @@ public final class QwpSchemaBinding {
     }
 
     private LineSenderSchemaException invalidRange(CharSequence name, String inputType, int targetType) {
-        return error(INVALID_VALUE, name, inputType, targetType, "value is outside target type range");
+        final String detail;
+        switch (targetType) {
+            case ColumnType.BYTE:
+                detail = "value is outside target type range [-128, 127]";
+                break;
+            case ColumnType.SHORT:
+                detail = "value is outside target type range [-32768, 32767]";
+                break;
+            case ColumnType.INT:
+                detail = "value is outside target type range [-2147483648, 2147483647]";
+                break;
+            default:
+                throw new AssertionError("unexpected range targetType: " + targetType);
+        }
+        return error(INVALID_VALUE, name, inputType, targetType, detail);
     }
 
     private void parseDecimalText(CharSequence name, CharSequence value, Decimal256 scratch, int targetType) {

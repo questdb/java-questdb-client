@@ -35,6 +35,7 @@ final class QwpSchemaCoordinator {
     private final Runnable ioWakeup;
     private volatile boolean closed;
     private volatile boolean hasPendingRequest;
+    private boolean isAbandonOnDisconnectByDefault;
     private boolean isWireUp;
     private long nextRequestId = 1;
     private Request request;
@@ -44,29 +45,18 @@ final class QwpSchemaCoordinator {
     }
 
     QwpSchemaResponse resolve(CharSequence tableName, long timeoutMillis, boolean refresh) {
-        return resolve(tableName, timeoutMillis, refresh ? LOOKUP_REFRESH : LOOKUP_CACHED);
+        return resolve(tableName, timeoutMillis, refresh ? LOOKUP_REFRESH : LOOKUP_CACHED, false);
     }
 
     /**
      * Asks the server for the table's schema even when the cache holds it. A
      * failed lookup leaves the cached entry in place, except that a denial
-     * evicts it, as for any lookup.
-     */
-    QwpSchemaResponse revalidate(CharSequence tableName, long timeoutMillis) {
-        return revalidate(tableName, timeoutMillis, false);
-    }
-
-    /**
-     * Variant of {@link #revalidate(CharSequence, long)} where
-     * {@code isAbandonOnDisconnect} fails an in-flight lookup immediately on
-     * disconnect even when the connection's default policy rides reconnects.
+     * evicts it, as for any lookup. When {@code isAbandonOnDisconnect} is true,
+     * the lookup fails immediately on disconnect even when the connection's
+     * default policy rides reconnects.
      */
     QwpSchemaResponse revalidate(CharSequence tableName, long timeoutMillis, boolean isAbandonOnDisconnect) {
         return resolve(tableName, timeoutMillis, LOOKUP_REVALIDATE, isAbandonOnDisconnect);
-    }
-
-    private QwpSchemaResponse resolve(CharSequence tableName, long timeoutMillis, int lookup) {
-        return resolve(tableName, timeoutMillis, lookup, false);
     }
 
     private QwpSchemaResponse resolve(
@@ -98,7 +88,7 @@ final class QwpSchemaCoordinator {
             } else if (lookup == LOOKUP_REFRESH) {
                 cache.remove(key);
             }
-            if (!isWireUp && (isAbandonOnDisconnect || (lookup == LOOKUP_REVALIDATE && cache.containsKey(key)))) {
+            if (!isWireUp && shouldAbandonOnDisconnect(isAbandonOnDisconnect, lookup == LOOKUP_REVALIDATE, key)) {
                 throw failure(SCHEMA_UNAVAILABLE, key, "connection lost during schema lookup");
             }
             if (timeoutNanos - (System.nanoTime() - startNanos) <= 0) {
@@ -234,23 +224,27 @@ final class QwpSchemaCoordinator {
         }
     }
 
+    synchronized void setAbandonOnDisconnect(boolean abandon) {
+        isAbandonOnDisconnectByDefault = abandon;
+    }
+
     synchronized void connectionEstablished() {
         isWireUp = true;
     }
 
     /**
      * Records that {@code client} died. A cold lookup keeps its deadline for the
-     * replacement connection when {@code abandon} is false; a lookup with
-     * {@code abandon} true, {@code isAbandonOnDisconnect} true, or a
+     * replacement connection when the default policy rides reconnects; a lookup
+     * covered by the default abandon policy, {@code isAbandonOnDisconnect}, or a
      * revalidation that still has a cached fallback fails immediately so the
      * producer does not sit out its budget on a dead wire.
      */
-    synchronized void connectionLost(WebSocketClient client, boolean abandon) {
+    synchronized void connectionLost(WebSocketClient client) {
         isWireUp = false;
         if (request == null || request.done) {
             return;
         }
-        if (abandon || request.isAbandonOnDisconnect || (request.isRevalidation && cache.containsKey(request.key))) {
+        if (shouldAbandonOnDisconnect(request.isAbandonOnDisconnect, request.isRevalidation, request.key)) {
             complete(request, null, failure(SCHEMA_UNAVAILABLE, request.key, "connection lost during schema lookup"));
             return;
         }
@@ -329,7 +323,7 @@ final class QwpSchemaCoordinator {
     }
 
     private static LineSenderSchemaException failure(LineSenderSchemaException.Reason reason, String table, String detail) {
-        return new LineSenderSchemaException(reason, "schema lookup failed [reason=" + reason
+        return new LineSenderSchemaException(reason, table, null, "schema lookup failed [reason=" + reason
                 + ", table=" + table + ", detail=" + detail + ']');
     }
 
@@ -376,6 +370,12 @@ final class QwpSchemaCoordinator {
             hasPendingRequest = false;
         }
         notifyAll();
+    }
+
+    private boolean shouldAbandonOnDisconnect(boolean isAbandonOnDisconnect, boolean isRevalidation, String key) {
+        return isAbandonOnDisconnectByDefault
+                || isAbandonOnDisconnect
+                || (isRevalidation && cache.containsKey(key));
     }
 
 
