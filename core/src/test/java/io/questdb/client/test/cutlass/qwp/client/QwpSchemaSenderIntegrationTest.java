@@ -254,7 +254,7 @@ public class QwpSchemaSenderIntegrationTest {
                 sender.flush();
 
                 new FrameReader(handler.awaitDataFrames(2))
-                        .twoSymbolAndVarcharBlocks("events");
+                        .twoVarcharBlocks("events");
                 Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
@@ -284,8 +284,7 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.intColumn("value", Integer.MAX_VALUE).atNow();
                     sender.flush();
 
-                    new FrameReader(handler.awaitDataFrame()).smallIntegerTextTable(
-                            "events", target);
+                    new FrameReader(handler.awaitDataFrame()).smallIntegerTextTable("events");
                     Assert.assertEquals("first rejected setter verifies schema once", 2,
                             handler.describeRequests.get());
                 }
@@ -1611,8 +1610,7 @@ public class QwpSchemaSenderIntegrationTest {
                         sender.flush();
 
                         new FrameReader(handler.awaitDataFrame()).floatingTextTable(
-                                "events", target,
-                                "FLOAT".equals(input) ? "0.10000000149011612" : "1.0E23",
+                                "events",
                                 "FLOAT".equals(input) ? "1.401298464324817E-45" : "5.0E-324"
                         );
                         Assert.assertEquals("first rejected setter verifies schema once", 2,
@@ -1681,7 +1679,6 @@ public class QwpSchemaSenderIntegrationTest {
                     FrameReader reader = new FrameReader(handler.awaitDataFrame());
                     reader.longTextTable(
                             "events",
-                            target,
                             "11121314-1516-1718-0102-030405060708"
                     );
                     Assert.assertEquals("first rejected setter verifies schema once", 2,
@@ -1922,7 +1919,7 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.flush();
 
                     FrameReader reader = new FrameReader(handler.awaitDataFrame());
-                    reader.longTextTable("events", target, Long.toString(Long.MAX_VALUE));
+                    reader.longTextTable("events", Long.toString(Long.MAX_VALUE));
                     Assert.assertEquals("first rejected setter verifies schema once", 2,
                         handler.describeRequests.get());
                 }
@@ -1955,7 +1952,7 @@ public class QwpSchemaSenderIntegrationTest {
                 sender.flush();
 
                 new FrameReader(handler.awaitDataFrames(2))
-                        .twoSymbolAndVarcharBlocks("events");
+                        .twoVarcharBlocks("events");
                 Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
             }
@@ -4402,35 +4399,20 @@ public class QwpSchemaSenderIntegrationTest {
 
         private void longTextTable(
                 String table,
-                int targetType,
                 String expectedValue
         ) {
             messageHeader(1);
-            if (targetType == ColumnType.SYMBOL) {
-                Assert.assertEquals(0, varint());
-                Assert.assertEquals(2, varint());
-                // Global dictionary registration is append-only: the rolled-back B value
-                // remains an unused dictionary entry, while no B row survives.
-                Assert.assertEquals("7", string());
-                Assert.assertEquals(expectedValue, string());
-            } else {
-                Assert.assertEquals(0, varint());
-                Assert.assertEquals(0, varint());
-            }
-            schemaBlockHeader(table, 2, "value",
-                    targetType == ColumnType.SYMBOL ? QwpConstants.TYPE_SYMBOL : QwpConstants.TYPE_VARCHAR);
+            Assert.assertEquals(0, varint());
+            Assert.assertEquals(0, varint());
+            schemaBlockHeader(table, 2, "value", QwpConstants.TYPE_VARCHAR);
             Assert.assertEquals(1, u8());
             Assert.assertEquals(1, u8());
-            if (targetType == ColumnType.SYMBOL) {
-                Assert.assertEquals(1, varint());
-            } else {
-                Assert.assertEquals(0, in.getInt());
-                byte[] expected = expectedValue.getBytes(StandardCharsets.UTF_8);
-                Assert.assertEquals(expected.length, in.getInt());
-                byte[] actual = new byte[expected.length];
-                in.get(actual);
-                Assert.assertArrayEquals(expected, actual);
-            }
+            Assert.assertEquals(0, in.getInt());
+            byte[] expected = expectedValue.getBytes(StandardCharsets.UTF_8);
+            Assert.assertEquals(expected.length, in.getInt());
+            byte[] actual = new byte[expected.length];
+            in.get(actual);
+            Assert.assertArrayEquals(expected, actual);
             eof();
         }
 
@@ -4758,34 +4740,18 @@ public class QwpSchemaSenderIntegrationTest {
             eof();
         }
 
-        private void smallIntegerTextTable(String table, int targetType) {
+        private void smallIntegerTextTable(String table) {
             messageHeader(1);
-            if (targetType == ColumnType.SYMBOL) {
-                Assert.assertEquals(0, varint());
-                Assert.assertEquals(4, varint());
-                Assert.assertEquals("-128", string());
-                Assert.assertEquals("99", string());
-                Assert.assertEquals("32767", string());
-                Assert.assertEquals("2147483647", string());
-            } else {
-                Assert.assertEquals(0, varint());
-                Assert.assertEquals(0, varint());
-            }
-            schemaBlockHeader(table, 4, "value",
-                    targetType == ColumnType.SYMBOL ? QwpConstants.TYPE_SYMBOL : QwpConstants.TYPE_VARCHAR);
+            Assert.assertEquals(0, varint());
+            Assert.assertEquals(0, varint());
+            schemaBlockHeader(table, 4, "value", QwpConstants.TYPE_VARCHAR);
             Assert.assertEquals(1, u8());
             Assert.assertEquals(4, u8());
-            if (targetType == ColumnType.SYMBOL) {
-                Assert.assertEquals(0, varint());
-                Assert.assertEquals(2, varint());
-                Assert.assertEquals(3, varint());
-            } else {
-                Assert.assertEquals(0, in.getInt());
-                Assert.assertEquals(4, in.getInt());
-                Assert.assertEquals(9, in.getInt());
-                Assert.assertEquals(19, in.getInt());
-                Assert.assertEquals("-128327672147483647", stringBytes(19));
-            }
+            Assert.assertEquals(0, in.getInt());
+            Assert.assertEquals(4, in.getInt());
+            Assert.assertEquals(9, in.getInt());
+            Assert.assertEquals(19, in.getInt());
+            Assert.assertEquals("-128327672147483647", stringBytes(19));
             eof();
         }
 
@@ -5113,34 +5079,20 @@ public class QwpSchemaSenderIntegrationTest {
 
         private void floatingTextTable(
                 String table,
-                int targetType,
-                String rolledBackValue,
                 String expectedValue
         ) {
             messageHeader(1);
-            if (targetType == ColumnType.SYMBOL) {
-                Assert.assertEquals(0, varint());
-                Assert.assertEquals(2, varint());
-                Assert.assertEquals(rolledBackValue, string());
-                Assert.assertEquals(expectedValue, string());
-            } else {
-                Assert.assertEquals(0, varint());
-                Assert.assertEquals(0, varint());
-            }
-            schemaBlockHeader(table, 2, "value",
-                    targetType == ColumnType.SYMBOL ? QwpConstants.TYPE_SYMBOL : QwpConstants.TYPE_VARCHAR);
+            Assert.assertEquals(0, varint());
+            Assert.assertEquals(0, varint());
+            schemaBlockHeader(table, 2, "value", QwpConstants.TYPE_VARCHAR);
             Assert.assertEquals(1, u8());
             Assert.assertEquals(1, u8());
-            if (targetType == ColumnType.SYMBOL) {
-                Assert.assertEquals(1, varint());
-            } else {
-                Assert.assertEquals(0, in.getInt());
-                byte[] expected = expectedValue.getBytes(StandardCharsets.UTF_8);
-                Assert.assertEquals(expected.length, in.getInt());
-                byte[] actual = new byte[expected.length];
-                in.get(actual);
-                Assert.assertArrayEquals(expected, actual);
-            }
+            Assert.assertEquals(0, in.getInt());
+            byte[] expected = expectedValue.getBytes(StandardCharsets.UTF_8);
+            Assert.assertEquals(expected.length, in.getInt());
+            byte[] actual = new byte[expected.length];
+            in.get(actual);
+            Assert.assertArrayEquals(expected, actual);
             eof();
         }
 
@@ -5172,15 +5124,16 @@ public class QwpSchemaSenderIntegrationTest {
             Assert.assertEquals(wireType & 0xff, u8());
         }
 
-        private void twoSymbolAndVarcharBlocks(String table) {
+        private void twoVarcharBlocks(String table) {
             messageHeader(2);
             Assert.assertEquals(0, varint());
-            Assert.assertEquals(1, varint());
-            Assert.assertEquals("7", string());
-
-            schemaBlockHeader(table, 1, "value", QwpConstants.TYPE_SYMBOL);
-            Assert.assertEquals(0, u8());
             Assert.assertEquals(0, varint());
+
+            schemaBlockHeader(table, 1, "value", QwpConstants.TYPE_VARCHAR);
+            Assert.assertEquals(0, u8());
+            Assert.assertEquals(0, in.getInt());
+            Assert.assertEquals(1, in.getInt());
+            Assert.assertEquals('7', u8());
 
             schemaBlockHeader(table, 1, "value", QwpConstants.TYPE_VARCHAR);
             Assert.assertEquals(0, u8());

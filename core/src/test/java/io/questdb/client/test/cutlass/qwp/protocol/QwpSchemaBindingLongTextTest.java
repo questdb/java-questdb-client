@@ -48,31 +48,24 @@ public class QwpSchemaBindingLongTextTest {
                     Assert.assertEquals(line, 6, fields.length);
                     try (QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
                          QwpTableBuffer buffer = new QwpTableBuffer("t")) {
-                        byte wireType = wireType(fields[3]);
+                        Assert.assertEquals("VARCHAR", fields[3]);
                         QwpSchemaBinding binding = binding(buffer, column("value", targetType(fields[2])));
                         binding.longColumn("value", Long.parseLong(fields[1]));
                         buffer.nextRow();
                         int size = encoder.encode(buffer);
-                        QwpTestWireReader reader = tableReader(encoder, size, wireType, 1);
+                        QwpTestWireReader reader = tableReader(encoder, size, QwpConstants.TYPE_VARCHAR, 1);
                         if ("<NULL>".equals(fields[4])) {
                             Assert.assertEquals("<NULL>", fields[5]);
                             Assert.assertEquals(1, reader.u8());
                             Assert.assertEquals(1, reader.u8());
-                            if (wireType == QwpConstants.TYPE_VARCHAR) Assert.assertEquals(0, reader.i32());
-                            else Assert.assertEquals(0, reader.varint());
+                            Assert.assertEquals(0, reader.i32());
                         } else {
                             byte[] expected = hex(fields[4]);
                             Assert.assertEquals(fields[5], new String(expected, StandardCharsets.UTF_8));
                             Assert.assertEquals(0, reader.u8());
-                            if (wireType == QwpConstants.TYPE_VARCHAR) {
-                                Assert.assertEquals(0, reader.i32());
-                                Assert.assertEquals(expected.length, reader.i32());
-                                Assert.assertArrayEquals(expected, reader.bytes(expected.length));
-                            } else {
-                                Assert.assertEquals(1, reader.varint());
-                                Assert.assertArrayEquals(expected, reader.stringBytes());
-                                Assert.assertEquals(0, reader.varint());
-                            }
+                            Assert.assertEquals(0, reader.i32());
+                            Assert.assertEquals(expected.length, reader.i32());
+                            Assert.assertArrayEquals(expected, reader.bytes(expected.length));
                         }
                         Assert.assertEquals(size, reader.position());
                     } catch (AssertionError e) {
@@ -91,9 +84,6 @@ public class QwpSchemaBindingLongTextTest {
             for (int targetType : new int[]{ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL}) {
                 try (QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
                      QwpTableBuffer buffer = new QwpTableBuffer("t")) {
-                    byte wireType = targetType == ColumnType.SYMBOL
-                            ? QwpConstants.TYPE_SYMBOL
-                            : QwpConstants.TYPE_VARCHAR;
                     QwpSchemaBinding binding = binding(buffer, column("value", targetType));
                     binding.longColumn("value", Long.MIN_VALUE).binaryColumn("value", new byte[]{1});
                     buffer.nextRow();
@@ -101,18 +91,12 @@ public class QwpSchemaBindingLongTextTest {
                     buffer.nextRow();
                     buffer.nextRow();
                     int size = encoder.encode(buffer);
-                    QwpTestWireReader reader = tableReader(encoder, size, wireType, 3);
+                    QwpTestWireReader reader = tableReader(encoder, size, QwpConstants.TYPE_VARCHAR, 3);
                     Assert.assertEquals(1, reader.u8());
                     Assert.assertEquals(5, reader.u8());
-                    if (wireType == QwpConstants.TYPE_VARCHAR) {
-                        Assert.assertEquals(0, reader.i32());
-                        Assert.assertEquals(2, reader.i32());
-                        Assert.assertArrayEquals(new byte[]{'4', '2'}, reader.bytes(2));
-                    } else {
-                        Assert.assertEquals(1, reader.varint());
-                        Assert.assertArrayEquals(new byte[]{'4', '2'}, reader.stringBytes());
-                        Assert.assertEquals(0, reader.varint());
-                    }
+                    Assert.assertEquals(0, reader.i32());
+                    Assert.assertEquals(2, reader.i32());
+                    Assert.assertArrayEquals(new byte[]{'4', '2'}, reader.bytes(2));
                     Assert.assertEquals(size, reader.position());
                 }
             }
@@ -162,14 +146,13 @@ public class QwpSchemaBindingLongTextTest {
                 binding.longColumn("value", 42);
                 buffer.nextRow();
                 int resetSize = encoder.encode(buffer);
-                QwpTestWireReader reset = tableReader(encoder, resetSize, QwpConstants.TYPE_SYMBOL, 3);
+                QwpTestWireReader reset = tableReader(encoder, resetSize, QwpConstants.TYPE_VARCHAR, 3);
                 Assert.assertEquals(0, reset.u8());
-                Assert.assertEquals(2, reset.varint());
-                Assert.assertArrayEquals(new byte[]{'4', '2'}, reset.stringBytes());
-                Assert.assertArrayEquals(new byte[]{'4', '3'}, reset.stringBytes());
-                Assert.assertEquals(0, reset.varint());
-                Assert.assertEquals(1, reset.varint());
-                Assert.assertEquals(0, reset.varint());
+                Assert.assertEquals(0, reset.i32());
+                Assert.assertEquals(2, reset.i32());
+                Assert.assertEquals(4, reset.i32());
+                Assert.assertEquals(6, reset.i32());
+                Assert.assertEquals("424342", reset.ascii(6));
                 Assert.assertEquals(resetSize, reset.position());
             }
         });
@@ -199,7 +182,7 @@ public class QwpSchemaBindingLongTextTest {
     }
 
     @Test
-    public void testOwnerBackedSymbolUsesGlobalDictionary() throws Exception {
+    public void testOwnerBackedSymbolAvoidsGlobalDictionary() throws Exception {
         assertMemoryLeak(() -> {
             TestWebSocketServer.WebSocketServerHandler handler = new TestWebSocketServer.WebSocketServerHandler() { };
             try (TestWebSocketServer server = new TestWebSocketServer(handler)) {
@@ -220,26 +203,23 @@ public class QwpSchemaBindingLongTextTest {
                         buffer.nextRow();
                         binding.longColumn("value", 42);
                         buffer.nextRow();
-                        Assert.assertEquals(1, sender.getOrAddGlobalSymbol("42"));
-                        Assert.assertEquals(2, sender.getOrAddGlobalSymbol("43"));
+                        Assert.assertEquals(1, sender.getGlobalSymbolDictionaryForTest().size());
                         Assert.assertEquals(0, buffer.getColumn(0).getSymbolDictionarySize());
-                        mirror.getOrAddSymbol("42");
-                        mirror.getOrAddSymbol("43");
-                        encoder.beginMessage(1, mirror, -1, 2);
+                        encoder.beginMessage(1, mirror, -1, 0);
                         encoder.addTable(buffer);
                         int size = encoder.finishMessage();
                         QwpTestWireReader reader = new QwpTestWireReader(encoder.getBuffer().getBufferPtr(), size);
                         reader.skip(QwpConstants.HEADER_SIZE);
                         Assert.assertEquals(0, reader.varint());
-                        Assert.assertEquals(3, reader.varint());
+                        Assert.assertEquals(1, reader.varint());
                         Assert.assertArrayEquals("prefix".getBytes(StandardCharsets.UTF_8), reader.stringBytes());
-                        Assert.assertArrayEquals("42".getBytes(StandardCharsets.UTF_8), reader.stringBytes());
-                        Assert.assertArrayEquals("43".getBytes(StandardCharsets.UTF_8), reader.stringBytes());
-                        skipTableHeader(reader, QwpConstants.TYPE_SYMBOL, 3);
+                        skipTableHeader(reader, QwpConstants.TYPE_VARCHAR, 3);
                         Assert.assertEquals(0, reader.u8());
-                        Assert.assertEquals(1, reader.varint());
-                        Assert.assertEquals(2, reader.varint());
-                        Assert.assertEquals(1, reader.varint());
+                        Assert.assertEquals(0, reader.i32());
+                        Assert.assertEquals(2, reader.i32());
+                        Assert.assertEquals(4, reader.i32());
+                        Assert.assertEquals(6, reader.i32());
+                        Assert.assertEquals("424342", reader.ascii(6));
                         Assert.assertEquals(size, reader.position());
                     }
                 }
@@ -269,10 +249,6 @@ public class QwpSchemaBindingLongTextTest {
         if ("VARCHAR".equals(value)) return ColumnType.VARCHAR;
         if ("SYMBOL".equals(value)) return ColumnType.SYMBOL;
         throw new AssertionError(value);
-    }
-
-    private static byte wireType(String value) {
-        return "SYMBOL".equals(value) ? QwpConstants.TYPE_SYMBOL : QwpConstants.TYPE_VARCHAR;
     }
 
     private static byte[] hex(String value) {

@@ -983,10 +983,12 @@ public interface Sender extends Closeable, ArraySender<Sender> {
      * that writes the table; a reply without one confirms the cached schema.
      * While the connection is up, a batch looks up again a schema the server has
      * not confirmed for one second, which costs it one round trip. Rows converted
-     * before the sender learns of a change keep the old type, for example FLOAT
-     * precision in a column just widened to DOUBLE: rows sent before the reply
-     * arrives, rows written within that second, and rows written while the
-     * connection is down.
+     * before the sender learns of a change keep the old wire type: rows sent
+     * before the reply arrives, rows written within that second, and rows
+     * written while the connection is down. The server accepts those rows only
+     * when it supports converting the old wire type to the altered column type
+     * (for example, FLOAT into a column widened to DOUBLE) and rejects the batch
+     * otherwise.
      * <p>
      * A change can also show as a row the cached schema rejects, such as a
      * fractional value for a column just widened from INT to DOUBLE. On a
@@ -997,7 +999,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
      * missing or too large), the sender throws
      * {@link LineSenderSchemaException} with
      * {@link LineSenderSchemaException.Reason#SCHEMA_CHANGED}; retrying the row
-     * flushes any old-typed pending rows and converts the row to the new
+     * flushes any old-typed pending rows before binding to the new schema (the
+     * server rejects that flushed batch if the old wire type is no longer
+     * accepted by the altered column) and converts the retried row to the new
      * schema. While disconnected or rate-limited, the rejection keeps its
      * original reason and schedules a re-check for the next row once able.
      * <p>

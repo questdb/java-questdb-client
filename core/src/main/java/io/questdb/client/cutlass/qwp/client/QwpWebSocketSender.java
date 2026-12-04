@@ -5592,9 +5592,8 @@ public class QwpWebSocketSender implements Sender {
         QwpSchemaFreshness freshness = currentTableBuffer.getSchemaFreshness();
         if (pinned != null && (freshness.hasPendingSchemaRefresh() || recheckRejectingSchema(pinned))) {
             if (currentTableBuffer.getRowCount() > 0) {
-                // The pending rows carry the old column types, which the server converts
-                // as it converts any frame encoded before the change. Sending them frees
-                // the buffer to take the new schema below.
+                // Flush the pending rows encoded under the previous schema so the
+                // buffer is empty and can bind to the refreshed schema below.
                 flushPendingRows(transactional);
             }
             freshness.clearPendingSchemaRefresh();

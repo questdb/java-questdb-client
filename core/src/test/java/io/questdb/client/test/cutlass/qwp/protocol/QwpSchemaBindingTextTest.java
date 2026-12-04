@@ -16,6 +16,7 @@ import io.questdb.client.cutlass.qwp.protocol.QwpSchemaBinding;
 import io.questdb.client.cutlass.qwp.protocol.QwpSchemaResponse;
 import io.questdb.client.cutlass.qwp.protocol.QwpTableBuffer;
 import io.questdb.client.std.Unsafe;
+import io.questdb.client.std.str.StringSink;
 import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 import org.junit.Assert;
 import org.junit.Test;
@@ -112,7 +113,10 @@ public class QwpSchemaBindingTextTest {
                 Assert.assertEquals("before".length(), buffer.getColumn(0).getStringDataSize());
                 Assert.assertArrayEquals("before".getBytes(StandardCharsets.UTF_8),
                         bytes(buffer.getColumn(0).getStringDataAddress(), "before".length()));
-                Assert.assertEquals("first", buffer.getColumn(1).getSymbolValue(0).toString());
+                Assert.assertEquals(QwpConstants.TYPE_VARCHAR, buffer.getColumn(1).getType());
+                Assert.assertEquals("first".length(), buffer.getColumn(1).getStringDataSize());
+                Assert.assertArrayEquals("first".getBytes(StandardCharsets.UTF_8),
+                        bytes(buffer.getColumn(1).getStringDataAddress(), "first".length()));
                 int size = encoder.encode(buffer);
                 Assert.assertTrue(size > QwpConstants.HEADER_SIZE);
                 Assert.assertEquals(3, buffer.getRowCount());
@@ -272,6 +276,153 @@ public class QwpSchemaBindingTextTest {
                         Assert.assertEquals(3, reader.varint());
                         Assert.assertEquals(1, reader.varint());
                         Assert.assertEquals(size, reader.position());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testStringFirstSymbolTargetUsesVarcharAndSkipsGlobalDictionary() throws Exception {
+        assertMemoryLeak(() -> {
+            TestWebSocketServer.WebSocketServerHandler handler = new TestWebSocketServer.WebSocketServerHandler() { };
+            try (TestWebSocketServer server = new TestWebSocketServer(handler)) {
+                server.start();
+                Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
+                try (Sender senderApi = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
+                        + ";close_flush_timeout_millis=0;")) {
+                    QwpWebSocketSender sender = (QwpWebSocketSender) senderApi;
+                    GlobalSymbolDictionary mirror = new GlobalSymbolDictionary();
+                    try (QwpTableBuffer buffer = new QwpTableBuffer("t", sender);
+                         QwpWebSocketEncoder encoder = new QwpWebSocketEncoder()) {
+                        QwpSchemaBinding binding = binding(buffer, column("value", ColumnType.SYMBOL));
+                        binding.stringColumn("value", "alpha").symbol("value", "ignored");
+                        buffer.nextRow();
+                        binding.symbol("value", "beta").stringColumn("value", "ignored");
+                        buffer.nextRow();
+                        binding.symbol("value", null);
+                        buffer.nextRow();
+                        buffer.nextRow();
+                        binding.byteColumn("value", (byte) 7);
+                        buffer.nextRow();
+                        binding.shortColumn("value", (short) 8);
+                        buffer.nextRow();
+                        binding.intColumn("value", 9);
+                        buffer.nextRow();
+                        binding.longColumn("value", 10L);
+                        buffer.nextRow();
+                        binding.floatColumn("value", 1.5f);
+                        buffer.nextRow();
+                        binding.doubleColumn("value", 2.5);
+                        buffer.nextRow();
+
+                        Assert.assertEquals(0, sender.getGlobalSymbolDictionaryForTest().size());
+                        Assert.assertEquals(QwpConstants.TYPE_VARCHAR, buffer.getColumn(0).getType());
+
+                        encoder.beginMessage(1, mirror, -1, -1);
+                        encoder.addTable(buffer);
+                        int size = encoder.finishMessage();
+                        QwpTestWireReader reader = new QwpTestWireReader(encoder.getBuffer().getBufferPtr(), size);
+                        reader.skip(QwpConstants.HEADER_SIZE);
+                        Assert.assertEquals(0, reader.varint());
+                        Assert.assertEquals(0, reader.varint());
+                        skipTableHeader(reader, QwpConstants.TYPE_VARCHAR, 10);
+                        Assert.assertEquals(1, reader.u8());
+                        Assert.assertEquals(0b00001100, reader.u8());
+                        Assert.assertEquals(0, reader.u8());
+                        String[] expected = {"alpha", "beta", "7", "8", "9", "10", "1.5", "2.5"};
+                        int offset = 0;
+                        Assert.assertEquals(0, reader.i32());
+                        for (String value : expected) {
+                            offset += value.length();
+                            Assert.assertEquals(offset, reader.i32());
+                        }
+                        Assert.assertEquals("alphabeta789101.52.5", reader.ascii(offset));
+                        Assert.assertEquals(size, reader.position());
+
+                        // Reset retains TYPE_VARCHAR so a subsequent symbol() call still avoids the dictionary.
+                        buffer.reset();
+                        binding.symbol("value", "after-reset");
+                        buffer.nextRow();
+                        Assert.assertEquals(0, sender.getGlobalSymbolDictionaryForTest().size());
+                        Assert.assertEquals(QwpConstants.TYPE_VARCHAR, buffer.getColumn(0).getType());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNullFirstMixedSettersKeepInitialWireType() throws Exception {
+        assertMemoryLeak(() -> {
+            TestWebSocketServer.WebSocketServerHandler handler = new TestWebSocketServer.WebSocketServerHandler() { };
+            try (TestWebSocketServer server = new TestWebSocketServer(handler)) {
+                server.start();
+                Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
+                try (Sender senderApi = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
+                        + ";close_flush_timeout_millis=0;")) {
+                    QwpWebSocketSender sender = (QwpWebSocketSender) senderApi;
+                    try (QwpTableBuffer varcharFirst = new QwpTableBuffer("t1", sender)) {
+                        QwpSchemaBinding binding = binding(varcharFirst, column("value", ColumnType.SYMBOL));
+                        binding.stringColumn("value", null);
+                        varcharFirst.nextRow();
+                        binding.symbol("value", "from-symbol");
+                        varcharFirst.nextRow();
+                        Assert.assertEquals(QwpConstants.TYPE_VARCHAR, varcharFirst.getColumn(0).getType());
+                        Assert.assertEquals(0, sender.getGlobalSymbolDictionaryForTest().size());
+                    }
+                    try (QwpTableBuffer symbolFirst = new QwpTableBuffer("t2", sender)) {
+                        QwpSchemaBinding binding = binding(symbolFirst, column("value", ColumnType.SYMBOL));
+                        binding.symbol("value", null);
+                        symbolFirst.nextRow();
+                        binding.stringColumn("value", "from-string");
+                        symbolFirst.nextRow();
+                        binding.byteColumn("value", (byte) 1);
+                        symbolFirst.nextRow();
+                        binding.shortColumn("value", (short) 2);
+                        symbolFirst.nextRow();
+                        binding.intColumn("value", 3);
+                        symbolFirst.nextRow();
+                        binding.longColumn("value", 4L);
+                        symbolFirst.nextRow();
+                        binding.floatColumn("value", 5.0f);
+                        symbolFirst.nextRow();
+                        binding.doubleColumn("value", 6.5);
+                        symbolFirst.nextRow();
+                        Assert.assertEquals(QwpConstants.TYPE_SYMBOL, symbolFirst.getColumn(0).getType());
+                        Assert.assertEquals(7, sender.getGlobalSymbolDictionaryForTest().size());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testHighCardinalityStringColumnIntoSymbolExceedsGlobalDictCap() throws Exception {
+        assertMemoryLeak(() -> {
+            TestWebSocketServer.WebSocketServerHandler handler = new TestWebSocketServer.WebSocketServerHandler() { };
+            try (TestWebSocketServer server = new TestWebSocketServer(handler)) {
+                server.start();
+                Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
+                try (Sender senderApi = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
+                        + ";symbol_dict_reset=off;close_flush_timeout_millis=0;")) {
+                    QwpWebSocketSender sender = (QwpWebSocketSender) senderApi;
+                    int totalRows = QwpConstants.MAX_SYMBOL_DICTIONARY_SIZE + 100;
+                    StringSink valueSink = new StringSink();
+                    try (QwpTableBuffer buffer = new QwpTableBuffer("t", sender)) {
+                        QwpSchemaBinding binding = binding(buffer, column("sym", ColumnType.SYMBOL));
+                        for (int i = 0; i < totalRows; i++) {
+                            valueSink.clear();
+                            valueSink.put('s').put(i);
+                            binding.stringColumn("sym", valueSink);
+                            buffer.nextRow();
+                            if (buffer.getRowCount() == 10_000) {
+                                buffer.reset();
+                            }
+                        }
+                        Assert.assertEquals(QwpConstants.TYPE_VARCHAR, buffer.getColumn(0).getType());
+                        Assert.assertEquals(0, sender.getGlobalSymbolDictionaryForTest().size());
+                        Assert.assertEquals(0, sender.getSymbolDictEpoch());
                     }
                 }
             }

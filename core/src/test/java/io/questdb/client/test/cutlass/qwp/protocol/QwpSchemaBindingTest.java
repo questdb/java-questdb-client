@@ -650,36 +650,25 @@ public class QwpSchemaBindingTest {
                 Assert.assertEquals(line, 6, fields.length);
                 try {
                     long input = Long.parseLong(fields[2]);
-                    byte wireType = textWireType(fields[3]);
                     try (QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
                          QwpTableBuffer buffer = new QwpTableBuffer("t")) {
                         QwpSchemaBinding rows = rows(buffer, column("value", textColumnType(fields[3])));
                         appendSmallInteger(rows, fields[1], input, "value");
                         buffer.nextRow();
-                        QwpTestWireReader reader = tableReader(encoder, encoder.encode(buffer), 1, wireType);
+                        QwpTestWireReader reader = tableReader(encoder, encoder.encode(buffer), 1, QwpConstants.TYPE_VARCHAR);
                         if ("<NULL>".equals(fields[4])) {
                             Assert.assertEquals("<NULL>", fields[5]);
                             Assert.assertEquals("NULL bitmap must be present", 1, reader.u8());
                             Assert.assertEquals("row zero must be NULL", 1, reader.u8());
-                            if (wireType == QwpConstants.TYPE_SYMBOL) {
-                                Assert.assertEquals(0, reader.varint());
-                            } else {
-                                Assert.assertEquals(0, reader.i32());
-                            }
+                            Assert.assertEquals(0, reader.i32());
                         } else {
                             byte[] expected = hexBytes(fields[4]);
                             Assert.assertEquals(fields[5], new String(expected, StandardCharsets.UTF_8));
                             Assert.assertEquals("value must be bitmap-present", 0, reader.u8());
-                            if (wireType == QwpConstants.TYPE_SYMBOL) {
-                                Assert.assertEquals(1, reader.varint());
-                                Assert.assertEquals(fields[5], reader.string());
-                                Assert.assertEquals(0, reader.varint());
-                            } else {
-                                Assert.assertEquals(0, reader.i32());
-                                Assert.assertEquals(expected.length, reader.i32());
-                                for (byte value : expected) {
-                                    Assert.assertEquals(value & 0xff, reader.u8());
-                                }
+                            Assert.assertEquals(0, reader.i32());
+                            Assert.assertEquals(expected.length, reader.i32());
+                            for (byte value : expected) {
+                                Assert.assertEquals(value & 0xff, reader.u8());
                             }
                         }
                         Assert.assertEquals(encoder.getBuffer().getPosition(), reader.position());
@@ -2180,10 +2169,6 @@ public class QwpSchemaBindingTest {
             case "SYMBOL": return ColumnType.SYMBOL;
             default: throw new AssertionError(target);
         }
-    }
-
-    private static byte textWireType(String target) {
-        return "SYMBOL".equals(target) ? QwpConstants.TYPE_SYMBOL : QwpConstants.TYPE_VARCHAR;
     }
 
     private static byte timestampWireType(String target) {

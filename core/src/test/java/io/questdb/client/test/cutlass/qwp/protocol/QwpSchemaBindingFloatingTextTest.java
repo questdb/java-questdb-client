@@ -49,45 +49,29 @@ public class QwpSchemaBindingFloatingTextTest {
                             Assert.assertEquals(line, 7, fields.length);
                             try (QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
                                     QwpTableBuffer buffer = new QwpTableBuffer("t")) {
-                                boolean symbol = "SYMBOL".equals(fields[3]);
+                                Assert.assertEquals("VARCHAR", fields[4]);
                                 QwpSchemaBinding binding =
                                         binding(buffer, column("value", targetType(fields[3])));
                                 append(binding, fields[1], fields[2], "value");
                                 buffer.nextRow();
                                 int size = encoder.encode(buffer);
                                 QwpTestWireReader reader =
-                                        tableReader(
-                                                encoder,
-                                                size,
-                                                symbol
-                                                        ? QwpConstants.TYPE_SYMBOL
-                                                        : QwpConstants.TYPE_VARCHAR,
-                                                1);
+                                        tableReader(encoder, size, QwpConstants.TYPE_VARCHAR, 1);
                                 boolean missing = "<NULL>".equals(fields[5]);
                                 Assert.assertEquals(missing, "<NULL>".equals(fields[6]));
                                 Assert.assertEquals(missing ? 1 : 0, reader.u8());
                                 if (missing) {
                                     Assert.assertEquals(1, reader.u8());
-                                    if (symbol) {
-                                        Assert.assertEquals(0, reader.varint());
-                                    } else {
-                                        Assert.assertEquals(0, reader.i32());
-                                    }
+                                    Assert.assertEquals(0, reader.i32());
                                 } else {
                                     byte[] expected = hex(fields[5]);
                                     Assert.assertEquals(
                                             fields[6],
                                             new String(expected, StandardCharsets.UTF_8));
-                                    if (symbol) {
-                                        Assert.assertEquals(1, reader.varint());
-                                        Assert.assertArrayEquals(expected, reader.stringBytes());
-                                        Assert.assertEquals(0, reader.varint());
-                                    } else {
-                                        Assert.assertEquals(0, reader.i32());
-                                        Assert.assertEquals(expected.length, reader.i32());
-                                        Assert.assertArrayEquals(
-                                                expected, reader.bytes(expected.length));
-                                    }
+                                    Assert.assertEquals(0, reader.i32());
+                                    Assert.assertEquals(expected.length, reader.i32());
+                                    Assert.assertArrayEquals(
+                                            expected, reader.bytes(expected.length));
                                 }
                                 Assert.assertEquals(size, reader.position());
                             } catch (AssertionError e) {
@@ -109,10 +93,6 @@ public class QwpSchemaBindingFloatingTextTest {
                             new int[] {ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL}) {
                         try (QwpWebSocketEncoder encoder = new QwpWebSocketEncoder();
                                 QwpTableBuffer buffer = new QwpTableBuffer("t")) {
-                            byte wireType =
-                                    target == ColumnType.SYMBOL
-                                            ? QwpConstants.TYPE_SYMBOL
-                                            : QwpConstants.TYPE_VARCHAR;
                             QwpSchemaBinding binding = binding(buffer, column("value", target));
                             binding.floatColumn("value", Float.intBitsToFloat(0x7fc00002))
                                     .binaryColumn("value", new byte[] {1});
@@ -121,18 +101,13 @@ public class QwpSchemaBindingFloatingTextTest {
                             buffer.nextRow();
                             buffer.nextRow();
                             int size = encoder.encode(buffer);
-                            QwpTestWireReader reader = tableReader(encoder, size, wireType, 3);
+                            QwpTestWireReader reader =
+                                    tableReader(encoder, size, QwpConstants.TYPE_VARCHAR, 3);
                             Assert.assertEquals(1, reader.u8());
                             Assert.assertEquals(5, reader.u8());
-                            if (wireType == QwpConstants.TYPE_SYMBOL) {
-                                Assert.assertEquals(1, reader.varint());
-                                Assert.assertEquals("-0.0", reader.string());
-                                Assert.assertEquals(0, reader.varint());
-                            } else {
-                                Assert.assertEquals(0, reader.i32());
-                                Assert.assertEquals(4, reader.i32());
-                                Assert.assertEquals("-0.0", reader.ascii(4));
-                            }
+                            Assert.assertEquals(0, reader.i32());
+                            Assert.assertEquals(4, reader.i32());
+                            Assert.assertEquals("-0.0", reader.ascii(4));
                             Assert.assertEquals(size, reader.position());
                         }
                     }
@@ -204,14 +179,13 @@ public class QwpSchemaBindingFloatingTextTest {
             binding.doubleColumn("value", 42.0);
             buffer.nextRow();
             int size = encoder.encode(buffer);
-            QwpTestWireReader reader = tableReader(encoder, size, QwpConstants.TYPE_SYMBOL, 3);
+            QwpTestWireReader reader = tableReader(encoder, size, QwpConstants.TYPE_VARCHAR, 3);
             Assert.assertEquals(0, reader.u8());
-            Assert.assertEquals(2, reader.varint());
-            Assert.assertEquals("42.0", reader.string());
-            Assert.assertEquals("43.0", reader.string());
-            Assert.assertEquals(0, reader.varint());
-            Assert.assertEquals(1, reader.varint());
-            Assert.assertEquals(0, reader.varint());
+            Assert.assertEquals(0, reader.i32());
+            Assert.assertEquals(4, reader.i32());
+            Assert.assertEquals(8, reader.i32());
+            Assert.assertEquals(12, reader.i32());
+            Assert.assertEquals("42.043.042.0", reader.ascii(12));
             Assert.assertEquals(size, reader.position());
         }
     }

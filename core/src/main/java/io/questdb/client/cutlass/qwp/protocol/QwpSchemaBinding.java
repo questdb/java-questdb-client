@@ -564,7 +564,7 @@ public final class QwpSchemaBinding {
                 column.addString(formatLong(value));
                 break;
             case ColumnType.SYMBOL:
-                column.addSymbol(formatLong(value));
+                appendSymbolTarget(column, formatLong(value));
                 break;
             default:
                 throw targetTypeConflict(name, "LONG", targetType, "conversion is not implemented");
@@ -665,7 +665,7 @@ public final class QwpSchemaBinding {
                     column.addString(value);
                     break;
                 case ColumnType.SYMBOL:
-                    column.addSymbol(value);
+                    appendSymbolTarget(column, value);
                     break;
                 case ColumnType.BINARY:
                     column.addString(value);
@@ -740,7 +740,7 @@ public final class QwpSchemaBinding {
         QwpTableBuffer.ColumnBuffer existing = existingColumn(name);
         int index = targetIndex(existing, name, "SYMBOL");
         int targetType = targetType(index, ColumnType.SYMBOL);
-        QwpTableBuffer.ColumnBuffer column = targetColumn(existing, name, "SYMBOL", index, targetType);
+        QwpTableBuffer.ColumnBuffer column = targetColumn(existing, name, "SYMBOL", index, targetType, true);
         if (column == null) {
             return this;
         }
@@ -750,7 +750,7 @@ public final class QwpSchemaBinding {
                 column.addString(value);
                 break;
             case ColumnType.SYMBOL:
-                column.addSymbol(value);
+                appendSymbolTarget(column, value);
                 break;
             default:
                 throw targetTypeConflict(name, "SYMBOL", targetType, "conversion is not implemented");
@@ -888,6 +888,14 @@ public final class QwpSchemaBinding {
             throw unsupported(name, inputType, targetType, "input conversion is not implemented");
         }
         return this;
+    }
+
+    private static void appendSymbolTarget(QwpTableBuffer.ColumnBuffer column, CharSequence value) {
+        if (column.getType() == QwpConstants.TYPE_SYMBOL) {
+            column.addSymbol(value);
+        } else {
+            column.addString(value);
+        }
     }
 
     private static void checkUuid(CharSequence value) throws NumericException {
@@ -1160,8 +1168,19 @@ public final class QwpSchemaBinding {
             int index,
             int targetType
     ) {
+        return targetColumn(existing, name, inputType, index, targetType, false);
+    }
+
+    private QwpTableBuffer.ColumnBuffer targetColumn(
+            QwpTableBuffer.ColumnBuffer existing,
+            CharSequence name,
+            String inputType,
+            int index,
+            int targetType,
+            boolean isSymbolWire
+    ) {
         if (index < 0) {
-            final byte wireType = wireType(targetType);
+            final byte wireType = wireType(targetType, isSymbolWire);
             if (!isInferredWritable(existing, name, inputType, wireType)) {
                 return null;
             }
@@ -1189,7 +1208,7 @@ public final class QwpSchemaBinding {
             }
             return column;
         }
-        final byte wireType = wireType(targetType);
+        final byte wireType = wireType(targetType, isSymbolWire);
         if (wireType == 0) {
             throw targetTypeConflict(name, inputType, targetType, "conversion is not implemented");
         }
@@ -1206,7 +1225,7 @@ public final class QwpSchemaBinding {
         return column;
     }
 
-    private byte wireType(int targetType) {
+    private byte wireType(int targetType, boolean isSymbolWire) {
         if (ColumnType.isArray(targetType)) {
             int dimensions = ColumnType.decodeWeakArrayDimensionality(targetType);
             return dimensions >= 1
@@ -1265,7 +1284,7 @@ public final class QwpSchemaBinding {
             case ColumnType.VARCHAR:
                 return QwpConstants.TYPE_VARCHAR;
             case ColumnType.SYMBOL:
-                return QwpConstants.TYPE_SYMBOL;
+                return isSymbolWire ? QwpConstants.TYPE_SYMBOL : QwpConstants.TYPE_VARCHAR;
             case ColumnType.UUID:
                 return QwpConstants.TYPE_UUID;
             case ColumnType.LONG256:
@@ -1463,7 +1482,7 @@ public final class QwpSchemaBinding {
                 column.addString(formatLong(value));
                 break;
             case ColumnType.SYMBOL:
-                column.addSymbol(formatLong(value));
+                appendSymbolTarget(column, formatLong(value));
                 break;
             default:
                 throw new AssertionError("unsupported integer target");
@@ -1918,7 +1937,7 @@ public final class QwpSchemaBinding {
                 column.addString(formatFloating(value));
                 break;
             case ColumnType.SYMBOL:
-                column.addSymbol(formatFloating(value));
+                appendSymbolTarget(column, formatFloating(value));
                 break;
             default:
                 throw targetTypeConflict(name, inputType, targetType, "conversion is not implemented");
