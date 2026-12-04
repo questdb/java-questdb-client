@@ -6,6 +6,7 @@
 package io.questdb.client.cutlass.qwp.client.sf.cursor;
 
 import io.questdb.client.LineSenderSchemaException;
+import io.questdb.client.cairo.TableUtils;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
 import io.questdb.client.cutlass.qwp.protocol.QwpSchemaProtocol;
@@ -69,10 +70,8 @@ final class QwpSchemaCoordinator {
         if (timeoutMillis < 0) {
             throw new IllegalArgumentException("timeoutMillis must be non-negative");
         }
-        if (tableName == null || tableName.length() == 0
-                || tableName.length() > QwpSchemaProtocol.MAX_NAME_UTF16_LENGTH) {
-            throw new IllegalArgumentException("table name must contain 1 to "
-                    + QwpSchemaProtocol.MAX_NAME_UTF16_LENGTH + " UTF-16 units");
+        if (tableName == null || !TableUtils.isValidTableName(tableName, QwpSchemaProtocol.MAX_NAME_UTF16_LENGTH)) {
+            throw new IllegalArgumentException("invalid table name");
         }
         final String key = normalize(tableName);
         final long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);

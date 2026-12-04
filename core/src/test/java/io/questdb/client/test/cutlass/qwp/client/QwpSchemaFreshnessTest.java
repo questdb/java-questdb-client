@@ -54,6 +54,15 @@ public class QwpSchemaFreshnessTest {
     }
 
     @Test
+    public void testClearConsultedResetsFlag() {
+        QwpSchemaFreshness freshness = new QwpSchemaFreshness();
+        freshness.markConsulted();
+        Assert.assertTrue(freshness.isConsulted());
+        freshness.clearConsulted();
+        Assert.assertFalse(freshness.isConsulted());
+    }
+
+    @Test
     public void testConfirmationAtAgeLimitIsFreshAndOneNanoLaterExpired() {
         QwpSchemaFreshness freshness = new QwpSchemaFreshness();
         freshness.confirm(100);

@@ -17,6 +17,7 @@ import io.questdb.client.SenderErrorHandler;
 import io.questdb.client.cairo.ColumnType;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.line.array.LongArray;
+import io.questdb.client.cutlass.qwp.client.BatchTooLargeForCapException;
 import io.questdb.client.cutlass.qwp.client.QwpSchemaMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
@@ -1288,6 +1289,201 @@ public class QwpSchemaSenderIntegrationTest {
                 new FrameReader(handler.awaitDataFrames(2)).twoDoubleAndVarcharBlocks("events");
                 Assert.assertEquals("no extra lookup after rejection verification", 2,
                         handler.describeRequests.get());
+            }
+        });
+    }
+
+    @Test
+    public void testRecheckRejectingSchemaPropagatesAccessDeniedInAutoMode() throws Exception {
+        assertMemoryLeak(() -> {
+            LongTextSchemaHandler handler = new LongTextSchemaHandler(270, 280, ColumnType.INT);
+            try (TestWebSocketServer server = schemaServer(handler); Sender sender = sender(server)) {
+                AtomicLong clock = new AtomicLong();
+                ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
+                sender.table("events").longColumn("value", 7).atNow();
+                sender.flush();
+                handler.awaitDataFrames(1);
+
+                handler.result = QwpSchemaProtocol.RESULT_UNAVAILABLE;
+                assertDoubleRejected(sender, 2.5);
+                Assert.assertEquals(2, handler.describeRequests.get());
+
+                handler.result = QwpSchemaProtocol.RESULT_DENIED;
+                clock.set(SCHEMA_MAX_AGE_NANOS + 1);
+                LineSenderSchemaException denied = Assert.assertThrows(
+                        LineSenderSchemaException.class,
+                        () -> sender.table("events")
+                );
+                Assert.assertEquals(LineSenderSchemaException.Reason.ACCESS_DENIED, denied.getReason());
+                Assert.assertEquals(3, handler.describeRequests.get());
+                // Next call must also fail with ACCESS_DENIED rather than falling back to legacy.
+                LineSenderSchemaException deniedAgain = Assert.assertThrows(
+                        LineSenderSchemaException.class,
+                        () -> sender.table("events")
+                );
+                Assert.assertEquals(LineSenderSchemaException.Reason.ACCESS_DENIED, deniedAgain.getReason());
+            }
+        });
+    }
+
+    @Test
+    public void testRecheckRejectingSchemaKeepsRecheckDueAfterTransientFailure() throws Exception {
+        assertMemoryLeak(() -> {
+            LongTextSchemaHandler handler = new LongTextSchemaHandler(271, 281, ColumnType.INT);
+            try (TestWebSocketServer server = schemaServer(handler); Sender sender = sender(server)) {
+                AtomicLong clock = new AtomicLong();
+                ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
+                sender.table("events").longColumn("value", 7).atNow();
+
+                handler.targetType = ColumnType.DOUBLE;
+                handler.version = 282;
+                handler.result = QwpSchemaProtocol.RESULT_UNAVAILABLE;
+                assertDoubleRejected(sender, 2.5);
+                Assert.assertEquals(2, handler.describeRequests.get());
+
+                // First deferred recheck hits transient unavailability.
+                clock.set(SCHEMA_MAX_AGE_NANOS + 1);
+                sender.table("events");
+                Assert.assertEquals(3, handler.describeRequests.get());
+
+                // Once the deferral expires, recheckRejectingSchema() must still be due
+                // without requiring another rejecting row in between.
+                handler.result = QwpSchemaProtocol.RESULT_KNOWN;
+                clock.set(2 * SCHEMA_MAX_AGE_NANOS + 2);
+                sender.table("events").doubleColumn("value", 2.5).atNow();
+                Assert.assertEquals(4, handler.describeRequests.get());
+                sender.flush();
+                new FrameReader(handler.awaitDataFrames(2)).intThenDoubleBlocks("events", 7, 2.5);
+            }
+        });
+    }
+
+    @Test
+    public void testRecheckRejectingSchemaRetainsPendingRefreshWhenFlushThrows() throws Exception {
+        assertMemoryLeak(() -> {
+            LongTextSchemaHandler handler = new LongTextSchemaHandler(272, 282, ColumnType.INT);
+            try (TestWebSocketServer server = schemaServer(handler); Sender sender = sender(server)) {
+                AtomicLong clock = new AtomicLong();
+                QwpWebSocketSender ws = (QwpWebSocketSender) sender;
+                ws.setNanoClockForTesting(clock::get);
+                sender.table("events").longColumn("value", 7).atNow();
+
+                handler.targetType = ColumnType.DOUBLE;
+                handler.version = 283;
+                handler.result = QwpSchemaProtocol.RESULT_UNAVAILABLE;
+                assertDoubleRejected(sender, 2.5);
+                Assert.assertEquals(2, handler.describeRequests.get());
+
+                // Recheck sees DOUBLE, but flushPendingRows() throws due to batch cap.
+                handler.result = QwpSchemaProtocol.RESULT_KNOWN;
+                ws.applyServerBatchSizeLimit(1);
+                clock.set(SCHEMA_MAX_AGE_NANOS + 1);
+                Assert.assertThrows(BatchTooLargeForCapException.class, () -> sender.table("events"));
+                Assert.assertEquals(3, handler.describeRequests.get());
+                Assert.assertEquals(0, handler.dataFrameCount());
+
+                // After lifting the cap, the retry must still flush the old INT row and adopt DOUBLE.
+                ws.applyServerBatchSizeLimit(0);
+                sender.table("events").doubleColumn("value", 2.5).atNow();
+                Assert.assertEquals(3, handler.describeRequests.get());
+                sender.flush();
+                new FrameReader(handler.awaitDataFrames(2)).intThenDoubleBlocks("events", 7, 2.5);
+            }
+        });
+    }
+
+    @Test
+    public void testResetClearsInferredColumnsOnBoundBuffer() throws Exception {
+        assertMemoryLeak(() -> {
+            LongTextSchemaHandler handler = new LongTextSchemaHandler(273, 283, ColumnType.INT);
+            try (TestWebSocketServer server = schemaServer(handler); Sender sender = sender(server)) {
+                sender.table("events").longColumn("value", 1).longColumn("extra_inferred", 42L).atNow();
+                sender.reset();
+
+                // Reusing the discarded inferred column with a different type must not conflict.
+                sender.table("events").longColumn("value", 2).stringColumn("extra_inferred", "hello").atNow();
+                sender.reset();
+
+                // Omitting the discarded inferred column must not emit it on the wire.
+                sender.table("events").longColumn("value", 3).atNow();
+                sender.flush();
+                new FrameReader(handler.awaitDataFrame()).intTable("events", 3);
+            }
+        });
+    }
+
+    @Test
+    public void testResetClearsConsultedMarkSoLegacyFlushDoesNotConfirmSchema() throws Exception {
+        assertMemoryLeak(() -> {
+            LongTextSchemaHandler first = new LongTextSchemaHandler(275, 285, ColumnType.INT);
+            TestWebSocketServer server = schemaServer(first);
+            int port = server.getPort();
+            TestWebSocketServer legacyServer = null;
+            Sender sender = null;
+            try {
+                sender = sender(server);
+                AtomicInteger clockReads = new AtomicInteger();
+                ((QwpWebSocketSender) sender).setNanoClockForTesting(() -> {
+                    clockReads.incrementAndGet();
+                    return 0L;
+                });
+
+                // Cold lookup marks isConsulted=true; reset() must clear it.
+                sender.table("events").longColumn("value", 1).atNow();
+                Assert.assertEquals(1, first.describeRequests.get());
+                sender.reset();
+
+                // Reconnect to a legacy server (no X-QWP-Schema): AUTO falls back without marking consulted.
+                server.close();
+                LongTextSchemaHandler second = new LongTextSchemaHandler(275, 285, ColumnType.INT);
+                legacyServer = start(new TestWebSocketServer(second, false, null, port));
+                Assert.assertTrue("legacy connection was not installed", second.awaitPong());
+
+                sender.table("events").longColumn("value", 2).atNow();
+                int readsBeforeFlush = clockReads.get();
+                sender.flush();
+                // readSchemaFlushClock() only reads nanoClock when a flushed table has isConsulted=true.
+                Assert.assertEquals(readsBeforeFlush, clockReads.get());
+                Assert.assertEquals(1, second.awaitDataFrames(1).size());
+            } finally {
+                if (sender != null) {
+                    sender.close();
+                }
+                server.close();
+                if (legacyServer != null) {
+                    legacyServer.close();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSchemaChangedFlushHonorsDeferCommit() throws Exception {
+        assertMemoryLeak(() -> {
+            LongTextSchemaHandler handler = new LongTextSchemaHandler(274, 284, ColumnType.INT);
+            try (TestWebSocketServer server = schemaServer(handler); Sender sender = sender(server)) {
+                QwpWebSocketSender ws = (QwpWebSocketSender) sender;
+                ws.setDeferCommit(true);
+                sender.table("events").longColumn("value", 7).atNow();
+
+                handler.targetType = ColumnType.DOUBLE;
+                handler.version = 285;
+                LineSenderSchemaException changed = Assert.assertThrows(
+                        LineSenderSchemaException.class,
+                        () -> sender.table("events").doubleColumn("value", 2.5)
+                );
+                Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, changed.getReason());
+
+                sender.table("events").doubleColumn("value", 2.5).atNow();
+                Assert.assertEquals(1, handler.awaitDataFrames(1).size());
+                ws.setDeferCommit(false);
+                sender.flush();
+                List<byte[]> frames = handler.awaitDataFrames(2);
+                Assert.assertEquals(QwpConstants.FLAG_DEFER_COMMIT,
+                        frames.get(0)[QwpConstants.HEADER_OFFSET_FLAGS] & QwpConstants.FLAG_DEFER_COMMIT);
+                Assert.assertEquals(0,
+                        frames.get(1)[QwpConstants.HEADER_OFFSET_FLAGS] & QwpConstants.FLAG_DEFER_COMMIT);
+                new FrameReader(frames).intThenDoubleBlocks("events", 7, 2.5);
             }
         });
     }

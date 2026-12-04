@@ -3570,7 +3570,14 @@ public class QwpWebSocketSender implements Sender {
         for (int i = 0, n = keys.size(); i < n; i++) {
             QwpTableBuffer buf = tableBuffers.get(keys.getQuick(i));
             if (buf != null) {
-                buf.reset();
+                if (buf.getSchemaBinding() != null) {
+                    buf.clear();
+                } else {
+                    buf.reset();
+                }
+                QwpSchemaFreshness freshness = buf.getSchemaFreshness();
+                freshness.clearConsulted();
+                freshness.clearPendingSchemaRefresh();
             }
         }
         // Drop the batch's symbol watermark along with the rows that raised it. A
@@ -5591,7 +5598,7 @@ public class QwpWebSocketSender implements Sender {
             if (currentTableBuffer.getRowCount() > 0) {
                 // Flush the pending rows encoded under the previous schema so the
                 // buffer is empty and can bind to the refreshed schema below.
-                flushPendingRows(transactional);
+                flushPendingRows(transactional || deferCommit);
             }
             freshness.clearPendingSchemaRefresh();
         }
@@ -5655,11 +5662,19 @@ public class QwpWebSocketSender implements Sender {
         try {
             latest = cursorSendLoop.revalidateSchema(currentTableBuffer.getSchemaKey(), schemaWaitMillis, true);
         } catch (LineSenderSchemaException e) {
+            freshness.onRowRejected();
+            if (e.getReason() == LineSenderSchemaException.Reason.ACCESS_DENIED) {
+                throw e;
+            }
             deferFailedCheck(freshness, nowNanos, connectionEpoch);
             return false;
         }
         freshness.confirm(nowNanos);
-        return !isSnapshotOf(pinned, latest);
+        if (!isSnapshotOf(pinned, latest)) {
+            freshness.markPendingSchemaRefresh();
+            return true;
+        }
+        return false;
     }
 
     /**

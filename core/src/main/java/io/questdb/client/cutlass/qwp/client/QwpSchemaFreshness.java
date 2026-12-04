@@ -68,6 +68,10 @@ public final class QwpSchemaFreshness {
     private String legacyFallbackReason;
     private long recheckNanos;
 
+    public void clearConsulted() {
+        isConsulted = false;
+    }
+
     public void clearLegacyFallback() {
         legacyFallbackReason = null;
     }

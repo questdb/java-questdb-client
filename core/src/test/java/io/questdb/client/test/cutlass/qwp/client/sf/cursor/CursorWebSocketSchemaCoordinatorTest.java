@@ -228,6 +228,31 @@ public class CursorWebSocketSchemaCoordinatorTest {
     }
 
     @Test
+    public void testInvalidTableNameRejectedOnCallerThreadAndIoLoopStaysAlive() throws Exception {
+        DescribeHandler handler = new DescribeHandler(true);
+        try (TestWebSocketServer server = server(handler);
+             CursorSendEngine engine = new CursorSendEngine(temp.newFolder("invalid-name").getAbsolutePath(), 1 << 20);
+             WebSocketClient client = connect(server.getPort())) {
+            CursorWebSocketSendLoop loop = loop(client, engine);
+            try {
+                loop.start();
+                String tooLong = new String(new char[QwpSchemaProtocol.MAX_NAME_UTF16_LENGTH + 1]).replace('\0', 'a');
+                String[] invalidNames = new String[]{null, "", "bad/name", "..", tooLong};
+                for (String invalid : invalidNames) {
+                    Assert.assertThrows(IllegalArgumentException.class, () -> loop.resolveSchema(invalid, 5_000));
+                    Assert.assertThrows(IllegalArgumentException.class, () -> loop.refreshSchema(invalid, 5_000));
+                    Assert.assertThrows(IllegalArgumentException.class, () -> loop.revalidateSchema(invalid, 5_000));
+                }
+                Assert.assertEquals(0, handler.requests.get());
+                Assert.assertEquals(1, loop.resolveSchema("valid_table", 5_000).getTableId());
+                Assert.assertEquals(1, handler.requests.get());
+            } finally {
+                loop.close();
+            }
+        }
+    }
+
+    @Test
     public void testRevalidateTimeoutKeepsCachedEntry() throws Exception {
         DescribeHandler handler = new DescribeHandler(true);
         try (TestWebSocketServer server = server(handler);
