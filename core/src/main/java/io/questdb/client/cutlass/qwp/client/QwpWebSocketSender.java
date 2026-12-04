@@ -2645,32 +2645,33 @@ public class QwpWebSocketSender implements Sender {
     public QwpWebSocketSender geoHashColumn(CharSequence columnName, CharSequence value) {
         checkNotClosed();
         checkTableSelected();
+        final long bits;
+        final int len;
         try {
             QwpSchemaBinding binding = bindingForEffectiveWrite();
             if (binding != null) {
                 binding.geoHashColumn(columnName, value);
                 return this;
             }
+            if (value == null) {
+                throw new LineSenderException(
+                        "GEOHASH string cannot be null; mark the row null via the null bitmap instead");
+            }
+            len = value.length();
+            if (len == 0) {
+                throw new LineSenderException("GEOHASH string cannot be empty");
+            }
+            if (len > 12) {
+                throw new LineSenderException(
+                        "GEOHASH string exceeds 12 characters: " + len);
+            }
+            try {
+                bits = Numbers.parseGeoHashBase32(value, 0, len);
+            } catch (NumericException e) {
+                throw new LineSenderException("invalid GEOHASH string: ").put(value);
+            }
         } catch (RuntimeException | Error e) {
             throw onRowFailure(e);
-        }
-        if (value == null) {
-            throw new LineSenderException(
-                    "GEOHASH string cannot be null; mark the row null via the null bitmap instead");
-        }
-        int len = value.length();
-        if (len == 0) {
-            throw new LineSenderException("GEOHASH string cannot be empty");
-        }
-        if (len > 12) {
-            throw new LineSenderException(
-                    "GEOHASH string exceeds 12 characters: " + len);
-        }
-        long bits;
-        try {
-            bits = Numbers.parseGeoHashBase32(value, 0, len);
-        } catch (NumericException e) {
-            throw new LineSenderException("invalid GEOHASH string: ").put(value);
         }
         return geoHashColumn(columnName, bits, len * 5);
     }
@@ -3332,26 +3333,26 @@ public class QwpWebSocketSender implements Sender {
             return this;
         }
         checkTableSelected();
+        final int packed;
         try {
             QwpSchemaBinding binding = bindingForEffectiveWrite();
             if (binding != null) {
                 binding.ipv4Column(columnName, address);
                 return this;
             }
+            if (Chars.equalsIgnoreCase("null", address) || Chars.equals("0.0.0.0", address)) {
+                throw new LineSenderException(
+                        "invalid IPv4 address: NULL sentinel inputs are rejected"
+                                + "; pass a null reference or omit the setter to mark the row null [address=")
+                        .put(address).put(']');
+            }
+            try {
+                packed = Numbers.parseIPv4(address);
+            } catch (NumericException e) {
+                throw new LineSenderException("invalid IPv4 address: ").put(address);
+            }
         } catch (RuntimeException | Error e) {
             throw onRowFailure(e);
-        }
-        if (Chars.equalsIgnoreCase("null", address) || Chars.equals("0.0.0.0", address)) {
-            throw new LineSenderException(
-                    "invalid IPv4 address: NULL sentinel inputs are rejected"
-                            + "; pass a null reference or omit the setter to mark the row null [address=")
-                    .put(address).put(']');
-        }
-        int packed;
-        try {
-            packed = Numbers.parseIPv4(address);
-        } catch (NumericException e) {
-            throw new LineSenderException("invalid IPv4 address: ").put(address);
         }
         return ipv4Column(columnName, packed);
     }
@@ -5734,6 +5735,7 @@ public class QwpWebSocketSender implements Sender {
             return null;
         }
         if (!cursorSendLoop.isWireUp()) {
+            cursorSendLoop.checkError();
             // Frames of this batch reach the server after the reconnect, and their
             // replies confirm the cache as of their flush.
             currentTableBuffer.getSchemaFreshness().markConsulted();
@@ -6369,10 +6371,7 @@ public class QwpWebSocketSender implements Sender {
      */
     private long schemaOkFsn() {
         CursorWebSocketSendLoop loop = cursorSendLoop;
-        long ok = cursorEngine.ackedFsn();
-        if (loop != null) {
-            ok = Math.max(ok, loop.getHighestOkFsn());
-        }
+        long ok = loop != null ? loop.getHighestSchemaOkFsn() : -1L;
         return ok < 0 ? lastRecycleDurableFsn : Math.max(lastRecycleDurableFsn, fsnEpochBase + ok);
     }
 

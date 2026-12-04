@@ -644,6 +644,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     // read by the producer (getHighestOkFsn) to confirm its schema cache.
     // Written after the ACK's schema feedback is applied.
     private volatile long highestOkFsn = -1L;
+    private volatile long highestSchemaOkFsn = -1L;
     // Zero-progress recycle pacer (I/O thread only; survives reconnects).
     // Counts consecutive strike-EXEMPT recycles -- orderly closes
     // (NORMAL_CLOSURE/GOING_AWAY), non-orderly closes before any send on the
@@ -1366,7 +1367,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * store-and-forward state, or acknowledgment watermarks.
      */
     public QwpSchemaResponse resolveSchema(CharSequence tableName, long timeoutMillis) {
-        return schemaCoordinator.resolve(tableName, timeoutMillis, false);
+        return resolveSchema(tableName, timeoutMillis, false);
     }
 
     /**
@@ -1412,7 +1413,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * This does not mutate rows, store-and-forward state, or acknowledgment watermarks.
      */
     public QwpSchemaResponse refreshSchema(CharSequence tableName, long timeoutMillis) {
-        return schemaCoordinator.resolve(tableName, timeoutMillis, true);
+        return resolveSchema(tableName, timeoutMillis, true);
     }
 
     /**
@@ -1421,7 +1422,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * Same contract as {@link #resolveSchema} otherwise.
      */
     public QwpSchemaResponse revalidateSchema(CharSequence tableName, long timeoutMillis) {
-        return schemaCoordinator.revalidate(tableName, timeoutMillis, false);
+        return revalidateSchema(tableName, timeoutMillis, false);
     }
 
     /**
@@ -1430,17 +1431,31 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * disconnect because the caller already holds a fallback snapshot.
      */
     public QwpSchemaResponse revalidateSchema(CharSequence tableName, long timeoutMillis, boolean isAbandonOnDisconnect) {
-        return schemaCoordinator.revalidate(tableName, timeoutMillis, isAbandonOnDisconnect);
+        checkError();
+        try {
+            return schemaCoordinator.revalidate(tableName, timeoutMillis, isAbandonOnDisconnect);
+        } catch (LineSenderSchemaException e) {
+            checkError();
+            throw e;
+        }
     }
 
     /**
      * Highest engine FSN the server acknowledged at the OK level, across
-     * connections, or -1. The I/O thread applies an ACK's schema feedback
-     * before it publishes the ACK here, so a reader that sees a frame covered
-     * also sees that frame's feedback.
+     * connections, or -1.
      */
     public long getHighestOkFsn() {
         return highestOkFsn;
+    }
+
+    /**
+     * Highest engine FSN acknowledged at the OK level by a schema-enabled
+     * server, or -1. The I/O thread applies an ACK's schema feedback before it
+     * publishes the ACK here, so a reader that sees a frame covered also sees
+     * that frame's feedback. Legacy ACKs never advance this watermark.
+     */
+    public long getHighestSchemaOkFsn() {
+        return highestSchemaOkFsn;
     }
 
     /**
@@ -1502,6 +1517,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         // is false and start's ioLoop will exit immediately) or entirely
         // after — the latch await is only skipped when the loop never ran.
         running = false;
+        isWireUp = false;
         schemaCoordinator.close();
         Thread t = ioThread;
         // The symbol-dict mirror (sentDictBytesAddr) is I/O-thread-owned and gets
@@ -1867,6 +1883,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * timeout, interrupt, or loop stop.
      */
     public void awaitInitialConnection(long timeoutMillis) {
+        checkError();
         long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
         long start = System.nanoTime();
         while (!hasEverConnected) {
@@ -3038,6 +3055,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 }
             }
         } finally {
+            isWireUp = false;
             schemaCoordinator.close();
             // Release native-segment lifetime before publishing I/O-thread
             // completion or running delegated engine cleanup.
@@ -3158,7 +3176,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * every rethrow delivers the same instance.
      */
     private void recordFatal(Throwable t) {
-        schemaCoordinator.close();
+        isWireUp = false;
         io.questdb.client.cutlass.qwp.client.QwpConnectionHealthTracker tracker = healthTracker;
         if (tracker != null) {
             tracker.failed();
@@ -3183,11 +3201,22 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             }
         }
         running = false;
+        schemaCoordinator.close();
         if (t instanceof LineSenderServerException) {
             // server rejections carry a structured message; the stack adds noise
             LOG.error("Cursor I/O loop failure: {}", t.getMessage());
         } else {
             LOG.error("Cursor I/O loop failure: {}", t.getMessage(), t);
+        }
+    }
+
+    private QwpSchemaResponse resolveSchema(CharSequence tableName, long timeoutMillis, boolean refresh) {
+        checkError();
+        try {
+            return schemaCoordinator.resolve(tableName, timeoutMillis, refresh);
+        } catch (LineSenderSchemaException e) {
+            checkError();
+            throw e;
         }
     }
 
@@ -3335,6 +3364,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     private void swapClient(WebSocketClient newClient) {
         WebSocketClient old = this.client;
         this.client = newClient;
+        if (!newClient.isQwpSchemaEnabled()) {
+            schemaCoordinator.clearCache();
+        }
         // The schema cache survives the reconnect. The server ingests by column name
         // and ignores the identity a frame carries, except to decide on feedback. A
         // new connection has reported nothing yet, so the first ACK for each table
@@ -4716,6 +4748,10 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 long okFsn = fsnAtZero + capped;
                 if (okFsn > highestOkFsn) {
                     highestOkFsn = okFsn;
+                }
+                WebSocketClient activeClient = client;
+                if (activeClient != null && activeClient.isQwpSchemaEnabled() && okFsn > highestSchemaOkFsn) {
+                    highestSchemaOkFsn = okFsn;
                 }
                 // After the watermark, so a reader that sees the count also sees
                 // the OK level, and with it the schema feedback applied above.

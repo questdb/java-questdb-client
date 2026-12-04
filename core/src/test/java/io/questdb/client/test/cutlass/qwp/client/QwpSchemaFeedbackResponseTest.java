@@ -77,6 +77,10 @@ public class QwpSchemaFeedbackResponseTest {
         withNative(reserved, (ptr, length) -> Assert.assertFalse(new WebSocketResponse().readFrom(ptr, length, true)));
         byte[] durable = new byte[]{(byte) (WebSocketResponse.STATUS_DURABLE_ACK | WebSocketResponse.SCHEMA_FEEDBACK_MODE_INVALIDATE_ALL), 0, 0};
         withNative(durable, (ptr, length) -> Assert.assertFalse(new WebSocketResponse().readFrom(ptr, length, true)));
+        byte[] localDurableInvalidation = new byte[]{(byte) (WebSocketResponse.STATUS_LOCAL_DURABLE_ACK | WebSocketResponse.SCHEMA_FEEDBACK_MODE_INVALIDATE_ALL), 0, 0};
+        withNative(localDurableInvalidation, (ptr, length) -> Assert.assertFalse(new WebSocketResponse().readFrom(ptr, length, true)));
+        byte[] localDurableUpdates = new byte[]{(byte) (WebSocketResponse.STATUS_LOCAL_DURABLE_ACK | WebSocketResponse.SCHEMA_FEEDBACK_MODE_UPDATES), 0, 0};
+        withNative(localDurableUpdates, (ptr, length) -> Assert.assertFalse(new WebSocketResponse().readFrom(ptr, length, true)));
     }
 
     @Test

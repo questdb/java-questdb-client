@@ -33,6 +33,9 @@ import io.questdb.client.cutlass.qwp.protocol.QwpSchemaProtocol;
 import io.questdb.client.cutlass.qwp.protocol.QwpSchemaResponse;
 import io.questdb.client.cutlass.qwp.protocol.QwpTableBuffer;
 import io.questdb.client.cutlass.qwp.protocol.QwpSchemaBinding;
+import io.questdb.client.std.Decimal128;
+import io.questdb.client.std.Decimal256;
+import io.questdb.client.std.Decimal64;
 import io.questdb.client.std.Numbers;
 import io.questdb.client.std.Unsafe;
 import org.junit.Assert;
@@ -388,6 +391,107 @@ public class QwpSchemaBindingTest {
             }
         });
     }
+    @Test
+    public void testRejectedColumnIndexOnDesignatedOverflowParameterizedAndUnsupportedInput() throws Exception {
+        assertMemoryLeak(() -> {
+            // designatedTimestamp() overflow records the designated column index.
+            try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
+                QwpSchemaBinding rows = new QwpSchemaBinding(buffer,
+                        known(1, column("v", ColumnType.LONG), column("ts", ColumnType.TIMESTAMP_NANO)));
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
+                        () -> rows.designatedTimestamp(Long.MAX_VALUE, ChronoUnit.SECONDS),
+                        "outside target timestamp range");
+                Assert.assertEquals(1, rows.getRejectedColumnIndex());
+                rows.clearRejectedColumnIndex();
+
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
+                        () -> rows.designatedTimestamp(Instant.ofEpochSecond(10_000_000_000L)),
+                        "outside target timestamp range");
+                Assert.assertEquals(1, rows.getRejectedColumnIndex());
+            }
+
+            // Parameterized target rejections record the column index on regular and designated columns.
+            try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
+                QwpSchemaBinding rows = new QwpSchemaBinding(buffer,
+                        known(1,
+                                column("p", ColumnType.LONG, new byte[]{1}),
+                                column("ts", ColumnType.TIMESTAMP_MICRO, new byte[]{1})));
+                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                        () -> rows.longColumn("p", 1), "parameterized target type");
+                Assert.assertEquals(0, rows.getRejectedColumnIndex());
+                rows.clearRejectedColumnIndex();
+
+                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                        () -> rows.timestampColumn("ts", 1, ChronoUnit.MICROS), "parameterized target type");
+                Assert.assertEquals(1, rows.getRejectedColumnIndex());
+                rows.clearRejectedColumnIndex();
+
+                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                        () -> rows.designatedTimestamp(1, ChronoUnit.MICROS), "parameterized target type");
+                Assert.assertEquals(1, rows.getRejectedColumnIndex());
+            }
+
+            // unsupportedColumn() never records rejectedColumnIndex or allocates a ColumnBuffer.
+            try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
+                int unsupportedTarget = ColumnType.encodeArrayType(ColumnType.LONG, 1);
+                QwpSchemaBinding rows = new QwpSchemaBinding(buffer,
+                        known(-1,
+                                column("arr", unsupportedTarget),
+                                column("x", ColumnType.LONG)));
+                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                        () -> rows.unsupportedColumn("arr", "LONG_ARRAY"), "input conversion is not implemented");
+                Assert.assertEquals(-1, rows.getRejectedColumnIndex());
+                Assert.assertEquals(0, buffer.getColumnCount());
+
+                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                        () -> rows.unsupportedColumn("x", "LONG_ARRAY"), "input conversion is not implemented");
+                Assert.assertEquals(-1, rows.getRejectedColumnIndex());
+                Assert.assertEquals(0, buffer.getColumnCount());
+            }
+        });
+    }
+
+    @Test
+    public void testInferredGeoHashPrecisionAndDecimalScaleConflictsThrowSchemaException() throws Exception {
+        assertMemoryLeak(() -> {
+            // Inferred GEOHASH precision conflict across rows.
+            try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
+                QwpSchemaBinding rows = new QwpSchemaBinding(buffer, schemaResult(QwpSchemaProtocol.RESULT_MISSING));
+                rows.geoHashColumn("g", "u33d");
+                buffer.nextRow();
+                assertReason(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                        () -> rows.geoHashColumn("g", "u33dc"), "GEOHASH precision mismatch");
+                Assert.assertEquals(-1, rows.getRejectedColumnIndex());
+            }
+
+            // Inferred DECIMAL64, DECIMAL128, DECIMAL256, and textual DECIMAL256 scale conflicts across rows.
+            try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
+                QwpSchemaBinding rows = new QwpSchemaBinding(buffer, schemaResult(QwpSchemaProtocol.RESULT_MISSING));
+                rows.decimalColumn("d64", Decimal64.fromLong(10, 1))
+                        .decimalColumn("d128", Decimal128.fromLong(10, 1))
+                        .decimalColumn("d256", Decimal256.fromLong(10, 1))
+                        .decimalColumn("dtxt", "1.0", new Decimal256());
+                buffer.nextRow();
+
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
+                        () -> rows.decimalColumn("d64", Decimal64.fromLong(123, 2)), "rescale decimal");
+                Assert.assertEquals(-1, rows.getRejectedColumnIndex());
+
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
+                        () -> rows.decimalColumn("d128", Decimal128.fromLong(123, 2)), "rescale decimal");
+                Assert.assertEquals(-1, rows.getRejectedColumnIndex());
+
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
+                        () -> rows.decimalColumn("d256", Decimal256.fromLong(123, 2)), "rescale decimal");
+                Assert.assertEquals(-1, rows.getRejectedColumnIndex());
+
+                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
+                        () -> rows.decimalColumn("dtxt", "1.23", new Decimal256()), "rescale decimal");
+                Assert.assertEquals(-1, rows.getRejectedColumnIndex());
+            }
+        });
+    }
+
     @Test
     public void testClassifiesSchemaLessResponses() throws Exception {
         assertCtorReason(QwpSchemaProtocol.RESULT_DENIED, LineSenderSchemaException.Reason.ACCESS_DENIED, "access denied");

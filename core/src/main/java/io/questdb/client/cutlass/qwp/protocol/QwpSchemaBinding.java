@@ -28,6 +28,7 @@ import io.questdb.client.cairo.ColumnType;
 import io.questdb.client.cairo.MicrosTimestampDriver;
 import io.questdb.client.cairo.NanosTimestampDriver;
 import io.questdb.client.cairo.TableUtils;
+import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.line.array.DoubleArray;
 import io.questdb.client.std.Chars;
 import io.questdb.client.std.Decimal;
@@ -170,7 +171,7 @@ public final class QwpSchemaBinding {
             // Keep the legacy public-overload contract: infer DECIMAL256 at
             // the parsed natural scale. A parsed special is an effective
             // null but does not pin the scale of a later finite value.
-            claimInferred(existing, name, QwpConstants.TYPE_DECIMAL256).addDecimal256(scratch);
+            appendInferredDecimal(claimInferred(existing, name, QwpConstants.TYPE_DECIMAL256), name, scratch, "DECIMAL256");
             return this;
         }
         QwpTableBuffer.ColumnBuffer column = targetColumn(existing, name, "DECIMAL256", index, targetType);
@@ -326,9 +327,12 @@ public final class QwpSchemaBinding {
     /** Appends and pins the row's designated timestamp using the schema target precision. */
     public QwpSchemaBinding designatedTimestamp(long value, ChronoUnit unit) {
         buffer.requireSchemaBinding(this);
-        int targetType = schema.getResult() == QwpSchemaProtocol.RESULT_MISSING
+        int index = schema.getResult() == QwpSchemaProtocol.RESULT_MISSING
+                ? -1
+                : requireDesignatedTimestamp("TIMESTAMP");
+        int targetType = index < 0
                 ? (unit == ChronoUnit.NANOS ? ColumnType.TIMESTAMP_NANO : ColumnType.TIMESTAMP_MICRO)
-                : schema.getColumnType(requireDesignatedTimestamp("TIMESTAMP"));
+                : schema.getColumnType(index);
         // Invalid arguments fail even when a named write already set the timestamp.
         if (unit == null) {
             throw error(INVALID_VALUE, null, "TIMESTAMP", targetType, "timestamp unit is null");
@@ -346,6 +350,9 @@ public final class QwpSchemaBinding {
                     ? MicrosTimestampDriver.INSTANCE.from(value, unit)
                     : NanosTimestampDriver.INSTANCE.from(value, unit);
         } catch (ArithmeticException e) {
+            if (index >= 0) {
+                rejectedColumnIndex = index;
+            }
             throw error(INVALID_VALUE, null, "TIMESTAMP", targetType, "value is outside target timestamp range");
         }
         appendDesignatedTimestamp(existing, targetType, converted);
@@ -355,9 +362,12 @@ public final class QwpSchemaBinding {
     /** Appends and pins an Instant as the row's designated timestamp. */
     public QwpSchemaBinding designatedTimestamp(Instant value) {
         buffer.requireSchemaBinding(this);
-        int targetType = schema.getResult() == QwpSchemaProtocol.RESULT_MISSING
+        int index = schema.getResult() == QwpSchemaProtocol.RESULT_MISSING
+                ? -1
+                : requireDesignatedTimestamp("TIMESTAMP");
+        int targetType = index < 0
                 ? ColumnType.TIMESTAMP_MICRO
-                : schema.getColumnType(requireDesignatedTimestamp("TIMESTAMP"));
+                : schema.getColumnType(index);
         // An invalid argument fails even when a named write already set the timestamp.
         if (value == null) {
             throw error(INVALID_VALUE, null, "TIMESTAMP", targetType, "timestamp value is null");
@@ -372,6 +382,9 @@ public final class QwpSchemaBinding {
                     ? instantTimestamp(value, 1_000_000L, value.getNano() / 1_000L)
                     : instantTimestamp(value, 1_000_000_000L, value.getNano());
         } catch (ArithmeticException e) {
+            if (index >= 0) {
+                rejectedColumnIndex = index;
+            }
             throw error(INVALID_VALUE, null, "TIMESTAMP", targetType, "value is outside target timestamp range");
         }
         appendDesignatedTimestamp(existing, targetType, converted);
@@ -402,6 +415,14 @@ public final class QwpSchemaBinding {
             if (targetBits != precisionBits) {
                 throw targetTypeConflict(name, "GEOHASH", targetType,
                         "GEOHASH precision mismatch [sourceBits=" + precisionBits + ", targetBits=" + targetBits + ']');
+            }
+            if (index < 0) {
+                int inferredBits = column.getGeoHashPrecision();
+                if (inferredBits != -1 && inferredBits != precisionBits) {
+                    throw unsupported(name, "GEOHASH", targetType,
+                            "GEOHASH precision mismatch [sourceBits=" + precisionBits
+                                    + ", inferredBits=" + inferredBits + ']');
+                }
             }
             column.addGeoHash(value, precisionBits);
         } else if (targetType == ColumnType.STRING || targetType == ColumnType.VARCHAR) {
@@ -875,19 +896,11 @@ public final class QwpSchemaBinding {
         buffer.requireSchemaBinding(this);
         QwpTableBuffer.ColumnBuffer existing = existingColumn(name);
         int index = targetIndex(existing, name, inputType);
-        QwpTableBuffer.ColumnBuffer inferred = index < 0 ? existing : null;
-        if (inferred != null && inferred.getSize() > buffer.getRowCount()) {
+        if (existing != null && existing.getSize() > buffer.getRowCount()) {
             return this;
         }
-        if (index < 0) {
-            throw unsupported(name, inputType, -1, "input conversion is not implemented");
-        }
-        int targetType = schema.getColumnType(index);
-        QwpTableBuffer.ColumnBuffer column = targetColumn(existing, name, inputType, index, targetType);
-        if (column != null) {
-            throw unsupported(name, inputType, targetType, "input conversion is not implemented");
-        }
-        return this;
+        int targetType = index >= 0 ? schema.getColumnType(index) : -1;
+        throw unsupported(name, inputType, targetType, "input conversion is not implemented");
     }
 
     private static void appendSymbolTarget(QwpTableBuffer.ColumnBuffer column, CharSequence value) {
@@ -1201,7 +1214,7 @@ public final class QwpSchemaBinding {
         if (index == schema.getDesignatedIndex()) {
             byte wireType = timestampWireType(name, inputType, targetType);
             if (schema.hasColumnExtensionParameters(index)) {
-                throw unsupported(name, inputType, targetType, "parameterized target type");
+                throw unsupportedTargetType(name, inputType, targetType, "parameterized target type");
             }
             // existingColumn() resolved the name to the unnamed designated wire column.
             QwpTableBuffer.ColumnBuffer column = existing != null
@@ -1217,7 +1230,7 @@ public final class QwpSchemaBinding {
             throw unsupportedTargetType(name, inputType, targetType, "conversion is not implemented");
         }
         if (schema.hasColumnExtensionParameters(index)) {
-            throw unsupported(name, inputType, targetType, "parameterized target type");
+            throw unsupportedTargetType(name, inputType, targetType, "parameterized target type");
         }
         QwpTableBuffer.ColumnBuffer column = buffer.getOrCreateColumn(name, wireType, true);
         if (column != null) {
@@ -1335,14 +1348,7 @@ public final class QwpSchemaBinding {
             if (!isInferredWritable(existing, name, inputType, inferredWireType)) {
                 return this;
             }
-            QwpTableBuffer.ColumnBuffer inferred = claimInferred(existing, name, inferredWireType);
-            if (value instanceof Decimal64) {
-                inferred.addDecimal64((Decimal64) value);
-            } else if (value instanceof Decimal128) {
-                inferred.addDecimal128((Decimal128) value);
-            } else {
-                inferred.addDecimal256((Decimal256) value);
-            }
+            appendInferredDecimal(claimInferred(existing, name, inferredWireType), name, value, inputType);
             return this;
         }
         int targetType = targetType(index, ColumnType.DECIMAL256);
@@ -1351,6 +1357,25 @@ public final class QwpSchemaBinding {
             return this;
         }
         return appendDecimal(column, name, value, inputType, targetType);
+    }
+
+    private void appendInferredDecimal(
+            QwpTableBuffer.ColumnBuffer inferred,
+            CharSequence name,
+            Decimal value,
+            String inputType
+    ) {
+        try {
+            if (value instanceof Decimal64) {
+                inferred.addDecimal64((Decimal64) value);
+            } else if (value instanceof Decimal128) {
+                inferred.addDecimal128((Decimal128) value);
+            } else {
+                inferred.addDecimal256((Decimal256) value);
+            }
+        } catch (LineSenderException e) {
+            throw error(INVALID_VALUE, name, inputType, null, e.getMessage());
+        }
     }
 
     private QwpSchemaBinding appendDecimal(
@@ -2029,8 +2054,12 @@ public final class QwpSchemaBinding {
             throw unsupported(null, inputType, -1, "target table has no designated timestamp");
         }
         int targetType = schema.getColumnType(index);
-        timestampWireType(null, inputType, targetType);
+        if (targetType != ColumnType.TIMESTAMP_MICRO && targetType != ColumnType.TIMESTAMP_NANO) {
+            rejectedColumnIndex = index;
+            throw unsupported(null, inputType, targetType, "designated timestamp conversion is not implemented");
+        }
         if (schema.hasColumnExtensionParameters(index)) {
+            rejectedColumnIndex = index;
             throw unsupported(null, inputType, targetType, "parameterized target type");
         }
         return index;
@@ -2043,7 +2072,7 @@ public final class QwpSchemaBinding {
         if (targetType == ColumnType.TIMESTAMP_NANO) {
             return QwpConstants.TYPE_TIMESTAMP_NANOS;
         }
-        throw unsupported(name, inputType, targetType, "designated timestamp conversion is not implemented");
+        throw unsupportedTargetType(name, inputType, targetType, "designated timestamp conversion is not implemented");
     }
 
     /**

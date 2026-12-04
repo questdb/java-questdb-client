@@ -368,7 +368,7 @@ public class WebSocketResponse {
             return false;
         }
         byte baseStatus = (byte) (wireStatus & ~SCHEMA_FEEDBACK_MODE_MASK);
-        if (baseStatus == STATUS_DURABLE_ACK && feedbackMode != 0) {
+        if (isDurableAckStatus(baseStatus) && feedbackMode != 0) {
             return false;
         }
         status = baseStatus;

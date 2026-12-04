@@ -1294,6 +1294,121 @@ public class QwpSchemaSenderIntegrationTest {
     }
 
     @Test
+    public void testTerminalFailureOnEstablishedLoopSurfacesServerExceptionAndClearsIsWireUp() throws Exception {
+        assertMemoryLeak(() -> {
+            for (String mode : new String[]{"strict", "auto"}) {
+                LongTextSchemaHandler handler = new LongTextSchemaHandler(276, 286, ColumnType.INT);
+                try (TestWebSocketServer server = schemaServer(handler);
+                     Sender sender = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
+                             + ";schema_mode=" + mode + ";auto_flush_rows=2147483647;auto_flush_bytes=0;"
+                             + "auto_flush_interval=2147483646;close_flush_timeout_millis=0;")) {
+                    QwpWebSocketSender ws = (QwpWebSocketSender) sender;
+                    sender.table("events").longColumn("value", 1).atNow();
+                    long fsn = sender.flushAndGetSequence();
+                    Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
+
+                    // Next data frame receives a terminal PARSE_ERROR NACK.
+                    handler.ackStatus = WebSocketResponse.STATUS_PARSE_ERROR;
+                    sender.table("events").longColumn("value", 2).atNow();
+                    try {
+                        long fsn2 = sender.flushAndGetSequence();
+                        Assert.assertThrows(LineSenderServerException.class,
+                                () -> sender.awaitAckedFsn(fsn2, 5_000));
+                    } catch (LineSenderServerException ignored) {
+                        // Surfaced synchronously if the NACK beat flush()'s checkError().
+                    }
+                    Assert.assertFalse(mode + ": isWireUp must be false after recordFatal()",
+                            ws.cursorSendLoopForTest().isWireUp());
+                    Assert.assertThrows(LineSenderServerException.class,
+                            () -> ws.cursorSendLoopForTest().resolveSchema("other_table", 5_000));
+                    Assert.assertThrows(LineSenderServerException.class,
+                            () -> sender.table("other_table").longColumn("value", 3).atNow());
+                } catch (LineSenderServerException expectedOnClose) {
+                    // close() may rethrow the latched terminal error.
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFailoverToLegacyServerClearsSchemaCacheAndDoesNotConfirmFreshness() throws Exception {
+        assertMemoryLeak(() -> {
+            LongTextSchemaHandler first = new LongTextSchemaHandler(277, 287, ColumnType.INT);
+            TestWebSocketServer server = schemaServer(first);
+            int port = server.getPort();
+            TestWebSocketServer legacyServer = null;
+            Sender sender = null;
+            try {
+                sender = sender(server);
+                QwpWebSocketSender ws = (QwpWebSocketSender) sender;
+                sender.table("events").longColumn("value", 1).atNow();
+                Assert.assertNotNull(ws.cursorSendLoopForTest().peekSchema("events"));
+                Assert.assertEquals(-1L, ws.cursorSendLoopForTest().getHighestOkFsn());
+
+                // Hold the ACK on the schema server so the frame is replayed and ACKed on the legacy server.
+                first.isAckSilent = true;
+                long fsn = sender.flushAndGetSequence();
+                first.awaitDataFrames(1);
+
+                // Fail over to a legacy server (no X-QWP-Schema).
+                server.close();
+                LongTextSchemaHandler second = new LongTextSchemaHandler(277, 287, ColumnType.INT);
+                second.deliveredVersion = second.version;
+                legacyServer = start(new TestWebSocketServer(second, false, null, port));
+                Assert.assertTrue("legacy connection was not installed", second.awaitPong());
+                Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
+
+                // Failover to legacy must clear cached schemas, and the legacy ACK must not
+                // advance the schema-confirmed watermark.
+                Assert.assertNull(ws.cursorSendLoopForTest().peekSchema("events"));
+                Assert.assertEquals(-1L, ws.cursorSendLoopForTest().getHighestSchemaOkFsn());
+            } finally {
+                if (sender != null) {
+                    sender.close();
+                }
+                server.close();
+                if (legacyServer != null) {
+                    legacyServer.close();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLegacyGeoHashAndIpv4ParseErrorsRollBackPartialRow() throws Exception {
+        assertMemoryLeak(() -> {
+            LongTextSchemaHandler handler = new LongTextSchemaHandler(278, 288, ColumnType.INT);
+            handler.deliveredVersion = handler.version;
+            try (TestWebSocketServer server = new TestWebSocketServer(handler)) {
+                start(server);
+                try (Sender sender = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
+                        + ";schema_mode=off;auto_flush_rows=2147483647;auto_flush_bytes=0;"
+                        + "auto_flush_interval=2147483646;close_flush_timeout_millis=0;")) {
+                    sender.table("events").longColumn("v", 1);
+                    Assert.assertThrows(LineSenderException.class,
+                            () -> sender.geoHashColumn("g", "not!geohash"));
+
+                    sender.table("events").longColumn("v", 2);
+                    Assert.assertThrows(LineSenderException.class,
+                            () -> sender.ipv4Column("ip", "not-an-ip"));
+
+                    sender.table("events").longColumn("v", 3);
+                    Assert.assertThrows(LineSenderException.class,
+                            () -> sender.ipv4Column("ip", "0.0.0.0"));
+
+                    sender.table("events").longColumn("v", 42).atNow();
+                    sender.flush();
+                    FrameReader reader = new FrameReader(handler.awaitDataFrame());
+                    reader.schemaTable("events", 1, "v", QwpConstants.TYPE_LONG);
+                    Assert.assertEquals(0, reader.u8());
+                    Assert.assertEquals(42L, reader.i64());
+                    reader.eof();
+                }
+            }
+        });
+    }
+
+    @Test
     public void testRecheckRejectingSchemaPropagatesAccessDeniedInAutoMode() throws Exception {
         assertMemoryLeak(() -> {
             LongTextSchemaHandler handler = new LongTextSchemaHandler(270, 280, ColumnType.INT);
@@ -1436,6 +1551,7 @@ public class QwpSchemaSenderIntegrationTest {
                 // Reconnect to a legacy server (no X-QWP-Schema): AUTO falls back without marking consulted.
                 server.close();
                 LongTextSchemaHandler second = new LongTextSchemaHandler(275, 285, ColumnType.INT);
+                second.deliveredVersion = second.version;
                 legacyServer = start(new TestWebSocketServer(second, false, null, port));
                 Assert.assertTrue("legacy connection was not installed", second.awaitPong());
 
@@ -1839,12 +1955,20 @@ public class QwpSchemaSenderIntegrationTest {
                     } catch (LineSenderSchemaException e) {
                         Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
                     }
-                    // A designated timestamp outside the range of its column type.
+                    // A null designated timestamp (no target precision accepts null).
                     try {
-                        sender.table("events").longColumn("value", 8).at(Long.MAX_VALUE, ChronoUnit.MICROS);
-                        Assert.fail("expected designated timestamp rejection");
+                        sender.table("events").longColumn("value", 8).at((Instant) null);
+                        Assert.fail("expected null designated timestamp rejection");
                     } catch (LineSenderSchemaException e) {
                         Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    }
+                    // An input family no column type accepts (LONG_ARRAY).
+                    try (LongArray arr = new LongArray(1)) {
+                        arr.set(1L, 0);
+                        sender.table("events").longArray("value", arr);
+                        Assert.fail("expected unsupported LONG_ARRAY rejection");
+                    } catch (LineSenderSchemaException e) {
+                        Assert.assertEquals(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE, e.getReason());
                     }
                 }
                 sender.table("events").longColumn("value", 9).atNow();
@@ -5906,6 +6030,7 @@ public class QwpSchemaSenderIntegrationTest {
         private final AtomicInteger describeRequests = new AtomicInteger();
         private final CountDownLatch pong = new CountDownLatch(1);
         private long ackSequence;
+        private volatile byte ackStatus = WebSocketResponse.STATUS_OK;
         // Counts DESCRIBE requests but answers none of them.
         private volatile Runnable beforeAck = () -> {
         };
@@ -5913,6 +6038,7 @@ public class QwpSchemaSenderIntegrationTest {
         private volatile long describeDelayMillis;
         private volatile boolean hasExtraColumn;
         private volatile boolean hasValueParams;
+        private volatile boolean isAckSilent;
         private volatile boolean isDescribeSilent;
         private volatile boolean isValueDropped;
         private volatile Runnable onDescribeIgnored = () -> {
@@ -5958,8 +6084,13 @@ public class QwpSchemaSenderIntegrationTest {
             }
             beforeAck.run();
             synchronized (this) {
+                if (isAckSilent) {
+                    return;
+                }
                 long sequence = ackSequence++;
-                if (version == deliveredVersion) {
+                if (ackStatus != WebSocketResponse.STATUS_OK) {
+                    send(client, QwpWireTestUtils.buildNack(sequence, ackStatus));
+                } else if (version == deliveredVersion) {
                     send(client, QwpWireTestUtils.buildAck(sequence));
                 } else {
                     deliveredVersion = version;
