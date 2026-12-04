@@ -114,6 +114,7 @@ public class TypedResultExample {
                 out.append(batch.getDoubleValue(col, row));
                 break;
             case QwpConstants.TYPE_SYMBOL:
+            case QwpConstants.TYPE_STRING:
             case QwpConstants.TYPE_VARCHAR:
                 out.append(batch.getString(col, row));
                 break;

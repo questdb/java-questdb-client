@@ -27,6 +27,7 @@ package io.questdb.client.cutlass.qwp.client;
 import io.questdb.client.cairo.ColumnType;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.cutlass.qwp.protocol.QwpGorillaDecoder;
+import io.questdb.client.std.Decimals;
 import io.questdb.client.std.MemoryTag;
 import io.questdb.client.std.ObjList;
 import io.questdb.client.std.QuietCloseable;
@@ -317,8 +318,8 @@ public class QwpResultBatchDecoder implements QuietCloseable {
     }
 
     /**
-     * STRING / VARCHAR: the offsets array is (nonNullCount+1) x uint32 starting at {@code p},
-     * followed by the concatenated UTF-8 bytes.
+     * STRING / VARCHAR / BINARY: the offsets array is (nonNullCount+1) x uint32 starting at
+     * {@code p}, followed by the concatenated bytes.
      */
     private static long parseStringColumn(QwpColumnLayout layout, long p, long limit) throws QwpDecodeException {
         int nonNull = layout.nonNullCount;
@@ -353,6 +354,46 @@ public class QwpResultBatchDecoder implements QuietCloseable {
             prev = off;
         }
         return layout.stringBytesAddr + totalBytes;
+    }
+
+    /**
+     * Reads the type detail a version 3 column descriptor carries after its
+     * type code: the precision of a DECIMAL column, from 1 to the digits its
+     * width holds, 18, 38 or 76, or the dimensions of an array column, 1 to
+     * 32, 0 when its type leaves them open. Other types carry none. Returns
+     * the position past the descriptor.
+     */
+    private static long parseTypeDetail(QwpEgressColumnInfo info, long p, long limit) throws QwpDecodeException {
+        switch (info.wireType) {
+            case QwpConstants.TYPE_DECIMAL64:
+            case QwpConstants.TYPE_DECIMAL128:
+            case QwpConstants.TYPE_DECIMAL256: {
+                if (p >= limit) throw new QwpDecodeException("truncated DECIMAL precision");
+                int precision = Unsafe.getUnsafe().getByte(p) & 0xFF;
+                int maxPrecision = info.wireType == QwpConstants.TYPE_DECIMAL64 ? 18
+                        : info.wireType == QwpConstants.TYPE_DECIMAL128 ? 38
+                        : Decimals.MAX_PRECISION;
+                if (precision < 1 || precision > maxPrecision) {
+                    throw new QwpDecodeException(QwpConstants.getTypeName(info.wireType)
+                            + " precision out of range (1.." + maxPrecision + "): " + precision);
+                }
+                info.decimalPrecision = precision;
+                return p + 1;
+            }
+            case QwpConstants.TYPE_DOUBLE_ARRAY:
+            case QwpConstants.TYPE_LONG_ARRAY: {
+                if (p >= limit) throw new QwpDecodeException("truncated ARRAY dimensionality");
+                int dimensionality = Unsafe.getUnsafe().getByte(p) & 0xFF;
+                if (dimensionality > ColumnType.ARRAY_NDIMS_LIMIT) {
+                    throw new QwpDecodeException("ARRAY dimensionality out of range (0.."
+                            + ColumnType.ARRAY_NDIMS_LIMIT + "): " + dimensionality);
+                }
+                info.arrayDimensionality = dimensionality;
+                return p + 1;
+            }
+            default:
+                return p;
+        }
     }
 
     private void decodePayload(QwpBatchBuffer buffer, long payload, int payloadLen) throws QwpDecodeException {
@@ -512,7 +553,10 @@ public class QwpResultBatchDecoder implements QuietCloseable {
         int columnCount;
         if (batchSeq == 0) {
             // First batch carries the full schema: column_count then one
-            // (name_length, name, wire_type) descriptor per column.
+            // (name_length, name, wire_type) descriptor per column, which a
+            // version 3 connection follows with the type detail of a DECIMAL
+            // or array column, see parseTypeDetail().
+            final boolean hasTypeDetails = version >= QwpConstants.VERSION_3;
             decodeVarint(p, limit);
             if (varintValue < 0 || varintValue > QwpConstants.MAX_COLUMNS_PER_TABLE) {
                 throw new QwpDecodeException("column_count out of range: " + varintValue);
@@ -534,7 +578,11 @@ public class QwpResultBatchDecoder implements QuietCloseable {
                 String colName = readColumnName(p, colNameLen);
                 p += colNameLen;
                 byte wireType = Unsafe.getUnsafe().getByte(p++);
-                columns.getQuick(i).of(colName, wireType);
+                QwpEgressColumnInfo info = columns.getQuick(i);
+                info.of(colName, wireType);
+                if (hasTypeDetails) {
+                    p = parseTypeDetail(info, p, limit);
+                }
             }
             querySchemaValid = true;
         } else {
@@ -724,8 +772,8 @@ public class QwpResultBatchDecoder implements QuietCloseable {
             layout.info.scale = Unsafe.getUnsafe().getByte(p++) & 0xFF;
             return advanceFixed(layout, p, limit, 32);
         }
-        if (wt == QwpConstants.TYPE_VARCHAR || wt == QwpConstants.TYPE_BINARY) {
-            // VARCHAR/BINARY share the (N+1) x uint32 offsets + concatenated bytes layout.
+        if (wt == QwpConstants.TYPE_VARCHAR || wt == QwpConstants.TYPE_STRING || wt == QwpConstants.TYPE_BINARY) {
+            // VARCHAR/STRING/BINARY share the (N+1) x uint32 offsets + concatenated bytes layout.
             // BINARY differs only in that the bytes are opaque (no UTF-8 contract).
             return parseStringColumn(layout, p, limit);
         }
