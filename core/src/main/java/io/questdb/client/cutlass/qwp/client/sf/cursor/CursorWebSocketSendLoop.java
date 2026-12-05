@@ -515,6 +515,16 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     // sender's schema contract selection reads it to decide between a lookup
     // (wire up) and a cache-only probe (wire down).
     private volatile boolean isWireUp;
+    // True after a connect or reconnect that finds unacked frames in the
+    // store-and-forward log, until the send cursor drains the backlog and the
+    // server acknowledges it on the current connection. swapClient() writes this
+    // before isWireUp so a producer observing isWireUp also sees catch-up active.
+    private volatile boolean isCatchingUp;
+    // Catch-up progress on the current connection (I/O thread only).
+    private long catchUpAckTargetFsn = -1L;
+    private boolean isCatchUpSendDrained;
+    private long connectionHighestOkFsn = -1L;
+    private boolean hasStartupBacklog;
     // Cause of the outage the reconnect loop is currently riding out, or null once a
     // connect succeeds. Written by the I/O thread, read by the producer thread so a
     // backpressure or drain-timeout failure can NAME the reason the wire is not draining
@@ -1862,6 +1872,14 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         return connectionEpoch;
     }
 
+    /**
+     * Whether the current connection is still replaying an unacked
+     * store-and-forward backlog from connect or reconnect.
+     */
+    public boolean isCatchingUp() {
+        return isCatchingUp;
+    }
+
     public boolean isSchemaEnabled() {
         WebSocketClient activeClient = client;
         return activeClient != null && activeClient.isQwpSchemaEnabled();
@@ -2354,7 +2372,8 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                         }
                         break;
                     }
-                    swapClient(newClient);
+                    boolean isBacklogReplay = !"initial connect".equals(phase) || attempts > 1 || hasStartupBacklog;
+                    swapClient(newClient, isBacklogReplay);
                     counters.reconnects.incrementAndGet();
                     long elapsedMs = (System.nanoTime() - outageStartNanos) / 1_000_000L;
                     LOG.info("cursor I/O loop {} succeeded after {}ms, {} attempts; resuming at FSN {}",
@@ -2971,7 +2990,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 // Snapshot before the send attempt: a publish after this point is
                 // caught by the re-check below, so the idle decision cannot race it.
                 long publishedBeforeWork = engine.publishStamp();
-                boolean didWork = trySendBatch();
+                boolean didSend = trySendBatch();
+                updateCatchUpAfterSend(didSend);
+                boolean didWork = didSend;
                 if (trySendSchemaRequest()) {
                     didWork = true;
                 }
@@ -3361,7 +3382,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * sequencing from 0, and reposition the cursor so the next
      * {@link #trySendBatch} call replays the first unacked frame.
      */
-    private void swapClient(WebSocketClient newClient) {
+    private void swapClient(WebSocketClient newClient, boolean isBacklogReplay) {
         WebSocketClient old = this.client;
         this.client = newClient;
         if (!newClient.isQwpSchemaEnabled()) {
@@ -3403,6 +3424,8 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         clearDurableAckTracking();
         setWireBaselineWithCatchUp(replayStart);
         positionCursorAt(replayStart);
+        startCatchUp(replayStart, isBacklogReplay);
+        hasStartupBacklog = false;
         // Sticky: once the wire is up, we've reached the server at least once
         // for this sender's lifetime. Exposed to the owning sender for
         // connection-state observability, and it ends initialization: from here
@@ -4400,6 +4423,42 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         // handles it on the first connect).
         setWireBaselineWithCatchUp(replayStart);
         positionCursorAt(replayStart);
+        if (engine.publishedFsn() >= replayStart) {
+            hasStartupBacklog = true;
+        }
+        if (client != null) {
+            startCatchUp(replayStart, true);
+        }
+    }
+
+    private void startCatchUp(long replayStart, boolean isBacklogReplay) {
+        connectionHighestOkFsn = -1L;
+        isCatchUpSendDrained = false;
+        long published = engine.publishedFsn();
+        if (published >= replayStart && (isBacklogReplay || published > replayStart)) {
+            catchUpAckTargetFsn = published;
+            isCatchingUp = true;
+        } else {
+            catchUpAckTargetFsn = -1L;
+            isCatchingUp = false;
+        }
+    }
+
+    private void updateCatchUpAfterSend(boolean didSend) {
+        if (!isCatchingUp || didSend || recycledThisIteration || !running || orphanSkipTipFsn >= 0) {
+            return;
+        }
+        long lastSentFsn = nextWireSeq > 0L ? fsnAtZero + (nextWireSeq - 1L) : -1L;
+        if (lastSentFsn < catchUpAckTargetFsn) {
+            return;
+        }
+        if (!isCatchUpSendDrained) {
+            catchUpAckTargetFsn = lastSentFsn;
+            isCatchUpSendDrained = true;
+        }
+        if (connectionHighestOkFsn >= catchUpAckTargetFsn) {
+            isCatchingUp = false;
+        }
     }
 
     /**
@@ -4756,12 +4815,20 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                             wireSeq, highestSent);
                 }
                 long okFsn = fsnAtZero + capped;
+                if (okFsn > connectionHighestOkFsn) {
+                    connectionHighestOkFsn = okFsn;
+                }
                 if (okFsn > highestOkFsn) {
                     highestOkFsn = okFsn;
                 }
                 WebSocketClient activeClient = client;
                 if (activeClient != null && activeClient.isQwpSchemaEnabled() && okFsn > highestSchemaOkFsn) {
                     highestSchemaOkFsn = okFsn;
+                }
+                if (isCatchingUp
+                        && connectionHighestOkFsn >= catchUpAckTargetFsn
+                        && (isCatchUpSendDrained || (orphanSkipTipFsn < 0 && connectionHighestOkFsn >= engine.publishedFsn()))) {
+                    isCatchingUp = false;
                 }
                 // After the watermark, so a reader that sees the count also sees
                 // the OK level, and with it the schema feedback applied above.

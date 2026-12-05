@@ -5696,9 +5696,9 @@ public class QwpWebSocketSender implements Sender {
         // The caller ran ensureConnected(), which installs a loop; the lookup after
         // this re-check dereferences it the same way.
         assert cursorSendLoop != null;
-        // A lookup on a wire that is down would wait for the reconnect. A rejection
-        // that finds the wire down stays due for the next connection.
-        if (!cursorSendLoop.isWireUp() || !cursorSendLoop.isSchemaEnabled()) {
+        // A lookup on a wire that is down or replaying a backlog would stall behind
+        // the reconnect or replay. Keep the rejection due until the wire catches up.
+        if (!cursorSendLoop.isWireUp() || cursorSendLoop.isCatchingUp() || !cursorSendLoop.isSchemaEnabled()) {
             return false;
         }
         final long nowNanos = nanoClock.getAsLong();
@@ -5735,7 +5735,8 @@ public class QwpWebSocketSender implements Sender {
      * for the first upgrade and then for the lookup within one
      * {@code schemaWaitMillis} budget, and lets lookup failures propagate. AUTO
      * never waits on a dead wire: before the first upgrade it takes the legacy
-     * contract outright, while the wire is down it consults only the cache, and
+     * contract outright, while the wire is down or replaying a backlog it
+     * consults only the cache, and
      * a lookup that ends in {@code SCHEMA_UNAVAILABLE} (a drop under it, a timeout,
      * a server-side unavailability) or {@code UNSUPPORTED_FEATURE} (an oversized
      * or unsupported schema response) selects the legacy contract instead of failing
@@ -5782,19 +5783,14 @@ public class QwpWebSocketSender implements Sender {
             return null;
         }
         if (!cursorSendLoop.isWireUp()) {
-            cursorSendLoop.checkError();
-            // Frames of this batch reach the server after the reconnect, and their
-            // replies confirm the cache as of their flush.
-            currentTableBuffer.getSchemaFreshness().markConsulted();
-            QwpSchemaResponse cached = cursorSendLoop.peekSchema(key);
-            if (cached == null) {
-                logAutoLegacyFallback("wire_down");
-            }
-            return cached;
+            return peekCachedOrAutoFallback(key, "wire_down");
         }
         if (!cursorSendLoop.isSchemaEnabled()) {
             logAutoLegacyFallback("legacy_server");
             return null;
+        }
+        if (cursorSendLoop.isCatchingUp()) {
+            return peekCachedOrAutoFallback(key, "replay_catch_up");
         }
         final long startNanos = System.nanoTime();
         final QwpSchemaResponse cached = cursorSendLoop.peekSchema(key);
@@ -5822,6 +5818,18 @@ public class QwpWebSocketSender implements Sender {
         }
     }
 
+    private QwpSchemaResponse peekCachedOrAutoFallback(String key, String fallbackReason) {
+        cursorSendLoop.checkError();
+        // Frames of this batch reach the server after the reconnect or replay, and
+        // their replies confirm the cache as of their flush.
+        currentTableBuffer.getSchemaFreshness().markConsulted();
+        QwpSchemaResponse cached = cursorSendLoop.peekSchema(key);
+        if (cached == null) {
+            logAutoLegacyFallback(fallbackReason);
+        }
+        return cached;
+    }
+
     private void logAutoLegacyFallback(String reason) {
         if (currentTableBuffer.getSchemaFreshness().recordLegacyFallback(reason)) {
             LOG.warn("QWP schema_mode=auto fell back to legacy encoding [table={}, reason={}]",
@@ -5831,8 +5839,9 @@ public class QwpWebSocketSender implements Sender {
 
     /**
      * Returns {@code cached} if the server confirmed it within
-     * {@link #SCHEMA_MAX_AGE_MILLIS} or the wire is down. Otherwise looks the table
-     * up, which confirms the result as of the moment before the request.
+     * {@link #SCHEMA_MAX_AGE_MILLIS} or the wire is down or replaying a backlog.
+     * Otherwise looks the table up, which confirms the result as of the moment
+     * before the request.
      * <p>
      * A lookup that fails with {@code SCHEMA_UNAVAILABLE} says nothing about the
      * schema: the batch keeps the cached entry, and the next re-check waits out the
@@ -5852,7 +5861,8 @@ public class QwpWebSocketSender implements Sender {
         final long nowNanos = nanoClock.getAsLong();
         if (cached != null
                 && (!freshness.isExpired(nowNanos, SCHEMA_MAX_AGE_NANOS, schemaOkFsn(), connectionEpoch)
-                || !cursorSendLoop.isWireUp())) {
+                || !cursorSendLoop.isWireUp()
+                || cursorSendLoop.isCatchingUp())) {
             return cached;
         }
         try {
@@ -5950,7 +5960,7 @@ public class QwpWebSocketSender implements Sender {
             freshness.markPendingSchemaRefresh();
             return schemaChangedException(tableBuffer.getTableName(), binding.getColumnName(rejectedColumnIndex));
         }
-        if (!loop.isWireUp() || !loop.isSchemaEnabled()) {
+        if (!loop.isWireUp() || loop.isCatchingUp() || !loop.isSchemaEnabled()) {
             freshness.onRowRejected();
             return null;
         }

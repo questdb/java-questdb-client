@@ -58,6 +58,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
 
 import static io.questdb.client.test.tools.TestUtils.assertMemoryLeak;
@@ -4141,6 +4142,314 @@ public class QwpSchemaSenderIntegrationTest {
                 }
             }
         });
+    }
+
+    @Test(timeout = 10_000)
+    public void testAutoDoesNotBlockDuringReconnectReplayForCachedAndUnseenTables() throws Exception {
+        assertMemoryLeak(() -> {
+            int port = TestPorts.findUnusedPort();
+            SchemaHandler first = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 211, 212);
+            TestWebSocketServer server = schemaServer(first, port);
+            CountDownLatch disconnected = new CountDownLatch(1);
+            AtomicLong clock = new AtomicLong();
+            Sender sender = outageSender(port, "schema_mode=auto;schema_wait_millis=60000;", disconnected);
+            ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
+            TestWebSocketServer restarted = null;
+            CountDownLatch releaseReplay = new CountDownLatch(1);
+            try {
+                sender.table("events").uuidColumn("id", 1, 2).atNow();
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 5_000));
+                server.close();
+                Assert.assertTrue("sender did not observe the connection closing",
+                        disconnected.await(5, TimeUnit.SECONDS));
+
+                // Advance clock past the age limit and buffer offline frames.
+                clock.set(SCHEMA_MAX_AGE_NANOS + 1);
+                sender.table("events").uuidColumn("id", 3, 4).atNow();
+                sender.flush();
+                sender.table("events").uuidColumn("id", 5, 6).atNow();
+                sender.flush();
+
+                CountDownLatch firstReplayedReceived = new CountDownLatch(1);
+                SchemaHandler second = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 211, 212);
+                restarted = schemaServer(holdingDataHandler(second, firstReplayedReceived, releaseReplay), port);
+                Assert.assertTrue("first replayed frame did not arrive",
+                        firstReplayedReceived.await(5, TimeUnit.SECONDS));
+
+                // Wire is up and replaying: AUTO must not stall on expired cached or unseen tables.
+                clock.set(2 * SCHEMA_MAX_AGE_NANOS + 2);
+                sender.table("events").uuidColumn("id", 7, 8).atNow();
+                sender.table("unseen").stringColumn("legacy_value", "B").atNow();
+                sender.flush();
+                Assert.assertEquals(0, second.describeRequests.get());
+
+                releaseReplay.countDown();
+                Assert.assertTrue(sender.drain(5_000));
+
+                // Catch-up finished: expired cached table and unseen table now look up normally.
+                clock.set(3 * SCHEMA_MAX_AGE_NANOS + 3);
+                sender.table("events").uuidColumn("id", 9, 10).atNow();
+                Assert.assertEquals(1, second.describeRequests.get());
+                sender.table("unseen").uuidColumn("id", 11, 12).atNow();
+                Assert.assertEquals(2, second.describeRequests.get());
+                sender.flush();
+                Assert.assertTrue(sender.drain(5_000));
+                Assert.assertEquals(4, second.awaitDataFrames(4).size());
+            } finally {
+                releaseReplay.countDown();
+                sender.close();
+                server.close();
+                if (restarted != null) {
+                    restarted.close();
+                }
+            }
+        });
+    }
+
+    @Test(timeout = 10_000)
+    public void testStrictCachedTableDoesNotBlockDuringReconnectReplay() throws Exception {
+        assertMemoryLeak(() -> {
+            int port = TestPorts.findUnusedPort();
+            SchemaHandler first = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 221, 222);
+            TestWebSocketServer server = schemaServer(first, port);
+            CountDownLatch disconnected = new CountDownLatch(1);
+            AtomicLong clock = new AtomicLong();
+            Sender sender = outageSender(port, "schema_mode=strict;schema_wait_millis=60000;", disconnected);
+            ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
+            TestWebSocketServer restarted = null;
+            CountDownLatch releaseReplay = new CountDownLatch(1);
+            try {
+                sender.table("events").uuidColumn("id", 1, 2).atNow();
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 5_000));
+                server.close();
+                Assert.assertTrue("sender did not observe the connection closing",
+                        disconnected.await(5, TimeUnit.SECONDS));
+
+                clock.set(SCHEMA_MAX_AGE_NANOS + 1);
+                sender.table("events").uuidColumn("id", 3, 4).atNow();
+                sender.flush();
+
+                CountDownLatch firstReplayedReceived = new CountDownLatch(1);
+                SchemaHandler second = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 221, 222);
+                restarted = schemaServer(holdingDataHandler(second, firstReplayedReceived, releaseReplay), port);
+                Assert.assertTrue("first replayed frame did not arrive",
+                        firstReplayedReceived.await(5, TimeUnit.SECONDS));
+
+                clock.set(2 * SCHEMA_MAX_AGE_NANOS + 2);
+                sender.table("events").uuidColumn("id", 5, 6).atNow();
+                sender.flush();
+                Assert.assertEquals(0, second.describeRequests.get());
+
+                releaseReplay.countDown();
+                Assert.assertTrue(sender.drain(5_000));
+
+                clock.set(3 * SCHEMA_MAX_AGE_NANOS + 3);
+                sender.table("events").uuidColumn("id", 7, 8).atNow();
+                Assert.assertEquals(1, second.describeRequests.get());
+                sender.flush();
+                Assert.assertTrue(sender.drain(5_000));
+                Assert.assertEquals(3, second.awaitDataFrames(3).size());
+            } finally {
+                releaseReplay.countDown();
+                sender.close();
+                server.close();
+                if (restarted != null) {
+                    restarted.close();
+                }
+            }
+        });
+    }
+
+    @Test(timeout = 10_000)
+    public void testDurableAckModeCatchUpStaysActiveUntilNewConnectionAcksReplay() throws Exception {
+        assertMemoryLeak(() -> {
+            int port = TestPorts.findUnusedPort();
+            SchemaHandler first = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 231, 232);
+            first.isOkCarryingSeqTxn = true;
+            TestWebSocketServer server = durableSchemaServer(first, port);
+            CountDownLatch disconnected = new CountDownLatch(1);
+            AtomicLong clock = new AtomicLong();
+            Sender sender = outageSender(port,
+                    "schema_mode=auto;request_durable_ack=on;schema_wait_millis=60000;", disconnected);
+            ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
+            TestWebSocketServer restarted = null;
+            CountDownLatch releaseReplay = new CountDownLatch(1);
+            try {
+                sender.table("events").uuidColumn("id", 1, 2).atNow();
+                long fsn = sender.flushAndGetSequence();
+                first.awaitDataFrame();
+                // Wait until the first connection records OK-level progress (highestOkFsn == 0)
+                // while durable ackedFsn remains -1, forcing replay of FSN 0 after reconnect.
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (((QwpWebSocketSender) sender).cursorSendLoopForTest().getHighestOkFsn() < fsn) {
+                    Assert.assertTrue("timed out waiting for OK ack", System.nanoTime() < deadline);
+                    LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+                }
+                server.close();
+                Assert.assertTrue("sender did not observe the connection closing",
+                        disconnected.await(5, TimeUnit.SECONDS));
+
+                CountDownLatch firstReplayedReceived = new CountDownLatch(1);
+                SchemaHandler second = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 231, 232);
+                restarted = durableSchemaServer(holdingDataHandler(second, firstReplayedReceived, releaseReplay), port);
+                Assert.assertTrue("replayed frame did not arrive on replacement connection",
+                        firstReplayedReceived.await(5, TimeUnit.SECONDS));
+
+                // highestOkFsn is already 0 from connection 1, yet connection 2 is still replaying FSN 0.
+                clock.set(SCHEMA_MAX_AGE_NANOS + 1);
+                sender.table("events").uuidColumn("id", 3, 4).atNow();
+                sender.flush();
+                Assert.assertEquals(0, second.describeRequests.get());
+
+                releaseReplay.countDown();
+                Assert.assertTrue(sender.drain(5_000));
+
+                clock.set(2 * SCHEMA_MAX_AGE_NANOS + 2);
+                sender.table("events").uuidColumn("id", 5, 6).atNow();
+                Assert.assertEquals(1, second.describeRequests.get());
+                sender.flush();
+                Assert.assertTrue(sender.drain(5_000));
+            } finally {
+                releaseReplay.countDown();
+                sender.close();
+                server.close();
+                if (restarted != null) {
+                    restarted.close();
+                }
+            }
+        });
+    }
+
+    @Test(timeout = 10_000)
+    public void testRecoveredDiskBacklogDoesNotBlockAutoDuringReplay() throws Exception {
+        assertMemoryLeak(() -> {
+            File sfRoot = temporaryFolder.newFolder("auto-sync-recovery-catchup");
+            int port = publishUnackedSchemaBacklog(sfRoot, 97, 98);
+            CountDownLatch firstReplayedReceived = new CountDownLatch(1);
+            CountDownLatch releaseReplay = new CountDownLatch(1);
+            SchemaHandler handler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 97, 98);
+            TestWebSocketServer server = schemaServer(holdingDataHandler(handler, firstReplayedReceived, releaseReplay), port);
+            try (Sender sender = Sender.fromConfig("ws::addr=localhost:" + port
+                    + ";sf_dir=" + sfRoot.getAbsolutePath()
+                    + ";sender_id=recovery;schema_mode=auto;schema_wait_millis=60000;"
+                    + "auto_flush_rows=2147483647;auto_flush_bytes=0;auto_flush_interval=2147483646;"
+                    + "close_flush_timeout_millis=0;")) {
+                Assert.assertTrue("recovered backlog frame did not arrive",
+                        firstReplayedReceived.await(5, TimeUnit.SECONDS));
+
+                sender.table("unseen").stringColumn("legacy_value", "A").atNow();
+                sender.flush();
+                Assert.assertEquals(0, handler.describeRequests.get());
+
+                releaseReplay.countDown();
+                Assert.assertTrue(sender.drain(5_000));
+
+                sender.table("unseen").uuidColumn("id", 3, 4).atNow();
+                Assert.assertEquals(1, handler.describeRequests.get());
+                sender.flush();
+                Assert.assertTrue(sender.drain(5_000));
+                Assert.assertEquals(3, handler.awaitDataFrames(3).size());
+            } finally {
+                releaseReplay.countDown();
+                server.close();
+            }
+        });
+    }
+
+    @Test(timeout = 10_000)
+    public void testRejectionDuringReconnectReplayDoesNotBlockAndRechecksAfterCatchUp() throws Exception {
+        assertMemoryLeak(() -> {
+            int port = TestPorts.findUnusedPort();
+            LongTextSchemaHandler first = new LongTextSchemaHandler(241, 242, ColumnType.INT);
+            TestWebSocketServer server = schemaServer(first, port);
+            CountDownLatch disconnected = new CountDownLatch(1);
+            Sender sender = outageSender(port, "schema_mode=auto;schema_wait_millis=60000;", disconnected);
+            TestWebSocketServer restarted = null;
+            CountDownLatch releaseReplay = new CountDownLatch(1);
+            try {
+                sender.table("events").longColumn("value", 7).atNow();
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 5_000));
+                server.close();
+                Assert.assertTrue("sender did not observe the connection closing",
+                        disconnected.await(5, TimeUnit.SECONDS));
+
+                // Buffer an offline frame so the reconnect enters catch-up.
+                sender.table("events").longColumn("value", 8).atNow();
+                sender.flush();
+
+                // Column widened to DOUBLE during the outage.
+                CountDownLatch firstReplayedReceived = new CountDownLatch(1);
+                LongTextSchemaHandler second = new LongTextSchemaHandler(241, 243, ColumnType.DOUBLE);
+                restarted = schemaServer(holdingDataHandler(second, firstReplayedReceived, releaseReplay), port);
+                Assert.assertTrue("first replayed frame did not arrive",
+                        firstReplayedReceived.await(5, TimeUnit.SECONDS));
+
+                // Rejection during catch-up must not block on DESCRIBE; marks recheck due.
+                assertDoubleRejected(sender, 1.5);
+                // Subsequent table() during catch-up also keeps recheck due without blocking.
+                sender.table("events");
+                Assert.assertEquals(0, second.describeRequests.get());
+
+                releaseReplay.countDown();
+                Assert.assertTrue(sender.drain(5_000));
+
+                // Once catch-up finishes, the deferred recheck runs and adopts DOUBLE.
+                sender.table("events").doubleColumn("value", 2.5).atNow();
+                Assert.assertEquals(1, second.describeRequests.get());
+                sender.flush();
+                Assert.assertTrue(sender.drain(5_000));
+            } finally {
+                releaseReplay.countDown();
+                sender.close();
+                server.close();
+                if (restarted != null) {
+                    restarted.close();
+                }
+            }
+        });
+    }
+
+    private static TestWebSocketServer durableSchemaServer(
+            TestWebSocketServer.WebSocketServerHandler handler,
+            int port
+    ) throws Exception {
+        TestWebSocketServer server = new TestWebSocketServer(handler, true, null, port);
+        server.setAdvertiseSchema(true);
+        server.start();
+        Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
+        return server;
+    }
+
+    private static TestWebSocketServer.WebSocketServerHandler holdingDataHandler(
+            TestWebSocketServer.WebSocketServerHandler delegate,
+            CountDownLatch firstDataReceived,
+            CountDownLatch release
+    ) {
+        return new TestWebSocketServer.WebSocketServerHandler() {
+            @Override
+            public void onOpen(TestWebSocketServer.ClientHandler client) {
+                delegate.onOpen(client);
+            }
+
+            @Override
+            public void onPong(TestWebSocketServer.ClientHandler client, byte[] data) {
+                delegate.onPong(client, data);
+            }
+
+            @Override
+            public void onBinaryMessage(TestWebSocketServer.ClientHandler client, byte[] data) {
+                if (!isControlFrame(data)) {
+                    firstDataReceived.countDown();
+                    try {
+                        release.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                }
+                delegate.onBinaryMessage(client, data);
+            }
+        };
     }
 
     @Test(timeout = 10_000)
