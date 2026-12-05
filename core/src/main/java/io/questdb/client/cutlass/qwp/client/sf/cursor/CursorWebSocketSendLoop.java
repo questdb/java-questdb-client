@@ -2971,8 +2971,8 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 // Snapshot before the send attempt: a publish after this point is
                 // caught by the re-check below, so the idle decision cannot race it.
                 long publishedBeforeWork = engine.publishStamp();
-                boolean didWork = trySendSchemaRequest();
-                if (trySendBatch()) {
+                boolean didWork = trySendBatch();
+                if (trySendSchemaRequest()) {
                     didWork = true;
                 }
                 // 1. Try to send next frame(s).
@@ -4117,12 +4117,24 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     }
 
     private boolean trySendSchemaRequest() {
-        if (!schemaCoordinator.hasPendingRequest()) {
+        if (!running || !schemaCoordinator.hasPendingRequest()) {
             return false;
         }
         WebSocketClient activeClient = client;
         if (activeClient == null) {
             return false;
+        }
+        // Drain data frames published before this DESCRIBE was queued so the
+        // server applies prior flushes before answering and a later mid-batch
+        // DESCRIBE cannot get trapped behind an overtaken frame.
+        if (activeClient.isQwpSchemaEnabled()
+                && schemaCoordinator.hasUnsentRequest()) {
+            if (trySendBatch() || recycledThisIteration) {
+                return true;
+            }
+            if (!running || client != activeClient) {
+                return false;
+            }
         }
         QwpSchemaCoordinator.Request request = schemaCoordinator.requestToSend(activeClient);
         if (request == null) {

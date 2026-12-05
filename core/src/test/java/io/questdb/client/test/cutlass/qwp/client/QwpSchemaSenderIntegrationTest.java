@@ -2769,6 +2769,84 @@ public class QwpSchemaSenderIntegrationTest {
         });
     }
 
+    @Test(timeout = 15_000)
+    public void testDescribeDoesNotOvertakePrecedingFlush() throws Exception {
+        assertMemoryLeak(() -> {
+            List<String> wireOrder = Collections.synchronizedList(new ArrayList<>());
+            SchemaHandler delegate = new SchemaHandler(QwpSchemaProtocol.RESULT_MISSING, 0, 0);
+            TestWebSocketServer.WebSocketServerHandler handler = new TestWebSocketServer.WebSocketServerHandler() {
+                @Override
+                public void onBinaryMessage(TestWebSocketServer.ClientHandler client, byte[] data) {
+                    if (data.length >= QwpConstants.HEADER_SIZE
+                            && data[QwpConstants.HEADER_OFFSET_FLAGS] == QwpSchemaProtocol.FLAG_CONTROL) {
+                        ByteBuffer input = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+                        int nameLen = input.getShort(QwpConstants.HEADER_SIZE + 1 + Long.BYTES) & 0xffff;
+                        String table = new String(data, QwpConstants.HEADER_SIZE + 1 + Long.BYTES + Short.BYTES,
+                                nameLen, StandardCharsets.UTF_8);
+                        wireOrder.add("DESCRIBE:" + table);
+                    } else {
+                        wireOrder.add("DATA");
+                    }
+                    delegate.onBinaryMessage(client, data);
+                }
+            };
+            try (TestWebSocketServer server = schemaServer(handler);
+                 Sender sender = sender(server)) {
+                int pairs = 100;
+                for (int i = 0; i < pairs; i++) {
+                    String a = "t_" + (i * 2);
+                    String b = "t_" + (i * 2 + 1);
+                    sender.table(a).longColumn("v", i).atNow();
+                    sender.table(b).longColumn("v", i).atNow();
+                    sender.flush();
+                }
+                Assert.assertEquals(pairs, delegate.awaitDataFrames(pairs).size());
+                // Every pair after the first must deliver the previous pair's DATA frame
+                // before the next pair's DESCRIBE.
+                for (int i = 1; i < pairs; i++) {
+                    String expectedFirst = "DESCRIBE:t_" + (i * 2);
+                    int idx = wireOrder.indexOf(expectedFirst);
+                    Assert.assertTrue("missing " + expectedFirst, idx > 0);
+                    Assert.assertEquals("DESCRIBE overtook preceding flush at pair " + i + ": " + wireOrder,
+                            "DATA", wireOrder.get(idx - 1));
+                }
+            }
+        });
+    }
+
+    @Test(timeout = 15_000)
+    public void testSlowPrecedingFlushDoesNotTriggerMidBatchAutoFlushOnNextTable() throws Exception {
+        assertMemoryLeak(() -> {
+            AtomicLong clock = new AtomicLong();
+            SchemaHandler delegate = new SchemaHandler(QwpSchemaProtocol.RESULT_MISSING, 0, 0);
+            TestWebSocketServer.WebSocketServerHandler handler = new TestWebSocketServer.WebSocketServerHandler() {
+                @Override
+                public void onBinaryMessage(TestWebSocketServer.ClientHandler client, byte[] data) {
+                    boolean isControl = data.length >= QwpConstants.HEADER_SIZE
+                            && data[QwpConstants.HEADER_OFFSET_FLAGS] == QwpSchemaProtocol.FLAG_CONTROL;
+                    if (!isControl) {
+                        // Simulate slow DATA processing exceeding the 100 ms default auto_flush_interval.
+                        clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(200));
+                    }
+                    delegate.onBinaryMessage(client, data);
+                }
+            };
+            try (TestWebSocketServer server = schemaServer(handler);
+                 Sender sender = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
+                         + ";close_flush_timeout_millis=5000;")) {
+                ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
+                int pairs = 50;
+                for (int i = 0; i < pairs; i++) {
+                    sender.table("slow_" + (i * 2)).longColumn("v", i).atNow();
+                    sender.table("slow_" + (i * 2 + 1)).longColumn("v", i).atNow();
+                    long fsn = sender.flushAndGetSequence();
+                    Assert.assertTrue("pair " + i + " auto-flushed mid-batch", fsn >= 0);
+                }
+                Assert.assertEquals(pairs, delegate.awaitDataFrames(pairs).size());
+            }
+        });
+    }
+
     @Test
     public void testAcknowledgedFrameExtendsSchemaLifetime() throws Exception {
         assertMemoryLeak(() -> {
