@@ -41,7 +41,7 @@ final class QwpSchemaTimestampParser {
      * Parses TIMESTAMP text to epoch micros. The server parses the UTF-8 bytes,
      * where no non-ASCII byte matches anything, so any non-ASCII character fails.
      */
-    static long parse(CharSequence value) throws NumericException {
+    static long parse(CharSequence value) throws NumericException, UnsupportedZoneException {
         // Only the PG layout has a space after the day, and a space there fails
         // every ISO layout, so that one character selects the parser.
         int n = value.length();
@@ -53,7 +53,7 @@ final class QwpSchemaTimestampParser {
     }
 
     /** Parses DATE text to epoch millis. */
-    static long parseDate(CharSequence value) throws NumericException {
+    static long parseDate(CharSequence value) throws NumericException, UnsupportedZoneException {
         int n = value.length();
         int dash = firstDash(value, n);
         if (dash < 1) {
@@ -73,7 +73,8 @@ final class QwpSchemaTimestampParser {
         return indexOf(value, '-', n > 0 && value.charAt(0) == '-' ? 1 : 0, n);
     }
 
-    private static long parsePgDate(CharSequence value, int dash) throws NumericException {
+    private static long parsePgDate(CharSequence value, int dash)
+            throws NumericException, UnsupportedZoneException {
         int n = value.length();
         int year = greedyInt(value, 0, dash);
         if (dash == 2) {
@@ -88,6 +89,7 @@ final class QwpSchemaTimestampParser {
         }
         require(value, pos++, n, ' ');
         int tail = pos;
+        boolean isZoneName = false;
         try {
             int hour = fixedInt(value, pos, pos += 2, n);
             require(value, pos++, n, ':');
@@ -104,12 +106,22 @@ final class QwpSchemaTimestampParser {
                 pos += 1 + (int) (parsed >>> 32);
             }
             return zoned(DATE, localTime(DATE, year, month, day, hour, minute, second, millis, 0), value, pos, n);
+        } catch (UnsupportedZoneException e) {
+            isZoneName = true;
         } catch (NumericException ignored) {
+        }
+        try {
             return zoned(DATE, localTime(DATE, year, month, day, 0, 0, 0, 0, 0), value, tail, n);
+        } catch (NumericException e) {
+            if (isZoneName) {
+                throw UnsupportedZoneException.INSTANCE;
+            }
+            throw e;
         }
     }
 
-    private static long parseUtcDate(CharSequence value) throws NumericException {
+    private static long parseUtcDate(CharSequence value)
+            throws NumericException, UnsupportedZoneException {
         int n = value.length();
         // A signed year has four digits after the sign, as in parseIso(). The text
         // holds a dash, so it is not empty.
@@ -130,7 +142,7 @@ final class QwpSchemaTimestampParser {
         return zoned(DATE, localTime(DATE, year, month, day, hour, minute, second, millis, 0), value, pos, n);
     }
 
-    private static long parseIso(CharSequence value) throws NumericException {
+    private static long parseIso(CharSequence value) throws NumericException, UnsupportedZoneException {
         int n = value.length();
         int pos = n > 0 && value.charAt(0) == '-' ? 5 : 4;
         int year = pos == 5 ? -fixedInt(value, 1, pos, n) : fixedInt(value, 0, pos, n);
@@ -184,12 +196,15 @@ final class QwpSchemaTimestampParser {
             int hour,
             int minute,
             int second
-    ) throws NumericException {
+    ) throws NumericException, UnsupportedZoneException {
+        boolean isZoneName = false;
         long parsed = greedyMillis(value, pos, n);
         if (parsed != GREEDY_MILLIS_FAILED) {
             try {
                 long local = localTime(TIMESTAMP, year, month, day, hour, minute, second, (int) parsed, 0);
                 return zoned(TIMESTAMP, local, value, pos + (int) (parsed >>> 32), n);
+            } catch (UnsupportedZoneException e) {
+                isZoneName = true;
             } catch (NumericException ignored) {
             }
         }
@@ -198,6 +213,8 @@ final class QwpSchemaTimestampParser {
                 int millis = fixedInt(value, pos, pos + 3, n);
                 int micros = fixedInt(value, pos + 3, pos + 6, n);
                 return zoned(TIMESTAMP, localTime(TIMESTAMP, year, month, day, hour, minute, second, millis, micros), value, pos + 6, n);
+            } catch (UnsupportedZoneException e) {
+                isZoneName = true;
             } catch (NumericException ignored) {
             }
         }
@@ -209,6 +226,8 @@ final class QwpSchemaTimestampParser {
                     long local = localTime(TIMESTAMP, year, month, day, hour, minute, second, (int) parsed, 0);
                     return zoned(TIMESTAMP, local, value, pos + 1 + (int) (parsed >>> 32), n);
                 }
+            } catch (UnsupportedZoneException e) {
+                isZoneName = true;
             } catch (NumericException ignored) {
             }
         }
@@ -219,13 +238,19 @@ final class QwpSchemaTimestampParser {
             try {
                 int millis = fixedInt(value, pos, pos + 3, n);
                 return zoned(TIMESTAMP, localTime(TIMESTAMP, year, month, day, hour, minute, second, millis, 0), value, pos + 3, n);
+            } catch (UnsupportedZoneException e) {
+                isZoneName = true;
             } catch (NumericException ignored) {
             }
+        }
+        if (isZoneName) {
+            throw UnsupportedZoneException.INSTANCE;
         }
         throw NumericException.instance();
     }
 
-    private static long parsePg(CharSequence value, int dash) throws NumericException {
+    private static long parsePg(CharSequence value, int dash)
+            throws NumericException, UnsupportedZoneException {
         int n = value.length();
         int year = greedyInt(value, 0, dash);
         if (dash == 2) {
@@ -317,7 +342,8 @@ final class QwpSchemaTimestampParser {
     }
 
     /** Converts {@code local}, in {@code t}'s unit, to UTC using the zone text in {@code [lo, hi)}. */
-    private static long zoned(Target t, long local, CharSequence value, int lo, int hi) throws NumericException {
+    private static long zoned(Target t, long local, CharSequence value, int lo, int hi)
+            throws NumericException, UnsupportedZoneException {
         return local - ZoneMatcher.offset(t, value, lo, hi);
     }
 
@@ -437,22 +463,56 @@ final class QwpSchemaTimestampParser {
     private static int dayOfMonth(long micros, int year, int month, boolean leap) {
         return (int) ((micros - yearStart(TIMESTAMP, year, leap) - monthStart(TIMESTAMP, month, leap)) / TIMESTAMP.day) + 1;
     }
+    static final class UnsupportedZoneException extends Exception {
+        static final UnsupportedZoneException INSTANCE = new UnsupportedZoneException();
+
+        private UnsupportedZoneException() {
+            super(null, null, false, false);
+        }
+    }
+
     private static final class ZoneMatcher {
 
         /**
          * Zone offset in {@code t}'s unit. The server matches zone text against
          * UTF-8 bytes, where a non-ASCII character never matches.
          */
-        private static long offset(Target t, CharSequence s, int lo, int hi) throws NumericException {
+        private static long offset(Target t, CharSequence s, int lo, int hi)
+                throws NumericException, UnsupportedZoneException {
             if (lo >= hi) {
                 throw NumericException.instance();
             }
             int minutes = offsetMinutes(s, lo, hi);
             if (minutes == Integer.MIN_VALUE) {
-                // A zone name. See the class comment.
+                if (isZoneName(s, lo, hi)) {
+                    throw UnsupportedZoneException.INSTANCE;
+                }
                 throw NumericException.instance();
             }
             return minutes * t.minute;
+        }
+
+        private static boolean asciiLetter(char c) {
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+        }
+
+        private static boolean isZoneName(CharSequence s, int lo, int hi) {
+            if (!asciiLetter(s.charAt(lo))) {
+                return false;
+            }
+            // UTC/GMT followed by +/- is a malformed numeric offset, not a zone name.
+            if (hi - lo > 3
+                    && (startsWithIgnoreCase(s, lo, hi, "UTC") || startsWithIgnoreCase(s, lo, hi, "GMT"))
+                    && (s.charAt(lo + 3) == '+' || s.charAt(lo + 3) == '-')) {
+                return false;
+            }
+            for (int i = lo + 1; i < hi; i++) {
+                char c = s.charAt(i);
+                if (!asciiLetter(c) && !digit(c) && c != '/' && c != '_' && c != '-' && c != '+') {
+                    return false;
+                }
+            }
+            return true;
         }
 
         // Z, UTC, GMT, or a numeric offset that UTC or GMT may precede.

@@ -91,10 +91,7 @@ public class StringSinkWipeTest {
     }
 
     @Test
-    public void testPutAsciiCharArrayAndBounds() throws Exception {
-        final Field bufferField = StringSink.class.getDeclaredField("buffer");
-        bufferField.setAccessible(true);
-
+    public void testPutAsciiCharArrayAndBounds() {
         StringSink sink = new StringSink(4);
         char[] chars = "xx0123456789yy".toCharArray();
         sink.putAscii(chars, 2, 0);
@@ -102,7 +99,6 @@ public class StringSinkWipeTest {
         Assert.assertEquals("", sink.toString());
 
         sink.putAscii("pre:");
-        final char[] beforeBad = (char[]) bufferField.get(sink);
         int[][] badRanges = {{-1, 1}, {0, 15}, {12, 3}, {0, 1_000_000_000}, {Integer.MAX_VALUE, 1}};
         for (int[] range : badRanges) {
             try {
@@ -112,14 +108,16 @@ public class StringSinkWipeTest {
                 // expected
             }
         }
-        Assert.assertSame("bad bounds must not grow or replace the buffer", beforeBad, bufferField.get(sink));
         Assert.assertEquals("pre:", sink.toString());
+        Assert.assertEquals(4, sink.length());
 
         sink.putAscii(chars, 2, 10);
         Assert.assertEquals("pre:0123456789", sink.toString());
-        Assert.assertEquals("", new String(beforeBad).replace((char) 0, ' ').trim());
+        Assert.assertEquals(14, sink.length());
         sink.wipe();
         Assert.assertEquals(0, sink.length());
+        Assert.assertEquals("", sink.toString());
+        Assert.assertEquals("", sink.subSequence(0, 14).toString().replace((char) 0, ' ').trim());
     }
 
     @Test

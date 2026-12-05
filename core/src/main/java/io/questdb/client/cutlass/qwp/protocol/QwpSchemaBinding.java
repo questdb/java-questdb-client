@@ -1766,9 +1766,11 @@ public final class QwpSchemaBinding {
             } else {
                 column.addLong(millis);
             }
-        } catch (NumericException e) {
+        } catch (QwpSchemaTimestampParser.UnsupportedZoneException e) {
             throw error(INVALID_VALUE, name, "STRING", targetType,
                     "invalid DATE text; a time zone must be Z, UTC, GMT or a numeric offset");
+        } catch (NumericException e) {
+            throw error(INVALID_VALUE, name, "STRING", targetType, "invalid DATE text");
         }
     }
 
@@ -1788,9 +1790,11 @@ public final class QwpSchemaBinding {
             } else {
                 column.addLong(micros);
             }
-        } catch (NumericException e) {
+        } catch (QwpSchemaTimestampParser.UnsupportedZoneException e) {
             throw error(INVALID_VALUE, name, "STRING", targetType,
                     "invalid timestamp text; a time zone must be Z, UTC, GMT or a numeric offset");
+        } catch (NumericException e) {
+            throw error(INVALID_VALUE, name, "STRING", targetType, "invalid timestamp text");
         }
     }
 

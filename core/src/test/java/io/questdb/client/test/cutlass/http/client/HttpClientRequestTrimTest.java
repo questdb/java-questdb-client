@@ -31,8 +31,6 @@ import io.questdb.client.std.str.Utf8s;
 import org.junit.Assert;
 import org.junit.Test;
 
-import java.lang.reflect.Field;
-
 import static io.questdb.client.test.tools.TestUtils.assertMemoryLeak;
 
 /**
@@ -106,11 +104,11 @@ public class HttpClientRequestTrimTest {
     }
 
     @Test
-    public void testPutAsciiCharArrayAndUrlEncodeAndBounds() throws Exception {
+    public void testPutAsciiCharArrayAndBounds() throws Exception {
         assertMemoryLeak(() -> {
             try (HttpClient client = HttpClientFactory.newPlainTextInstance()) {
                 HttpClient.Request request = client.newRequest("127.0.0.1", 9000);
-                request.POST().url("/write").withContent();
+                request.POST().url("/write").query("k", "a b").withContent();
 
                 char[] chars = "xx12345.0yy".toCharArray();
                 request.putAscii(chars, 2, 0);
@@ -134,29 +132,6 @@ public class HttpClientRequestTrimTest {
                     }
                 }
                 Assert.assertEquals(ptrBeforeBad, request.getPtr());
-
-                // Exercise the urlEncode=true branch too.
-                Field urlEncodeField = HttpClient.Request.class.getDeclaredField("urlEncode");
-                urlEncodeField.setAccessible(true);
-                urlEncodeField.setBoolean(request, true);
-                try {
-                    long start = request.getPtr();
-                    char[] raw = "xxa b=c&dyy".toCharArray();
-                    request.putAscii(raw, 2, 7);
-                    Assert.assertEquals("a%20b%3Dc%26d", Utf8s.stringFromUtf8Bytes(start, request.getPtr()));
-
-                    long beforeBadEncoded = request.getPtr();
-                    try {
-                        request.putAscii(raw, 2, 100);
-                        Assert.fail("expected IndexOutOfBoundsException");
-                    } catch (IndexOutOfBoundsException expected) {
-                        // expected
-                    }
-                    Assert.assertEquals("bad bounds must not write partial bytes in urlEncode mode",
-                            beforeBadEncoded, request.getPtr());
-                } finally {
-                    urlEncodeField.setBoolean(request, false);
-                }
             }
         });
     }

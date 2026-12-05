@@ -196,9 +196,58 @@ public class QwpSchemaBindingStringTimestampTest {
         assertMemoryLeak(() -> {
             try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
                 QwpSchemaBinding binding = binding(buffer, -1, column("value", ColumnType.TIMESTAMP_MICRO));
-                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
-                        () -> binding.stringColumn("value", "2024-01-02T03:04:05EST"),
-                        "column=value", "a time zone must be Z, UTC, GMT or a numeric offset");
+                String[] zoneNameInputs = {
+                        "2024-01-02T03:04:05EST",
+                        "2024-01-02T03:04:05.123EST",
+                        "2024-01-02T03:04:05.123456Europe/Berlin",
+                        "2024-01-02T03:04:05.1234America/New_York",
+                        "2024-01-02T03:04:05.1_2EST",
+                        "2024-01-02 03:04:05.123Etc/GMT+2",
+                        "2024-01-02T03:04:05America/Port-au-Prince",
+                        "2024-01-02T03:04:05GMT0",
+                        "2024-01-02T03:04:05europe/berlin",
+                };
+                for (String input : zoneNameInputs) {
+                    assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
+                            () -> binding.stringColumn("value", input),
+                            "column=value", "invalid timestamp text; a time zone must be Z, UTC, GMT or a numeric offset");
+                }
+                Assert.assertEquals(0, buffer.getRowCount());
+            }
+        });
+    }
+
+    @Test
+    public void testNonZoneTimestampFailuresOmitZoneHint() throws Exception {
+        assertMemoryLeak(() -> {
+            try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
+                QwpSchemaBinding binding = binding(buffer, -1,
+                        column("value", ColumnType.TIMESTAMP_MICRO),
+                        column("nanos", ColumnType.TIMESTAMP_NANO));
+                String[] nonZoneInputs = {
+                        "10000-01-01T00:00:00.000Z",
+                        "not-a-timestamp",
+                        "2024-02-30T00:00:00EST",
+                        "2024-01-02T03:04:05",
+                        "2024-01-02T03:04:05+25:00",
+                        "2024-01-02T03:04:05UTC+25",
+                        "2024-01-02T03:04:05GMT-99",
+                        "2024-01-02T03:04:05.12345Z",
+                        "2024-01-02T03:04:05EST extra",
+                        "2024-01-02T03:04:05!",
+                };
+                for (String input : nonZoneInputs) {
+                    LineSenderSchemaException error = assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
+                            () -> binding.stringColumn("value", input),
+                            "column=value", "invalid timestamp text");
+                    Assert.assertFalse(input + ": " + error.getMessage(),
+                            error.getMessage().contains("a time zone must be"));
+                }
+                LineSenderSchemaException nanoOverflow = assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
+                        () -> binding.stringColumn("nanos", "2500-01-01T00:00:00Z"),
+                        "column=nanos", "invalid timestamp text");
+                Assert.assertFalse(nanoOverflow.getMessage(),
+                        nanoOverflow.getMessage().contains("a time zone must be"));
                 Assert.assertEquals(0, buffer.getRowCount());
             }
         });

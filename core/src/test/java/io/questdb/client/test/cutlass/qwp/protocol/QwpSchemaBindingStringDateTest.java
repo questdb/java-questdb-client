@@ -161,9 +161,43 @@ public class QwpSchemaBindingStringDateTest {
         assertMemoryLeak(() -> {
             try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
                 QwpSchemaBinding binding = binding(buffer, -1, column("value", ColumnType.DATE));
-                assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
-                        () -> binding.stringColumn("value", "2020-01-01 12:00:00Europe/Berlin"),
-                        "column=value", "a time zone must be Z, UTC, GMT or a numeric offset");
+                String[] zoneNameInputs = {
+                        "2020-01-01 12:00:00Europe/Berlin",
+                        "2020-01-01 12:00:00.123EST",
+                        "2020-01-01 Europe/Berlin",
+                        "2020-01-01T12:00:00.000EST",
+                };
+                for (String input : zoneNameInputs) {
+                    assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
+                            () -> binding.stringColumn("value", input),
+                            "column=value", "invalid DATE text; a time zone must be Z, UTC, GMT or a numeric offset");
+                }
+                Assert.assertEquals(0, buffer.getRowCount());
+            }
+        });
+    }
+
+    @Test
+    public void testNonZoneDateFailuresOmitZoneHint() throws Exception {
+        assertMemoryLeak(() -> {
+            try (QwpTableBuffer buffer = new QwpTableBuffer("t")) {
+                QwpSchemaBinding binding = binding(buffer, -1, column("value", ColumnType.DATE));
+                String[] nonZoneInputs = {
+                        "10000-01-01T00:00:00.000Z",
+                        "not-a-date",
+                        "2020-01-01 12:00:00",
+                        "2020-01-01 99:00:00EST",
+                        "2020-01-01 12:00:00+25:00",
+                        "2020-01-01 UTC+25",
+                        "2020-01-01T12:00:00.000Z extra",
+                };
+                for (String input : nonZoneInputs) {
+                    LineSenderSchemaException error = assertReason(LineSenderSchemaException.Reason.INVALID_VALUE,
+                            () -> binding.stringColumn("value", input),
+                            "column=value", "invalid DATE text");
+                    Assert.assertFalse(input + ": " + error.getMessage(),
+                            error.getMessage().contains("a time zone must be"));
+                }
                 Assert.assertEquals(0, buffer.getRowCount());
             }
         });
