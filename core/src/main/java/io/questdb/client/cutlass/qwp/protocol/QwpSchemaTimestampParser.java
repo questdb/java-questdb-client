@@ -463,6 +463,7 @@ final class QwpSchemaTimestampParser {
     private static int dayOfMonth(long micros, int year, int month, boolean leap) {
         return (int) ((micros - yearStart(TIMESTAMP, year, leap) - monthStart(TIMESTAMP, month, leap)) / TIMESTAMP.day) + 1;
     }
+
     static final class UnsupportedZoneException extends Exception {
         static final UnsupportedZoneException INSTANCE = new UnsupportedZoneException();
 
@@ -492,12 +493,12 @@ final class QwpSchemaTimestampParser {
             return minutes * t.minute;
         }
 
-        private static boolean asciiLetter(char c) {
+        private static boolean isAsciiLetter(char c) {
             return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
         }
 
         private static boolean isZoneName(CharSequence s, int lo, int hi) {
-            if (!asciiLetter(s.charAt(lo))) {
+            if (!isAsciiLetter(s.charAt(lo))) {
                 return false;
             }
             // UTC/GMT followed by +/- is a malformed numeric offset, not a zone name.
@@ -508,7 +509,7 @@ final class QwpSchemaTimestampParser {
             }
             for (int i = lo + 1; i < hi; i++) {
                 char c = s.charAt(i);
-                if (!asciiLetter(c) && !digit(c) && c != '/' && c != '_' && c != '-' && c != '+') {
+                if (!isAsciiLetter(c) && !digit(c) && c != '/' && c != '_' && c != '-' && c != '+') {
                     return false;
                 }
             }
