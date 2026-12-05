@@ -2723,6 +2723,53 @@ public class QwpSchemaSenderIntegrationTest {
     }
 
     @Test
+    public void testCachedContractInvalidatesOnFlushCancelAndAtNow() throws Exception {
+        assertMemoryLeak(() -> {
+            SchemaHandler handler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 1, 1);
+            try (TestWebSocketServer server = schemaServer(handler);
+                 Sender sender = sender(server)) {
+                AtomicLong clock = new AtomicLong();
+                ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
+
+                // Row 0: mid-row same-table call must not trigger a fresh lookup even past max age.
+                sender.table("events").uuidColumn("id", 1, 2);
+                clock.set(SCHEMA_MAX_AGE_NANOS + 1);
+                sender.table("events");
+                Assert.assertEquals(1, handler.describeRequests.get());
+                sender.atNow();
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 5_000));
+                Assert.assertEquals(1, handler.describeRequests.get());
+
+                // Implicit row starting directly with a setter after flush must re-check expired schema.
+                clock.set(2 * SCHEMA_MAX_AGE_NANOS + 2);
+                sender.uuidColumn("id", 3, 4).atNow();
+                Assert.assertEquals(2, handler.describeRequests.get());
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 5_000));
+
+                // Implicit atNow() after flush must re-check expired schema.
+                clock.set(3 * SCHEMA_MAX_AGE_NANOS + 3);
+                sender.atNow();
+                Assert.assertEquals(3, handler.describeRequests.get());
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 5_000));
+
+                // Zero-row flush invalidates the resolved contract so the next implicit setter re-checks.
+                sender.table("events");
+                Assert.assertEquals(3, handler.describeRequests.get());
+                sender.flushAndGetSequence();
+                clock.set(4 * SCHEMA_MAX_AGE_NANOS + 4);
+                sender.uuidColumn("id", 5, 6);
+                Assert.assertEquals(4, handler.describeRequests.get());
+
+                // cancelRow() invalidates the resolved contract so the next implicit setter re-checks.
+                sender.cancelRow();
+                clock.set(5 * SCHEMA_MAX_AGE_NANOS + 5);
+                sender.uuidColumn("id", 7, 8).atNow();
+                Assert.assertEquals(5, handler.describeRequests.get());
+            }
+        });
+    }
+
+    @Test
     public void testAcknowledgedFrameExtendsSchemaLifetime() throws Exception {
         assertMemoryLeak(() -> {
             SchemaHandler handler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 1, 1);

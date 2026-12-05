@@ -202,6 +202,8 @@ public class QwpWebSocketSender implements Sender {
     // to survive.
     private static final long RECYCLE_DEFERRED_CLOSE_MAX_WAIT_MILLIS = 30_000L;
     private static final long SCHEMA_MAX_AGE_NANOS = TimeUnit.MILLISECONDS.toNanos(SCHEMA_MAX_AGE_MILLIS);
+    // Sentinel for activeSchemaBinding when the current table's contract has not been resolved.
+    private static final Object UNRESOLVED_SCHEMA_BINDING = new Object();
     private static final String WRITE_PATH = "/write/v4";
     // Yields the Authorization header value presented on each WebSocket upgrade. A constant for a
     // fixed token or Basic credential; for an httpTokenProvider it pulls a freshly refreshed token,
@@ -669,6 +671,11 @@ public class QwpWebSocketSender implements Sender {
     private long schemaFlushNanos;
     // Row-encoding contract when a schema is not obtainable; see
     // resolveSchemaForCurrentTable().
+    // Cached contract for the current table/batch:
+    //   null                      -> legacy contract resolved
+    //   UNRESOLVED_SCHEMA_BINDING -> contract not yet resolved
+    //   QwpSchemaBinding instance -> schema contract resolved
+    private Object activeSchemaBinding = UNRESOLVED_SCHEMA_BINDING;
     private Sender.SchemaMode schemaMode = Sender.SchemaMode.AUTO;
     private long schemaWaitMillis = DEFAULT_SCHEMA_WAIT_MILLIS;
     // Monotonic per-attempt counter snapshotted onto every connection event
@@ -1441,6 +1448,7 @@ public class QwpWebSocketSender implements Sender {
                     ? Sender.InitialConnectMode.OFF
                     : initialConnectMode;
             sender.schemaMode = schemaMode == null ? Sender.SchemaMode.AUTO : schemaMode;
+            sender.invalidateRowContract();
             sender.schemaWaitMillis = schemaWaitMillis;
             if (errorHandler != null) {
                 sender.setErrorHandler(errorHandler);
@@ -1557,11 +1565,13 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.designatedTimestamp(timestamp, unit);
-                sendRow();
-                return;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.designatedTimestamp(timestamp, unit);
+                    sendRow();
+                    return;
+                }
             }
             if (unit == ChronoUnit.NANOS) {
                 atNanos(timestamp);
@@ -1579,11 +1589,13 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.designatedTimestamp(timestamp);
-                sendRow();
-                return;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.designatedTimestamp(timestamp);
+                    sendRow();
+                    return;
+                }
             }
             long micros = timestamp.getEpochSecond() * 1_000_000L + timestamp.getNano() / 1000L;
             atMicros(micros);
@@ -1597,7 +1609,9 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            bindingForEffectiveWrite();
+            if (activeSchemaBinding == UNRESOLVED_SCHEMA_BINDING) {
+                resolveRowContract();
+            }
             // Server-assigned timestamp - just send the row without designated timestamp
             sendRow();
         } catch (RuntimeException | Error e) {
@@ -1719,10 +1733,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.binaryColumn(columnName, value);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.binaryColumn(columnName, value);
+                    return this;
+                }
             }
             if (value == null) {
                 throw new LineSenderException(
@@ -1749,10 +1765,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.binaryColumn(columnName, slice);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.binaryColumn(columnName, slice);
+                    return this;
+                }
             }
             if (slice == null) {
                 throw new LineSenderException(
@@ -1774,10 +1792,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.binaryColumn(columnName, ptr, len);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.binaryColumn(columnName, ptr, len);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_BINARY, true);
             if (col != null) {
@@ -1794,10 +1814,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.boolColumn(columnName, value);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.boolColumn(columnName, value);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_BOOLEAN, false);
             if (col != null) {
@@ -1825,10 +1847,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.byteColumn(columnName, value);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.byteColumn(columnName, value);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_BYTE, false);
             if (col != null) {
@@ -1847,6 +1871,7 @@ public class QwpWebSocketSender implements Sender {
             currentTableBuffer.cancelCurrentRow();
             currentTableBuffer.rollbackUncommittedColumns();
         }
+        invalidateRowContract();
     }
 
     /**
@@ -1862,10 +1887,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.charColumn(columnName, value);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.charColumn(columnName, value);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_CHAR, false);
             if (col != null) {
@@ -2264,10 +2291,12 @@ public class QwpWebSocketSender implements Sender {
         if (value == null || value.isNull()) return this;
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.decimalColumn(name, value);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.decimalColumn(name, value);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_DECIMAL64, true);
             if (col != null) {
@@ -2285,10 +2314,12 @@ public class QwpWebSocketSender implements Sender {
         if (value == null || value.isNull()) return this;
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.decimalColumn(name, value);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.decimalColumn(name, value);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_DECIMAL128, true);
             if (col != null) {
@@ -2306,10 +2337,12 @@ public class QwpWebSocketSender implements Sender {
         if (value == null || value.isNull()) return this;
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.decimalColumn(name, value);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.decimalColumn(name, value);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_DECIMAL256, true);
             if (col != null) {
@@ -2327,10 +2360,12 @@ public class QwpWebSocketSender implements Sender {
         if (value == null || value.length() == 0) return this;
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.decimalColumn(name, value, currentDecimal256);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.decimalColumn(name, value, currentDecimal256);
+                    return this;
+                }
             }
             currentDecimal256.ofString(value);
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_DECIMAL256, true);
@@ -2349,10 +2384,12 @@ public class QwpWebSocketSender implements Sender {
         if (values == null) return this;
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.doubleArray(name, values);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.doubleArray(name, values);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_DOUBLE_ARRAY, true);
             if (col != null) {
@@ -2370,10 +2407,12 @@ public class QwpWebSocketSender implements Sender {
         if (values == null) return this;
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.doubleArray(name, values);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.doubleArray(name, values);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_DOUBLE_ARRAY, true);
             if (col != null) {
@@ -2391,10 +2430,12 @@ public class QwpWebSocketSender implements Sender {
         if (values == null) return this;
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.doubleArray(name, values);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.doubleArray(name, values);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_DOUBLE_ARRAY, true);
             if (col != null) {
@@ -2412,10 +2453,12 @@ public class QwpWebSocketSender implements Sender {
         if (array == null) return this;
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.doubleArray(name, array);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.doubleArray(name, array);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_DOUBLE_ARRAY, true);
             if (col != null) {
@@ -2432,10 +2475,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.doubleColumn(columnName, value);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.doubleColumn(columnName, value);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_DOUBLE, true);
             if (col != null) {
@@ -2458,10 +2503,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.floatColumn(columnName, value);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.floatColumn(columnName, value);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_FLOAT, true);
             if (col != null) {
@@ -2536,6 +2583,7 @@ public class QwpWebSocketSender implements Sender {
         // run independently in the manager. No processingCount to drain and no
         // awaitPendingAcks here; just surface any I/O thread error.
         flushPendingRows(deferCommit);
+        invalidateRowContract();
         if (!deferCommit && hasDeferredMessages) {
             sendCommitMessage();
         }
@@ -2608,10 +2656,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.geoHashColumn(columnName, bits, precisionBits);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.geoHashColumn(columnName, bits, precisionBits);
+                    return this;
+                }
             }
             if (precisionBits < 1 || precisionBits > 60) {
                 throw new LineSenderException(
@@ -2648,10 +2698,12 @@ public class QwpWebSocketSender implements Sender {
         final long bits;
         final int len;
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.geoHashColumn(columnName, value);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.geoHashColumn(columnName, value);
+                    return this;
+                }
             }
             if (value == null) {
                 throw new LineSenderException(
@@ -2789,6 +2841,7 @@ public class QwpWebSocketSender implements Sender {
         }
         cursorSendLoop.close();
         connected = false;
+        invalidateRowContract();
         recycleResume = RecycleResume.CLOSE_LOOP;
     }
 
@@ -2982,6 +3035,7 @@ public class QwpWebSocketSender implements Sender {
         currentTableBuffer = buffer;
         currentTableBufferSnapshotBytes = buffer.getBufferedBytes();
         currentTableName = tableName;
+        invalidateRowContract();
         return buffer;
     }
 
@@ -3251,10 +3305,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.intColumn(columnName, value);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.intColumn(columnName, value);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_INT, true);
             if (col != null) {
@@ -3284,10 +3340,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.ipv4Column(columnName, address);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.ipv4Column(columnName, address);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_IPv4, true);
             if (col != null) {
@@ -3335,10 +3393,12 @@ public class QwpWebSocketSender implements Sender {
         checkTableSelected();
         final int packed;
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.ipv4Column(columnName, address);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.ipv4Column(columnName, address);
+                    return this;
+                }
             }
             if (Chars.equalsIgnoreCase("null", address) || Chars.equals("0.0.0.0", address)) {
                 throw new LineSenderException(
@@ -3378,10 +3438,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.long256Column(columnName, l0, l1, l2, l3);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.long256Column(columnName, l0, l1, l2, l3);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_LONG256, true);
             if (col != null) {
@@ -3399,10 +3461,12 @@ public class QwpWebSocketSender implements Sender {
         if (values == null) return this;
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.unsupportedColumn(name, "LONG_ARRAY");
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.unsupportedColumn(name, "LONG_ARRAY");
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_LONG_ARRAY, true);
             if (col != null) {
@@ -3421,10 +3485,12 @@ public class QwpWebSocketSender implements Sender {
         if (values == null) return this;
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.unsupportedColumn(name, "LONG_ARRAY");
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.unsupportedColumn(name, "LONG_ARRAY");
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_LONG_ARRAY, true);
             if (col != null) {
@@ -3442,10 +3508,12 @@ public class QwpWebSocketSender implements Sender {
         if (values == null) return this;
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.unsupportedColumn(name, "LONG_ARRAY");
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.unsupportedColumn(name, "LONG_ARRAY");
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_LONG_ARRAY, true);
             if (col != null) {
@@ -3463,10 +3531,12 @@ public class QwpWebSocketSender implements Sender {
         if (array == null) return this;
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.unsupportedColumn(name, "LONG_ARRAY");
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.unsupportedColumn(name, "LONG_ARRAY");
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_LONG_ARRAY, true);
             if (col != null) {
@@ -3483,10 +3553,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.longColumn(columnName, value);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.longColumn(columnName, value);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_LONG, true);
             if (col != null) {
@@ -3600,6 +3672,7 @@ public class QwpWebSocketSender implements Sender {
         currentTableName = null;
         cachedTimestampColumn = null;
         cachedTimestampNanosColumn = null;
+        invalidateRowContract();
     }
 
     /**
@@ -3905,10 +3978,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.shortColumn(columnName, value);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.shortColumn(columnName, value);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_SHORT, false);
             if (col != null) {
@@ -4025,10 +4100,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.stringColumn(columnName, value);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.stringColumn(columnName, value);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_VARCHAR, true);
             if (col != null) {
@@ -4045,10 +4122,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.symbol(columnName, value);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.symbol(columnName, value);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_SYMBOL, true);
             if (col != null) {
@@ -4069,34 +4148,45 @@ public class QwpWebSocketSender implements Sender {
         } else if (resetArmed) {
             maybeRecycleForDictReset();
         }
-        if (currentTableName == null || !Chars.equals(tableName, currentTableName)) {
-            // Prevent switching tables while a row is in progress.
-            if (currentTableBuffer != null && currentTableBuffer.hasInProgressRow()) {
-                throw new LineSenderException("cannot switch tables while row is in progress"
-                        + " [currentTable=").put(currentTableName).put(']');
+        // Fast path: if table name matches current, skip hashmap lookup.
+        if (currentTableName != null && currentTableBuffer != null && Chars.equals(tableName, currentTableName)) {
+            if (activeSchemaBinding == UNRESOLVED_SCHEMA_BINDING
+                    || (schemaMode != Sender.SchemaMode.OFF
+                    && currentTableBuffer.getRowCount() == 0
+                    && !currentTableBuffer.hasInProgressRow())) {
+                resolveRowContract();
             }
-            validateTableName(tableName);
-            // Table changed - invalidate cached column references.
-            cachedTimestampColumn = null;
-            cachedTimestampNanosColumn = null;
-            currentTableBuffer = tableBuffers.get(tableName);
-            if (currentTableBuffer != null) {
-                currentTableName = currentTableBuffer.getTableName();
-            } else {
-                currentTableName = tableName.toString();
-                currentTableBuffer = new QwpTableBuffer(currentTableName, this);
-                tableBuffers.put(currentTableName, currentTableBuffer);
-            }
-            // Re-snap so sendRow()'s delta math is anchored to this table's
-            // current byte count. The prior current table's bytes already match
-            // its last-snapped value (the in-progress-row guard above ensures
-            // no column setters ran on it since the last consistency point).
-            currentTableBufferSnapshotBytes = currentTableBuffer.getBufferedBytes();
+            return this;
         }
+        // Prevent switching tables while a row is in progress.
+        if (currentTableBuffer != null && currentTableBuffer.hasInProgressRow()) {
+            throw new LineSenderException("cannot switch tables while row is in progress"
+                    + " [currentTable=").put(currentTableName).put(']');
+        }
+        validateTableName(tableName);
+        // Table changed - invalidate cached column references.
+        cachedTimestampColumn = null;
+        cachedTimestampNanosColumn = null;
+        currentTableBuffer = tableBuffers.get(tableName);
+        if (currentTableBuffer != null) {
+            currentTableName = currentTableBuffer.getTableName();
+        } else {
+            currentTableName = tableName.toString();
+            currentTableBuffer = new QwpTableBuffer(currentTableName, this);
+            tableBuffers.put(currentTableName, currentTableBuffer);
+        }
+        // Re-snap so sendRow()'s delta math is anchored to this table's
+        // current byte count. The prior current table's bytes already match
+        // its last-snapped value (the in-progress-row guard above ensures
+        // no column setters ran on it since the last consistency point).
+        currentTableBufferSnapshotBytes = currentTableBuffer.getBufferedBytes();
         // Resolve schema at the explicit table boundary. Setters retain the
         // same lookup as a fallback because the selected table also starts
         // implicit rows after completion, cancellation, and batch flushes.
-        bindingForEffectiveWrite();
+        if (schemaMode != Sender.SchemaMode.OFF) {
+            activeSchemaBinding = UNRESOLVED_SCHEMA_BINDING;
+            resolveRowContract();
+        }
         return this;
     }
 
@@ -4105,10 +4195,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.timestampColumn(columnName, value, unit);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.timestampColumn(columnName, value, unit);
+                    return this;
+                }
             }
             if (unit == ChronoUnit.NANOS) {
                 QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_TIMESTAMP_NANOS, true);
@@ -4133,10 +4225,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.timestampColumn(columnName, value);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.timestampColumn(columnName, value);
+                    return this;
+                }
             }
             long micros = value.getEpochSecond() * 1_000_000L + value.getNano() / 1000L;
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_TIMESTAMP, true);
@@ -4161,10 +4255,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
-            QwpSchemaBinding binding = bindingForEffectiveWrite();
-            if (binding != null) {
-                binding.uuidColumn(columnName, lo, hi);
-                return this;
+            if (activeSchemaBinding != null) {
+                QwpSchemaBinding binding = resolveActiveBinding();
+                if (binding != null) {
+                    binding.uuidColumn(columnName, lo, hi);
+                    return this;
+                }
             }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_UUID, true);
             if (col != null) {
@@ -5588,6 +5684,28 @@ public class QwpWebSocketSender implements Sender {
      * between a schema lookup and the legacy contract; see
      * {@link #resolveSchemaForCurrentTable()}.
      */
+    private void invalidateRowContract() {
+        activeSchemaBinding = schemaMode == Sender.SchemaMode.OFF ? null : UNRESOLVED_SCHEMA_BINDING;
+    }
+
+    private QwpSchemaBinding resolveActiveBinding() {
+        Object binding = activeSchemaBinding;
+        if (binding == UNRESOLVED_SCHEMA_BINDING) {
+            return resolveRowContract();
+        }
+        return (QwpSchemaBinding) binding;
+    }
+
+    private QwpSchemaBinding resolveRowContract() {
+        QwpSchemaBinding binding = bindingForEffectiveWrite();
+        if (binding != null && currentTableBuffer.getSchemaFreshness().isRecheckDue()) {
+            activeSchemaBinding = UNRESOLVED_SCHEMA_BINDING;
+        } else {
+            activeSchemaBinding = binding;
+        }
+        return binding;
+    }
+
     private QwpSchemaBinding bindingForEffectiveWrite() {
         QwpSchemaBinding pinned = currentTableBuffer.getSchemaBinding();
         if (currentTableBuffer.hasInProgressRow()) {
@@ -5716,10 +5834,10 @@ public class QwpWebSocketSender implements Sender {
         if (schemaMode == Sender.SchemaMode.OFF) {
             return null;
         }
-        final long startNanos = System.nanoTime();
-        final long budgetNanos = TimeUnit.MILLISECONDS.toNanos(schemaWaitMillis);
         final String key = currentTableBuffer.getSchemaKey();
         if (schemaMode == Sender.SchemaMode.STRICT) {
+            final long startNanos = System.nanoTime();
+            final long budgetNanos = TimeUnit.MILLISECONDS.toNanos(schemaWaitMillis);
             cursorSendLoop.awaitInitialConnection(remainingSchemaMillis(startNanos, budgetNanos));
             // STRICT writes no rows to a table it cannot describe, so no ACK feedback
             // ever reports that the table shrank: ask again instead of trusting a
@@ -5749,6 +5867,8 @@ public class QwpWebSocketSender implements Sender {
             logAutoLegacyFallback("legacy_server");
             return null;
         }
+        final long startNanos = System.nanoTime();
+        final long budgetNanos = TimeUnit.MILLISECONDS.toNanos(schemaWaitMillis);
         final QwpSchemaResponse cached = cursorSendLoop.peekSchema(key);
         final long connectionEpoch = cursorSendLoop.getConnectionEpoch();
         final QwpSchemaFreshness freshness = currentTableBuffer.getSchemaFreshness();
@@ -5858,6 +5978,8 @@ public class QwpWebSocketSender implements Sender {
         currentTableBufferSnapshotBytes = 0;
         cachedTimestampColumn = null;
         cachedTimestampNanosColumn = null;
+        currentTableBuffer.getSchemaFreshness().onRowAccepted();
+        invalidateRowContract();
     }
 
     // Single home of the row-failure policy: roll the whole row back, then verify
@@ -5874,6 +5996,7 @@ public class QwpWebSocketSender implements Sender {
             binding.clearRejectedColumnIndex();
         }
         rollbackRow();
+        invalidateRowContract();
         if (e instanceof Error) {
             throw (Error) e;
         }
@@ -6398,6 +6521,7 @@ public class QwpWebSocketSender implements Sender {
         currentTableBufferSnapshotBytes = 0;
         pendingRowCount = 0;
         firstPendingRowTimeNanos = 0;
+        invalidateRowContract();
         armIfEligible();
     }
 
@@ -7051,6 +7175,7 @@ public class QwpWebSocketSender implements Sender {
                 // abandon, and let resumeRecycleIfPending() finish the close
                 // (a repeated close() converges once the I/O thread exits).
                 connected = false;
+                invalidateRowContract();
                 recycleResume = RecycleResume.CLOSE_LOOP;
                 LOG.warn("symbol dictionary recycle abandoned: closing the outgoing I/O loop "
                         + "failed; the close is finished on the next send [epoch={}]",
@@ -7087,6 +7212,7 @@ public class QwpWebSocketSender implements Sender {
         CursorSendEngine outgoing = cursorEngine;
         cursorEngine = null;
         connected = false;
+        invalidateRowContract();
         recycleResume = RecycleResume.REBUILD;
         recyclePendingOutgoing = outgoing;
         recyclePendingLastPublishedFsn = lastPublishedFsn;
@@ -8002,7 +8128,12 @@ public class QwpWebSocketSender implements Sender {
         int cap = serverMaxBatchSize;
         long bufferedNow = currentTableBuffer.nextRow(
                 currentTableBufferSnapshotBytes, cap > 0 ? cap : Long.MAX_VALUE);
-        currentTableBuffer.getSchemaFreshness().onRowAccepted();
+        if (activeSchemaBinding != null) {
+            currentTableBuffer.getSchemaFreshness().onRowAccepted();
+            if (activeSchemaBinding == UNRESOLVED_SCHEMA_BINDING) {
+                activeSchemaBinding = currentTableBuffer.getSchemaBinding();
+            }
+        }
 
         // Interval off (0): no clock read on the row path at all.
         if (pendingRowCount == 0 && autoFlushIntervalNanos > 0) {
