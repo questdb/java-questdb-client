@@ -4121,18 +4121,16 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             return false;
         }
         WebSocketClient activeClient = client;
-        if (activeClient == null) {
+        if (activeClient == null || !schemaCoordinator.hasUnsentRequest()) {
             return false;
         }
-        // Drain data frames published before this DESCRIBE was queued so the
-        // server applies prior flushes before answering and a later mid-batch
-        // DESCRIBE cannot get trapped behind an overtaken frame.
-        if (activeClient.isQwpSchemaEnabled()
-                && schemaCoordinator.hasUnsentRequest()) {
+        // Drain data frames published before this DESCRIBE so prior flushes
+        // reach the server first.
+        if (activeClient.isQwpSchemaEnabled()) {
             if (trySendBatch() || recycledThisIteration) {
                 return true;
             }
-            if (!running || client != activeClient) {
+            if (!running) {
                 return false;
             }
         }
