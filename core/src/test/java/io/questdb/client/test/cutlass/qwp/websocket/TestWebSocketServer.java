@@ -156,6 +156,8 @@ public class TestWebSocketServer implements Closeable {
     // builds. Lets a test force the delta-dictionary catch-up to split across
     // several frames. Live-updatable via setAdvertisedMaxBatchSize().
     private volatile int advertisedMaxBatchSize;
+    private volatile boolean advertiseSchema;
+    private final AtomicInteger schemaRequestCount = new AtomicInteger();
     // When true, 101 upgrade responses omit the X-QWP-Owned-By echo -- simulating a server that does not
     // know the header and ignores it.
     private volatile boolean isOwnedByEchoSuppressed;
@@ -249,6 +251,10 @@ public class TestWebSocketServer implements Closeable {
         return startLatch.await(timeout, unit);
     }
 
+    public void setAdvertiseSchema(boolean advertiseSchema) {
+        this.advertiseSchema = advertiseSchema;
+    }
+
     @Override
     public void close() {
         running.set(false);
@@ -283,6 +289,14 @@ public class TestWebSocketServer implements Closeable {
      */
     public int getPort() {
         return port;
+    }
+
+    public int getSchemaRequestCount() {
+        return schemaRequestCount.get();
+    }
+
+    public boolean hasRequestedSchema() {
+        return schemaRequestCount.get() > 0;
     }
 
     /**
@@ -608,6 +622,12 @@ public class TestWebSocketServer implements Closeable {
         default void onBinaryMessage(ClientHandler client, byte[] data) {
         }
 
+        default void onOpen(ClientHandler client) {
+        }
+
+        default void onPong(ClientHandler client, byte[] data) {
+        }
+
         default void onPing(ClientHandler client) {
         }
     }
@@ -704,6 +724,10 @@ public class TestWebSocketServer implements Closeable {
 
         public synchronized void sendBinary(byte[] data) throws IOException {
             writeFrame(WebSocketOpcode.BINARY, data, data.length);
+        }
+
+        public synchronized void sendPing(byte[] data) throws IOException {
+            writeFrame(WebSocketOpcode.PING, data, data.length);
         }
 
         /**
@@ -821,6 +845,9 @@ public class TestWebSocketServer implements Closeable {
                             LOG.error("Failed to send pong", e);
                         }
                         break;
+                    case WebSocketOpcode.PONG:
+                        handler.onPong(this, payload);
+                        break;
                     case WebSocketOpcode.CLOSE: {
                         int code = WebSocketCloseCode.NORMAL_CLOSURE;
                         if (payload.length >= 2) {
@@ -919,6 +946,10 @@ public class TestWebSocketServer implements Closeable {
             upgradeRequestCount.incrementAndGet();
             capturedAuthHeaders.add(authorization);
             capturedDurableAckRequests.add(durableAckRequest);
+            if (request.toString().toLowerCase(java.util.Locale.ROOT)
+                    .contains("x-qwp-request-schema: true\r\n")) {
+                schemaRequestCount.incrementAndGet();
+            }
             capturedOwnedByRequests.add(ownedByRequest);
 
             // Read-path reject: drop the egress upgrade before the 101 so the
@@ -993,6 +1024,9 @@ public class TestWebSocketServer implements Closeable {
                             : durableAckRequest;
                 }
                 sb.append("X-QWP-Durable-Ack: ").append(granted).append("\r\n");
+            }
+            if (advertiseSchema && request.toString().toLowerCase(java.util.Locale.ROOT).contains("x-qwp-request-schema: true\r\n")) {
+                sb.append("X-QWP-Schema: enabled\r\n");
             }
             String role = advertisedRole;
             if (role != null) {
@@ -1092,6 +1126,7 @@ public class TestWebSocketServer implements Closeable {
                     liveConnections.incrementAndGet();
 
                     try {
+                        handler.onOpen(this);
                         // SERVER_INFO is an egress-only frame: send it only on a
                         // read-path (query) connection. An ingest write-path
                         // connection parses every inbound frame as an ACK and

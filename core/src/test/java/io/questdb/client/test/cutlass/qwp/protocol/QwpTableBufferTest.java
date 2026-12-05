@@ -550,6 +550,106 @@ public class QwpTableBufferTest {
     }
 
     @Test
+    public void testCancelRowPreservesGeohashPrecisionAfterReset() throws Exception {
+        assertMemoryLeak(() -> {
+            try (QwpTableBuffer table = new QwpTableBuffer("test")) {
+                table.getOrCreateColumn("a", QwpConstants.TYPE_LONG, false).addLong(0);
+                QwpTableBuffer.ColumnBuffer colG = table.getOrCreateColumn("g", QwpConstants.TYPE_GEOHASH, true);
+                colG.addGeoHash(123L, 20);
+                table.nextRow();
+
+                table.reset();
+                assertEquals(20, colG.getGeoHashPrecision());
+
+                table.getOrCreateColumn("a", QwpConstants.TYPE_LONG, false).addLong(1);
+                table.nextRow();
+                assertEquals(1, colG.getSize());
+                assertEquals(0, colG.getValueCount());
+
+                table.getOrCreateColumn("a", QwpConstants.TYPE_LONG, false).addLong(2);
+                colG.addGeoHash(456L, 20);
+                table.cancelCurrentRow();
+
+                assertEquals(1, colG.getSize());
+                assertEquals(0, colG.getValueCount());
+                assertEquals(20, colG.getGeoHashPrecision());
+            }
+        });
+    }
+
+    @Test
+    public void testLockGeoHashPrecisionSurvivesCancelAndRejectsInvalidOrMismatch() throws Exception {
+        assertMemoryLeak(() -> {
+            try (QwpTableBuffer table = new QwpTableBuffer("test")) {
+                QwpTableBuffer.ColumnBuffer colG = table.getOrCreateColumn("g", QwpConstants.TYPE_GEOHASH, true);
+                assertThrows(LineSenderException.class, () -> colG.lockGeoHashPrecision(0));
+                assertThrows(LineSenderException.class, () -> colG.lockGeoHashPrecision(61));
+                assertEquals(-1, colG.getGeoHashPrecision());
+
+                colG.lockGeoHashPrecision(20);
+                colG.lockGeoHashPrecision(20);
+                assertThrows(LineSenderException.class, () -> colG.lockGeoHashPrecision(30));
+
+                colG.addNull();
+                table.nextRow();
+                colG.addGeoHash(123L, 20);
+                table.cancelCurrentRow();
+
+                assertEquals(1, colG.getSize());
+                assertEquals(0, colG.getValueCount());
+                assertEquals(20, colG.getGeoHashPrecision());
+                assertThrows(LineSenderException.class, () -> colG.addGeoHash(456L, 30));
+            }
+        });
+    }
+
+    @Test
+    public void testRetainInProgressRowPreservesGeohashPrecisionWhenTailOmitsOrNullsColumn() throws Exception {
+        assertMemoryLeak(() -> {
+            try (QwpTableBuffer table = new QwpTableBuffer("test")) {
+                QwpTableBuffer.ColumnBuffer colA = table.getOrCreateColumn("a", QwpConstants.TYPE_LONG, false);
+                QwpTableBuffer.ColumnBuffer colG = table.getOrCreateColumn("g", QwpConstants.TYPE_GEOHASH, true);
+                colA.addLong(0);
+                colG.addGeoHash(123L, 20);
+                table.nextRow();
+
+                colA.addLong(1);
+                table.retainInProgressRow(
+                        new int[]{1, -1},
+                        new int[]{1, -1},
+                        new int[]{0, 0},
+                        new int[]{0, 0}
+                );
+
+                assertEquals(0, colG.getSize());
+                assertEquals(0, colG.getValueCount());
+                assertEquals(20, colG.getGeoHashPrecision());
+            }
+
+            try (QwpTableBuffer table = new QwpTableBuffer("test")) {
+                QwpTableBuffer.ColumnBuffer colA = table.getOrCreateColumn("a", QwpConstants.TYPE_LONG, false);
+                QwpTableBuffer.ColumnBuffer colG = table.getOrCreateColumn("g", QwpConstants.TYPE_GEOHASH, true);
+                colA.addLong(0);
+                colG.addGeoHash(123L, 20);
+                table.nextRow();
+
+                colA.addLong(1);
+                colG.addNull();
+                table.retainInProgressRow(
+                        new int[]{1, 1},
+                        new int[]{1, 1},
+                        new int[]{0, 0},
+                        new int[]{0, 0}
+                );
+
+                assertEquals(1, colG.getSize());
+                assertEquals(0, colG.getValueCount());
+                assertEquals(20, colG.getGeoHashPrecision());
+            }
+        });
+    }
+
+    @Test
     public void testCancelRowResetsSymbolDictOnLateAddedColumn() throws Exception {
         assertMemoryLeak(() -> {
             try (QwpTableBuffer table = new QwpTableBuffer("test")) {
@@ -1242,6 +1342,20 @@ public class QwpTableBufferTest {
                     );
                 }
                 assertEquals(QwpConstants.MAX_COLUMNS_PER_TABLE, table.getColumnCount());
+            }
+        });
+    }
+
+    @Test
+    public void testGetSchemaKeyLowerCasesOnlyWhenNeeded() throws Exception {
+        assertMemoryLeak(() -> {
+            String lowerCaseName = "trades";
+            try (QwpTableBuffer table = new QwpTableBuffer(lowerCaseName)) {
+                assertSame(lowerCaseName, table.getSchemaKey());
+            }
+            try (QwpTableBuffer table = new QwpTableBuffer("Trades_ÄB")) {
+                assertEquals("trades_äb", table.getSchemaKey());
+                assertEquals("Trades_ÄB", table.getTableName());
             }
         });
     }

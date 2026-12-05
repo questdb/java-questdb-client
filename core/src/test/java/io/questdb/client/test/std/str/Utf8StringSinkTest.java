@@ -28,6 +28,7 @@ import io.questdb.client.std.str.Utf8Sequence;
 import io.questdb.client.std.str.Utf8String;
 import io.questdb.client.std.str.Utf8StringSink;
 import io.questdb.client.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
 
 import java.nio.charset.StandardCharsets;
@@ -60,6 +61,43 @@ public class Utf8StringSinkTest {
             sink.clear(i);
             TestUtils.assertEquals(str.substring(0, i), sink);
         }
+    }
+
+    @Test
+    public void testPutAsciiCharArray() {
+        Utf8StringSink sink = new Utf8StringSink(4);
+        char[] chars = "xx1234567890yy".toCharArray();
+        sink.putAscii(chars, 2, 0);
+        sink.putAscii(chars, 2, -5);
+        TestUtils.assertEquals("", sink);
+        sink.putAscii("pre:");
+        sink.putAscii(chars, 2, 10);
+        TestUtils.assertEquals("pre:1234567890", sink);
+        Assert.assertTrue(sink.isAscii());
+
+        sink.clear();
+        sink.put("Здравей");
+        Assert.assertFalse(sink.isAscii());
+        sink.putAscii(chars, 2, 10);
+        TestUtils.assertEquals("Здравей1234567890", sink);
+        Assert.assertFalse(sink.isAscii());
+    }
+
+    @Test
+    public void testPutAsciiCharArrayRejectsBadBounds() {
+        Utf8StringSink sink = new Utf8StringSink(4);
+        sink.putAscii("keep");
+        char[] chars = "abc".toCharArray();
+        int[][] badRanges = {{-1, 1}, {0, 4}, {2, 2}, {3, 1}, {0, 1_000_000_000}, {Integer.MAX_VALUE, 1}};
+        for (int[] range : badRanges) {
+            try {
+                sink.putAscii(chars, range[0], range[1]);
+                Assert.fail("expected IndexOutOfBoundsException for start=" + range[0] + ", len=" + range[1]);
+            } catch (IndexOutOfBoundsException expected) {
+                // expected
+            }
+        }
+        TestUtils.assertEquals("keep", sink);
     }
 
     @Test

@@ -26,6 +26,8 @@ package io.questdb.client.test.cutlass.http.client;
 
 import io.questdb.client.cutlass.http.client.HttpClient;
 import io.questdb.client.cutlass.http.client.HttpClientFactory;
+import io.questdb.client.std.Numbers;
+import io.questdb.client.std.str.Utf8s;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -97,6 +99,39 @@ public class HttpClientRequestTrimTest {
                 Assert.assertEquals("with a content section, trimming must actually rewind",
                         0, request.getContentLength());
                 Assert.assertEquals(contentStart, request.getPtr());
+            }
+        });
+    }
+
+    @Test
+    public void testPutAsciiCharArrayAndBounds() throws Exception {
+        assertMemoryLeak(() -> {
+            try (HttpClient client = HttpClientFactory.newPlainTextInstance()) {
+                HttpClient.Request request = client.newRequest("127.0.0.1", 9000);
+                request.POST().url("/write").query("k", "a b").withContent();
+
+                char[] chars = "xx12345.0yy".toCharArray();
+                request.putAscii(chars, 2, 0);
+                request.putAscii(chars, 2, -4);
+                Assert.assertEquals(0, request.getContentLength());
+
+                request.putAscii("t v=");
+                Numbers.append(request, 5_432_100.0);
+                request.putAscii(chars, 2, 7);
+                String content = Utf8s.stringFromUtf8Bytes(request.getContentStart(), request.getPtr());
+                Assert.assertEquals("t v=5432100.012345.0", content);
+
+                final long ptrBeforeBad = request.getPtr();
+                int[][] badRanges = {{-1, 1}, {0, chars.length + 1}, {9, 3}, {0, 1_000_000_000}, {Integer.MAX_VALUE, 1}};
+                for (int[] range : badRanges) {
+                    try {
+                        request.putAscii(chars, range[0], range[1]);
+                        Assert.fail("expected IndexOutOfBoundsException for start=" + range[0] + ", len=" + range[1]);
+                    } catch (IndexOutOfBoundsException expected) {
+                        // expected
+                    }
+                }
+                Assert.assertEquals(ptrBeforeBad, request.getPtr());
             }
         });
     }
