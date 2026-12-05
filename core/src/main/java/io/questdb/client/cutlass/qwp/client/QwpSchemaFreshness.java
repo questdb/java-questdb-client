@@ -80,6 +80,10 @@ public final class QwpSchemaFreshness {
         hasPendingSchemaRefresh = false;
     }
 
+    public void clearRecheckDue() {
+        isRecheckDue = false;
+    }
+
     /**
      * Records that the server confirmed the snapshot as of {@code nanos}. An
      * earlier confirmation never replaces a later one.
