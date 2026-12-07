@@ -301,7 +301,9 @@ public class TestWebSocketServer implements Closeable {
 
     /**
      * Number of handshakes the server has completed over its lifetime
-     * (monotonic; never decreases when clients disconnect).
+     * (monotonic; never decreases when clients disconnect). A handshake counts
+     * before its 101 response goes out, so a client that has read the response
+     * sees it counted.
      */
     public int handshakeCount() {
         return totalHandshakes.get();
@@ -980,8 +982,8 @@ public class TestWebSocketServer implements Closeable {
             // classification (failover.md §6).
             int customStatus = rejectingStatusCode;
             if (customStatus > 0) {
-                writeStatusReject(customStatus, rejectingStatusReason != null ? rejectingStatusReason : "");
                 statusRejectCount.incrementAndGet();
+                writeStatusReject(customStatus, rejectingStatusReason != null ? rejectingStatusReason : "");
                 return false;
             }
             // Role-aware reject path: emit a 421 Misdirected Request +
@@ -997,9 +999,9 @@ public class TestWebSocketServer implements Closeable {
                         "Content-Length: 0\r\n" +
                         "X-QuestDB-Role: " + reject + "\r\n" +
                         "\r\n";
+                roleRejectCount.incrementAndGet();
                 out.write(sb.getBytes(StandardCharsets.US_ASCII));
                 out.flush();
-                roleRejectCount.incrementAndGet();
                 roleRejectLatch.countDown();
                 return false;
             }
@@ -1041,6 +1043,9 @@ public class TestWebSocketServer implements Closeable {
                 sb.append("X-QWP-Owned-By: ").append(echo != null ? echo : ownedByRequest).append("\r\n");
             }
             sb.append("\r\n");
+            // Count before the client can observe the upgrade, as for the rejects above: a test
+            // reads the counts as soon as its client has handled the response.
+            totalHandshakes.incrementAndGet();
             out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
             out.flush();
 
@@ -1122,7 +1127,6 @@ public class TestWebSocketServer implements Closeable {
                         LOG.error("Handshake failed");
                         return;
                     }
-                    totalHandshakes.incrementAndGet();
                     liveConnections.incrementAndGet();
 
                     try {
