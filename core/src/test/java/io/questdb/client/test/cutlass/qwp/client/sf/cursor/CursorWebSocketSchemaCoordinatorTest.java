@@ -332,7 +332,13 @@ public class CursorWebSocketSchemaCoordinatorTest {
         try (TestWebSocketServer server = server(handler);
              CursorSendEngine engine = new CursorSendEngine(temp.newFolder("abandon").getAbsolutePath(), 1 << 20);
              WebSocketClient client = connect(server.getPort())) {
-            CursorWebSocketSendLoop loop = loop(client, engine);
+            // A loop without a reconnect factory latches the drop as a terminal error, and
+            // resolveSchema() then reports that error instead of the abandoned lookup,
+            // depending on which thread runs first. A failing factory keeps the loop
+            // riding the outage, as a sender's loop does.
+            CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(client, engine, 0, () -> {
+                throw new IOException("server is down");
+            }, 1, 4);
             loop.setAbandonSchemaLookupOnDisconnect(true);
             ExecutorService executor = Executors.newSingleThreadExecutor();
             try {
@@ -351,6 +357,8 @@ public class CursorWebSocketSchemaCoordinatorTest {
                     Assert.assertTrue(cause.getMessage(), cause.getMessage().contains("connection lost"));
                 }
                 Assert.assertFalse(loop.isWireUp());
+                // The drop is an outage, not a terminal error.
+                loop.checkError();
             } finally {
                 executor.shutdownNow();
                 loop.close();
