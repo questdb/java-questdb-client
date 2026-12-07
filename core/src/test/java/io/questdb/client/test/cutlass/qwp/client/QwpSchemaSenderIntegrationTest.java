@@ -1656,8 +1656,11 @@ public class QwpSchemaSenderIntegrationTest {
             LongTextSchemaHandler handler = new LongTextSchemaHandler(253, 263, ColumnType.INT);
             try (TestWebSocketServer server = schemaServer(handler); Sender sender = sender(server)) {
                 sender.table("events").longColumn("value", 7).atNow();
-                sender.flush();
-                handler.awaitDataFrames(1);
+                // The handler builds the ACK after it records the frame. Changing the schema
+                // before the ACK goes out would put the change into the ACK's feedback, and
+                // the cache would adopt DOUBLE before the rejection this test needs.
+                long fsn = sender.flushAndGetSequence();
+                Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
                 handler.targetType = ColumnType.DOUBLE;
                 handler.version = 264;
                 LineSenderSchemaException changed = Assert.assertThrows(LineSenderSchemaException.class,
