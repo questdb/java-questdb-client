@@ -43,7 +43,13 @@ package io.questdb.client.cutlass.qwp.client;
  * sees {@link QwpQueryDetails#hasRowCount()},
  * {@link QwpQueryDetails#hasStats()} and
  * {@link QwpQueryDetails#hasDesignatedTimestampIndex()} false, the position
- * {@link QwpEgressMsgKind#NO_ERROR_POSITION}, and BINARY values in full.
+ * {@link QwpEgressMsgKind#NO_ERROR_POSITION}, and BINARY values in full. The
+ * designated timestamp and leaving out BINARY values also need a connection
+ * that negotiated QWP version 3: on a version 1 connection, which a server that
+ * advertises {@link QwpEgressMsgKind#CAP_QUERY_DETAILS} may still run, the
+ * client runs the query without them, and the handler sees
+ * {@link QwpQueryDetails#hasDesignatedTimestampIndex()} false and BINARY
+ * values in full.
  * <p>
  * The client reads the options when the query starts, so one instance can be
  * reused for any number of queries, and changing it does not affect a query
@@ -121,7 +127,10 @@ public final class QwpQueryOptions {
      * The column's index, in the schema of the result's batches, or
      * {@link QwpEgressMsgKind#NO_DESIGNATED_TIMESTAMP} when the result has none,
      * reaches {@link QwpColumnBatchHandler#onEnd(long, long, QwpQueryDetails)}.
-     * Statements that do not produce rows report none.
+     * Statements that do not produce rows report none, and so does a server that
+     * does not support it: one without
+     * {@link QwpEgressMsgKind#CAP_QUERY_DETAILS}, or a connection that
+     * negotiated a QWP version below 3.
      *
      * @return this instance
      */
@@ -209,8 +218,9 @@ public final class QwpQueryOptions {
      * {@code []}. Every non-NULL BINARY value then reaches the handler empty,
      * zero bytes long, and a NULL stays NULL; the other columns are unchanged.
      * The server neither copies nor sends the bytes. A server that does not
-     * advertise {@link QwpEgressMsgKind#CAP_QUERY_DETAILS} sends the values in
-     * full.
+     * support it sends the values in full: one without
+     * {@link QwpEgressMsgKind#CAP_QUERY_DETAILS}, or a connection that
+     * negotiated a QWP version below 3.
      *
      * @return this instance
      */

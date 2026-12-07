@@ -32,10 +32,12 @@ import io.questdb.client.cutlass.qwp.client.QwpQueryDetails;
 import io.questdb.client.cutlass.qwp.client.QwpQueryOptions;
 import io.questdb.client.cutlass.qwp.client.QwpServerInfo;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
+import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -53,8 +55,9 @@ import java.util.Set;
  * timestamp of a query that ends with {@code TIMESTAMP(x)} and of no other;
  * the bare message and the position of an error only under
  * {@code QUERY_FLAG_ERROR_POSITION}; and a BINARY column whose non-NULL values
- * go out empty under {@code QUERY_FLAG_OMIT_BINARY_VALUES}. The questdb repo
- * checks the same against a live server.
+ * go out empty under {@code QUERY_FLAG_OMIT_BINARY_VALUES}. The mock server
+ * negotiates QWP version 3, as the server does with this client, unless a test
+ * names another. The questdb repo checks the same against a live server.
  */
 public class QwpQueryClientQueryDetailsTest {
     private static final int ALL_CAPABILITIES = QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_DETAILS;
@@ -77,7 +80,7 @@ public class QwpQueryClientQueryDetailsTest {
     @Test
     public void testDesignatedTimestampReachesOnEnd() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
+            try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
                  QwpQueryClient client = newClient(server, "")) {
                 client.connect();
                 QwpQueryOptions options = new QwpQueryOptions().designatedTimestamp(true);
@@ -125,7 +128,7 @@ public class QwpQueryClientQueryDetailsTest {
         // the client leaves out what the server cannot report, and the server
         // answers with the baseline frames
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(QwpEgressMsgKind.CAP_QUERY_FLAGS,
+            try (QwpEgressMockServer server = newServer(QwpEgressMsgKind.CAP_QUERY_FLAGS,
                     QwpQueryClientQueryDetailsTest::model);
                  QwpQueryClient client = newClient(server, "")) {
                 client.connect();
@@ -171,7 +174,7 @@ public class QwpQueryClientQueryDetailsTest {
         // not seen. Queries with and without details take turns, so an instance
         // that carried details also ends a query that asked for none.
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
+            try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
                  QwpQueryClient client = newClient(server, "")) {
                 client.connect();
                 QwpQueryOptions options = new QwpQueryOptions().countRows(true).stats(true).maxRows(1);
@@ -216,7 +219,7 @@ public class QwpQueryClientQueryDetailsTest {
     @Test
     public void testDetailsDoNotLeakToTheNextQuery() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
+            try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
                  QwpQueryClient client = newClient(server, "")) {
                 client.connect();
                 QwpQueryOptions options = new QwpQueryOptions().countRows(true).stats(true).errorPosition(true)
@@ -256,7 +259,7 @@ public class QwpQueryClientQueryDetailsTest {
     @Test
     public void testErrorPositionReachesOnError() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
+            try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
                  QwpQueryClient client = newClient(server, "")) {
                 client.connect();
                 RecordingQueryHandler handler = new RecordingQueryHandler();
@@ -276,8 +279,8 @@ public class QwpQueryClientQueryDetailsTest {
         // the first node dies mid-query; the replay goes to a node without
         // CAP_QUERY_DETAILS, which gets no detail flags and fails a row window
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer dying = new QwpEgressMockServer(ALL_CAPABILITIES, r -> null);
-                 QwpEgressMockServer old = new QwpEgressMockServer(QwpEgressMsgKind.CAP_QUERY_FLAGS,
+            try (QwpEgressMockServer dying = newServer(ALL_CAPABILITIES, r -> null);
+                 QwpEgressMockServer old = newServer(QwpEgressMsgKind.CAP_QUERY_FLAGS,
                          QwpQueryClientQueryDetailsTest::model)) {
                 String config = "ws::addr=" + dying.getAddress() + ',' + old.getAddress()
                         + ";auth_timeout_ms=2000;failover_backoff_initial_ms=0;";
@@ -320,8 +323,8 @@ public class QwpQueryClientQueryDetailsTest {
         // the client copies the options when execute() starts: a change during
         // the query does not reach the replay after a failover
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer dying = new QwpEgressMockServer(ALL_CAPABILITIES, r -> null);
-                 QwpEgressMockServer healthy = new QwpEgressMockServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model)) {
+            try (QwpEgressMockServer dying = newServer(ALL_CAPABILITIES, r -> null);
+                 QwpEgressMockServer healthy = newServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model)) {
                 String config = "ws::addr=" + dying.getAddress() + ',' + healthy.getAddress()
                         + ";auth_timeout_ms=2000;failover_backoff_initial_ms=0;";
                 try (QwpQueryClient client = QwpQueryClient.fromConfig(config)) {
@@ -355,7 +358,7 @@ public class QwpQueryClientQueryDetailsTest {
         // the server answers a request it could not decode with the baseline
         // frame, although the request asked for the position
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, r -> new byte[][]{
+            try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES, r -> new byte[][]{
                     QwpEgressFrames.queryError(r.requestId, WebSocketResponse.STATUS_PARSE_ERROR,
                             "incomplete varint: buffer underflow").toFrame()
             });
@@ -381,7 +384,7 @@ public class QwpQueryClientQueryDetailsTest {
     public void testLegacyHandlerOverloadsStillFire() throws Exception {
         // a handler written before the details overloads gets every callback
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
+            try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
                  QwpQueryClient client = newClient(server, "")) {
                 client.connect();
                 QwpQueryOptions options = new QwpQueryOptions().countRows(true).stats(true).errorPosition(true).skipRows(1);
@@ -472,7 +475,7 @@ public class QwpQueryClientQueryDetailsTest {
         };
         for (Object[] c : cases) {
             TestUtils.assertMemoryLeak(() -> {
-                try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES,
+                try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES,
                         r -> model(r, 0));
                      QwpQueryClient client = newClient(server, "failover=off;")) {
                     client.connect();
@@ -493,7 +496,7 @@ public class QwpQueryClientQueryDetailsTest {
         // the server sends each non-NULL BINARY value of a query with the option
         // empty, and a NULL as NULL: the handler tells the two apart
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
+            try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
                  QwpQueryClient client = newClient(server, "")) {
                 client.connect();
                 BinaryCollector omitted = new BinaryCollector();
@@ -529,7 +532,7 @@ public class QwpQueryClientQueryDetailsTest {
         // one query at a time: an execute() from inside a handler fails, its
         // exception leaves the outer execute(), and the client stays usable
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
+            try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
                  QwpQueryClient client = newClient(server, "")) {
                 client.connect();
                 QwpQueryOptions options = new QwpQueryOptions().maxRows(1).stats(true);
@@ -562,7 +565,7 @@ public class QwpQueryClientQueryDetailsTest {
     @Test
     public void testRowWindowCountAndStatsReachOnEnd() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
+            try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
                  QwpQueryClient client = newClient(server, "")) {
                 client.connect();
                 // {skip, max, expected first value, expected rows}
@@ -596,7 +599,7 @@ public class QwpQueryClientQueryDetailsTest {
     @Test
     public void testStatsReachOnExecDone() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
+            try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES, QwpQueryClientQueryDetailsTest::model);
                  QwpQueryClient client = newClient(server, "")) {
                 client.connect();
                 RecordingQueryHandler handler = new RecordingQueryHandler();
@@ -613,6 +616,43 @@ public class QwpQueryClientQueryDetailsTest {
                 Assert.assertEquals(COUNT_NANOS, handler.countNanos);
                 Assert.assertEquals(CLIENT_WAIT_NANOS, handler.clientWaitNanos);
                 Assert.assertTrue(handler.isJitCompiled);
+                server.assertNoFailure();
+            }
+        });
+    }
+
+    @Test
+    public void testVersion3OptionsLeftOutOnVersion1Connection() throws Exception {
+        // A server that advertises CAP_QUERY_DETAILS but negotiates version 1, as
+        // servers released before version 3 do, ignores the designated timestamp and
+        // leaving out BINARY values: the client does not ask for them, so the query
+        // ends normally with the other details, and the BINARY values arrive in full.
+        TestUtils.assertMemoryLeak(() -> {
+            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QwpConstants.VERSION,
+                    QwpQueryClientQueryDetailsTest::model);
+                 QwpQueryClient client = newClient(server, "failover=off;")) {
+                client.connect();
+                Assert.assertEquals(QwpConstants.VERSION, client.getNegotiatedQwpVersion());
+                RecordingQueryHandler designated = new RecordingQueryHandler();
+                client.execute(DESIGNATED_SQL, designated, new QwpQueryOptions().designatedTimestamp(true).countRows(true));
+                Assert.assertEquals(1, designated.endCount);
+                Assert.assertEquals(TABLE_ROWS, designated.values.size());
+                Assert.assertTrue(designated.hasRowCount);
+                Assert.assertEquals(TABLE_ROWS, designated.rowCount);
+                Assert.assertFalse(designated.hasDesignatedTimestampIndex);
+                Assert.assertEquals(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, designated.designatedTimestampIndex);
+                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS, server.getRequests().get(0).queryFlags);
+
+                BinaryCollector binaries = new BinaryCollector();
+                client.execute(BINARY_SQL, binaries, new QwpQueryOptions().omitBinaryValues(true));
+                binaries.assertBinaries(BINARY_VALUES);
+                binaries.assertNoDetails();
+                Assert.assertFalse(server.getRequests().get(1).hasQueryFlags);
+
+                // the connection stays usable for the next query
+                RecordingQueryHandler next = new RecordingQueryHandler();
+                client.execute("SELECT x FROM t", next);
+                Assert.assertEquals(TABLE_ROWS, next.values.size());
                 server.assertNoFailure();
             }
         });
@@ -675,6 +715,15 @@ public class QwpQueryClientQueryDetailsTest {
 
     private static QwpQueryClient newClient(QwpEgressMockServer server, String extraConfig) {
         return QwpQueryClient.fromConfig("ws::addr=" + server.getAddress() + ";auth_timeout_ms=2000;" + extraConfig);
+    }
+
+    /**
+     * A mock server that advertises {@code capabilities} and negotiates QWP
+     * version 3, as the server does with this client.
+     */
+    private static QwpEgressMockServer newServer(int capabilities, QwpEgressMockServer.Responder responder)
+            throws IOException, InterruptedException {
+        return new QwpEgressMockServer(capabilities, QwpConstants.VERSION_3, responder);
     }
 
     /**

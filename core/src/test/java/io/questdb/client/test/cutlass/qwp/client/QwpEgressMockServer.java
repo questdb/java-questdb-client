@@ -51,6 +51,15 @@ public final class QwpEgressMockServer implements AutoCloseable {
     private final TestWebSocketServer server;
 
     public QwpEgressMockServer(int capabilities, Responder responder) throws IOException, InterruptedException {
+        this(capabilities, 0, responder);
+    }
+
+    /**
+     * As {@link #QwpEgressMockServer(int, Responder)}, naming {@code qwpVersion}
+     * as the negotiated QWP version from the first upgrade on, see
+     * {@link #setAdvertisedQwpVersion}.
+     */
+    public QwpEgressMockServer(int capabilities, int qwpVersion, Responder responder) throws IOException, InterruptedException {
         server = new TestWebSocketServer(new TestWebSocketServer.WebSocketServerHandler() {
             @Override
             public void onBinaryMessage(TestWebSocketServer.ClientHandler client, byte[] data) {
@@ -83,6 +92,7 @@ public final class QwpEgressMockServer implements AutoCloseable {
         });
         server.setSendServerInfo(true);
         server.setCapabilities(capabilities);
+        server.setAdvertisedQwpVersion(qwpVersion);
         server.start();
         Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
     }

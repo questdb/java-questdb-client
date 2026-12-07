@@ -67,8 +67,11 @@ import java.util.concurrent.atomic.AtomicReference;
  * row-window values the server's {@code QwpEgressRequestDecoder} reads after
  * the flags: each option sets its own bit, {@code skip_rows} and
  * {@code max_rows} follow the flags in that order, a server without
- * {@link QwpEgressMsgKind#CAP_QUERY_DETAILS} gets none of them, and a row
- * window it would ignore fails the query before it is sent.
+ * {@link QwpEgressMsgKind#CAP_QUERY_DETAILS} gets none of them, a version 1
+ * connection gets none of the bits that came with version 3, and a row window
+ * the server would ignore fails the query before it is sent. Unless a test
+ * names another, the mock server negotiates version 3, as the server does with
+ * this client.
  */
 public class QwpQueryClientQueryFlagsTest {
     private static final int ALL_CAPABILITIES = QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_DETAILS;
@@ -353,6 +356,32 @@ public class QwpQueryClientQueryFlagsTest {
      * (c-questdb-client 7.2.0 and py-questdb-client 6.0.0).
      */
     @Test
+    public void testVersion3OptionsDroppedOnVersion1Connection() throws Exception {
+        // A server that advertises CAP_QUERY_DETAILS at version 1 predates the designated
+        // timestamp and leaving out BINARY values: it would ignore them, and its RESULT_END
+        // would lack the trailer the client waits for. It gets the other details.
+        QwpQueryOptions options = new QwpQueryOptions().errorPosition(true).stats(true).countRows(true)
+                .designatedTimestamp(true).omitBinaryValues(true).resetSymbolDict(true).maxRows(5);
+        QwpEgressFrames.QueryRequest r = executeOnce(QwpConstants.VERSION, ALL_CAPABILITIES, options);
+        Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_RESET_DICT | QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION
+                        | QwpEgressMsgKind.QUERY_FLAG_STATS | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS
+                        | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS,
+                r.queryFlags);
+        Assert.assertEquals(5, r.maxRows);
+        Assert.assertEquals(0, r.trailingBytes);
+
+        for (QwpQueryOptions option : new QwpQueryOptions[]{
+                new QwpQueryOptions().designatedTimestamp(true),
+                new QwpQueryOptions().omitBinaryValues(true)
+        }) {
+            r = executeOnce(QwpConstants.VERSION, ALL_CAPABILITIES, option);
+            // nothing left to send: the request is the baseline one
+            Assert.assertFalse(option.toString(), r.hasQueryFlags);
+            Assert.assertEquals(0, r.trailingBytes);
+        }
+    }
+
+    @Test
     public void testWireBitsAreDistinctAndLeaveTimeoutBitsFree() {
         Assert.assertEquals(0x08, QwpEgressMsgKind.CAP_QUERY_TIMEOUT);
         Assert.assertEquals(0x02, QwpEgressMsgKind.QUERY_FLAG_TIMEOUT);
@@ -415,12 +444,21 @@ public class QwpQueryClientQueryFlagsTest {
 
     /**
      * Runs {@link #SQL} once with {@code options} against a server that
-     * advertises {@code capabilities}, and returns the request it received.
+     * advertises {@code capabilities} and negotiates version 3, and returns the
+     * request it received.
      */
     private static QwpEgressFrames.QueryRequest executeOnce(int capabilities, QwpQueryOptions options) throws Exception {
+        return executeOnce(QwpConstants.VERSION_3, capabilities, options);
+    }
+
+    /**
+     * As {@link #executeOnce(int, QwpQueryOptions)}, against a server that
+     * negotiates QWP {@code version}.
+     */
+    private static QwpEgressFrames.QueryRequest executeOnce(int version, int capabilities, QwpQueryOptions options) throws Exception {
         AtomicReference<QwpEgressFrames.QueryRequest> request = new AtomicReference<>();
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(capabilities, QwpQueryClientQueryFlagsTest::execDone);
+            try (QwpEgressMockServer server = new QwpEgressMockServer(capabilities, version, QwpQueryClientQueryFlagsTest::execDone);
                  QwpQueryClient client = newClient(server)) {
                 client.connect();
                 RecordingQueryHandler handler = new RecordingQueryHandler();

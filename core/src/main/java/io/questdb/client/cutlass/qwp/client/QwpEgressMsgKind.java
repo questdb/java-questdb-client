@@ -46,7 +46,9 @@ public final class QwpEgressMsgKind {
      * {@link #QUERY_FLAG_DESIGNATED_TIMESTAMP} and
      * {@link #QUERY_FLAG_OMIT_BINARY_VALUES}. The client sends those bits only
      * when this bit is set: a server without it ignores them and answers with
-     * the baseline frames. Mirrors the server-side constant
+     * the baseline frames. The last two came with QWP version 3, after servers
+     * that set this bit had shipped, so the client sends them only on a
+     * connection that negotiated version 3. Mirrors the server-side constant
      * {@code io.questdb.cutlass.qwp.codec.QwpEgressMsgKind#CAP_QUERY_DETAILS}.
      */
     public static final int CAP_QUERY_DETAILS = 0x00000010;
@@ -120,7 +122,10 @@ public final class QwpEgressMsgKind {
      * {@link #QUERY_FLAG_STATS} is set too: the index of that column in the
      * schema of the result's batches, or {@link #NO_DESIGNATED_TIMESTAMP}.
      * Statements that do not produce rows ignore it. Sent only when the server
-     * advertised {@link #CAP_QUERY_DETAILS}.
+     * advertised {@link #CAP_QUERY_DETAILS} on a connection that negotiated
+     * {@link io.questdb.client.cutlass.qwp.protocol.QwpConstants#VERSION_3}: a
+     * server that advertises it at version 1 ignores the bit and sends no
+     * trailer.
      */
     public static final int QUERY_FLAG_DESIGNATED_TIMESTAMP = 0x80;
     /**
@@ -149,7 +154,9 @@ public final class QwpEgressMsgKind {
      * then carries each non-NULL BINARY value as an empty one, zero bytes long,
      * and a NULL as NULL, in the usual layout of the column. Statements that do
      * not produce rows ignore it. Sent only when the server advertised
-     * {@link #CAP_QUERY_DETAILS}; a server without it sends the values.
+     * {@link #CAP_QUERY_DETAILS} on a connection that negotiated
+     * {@link io.questdb.client.cutlass.qwp.protocol.QwpConstants#VERSION_3}; any
+     * other server sends the values.
      */
     public static final int QUERY_FLAG_OMIT_BINARY_VALUES = 0x100;
     /**

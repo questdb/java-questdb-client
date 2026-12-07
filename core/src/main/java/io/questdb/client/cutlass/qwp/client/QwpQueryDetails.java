@@ -109,8 +109,9 @@ public final class QwpQueryDetails {
      * Returns true when the server reported which column of the result is its
      * designated timestamp: the query asked for it with
      * {@link QwpQueryOptions#designatedTimestamp(boolean)}, the server advertises
-     * {@link QwpEgressMsgKind#CAP_QUERY_DETAILS}, and the statement produced
-     * rows. {@link #getDesignatedTimestampIndex()} may still be
+     * {@link QwpEgressMsgKind#CAP_QUERY_DETAILS} on a connection that negotiated
+     * QWP version 3, and the statement produced rows.
+     * {@link #getDesignatedTimestampIndex()} may still be
      * {@link QwpEgressMsgKind#NO_DESIGNATED_TIMESTAMP}: the result has none.
      */
     public boolean hasDesignatedTimestampIndex() {
