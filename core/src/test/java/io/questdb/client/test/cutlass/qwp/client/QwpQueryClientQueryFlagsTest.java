@@ -349,12 +349,6 @@ public class QwpQueryClientQueryFlagsTest {
         });
     }
 
-    /**
-     * Each capability and each query flag is a bit of its own, and the query
-     * details leave alone the per-query timeout bits that released clients
-     * already use: capability 0x08 and flag 0x02, followed by {@code timeout_ms}
-     * (c-questdb-client 7.2.0 and py-questdb-client 6.0.0).
-     */
     @Test
     public void testVersion3OptionsDroppedOnVersion1Connection() throws Exception {
         // A server that advertises CAP_QUERY_DETAILS at version 1 predates the designated
@@ -381,6 +375,12 @@ public class QwpQueryClientQueryFlagsTest {
         }
     }
 
+    /**
+     * Each capability and each query flag is a bit of its own, and the query
+     * details leave alone the per-query timeout bits that released clients
+     * already use: capability 0x08 and flag 0x02, followed by {@code timeout_ms}
+     * (c-questdb-client 7.2.0 and py-questdb-client 6.0.0).
+     */
     @Test
     public void testWireBitsAreDistinctAndLeaveTimeoutBitsFree() {
         Assert.assertEquals(0x08, QwpEgressMsgKind.CAP_QUERY_TIMEOUT);

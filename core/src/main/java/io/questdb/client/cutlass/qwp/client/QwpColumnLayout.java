@@ -69,9 +69,11 @@ public class QwpColumnLayout implements QuietCloseable {
     int nonNullCount;
     /**
      * Per-row lookup: {@code nonNullIdx[row]} is the dense index of row {@code row} within
-     * the non-null values, or -1 if the row is NULL. At least {@code rowCount} long.
-     * Read-only: it is either {@link #ownedNonNullIdx} or, for a NULL column, the
-     * table of -1s the decoder shares between NULL columns.
+     * the non-null values, or -1 if the row is NULL. At least {@code rowCount} long. For a
+     * column with NULL rows it is {@link #ownedNonNullIdx}; for a NULL column, the table of
+     * -1s the decoder shares between NULL columns, which nothing writes into; for a column
+     * without NULL rows, null until {@link QwpColumnBatch#nonNullIndex(int)} fills in an
+     * identity mapping.
      */
     int[] nonNullIdx;
     /**
