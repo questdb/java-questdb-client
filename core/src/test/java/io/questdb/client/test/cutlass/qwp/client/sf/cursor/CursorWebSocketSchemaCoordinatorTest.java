@@ -332,13 +332,7 @@ public class CursorWebSocketSchemaCoordinatorTest {
         try (TestWebSocketServer server = server(handler);
              CursorSendEngine engine = new CursorSendEngine(temp.newFolder("abandon").getAbsolutePath(), 1 << 20);
              WebSocketClient client = connect(server.getPort())) {
-            // A loop without a reconnect factory latches the drop as a terminal error, and
-            // resolveSchema() then reports that error instead of the abandoned lookup,
-            // depending on which thread runs first. A failing factory keeps the loop
-            // riding the outage, as a sender's loop does.
-            CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(client, engine, 0, () -> {
-                throw new IOException("server is down");
-            }, 1, 4);
+            CursorWebSocketSendLoop loop = loopRidingOutage(client, engine);
             loop.setAbandonSchemaLookupOnDisconnect(true);
             ExecutorService executor = Executors.newSingleThreadExecutor();
             try {
@@ -416,7 +410,7 @@ public class CursorWebSocketSchemaCoordinatorTest {
         try (TestWebSocketServer server = server(handler);
              CursorSendEngine engine = new CursorSendEngine(temp.newFolder("malformed-control").getAbsolutePath(), 1 << 20);
              WebSocketClient client = connect(server.getPort())) {
-            CursorWebSocketSendLoop loop = loop(client, engine);
+            CursorWebSocketSendLoop loop = loopRidingOutage(client, engine);
             try {
                 loop.start();
                 assertReason(LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE,
@@ -435,6 +429,16 @@ public class CursorWebSocketSchemaCoordinatorTest {
     private static CursorWebSocketSendLoop loop(WebSocketClient client, CursorSendEngine engine, boolean durable) {
         return new CursorWebSocketSendLoop(client, engine, 0, null, 1, 4,
                 durable ? DurableAckTiers.REPLICATED | DurableAckTiers.LEGACY_TRUE : DurableAckTiers.NONE);
+    }
+
+    // Every reconnect fails, so a transport failure is an outage, as for a sender's loop.
+    // A loop without a reconnect factory latches the failure as a terminal error, and
+    // resolveSchema() reports that error instead of the failed lookup when the I/O thread
+    // latches it before the waiting producer wakes.
+    private static CursorWebSocketSendLoop loopRidingOutage(WebSocketClient client, CursorSendEngine engine) {
+        return new CursorWebSocketSendLoop(client, engine, 0, () -> {
+            throw new IOException("server is down");
+        }, 1, 4);
     }
 
     private void assertRemoteReason(int result, LineSenderSchemaException.Reason reason, String directory) throws Exception {

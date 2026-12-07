@@ -469,19 +469,30 @@ public class CursorWebSocketSchemaLifecycleTest {
             loop.start();
             Lookup lookup = lookup(loop, "current", Long.MAX_VALUE, null);
             lookup.join();
-            assertUnavailable(lookup.error.get());
+            LineSenderException transportError = null;
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (true) {
+            while (transportError == null) {
                 try {
                     loop.checkError();
                 } catch (LineSenderException expected) {
                     Assert.assertTrue(expected.getMessage().startsWith("Invalid schema control response:"));
-                    break;
+                    transportError = expected;
+                    continue;
                 }
                 if (System.nanoTime() >= deadline) {
                     Assert.fail("malformed schema response did not publish the transport error");
                 }
                 Thread.yield();
+            }
+            // Without a reconnect factory the transport error is terminal, and resolveSchema()
+            // reports a latched terminal error in preference to the failed lookup. The waiter
+            // sees the transport error when the I/O thread latches it before the waiter wakes,
+            // and the failed lookup otherwise.
+            Throwable waiterError = lookup.error.get();
+            if (waiterError instanceof LineSenderSchemaException) {
+                assertUnavailable(waiterError);
+            } else {
+                Assert.assertSame(transportError, waiterError);
             }
         }
     }
