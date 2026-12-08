@@ -514,9 +514,9 @@ public class TestWebSocketServer implements Closeable {
     }
 
     /**
-     * How long each new connection may take to deliver its complete upgrade request, counted from the TCP
-     * accept, before the server closes it. Defaults to 10 seconds. Applies to connections accepted after the
-     * call.
+     * How long each new connection may take to deliver its complete HTTP upgrade request before the server
+     * closes it. For TLS servers, this budget starts after the TLS handshake completes (which uses its own
+     * 10-second timeout). Defaults to 10 seconds. Applies to connections accepted after the call.
      */
     public void setHandshakeTimeoutMillis(long handshakeTimeoutMillis) {
         this.handshakeTimeoutMillis = handshakeTimeoutMillis;
@@ -1041,6 +1041,9 @@ public class TestWebSocketServer implements Closeable {
                 sb.append("X-QWP-Owned-By: ").append(echo != null ? echo : ownedByRequest).append("\r\n");
             }
             sb.append("\r\n");
+            // Count before the client can observe the 101: a test reads handshakeCount() as soon as the
+            // client has completed the upgrade, and counting after the flush races that read.
+            totalHandshakes.incrementAndGet();
             out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
             out.flush();
 
@@ -1124,7 +1127,6 @@ public class TestWebSocketServer implements Closeable {
                         }
                         return;
                     }
-                    totalHandshakes.incrementAndGet();
                     liveConnections.incrementAndGet();
 
                     try {

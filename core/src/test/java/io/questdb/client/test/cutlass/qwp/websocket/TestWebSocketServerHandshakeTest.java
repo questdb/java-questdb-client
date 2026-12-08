@@ -92,21 +92,20 @@ public class TestWebSocketServerHandshakeTest {
     @Test
     public void testServerCloseInterruptsPendingHandshake() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            TestWebSocketServer server = new TestWebSocketServer(new TestWebSocketServer.WebSocketServerHandler() {
-            });
-            server.start();
-            assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
-            try (Socket socket = connect(server)) {
-                // Keep the connection open with no bytes sent so the server thread sits in performHandshake().
-                Thread.sleep(200);
-                long closeStartNanos = System.nanoTime();
-                server.close();
-                long closeElapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closeStartNanos);
-                assertTrue("server.close() waited on the handshake timeout: " + closeElapsedMillis + "ms",
-                        closeElapsedMillis < 4_000);
-                assertEquals(-1, socket.getInputStream().read());
-            } finally {
-                server.close();
+            try (TestWebSocketServer server = new TestWebSocketServer(new TestWebSocketServer.WebSocketServerHandler() {
+            })) {
+                server.start();
+                assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
+                try (Socket socket = connect(server)) {
+                    // Keep the connection open with no bytes sent so the server thread sits in performHandshake().
+                    Thread.sleep(200);
+                    long closeStartNanos = System.nanoTime();
+                    server.close();
+                    long closeElapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closeStartNanos);
+                    assertTrue("server.close() waited on the handshake timeout: " + closeElapsedMillis + "ms",
+                            closeElapsedMillis < 4_000);
+                    assertEquals(-1, socket.getInputStream().read());
+                }
             }
         });
     }
