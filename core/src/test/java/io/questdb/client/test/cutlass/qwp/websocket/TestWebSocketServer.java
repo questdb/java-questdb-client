@@ -60,6 +60,9 @@ public class TestWebSocketServer implements Closeable {
     // Upper bound on how long a connection a handler dropped keeps draining the client, waiting for it to hang
     // up, before its read thread closes the socket anyway. See ClientHandler.lingerThenClose().
     private static final long HANDLER_DROP_LINGER_MILLIS = 5_000;
+    // Matches the TLS handshake timeout below, and stays under the client's own upgrade timeout, so a server
+    // that gives up does so before the client blames it for a hang.
+    private static final long DEFAULT_HANDSHAKE_TIMEOUT_MILLIS = 10_000;
     private static final Logger LOG = LoggerFactory.getLogger(TestWebSocketServer.class);
     private static final String WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     // Number of upgrades the authorization validator rejected, over the server's lifetime.
@@ -168,6 +171,9 @@ public class TestWebSocketServer implements Closeable {
     // the body's byte length and text/plain. Lets a test send headers that do not describe the body.
     private volatile String rejectBodyContentLength;
     private volatile String rejectBodyContentType;
+    // How long a connection's read thread waits for the client's complete upgrade request before it closes
+    // the connection. See setHandshakeTimeoutMillis().
+    private volatile long handshakeTimeoutMillis = DEFAULT_HANDSHAKE_TIMEOUT_MILLIS;
 
     public TestWebSocketServer(WebSocketServerHandler handler) throws IOException {
         this(handler, false);
@@ -505,6 +511,15 @@ public class TestWebSocketServer implements Closeable {
      */
     public void setBeforeServerInfoHook(Runnable hook) {
         this.beforeServerInfoHook = hook;
+    }
+
+    /**
+     * How long each new connection may take to deliver its complete upgrade request, counted from the TCP
+     * accept, before the server closes it. Defaults to 10 seconds. Applies to connections accepted after the
+     * call.
+     */
+    public void setHandshakeTimeoutMillis(long handshakeTimeoutMillis) {
+        this.handshakeTimeoutMillis = handshakeTimeoutMillis;
     }
 
     // Advertised SERVER_INFO capabilities. CAP_ZONE is unsupported here: the
@@ -874,8 +889,24 @@ public class TestWebSocketServer implements Closeable {
         private boolean performHandshake() throws IOException {
             StringBuilder request = new StringBuilder();
             byte[] buf = new byte[1];
-            while (true) {
-                int read = in.read(buf);
+            final long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(handshakeTimeoutMillis);
+            while (running.get()) {
+                int read;
+                try {
+                    read = in.read(buf);
+                } catch (SocketTimeoutException e) {
+                    // The 100 ms SO_TIMEOUT is the polling tick of this thread, not a deadline for the client:
+                    // a cold client JVM or a busy CI host can take longer than that to send its request. Giving
+                    // up on the first tick left the socket open with no reply, so the client waited out its
+                    // whole upgrade timeout. Only the handshake deadline ends the wait, and it closes the
+                    // connection so the client sees end of stream instead of a hang.
+                    if (System.nanoTime() - deadlineNanos < 0) {
+                        continue;
+                    }
+                    LOG.error("Upgrade request not received within {}ms, closing the connection", handshakeTimeoutMillis);
+                    socket.close();
+                    return false;
+                }
                 if (read <= 0) {
                     return false;
                 }
@@ -886,6 +917,9 @@ public class TestWebSocketServer implements Closeable {
                 if (request.length() > 8192) {
                     return false;
                 }
+            }
+            if (!running.get()) {
+                return false;
             }
 
             String key = null;
@@ -1085,7 +1119,9 @@ public class TestWebSocketServer implements Closeable {
                     out = socket.getOutputStream();
 
                     if (!performHandshake()) {
-                        LOG.error("Handshake failed");
+                        if (running.get()) {
+                            LOG.error("Handshake failed");
+                        }
                         return;
                     }
                     totalHandshakes.incrementAndGet();
