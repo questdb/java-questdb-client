@@ -152,6 +152,10 @@ public class QwpWebSocketSender implements Sender {
     // Finite fallback (ms) for BACKGROUND (drainer) TCP connects when the
     // user left connect_timeout unset. See effectiveConnectTimeoutMs.
     public static final int DEFAULT_BACKGROUND_CONNECT_TIMEOUT_MS = 15_000;
+    // Default for schema_ttl_millis: longest a batch converts against a cached
+    // table schema the server has not confirmed, while the wire is up; see
+    // QwpSchemaFreshness.
+    public static final long DEFAULT_SCHEMA_TTL_MILLIS = 1_000L;
     // Upper bound for a row's first setter to wait on the initial handshake
     // and a schema DESCRIBE round trip. A lookup on a caught-up wire takes
     // milliseconds; this bounds a dead, slow, or still-connecting link.
@@ -184,9 +188,6 @@ public class QwpWebSocketSender implements Sender {
     // Default for symbol_dict_reset_threshold: distinct-symbol count that
     // triggers a recycle once symbol_dict_reset is on.
     public static final int DEFAULT_SYMBOL_DICT_RESET_THRESHOLD_SYMBOLS = 100_000;
-    // Longest a batch converts against a cached table schema the server has not
-    // confirmed, while the wire is up; see QwpSchemaFreshness.
-    public static final long SCHEMA_MAX_AGE_MILLIS = 1_000L;
     private static final int DEFAULT_BUFFER_SIZE = 8192;
     private static final int DEFAULT_MICROBATCH_BUFFER_SIZE = 1024 * 1024; // 1MB
     private static final Logger LOG = LoggerFactory.getLogger(QwpWebSocketSender.class);
@@ -201,7 +202,9 @@ public class QwpWebSocketSender implements Sender {
     // past any transient disk/NFS stall the deferred-close machinery exists
     // to survive.
     private static final long RECYCLE_DEFERRED_CLOSE_MAX_WAIT_MILLIS = 30_000L;
-    private static final long SCHEMA_MAX_AGE_NANOS = TimeUnit.MILLISECONDS.toNanos(SCHEMA_MAX_AGE_MILLIS);
+    // Minimum interval between rejection-triggered schema re-checks and minimum
+    // deferral after a failed lookup, independent of a longer schema_ttl_millis.
+    private static final long SCHEMA_RECHECK_MIN_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(1_000L);
     // Sentinel for an unresolved table/batch contract. Referencing QwpSchemaBinding.class
     // loads QwpSchemaBinding eagerly so C2 inlines bindingForEffectiveWrite() on legacy
     // connections instead of bailing out on an unloaded return type.
@@ -681,6 +684,7 @@ public class QwpWebSocketSender implements Sender {
     // Row-encoding contract when a schema is not obtainable; see
     // resolveSchemaForCurrentTable().
     private Sender.SchemaMode schemaMode = Sender.SchemaMode.AUTO;
+    private long schemaTtlNanos = TimeUnit.MILLISECONDS.toNanos(DEFAULT_SCHEMA_TTL_MILLIS);
     private long schemaWaitMillis = DEFAULT_SCHEMA_WAIT_MILLIS;
     private final QwpSendBacklog sendBacklog = new QwpSendBacklog();
     // Monotonic per-attempt counter snapshotted onto every connection event
@@ -1320,7 +1324,7 @@ public class QwpWebSocketSender implements Sender {
                 maxFrameRejections, poisonMinEscalationWindowMillis,
                 catchUpCapGapMinEscalationWindowMillis, symbolDictResetEnabled,
                 symbolDictResetThresholdSymbols, symbolDictResetMaxWaitMillis,
-                keepaliveIntervalMillis, null, schemaMode, schemaWaitMillis);
+                keepaliveIntervalMillis, null, schemaMode, schemaWaitMillis, DEFAULT_SCHEMA_TTL_MILLIS);
     }
 
     /**
@@ -1367,20 +1371,22 @@ public class QwpWebSocketSender implements Sender {
                 maxFrameRejections, poisonMinEscalationWindowMillis,
                 catchUpCapGapMinEscalationWindowMillis, symbolDictResetEnabled,
                 symbolDictResetThresholdSymbols, symbolDictResetMaxWaitMillis,
-                keepaliveIntervalMillis, ownedBy, Sender.SchemaMode.AUTO, DEFAULT_SCHEMA_WAIT_MILLIS);
+                keepaliveIntervalMillis, ownedBy, Sender.SchemaMode.AUTO, DEFAULT_SCHEMA_WAIT_MILLIS,
+                DEFAULT_SCHEMA_TTL_MILLIS);
     }
 
     /**
      * Master connect entry point — accepts the poison-frame detector threshold,
      * symbol-dictionary recycle knobs, idle keepalive PING cadence, auto-create owner
-     * ({@code owned_by}), and schema contract ({@code schema_mode}, {@code schema_wait_millis}).
+     * ({@code owned_by}), and schema contract ({@code schema_mode}, {@code schema_wait_millis},
+     * {@code schema_ttl_millis}).
      * <p>
      * Named apart from {@code connect} for the reason given on
      * {@link #connectWithCredentialSupplier(List, ClientTlsConfiguration, int, int, long, Supplier,
      * int, CursorSendEngine, long, long, long, long, Sender.InitialConnectMode, SenderErrorHandler,
      * int, long, long, int, SenderConnectionListener, int)}.
      *
-     * @throws LineSenderException if a symbol-dictionary recycle setting is out of range
+     * @throws LineSenderException if a symbol-dictionary recycle or schema setting is out of range
      */
     public static QwpWebSocketSender connectWithCredentialSupplier(
             List<Endpoint> endpoints,
@@ -1412,7 +1418,8 @@ public class QwpWebSocketSender implements Sender {
             long keepaliveIntervalMillis,
             @Nullable String ownedBy,
             Sender.SchemaMode schemaMode,
-            long schemaWaitMillis
+            long schemaWaitMillis,
+            long schemaTtlMillis
     ) {
         if (symbolDictResetThresholdSymbols <= 0
                 || symbolDictResetThresholdSymbols > QwpConstants.MAX_SYMBOL_DICTIONARY_SIZE / 2) {
@@ -1426,6 +1433,10 @@ public class QwpWebSocketSender implements Sender {
         if (symbolDictResetMaxWaitMillis > Long.MAX_VALUE / 1_000_000L) {
             throw new LineSenderException("symbol_dict_reset_max_wait_millis is out of range: ")
                     .put(symbolDictResetMaxWaitMillis);
+        }
+        if (schemaTtlMillis <= 0) {
+            throw new LineSenderException("schema_ttl_millis must be > 0: ")
+                    .put(schemaTtlMillis);
         }
         QwpWebSocketSender sender = new QwpWebSocketSender(
                 endpoints, tlsConfig,
@@ -1455,6 +1466,7 @@ public class QwpWebSocketSender implements Sender {
             sender.schemaMode = schemaMode == null ? Sender.SchemaMode.AUTO : schemaMode;
             sender.invalidateRowContract();
             sender.schemaWaitMillis = schemaWaitMillis;
+            sender.schemaTtlNanos = TimeUnit.MILLISECONDS.toNanos(schemaTtlMillis);
             if (errorHandler != null) {
                 sender.setErrorHandler(errorHandler);
             }
@@ -5613,7 +5625,8 @@ public class QwpWebSocketSender implements Sender {
      * later rows of the same batch validate against that snapshot without consulting
      * the cache; the first row after a flush or reset adopts whatever the cache holds
      * by then, which ACK schema feedback keeps current. While the wire is up, a cached
-     * snapshot the server has not confirmed for {@link #SCHEMA_MAX_AGE_MILLIS} is looked
+     * snapshot the server has not confirmed for {@code schema_ttl_millis}
+     * (default {@link #DEFAULT_SCHEMA_TTL_MILLIS}) is looked
      * up again first; see {@link #resolveConfirmedSchema}. A known-column rejection
      * verifies the schema immediately (capped at 1/s) and schedules a deferred flush
      * and rebind via {@code SCHEMA_CHANGED}; see {@link #onRowFailure} and
@@ -5691,7 +5704,7 @@ public class QwpWebSocketSender implements Sender {
      * reports the change, and the batch keeps the snapshot while it holds rows.
      * The re-check needs a connected wire, waits up to {@code schemaWaitMillis}
      * (abandoning immediately on disconnect), and runs at most once per
-     * {@link #SCHEMA_MAX_AGE_MILLIS} per table, so values that are invalid under
+     * second per table, so values that are invalid under
      * the current schema cost little. A failed lookup, including one on a wire
      * without schema support, says nothing about the schema, so it keeps the
      * snapshot. It defers the table's next lookup from the end of its wait by at
@@ -5714,7 +5727,7 @@ public class QwpWebSocketSender implements Sender {
         }
         final long nowNanos = nanoClock.getAsLong();
         final long connectionEpoch = cursorSendLoop.getConnectionEpoch();
-        if (!freshness.takeRecheck(nowNanos, SCHEMA_MAX_AGE_NANOS, connectionEpoch)) {
+        if (!freshness.takeRecheck(nowNanos, SCHEMA_RECHECK_MIN_INTERVAL_NANOS, connectionEpoch)) {
             return false;
         }
         final QwpSchemaResponse latest;
@@ -5752,7 +5765,7 @@ public class QwpWebSocketSender implements Sender {
      * a server-side unavailability) or {@code UNSUPPORTED_FEATURE} (an oversized
      * or unsupported schema response) selects the legacy contract instead of failing
      * the row. A failed cold lookup in AUTO defers retries on the same connection
-     * epoch by {@link #SCHEMA_MAX_AGE_MILLIS} so a silent peer does not stall both
+     * epoch by one second so a silent peer does not stall both
      * {@code table()} and the first setter. Access denial still fails the row.
      */
     private QwpSchemaResponse resolveSchemaForCurrentTable() {
@@ -5812,7 +5825,7 @@ public class QwpWebSocketSender implements Sender {
         final QwpSchemaFreshness freshness = currentTableBuffer.getSchemaFreshness();
         final long checkStartNanos = nanoClock.getAsLong();
         if (cached == null
-                && freshness.isCheckDeferred(checkStartNanos, SCHEMA_MAX_AGE_NANOS, connectionEpoch)) {
+                && freshness.isCheckDeferred(checkStartNanos, SCHEMA_RECHECK_MIN_INTERVAL_NANOS, connectionEpoch)) {
             logAutoLegacyFallback("schema_unavailable");
             return null;
         }
@@ -5853,7 +5866,8 @@ public class QwpWebSocketSender implements Sender {
 
     /**
      * Returns {@code cached} if the server confirmed it within
-     * {@link #SCHEMA_MAX_AGE_MILLIS} or the wire is down, replaying a backlog,
+     * {@code schema_ttl_millis} (default {@link #DEFAULT_SCHEMA_TTL_MILLIS}) or
+     * the wire is down, replaying a backlog,
      * or backed up behind unsent or unacknowledged frames. Otherwise looks the
      * table up and confirms the result as of the lookup's completion so a wait
      * past the age limit does not leave the schema immediately stale again.
@@ -5875,7 +5889,12 @@ public class QwpWebSocketSender implements Sender {
         freshness.markConsulted();
         final long nowNanos = nanoClock.getAsLong();
         if (cached != null
-                && (!freshness.isExpired(nowNanos, SCHEMA_MAX_AGE_NANOS, schemaOkFsn(), connectionEpoch)
+                && (!freshness.isExpired(
+                        nowNanos,
+                        schemaTtlNanos,
+                        Math.min(schemaTtlNanos, SCHEMA_RECHECK_MIN_INTERVAL_NANOS),
+                        schemaOkFsn(),
+                        connectionEpoch)
                 || !cursorSendLoop.isWireUp()
                 || isWireBacklogged())) {
             return cached;
@@ -5981,7 +6000,7 @@ public class QwpWebSocketSender implements Sender {
         }
         final long nowNanos = nanoClock.getAsLong();
         final long connectionEpoch = loop.getConnectionEpoch();
-        if (!freshness.tryTakeRecheck(nowNanos, SCHEMA_MAX_AGE_NANOS, connectionEpoch)) {
+        if (!freshness.tryTakeRecheck(nowNanos, SCHEMA_RECHECK_MIN_INTERVAL_NANOS, connectionEpoch)) {
             return null;
         }
         final QwpSchemaResponse latest;

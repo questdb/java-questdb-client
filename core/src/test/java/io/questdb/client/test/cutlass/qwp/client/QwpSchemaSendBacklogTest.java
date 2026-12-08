@@ -64,7 +64,7 @@ import java.util.concurrent.locks.LockSupport;
 
 public class QwpSchemaSendBacklogTest {
     private static final long SCHEMA_MAX_AGE_NANOS =
-            TimeUnit.MILLISECONDS.toNanos(QwpWebSocketSender.SCHEMA_MAX_AGE_MILLIS);
+            TimeUnit.MILLISECONDS.toNanos(QwpWebSocketSender.DEFAULT_SCHEMA_TTL_MILLIS);
 
     @Rule
     public final TemporaryFolder temporaryFolder = new TemporaryFolder();
@@ -454,7 +454,7 @@ public class QwpSchemaSendBacklogTest {
                 int describesAfterWarmup = handler.describeRequests.get();
                 Assert.assertEquals(tableCount, describesAfterWarmup);
 
-                // Push bursts faster than the 256 KiB/s link for 2.2 s (> 2 * SCHEMA_MAX_AGE_MILLIS).
+                // Push bursts faster than the 256 KiB/s link for 2.2 s (> 2 * DEFAULT_SCHEMA_TTL_MILLIS).
                 long burstEndNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2_200);
                 long maxTableMillis = 0L;
                 int batches = 0;

@@ -67,7 +67,7 @@ public class QwpSchemaSenderIntegrationTest {
     private static final String DECIMAL_TEXT_CORPUS =
             "/io/questdb/client/cutlass/qwp/native-decimal-to-text.tsv";
     private static final long SCHEMA_MAX_AGE_NANOS =
-            TimeUnit.MILLISECONDS.toNanos(QwpWebSocketSender.SCHEMA_MAX_AGE_MILLIS);
+            TimeUnit.MILLISECONDS.toNanos(QwpWebSocketSender.DEFAULT_SCHEMA_TTL_MILLIS);
     @Rule
     public final TemporaryFolder temporaryFolder = TemporaryFolder.builder().assureDeletion().build();
 
@@ -2700,6 +2700,172 @@ public class QwpSchemaSenderIntegrationTest {
     }
 
     @Test
+    public void testShortSchemaTtlRevalidatesBeforeDefault() throws Exception {
+        assertMemoryLeak(() -> {
+            long ttlNanos = TimeUnit.MILLISECONDS.toNanos(100L);
+            for (String mode : new String[]{"auto", "strict"}) {
+                SchemaHandler handler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 1, 1);
+                try (TestWebSocketServer server = schemaServer(handler);
+                     Sender sender = sender(server, "schema_mode=" + mode + ";schema_ttl_millis=100;")) {
+                    AtomicLong clock = new AtomicLong();
+                    ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
+                    sender.table("events").uuidColumn("id", 1, 2).atNow();
+                    Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 5_000));
+                    Assert.assertEquals(1, handler.describeRequests.get());
+
+                    clock.set(ttlNanos);
+                    sender.table("events");
+                    Assert.assertEquals(mode, 1, handler.describeRequests.get());
+
+                    clock.set(ttlNanos + 1);
+                    sender.table("events");
+                    Assert.assertEquals(mode, 2, handler.describeRequests.get());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLongAndUnboundedSchemaTtlSkipAgeRevalidation() throws Exception {
+        assertMemoryLeak(() -> {
+            SchemaHandler longHandler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 1, 1);
+            try (TestWebSocketServer server = schemaServer(longHandler);
+                 Sender sender = Sender.builder(Sender.Transport.WEBSOCKET)
+                         .address("localhost:" + server.getPort())
+                         .schemaTtlMillis(60_000L)
+                         .autoFlushRows(Integer.MAX_VALUE)
+                         .autoFlushBytes(0)
+                         .autoFlushIntervalMillis(Integer.MAX_VALUE - 1)
+                         .closeFlushTimeoutMillis(0)
+                         .build()) {
+                AtomicLong clock = new AtomicLong();
+                ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
+                sender.table("events").uuidColumn("id", 1, 2).atNow();
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 5_000));
+                Assert.assertEquals(1, longHandler.describeRequests.get());
+
+                long ttlNanos = TimeUnit.MILLISECONDS.toNanos(60_000L);
+                clock.set(TimeUnit.SECONDS.toNanos(10));
+                sender.table("events");
+                Assert.assertEquals(1, longHandler.describeRequests.get());
+
+                clock.set(ttlNanos);
+                sender.table("events");
+                Assert.assertEquals(1, longHandler.describeRequests.get());
+
+                clock.set(ttlNanos + 1);
+                sender.table("events");
+                Assert.assertEquals(2, longHandler.describeRequests.get());
+            }
+
+            SchemaHandler unboundedHandler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 1, 1);
+            try (TestWebSocketServer server = schemaServer(unboundedHandler);
+                 Sender sender = sender(server, "schema_ttl_millis=" + Long.MAX_VALUE + ";")) {
+                AtomicLong clock = new AtomicLong();
+                ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
+                sender.table("events").uuidColumn("id", 1, 2).atNow();
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 5_000));
+                Assert.assertEquals(1, unboundedHandler.describeRequests.get());
+
+                clock.set(TimeUnit.DAYS.toNanos(3650));
+                sender.table("events").uuidColumn("id", 3, 4).atNow();
+                Assert.assertEquals(1, unboundedHandler.describeRequests.get());
+            }
+        });
+    }
+
+    @Test
+    public void testLongSchemaTtlKeepsOneSecondRejectionRecheck() throws Exception {
+        assertMemoryLeak(() -> {
+            SchemaHandler handler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 1, 1);
+            try (TestWebSocketServer server = schemaServer(handler);
+                 Sender sender = sender(server, "schema_ttl_millis=" + Long.MAX_VALUE + ";")) {
+                AtomicLong clock = new AtomicLong();
+                ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
+                sender.table("events").uuidColumn("id", 1, 2).atNow();
+                Assert.assertEquals(1, handler.describeRequests.get());
+
+                Assert.assertThrows(LineSenderSchemaException.class,
+                        () -> sender.table("events").stringColumn("id", "not-a-uuid"));
+                Assert.assertEquals(2, handler.describeRequests.get());
+
+                clock.set(SCHEMA_MAX_AGE_NANOS);
+                Assert.assertThrows(LineSenderSchemaException.class,
+                        () -> sender.table("events").stringColumn("id", "not-a-uuid"));
+                Assert.assertEquals(2, handler.describeRequests.get());
+
+                clock.set(SCHEMA_MAX_AGE_NANOS + 1);
+                Assert.assertThrows(LineSenderSchemaException.class,
+                        () -> sender.table("events").stringColumn("id", "not-a-uuid"));
+                Assert.assertEquals(3, handler.describeRequests.get());
+            }
+        });
+    }
+
+    @Test
+    public void testLongSchemaTtlKeepsOneSecondColdLookupBackoff() throws Exception {
+        assertMemoryLeak(() -> {
+            SchemaHandler handler = new SchemaHandler(QwpSchemaProtocol.RESULT_UNAVAILABLE, 1, 1);
+            try (TestWebSocketServer server = schemaServer(handler);
+                 Sender sender = sender(server, "schema_mode=auto;schema_ttl_millis=60000;")) {
+                AtomicLong clock = new AtomicLong();
+                ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
+                sender.table("events").stringColumn("id", "legacy").atNow();
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 5_000));
+                Assert.assertEquals(1, handler.describeRequests.get());
+
+                clock.set(SCHEMA_MAX_AGE_NANOS);
+                sender.table("events").stringColumn("id", "legacy2").atNow();
+                Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 5_000));
+                Assert.assertEquals(1, handler.describeRequests.get());
+
+                handler.result = QwpSchemaProtocol.RESULT_KNOWN;
+                clock.set(SCHEMA_MAX_AGE_NANOS + 1);
+                sender.table("events").uuidColumn("id", 1, 2).atNow();
+                Assert.assertEquals(2, handler.describeRequests.get());
+            }
+        });
+    }
+
+    @Test
+    public void testFailedRevalidationBackoffCapsAtOneSecondAndRespectsShorterTtl() throws Exception {
+        assertMemoryLeak(() -> {
+            long[][] cases = {
+                    {60_000L, 1_000L},
+                    {100L, 100L},
+            };
+            for (long[] tc : cases) {
+                long ttlMillis = tc[0];
+                long expectedBackoffNanos = TimeUnit.MILLISECONDS.toNanos(tc[1]);
+                long ttlNanos = TimeUnit.MILLISECONDS.toNanos(ttlMillis);
+                SchemaHandler handler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 1, 1);
+                try (TestWebSocketServer server = schemaServer(handler);
+                     Sender sender = sender(server, "schema_ttl_millis=" + ttlMillis + ";")) {
+                    AtomicLong clock = new AtomicLong();
+                    ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
+                    sender.table("events").uuidColumn("id", 1, 2).atNow();
+                    Assert.assertTrue(sender.awaitAckedFsn(sender.flushAndGetSequence(), 5_000));
+                    Assert.assertEquals(1, handler.describeRequests.get());
+
+                    handler.result = QwpSchemaProtocol.RESULT_UNAVAILABLE;
+                    clock.set(ttlNanos + 1);
+                    sender.table("events");
+                    Assert.assertEquals(2, handler.describeRequests.get());
+
+                    clock.set(ttlNanos + 1 + expectedBackoffNanos);
+                    sender.table("events");
+                    Assert.assertEquals(2, handler.describeRequests.get());
+
+                    handler.result = QwpSchemaProtocol.RESULT_KNOWN;
+                    clock.set(ttlNanos + 2 + expectedBackoffNanos);
+                    sender.table("events");
+                    Assert.assertEquals(3, handler.describeRequests.get());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testAgedSchemaIsLookedUpAgainAtNextBatch() throws Exception {
         assertMemoryLeak(() -> {
             SchemaHandler handler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 1, 1);
@@ -4996,9 +5162,13 @@ public class QwpSchemaSenderIntegrationTest {
     }
 
     private static Sender sender(TestWebSocketServer server) {
+        return sender(server, "");
+    }
+
+    private static Sender sender(TestWebSocketServer server, String extraConfig) {
         return frozenClock(Sender.fromConfig("ws::addr=localhost:" + server.getPort()
                 + ";auto_flush_rows=2147483647;auto_flush_bytes=0;auto_flush_interval=2147483646;"
-                + "close_flush_timeout_millis=0;"));
+                + "close_flush_timeout_millis=0;" + extraConfig));
     }
 
     private static final class DecimalTextVector {

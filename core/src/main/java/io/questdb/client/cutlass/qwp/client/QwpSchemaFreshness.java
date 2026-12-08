@@ -150,15 +150,30 @@ public final class QwpSchemaFreshness {
     }
 
     /**
-     * Reports whether the snapshot needs a re-check at {@code nowNanos}: no
-     * confirmation lies within {@code maxAgeNanos}, and no failed check on
-     * {@code connectionEpoch} still defers retries. A waiting frame that
-     * {@code okFsn} covers confirms the snapshot first.
+     * Same as {@link #isExpired(long, long, long, long, long)} with
+     * {@code maxAgeNanos} as the failed-check deferral floor.
      */
     public boolean isExpired(long nowNanos, long maxAgeNanos, long okFsn, long connectionEpoch) {
+        return isExpired(nowNanos, maxAgeNanos, maxAgeNanos, okFsn, connectionEpoch);
+    }
+
+    /**
+     * Reports whether the snapshot needs a re-check at {@code nowNanos}: no
+     * confirmation lies within {@code maxAgeNanos}, and no failed check on
+     * {@code connectionEpoch} still defers retries using {@code deferralFloorNanos}
+     * as the minimum failed-check backoff. A waiting frame that {@code okFsn}
+     * covers confirms the snapshot first.
+     */
+    public boolean isExpired(
+            long nowNanos,
+            long maxAgeNanos,
+            long deferralFloorNanos,
+            long okFsn,
+            long connectionEpoch
+    ) {
         confirmCoveredFrame(okFsn);
         return (!hasConfirmation || nowNanos - confirmedNanos > maxAgeNanos)
-                && !isCheckDeferred(nowNanos, maxAgeNanos, connectionEpoch);
+                && !isCheckDeferred(nowNanos, deferralFloorNanos, connectionEpoch);
     }
 
     public boolean hasPendingSchemaRefresh() {

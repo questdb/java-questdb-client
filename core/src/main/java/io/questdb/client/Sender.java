@@ -983,10 +983,11 @@ public interface Sender extends Closeable, ArraySender<Sender> {
      * {@code ALTER TABLE ... ALTER COLUMN ... TYPE}, in its reply to a batch
      * that writes the table; a reply without one confirms the cached schema.
      * While the connection is up, a batch looks up again a schema the server has
-     * not confirmed for one second, which costs it one round trip. Rows converted
-     * before the sender learns of a change keep the old wire type: rows sent
-     * before the reply arrives, rows written within that second, and rows
-     * written while the connection is down. The server accepts those rows only
+     * not confirmed for {@code schema_ttl_millis} (default 1 s), which costs it
+     * one round trip. Rows converted before the sender learns of a change keep
+     * the old wire type: rows sent before the reply arrives, rows written within
+     * that TTL, and rows written while the connection is down. The server accepts
+     * those rows only
      * when it supports converting the old wire type to the altered column type
      * (for example, FLOAT into a column widened to DOUBLE) and rejects the batch
      * otherwise.
@@ -1363,6 +1364,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         // only). null means "not set explicitly", which build() resolves to
         // AUTO.
         private SchemaMode schemaMode = null;
+        // How long a server-confirmed cached table schema stays fresh before
+        // the next batch re-validates with DESCRIBE while the wire is up.
+        private long schemaTtlMillis = PARAMETER_NOT_SET_EXPLICITLY;
         // Upper bound for one schema wait: the initial handshake, if still
         // pending, plus one DESCRIBE round trip. Reconnects consume the same
         // budget.
@@ -3098,6 +3102,25 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         }
 
         /**
+         * How long a cached table schema stays fresh without server confirmation
+         * before the next batch re-validates it with {@code DESCRIBE}. Default
+         * 1 s; {@code Long.MAX_VALUE} disables age-based re-validation (relying
+         * on ACK feedback and rejection re-checks, still rate-limited at 1 s).
+         * Acknowledged batches refresh the timestamp; expiry never evicts the
+         * cache while offline or backlogged. WebSocket only.
+         */
+        public LineSenderBuilder schemaTtlMillis(long millis) {
+            if (protocol != PARAMETER_NOT_SET_EXPLICITLY && protocol != PROTOCOL_WEBSOCKET) {
+                throw new LineSenderException("schema_ttl_millis is only supported for WebSocket transport");
+            }
+            if (millis <= 0) {
+                throw new LineSenderException("schema_ttl_millis must be > 0: ").put(millis);
+            }
+            this.schemaTtlMillis = millis;
+            return this;
+        }
+
+        /**
          * Per-lookup wait budget, including negotiation and reconnects.
          * Default 30 s; {@code Long.MAX_VALUE} waits indefinitely.
          * On timeout, {@link SchemaMode#AUTO} uses legacy encoding and
@@ -3835,6 +3858,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 actualInitialConnectMode = InitialConnectMode.OFF;
             }
             SchemaMode actualSchemaMode = schemaMode == null ? SchemaMode.AUTO : schemaMode;
+            long actualSchemaTtlMillis = schemaTtlMillis == PARAMETER_NOT_SET_EXPLICITLY
+                    ? QwpWebSocketSender.DEFAULT_SCHEMA_TTL_MILLIS
+                    : schemaTtlMillis;
             long actualSchemaWaitMillis = schemaWaitMillis == PARAMETER_NOT_SET_EXPLICITLY
                     ? QwpWebSocketSender.DEFAULT_SCHEMA_WAIT_MILLIS
                     : schemaWaitMillis;
@@ -3976,7 +4002,8 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                                 keepaliveIntervalMillis,
                                 ownedBy,
                                 actualSchemaMode,
-                                actualSchemaWaitMillis
+                                actualSchemaWaitMillis,
+                                actualSchemaTtlMillis
                         );
                     } catch (UnreplayableSlotException e) {
                         // The one failure build() recovers from. The slot's frames reference ids
@@ -4579,6 +4606,8 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     }
                     pos = getValue(configurationString, pos, sink, "schema_mode");
                     schemaMode(parseSchemaModeValue(sink));
+                } else if (Chars.equals("schema_ttl_millis", sink)) {
+                    throw new LineSenderException("schema_ttl_millis is only supported for WebSocket transport");
                 } else if (Chars.equals("schema_wait_millis", sink)) {
                     if (protocol != PROTOCOL_WEBSOCKET) {
                         throw new LineSenderException("schema_wait_millis is only supported for WebSocket transport");
@@ -4874,6 +4903,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 if (view.has("sf_append_deadline_millis")) {
                     sfAppendDeadlineMillis(wsLong(view, v, "sf_append_deadline_millis"));
                 }
+                if (view.has("schema_ttl_millis")) {
+                    schemaTtlMillis(wsLong(view, v, "schema_ttl_millis"));
+                }
                 if (view.has("schema_wait_millis")) {
                     schemaWaitMillis(wsLong(view, v, "schema_wait_millis"));
                 }
@@ -5080,6 +5112,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             m.put("sf_durability", sfDurability == null ? null : sfDurability.name());
             m.put("sf_append_deadline_millis", sfAppendDeadlineMillis);
             m.put("schema_mode", schemaMode == null ? null : schemaMode.name());
+            m.put("schema_ttl_millis", schemaTtlMillis);
             m.put("schema_wait_millis", schemaWaitMillis);
             m.put("sf_sync_interval_millis", sfSyncIntervalMillis);
             m.put("close_flush_timeout_millis", closeFlushTimeoutMillis);

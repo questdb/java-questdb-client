@@ -75,6 +75,7 @@ public class WsSenderConfigHonoredTest {
         assertHonored("durable_ack_keepalive_interval_millis=900", "durable_ack_keepalive_interval_millis", 900L);
         assertHonored("initial_connect_retry=async", "initial_connect_retry", "ASYNC");
         assertHonored("schema_mode=strict", "schema_mode", "STRICT");
+        assertHonored("schema_ttl_millis=5000", "schema_ttl_millis", 5000L);
         assertHonored("schema_wait_millis=1234", "schema_wait_millis", 1234L);
         assertHonored("keepalive_interval_millis=900", "keepalive_interval_millis", 900L);
         assertHonored("reconnect_max_duration_millis=12345", "reconnect_max_duration_millis", 12345L);

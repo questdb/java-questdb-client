@@ -241,6 +241,38 @@ public class QwpSchemaFreshnessTest {
     }
 
     @Test
+    public void testIsExpiredWithSeparateDeferralFloorAndUnboundedMaxAge() {
+        QwpSchemaFreshness freshness = new QwpSchemaFreshness();
+        freshness.confirm(100);
+
+        // Long.MAX_VALUE maxAgeNanos never expires after confirmation.
+        Assert.assertFalse(freshness.isExpired(100, Long.MAX_VALUE, MAX_AGE, -1, EPOCH));
+        Assert.assertFalse(freshness.isExpired(Long.MAX_VALUE, Long.MAX_VALUE, MAX_AGE, -1, EPOCH));
+
+        // Large TTL (60x) expires after 60 * MAX_AGE, and a failed check defers only
+        // by the shorter deferral floor (MAX_AGE), not the 60x TTL.
+        long largeTtl = 60 * MAX_AGE;
+        Assert.assertFalse(freshness.isExpired(100 + largeTtl, largeTtl, MAX_AGE, -1, EPOCH));
+        Assert.assertTrue(freshness.isExpired(101 + largeTtl, largeTtl, MAX_AGE, -1, EPOCH));
+
+        long failedAt = 200 + largeTtl;
+        freshness.deferCheck(failedAt, EPOCH);
+        Assert.assertFalse(freshness.isExpired(failedAt + MAX_AGE, largeTtl, MAX_AGE, -1, EPOCH));
+        Assert.assertTrue(freshness.isExpired(failedAt + MAX_AGE + 1, largeTtl, MAX_AGE, -1, EPOCH));
+
+        // Small TTL (< 1 s): failed check with short wait respects the smaller floor,
+        // while a longer wait duration still dominates via Math.max.
+        long smallTtl = 100;
+        freshness.deferCheck(failedAt + 10_000, 10, EPOCH);
+        Assert.assertFalse(freshness.isExpired(failedAt + 10_000 + smallTtl, smallTtl, smallTtl, -1, EPOCH));
+        Assert.assertTrue(freshness.isExpired(failedAt + 10_000 + smallTtl + 1, smallTtl, smallTtl, -1, EPOCH));
+
+        freshness.deferCheck(failedAt + 20_000, 500, EPOCH);
+        Assert.assertFalse(freshness.isExpired(failedAt + 20_000 + 500, smallTtl, smallTtl, -1, EPOCH));
+        Assert.assertTrue(freshness.isExpired(failedAt + 20_000 + 501, smallTtl, smallTtl, -1, EPOCH));
+    }
+
+    @Test
     public void testNeverConfirmedIsExpired() {
         QwpSchemaFreshness freshness = new QwpSchemaFreshness();
         Assert.assertTrue(freshness.isExpired(0, MAX_AGE, -1, EPOCH));
