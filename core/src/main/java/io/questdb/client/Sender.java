@@ -948,12 +948,13 @@ public interface Sender extends Closeable, ArraySender<Sender> {
      *   <li>{@link #AUTO} (default) — a row uses the strict schema contract
      *       whenever a schema is obtainable: from the batch's pinned snapshot,
      *       from the cache, or from a lookup that completes within
-     *       {@code schema_wait_millis} while the wire is up. Otherwise the row
+     *       {@code schema_wait_millis} while the wire is up and not backed up
+     *       behind a store-and-forward backlog. Otherwise the row
      *       uses the legacy conversion contract; schema unavailability never
-     *       fails a row. AUTO skips network schema waits while disconnected,
-     *       defers repeated failed cold lookups on the same connection for one
-     *       second (cleared immediately on reconnect), and logs a warning once
-     *       per table when falling back to legacy encoding. The server, not
+     *       fails a row. AUTO skips network schema waits while disconnected or
+     *       draining a backlog, defers repeated failed cold lookups on the same
+     *       connection for one second (cleared immediately on reconnect), and
+     *       logs a warning once per table when falling back to legacy encoding. The server, not
      *       the client, validates legacy rows, and values such as nanosecond
      *       timestamps use their legacy representation.</li>
      *   <li>{@link #STRICT} — requires schema-aware QWP and never encodes a row

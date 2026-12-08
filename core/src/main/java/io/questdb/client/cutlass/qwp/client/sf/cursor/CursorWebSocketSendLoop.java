@@ -655,6 +655,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     // Written after the ACK's schema feedback is applied.
     private volatile long highestOkFsn = -1L;
     private volatile long highestSchemaOkFsn = -1L;
+    // Highest engine FSN flushed to the socket on the current connection, or -1.
+    // trySendBatch() advances it after client.batchFlush(); setWireBaselineWithCatchUp() resets it.
+    private volatile long highestSentFsn = -1L;
     // Zero-progress recycle pacer (I/O thread only; survives reconnects).
     // Counts consecutive strike-EXEMPT recycles -- orderly closes
     // (NORMAL_CLOSURE/GOING_AWAY), non-orderly closes before any send on the
@@ -1466,6 +1469,13 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      */
     public long getHighestSchemaOkFsn() {
         return highestSchemaOkFsn;
+    }
+
+    /**
+     * Highest engine FSN written to the socket on the current connection, or -1.
+     */
+    public long getHighestSentFsn() {
+        return highestSentFsn;
     }
 
     /**
@@ -3461,6 +3471,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         // handleServerRejection can tell "only the catch-up went out" from "the
         // head data frame went out".
         dataFrameSentThisConnection = false;
+        highestSentFsn = replayStart - 1L;
         // Do not gate solely on isDeltaDictEnabled(): a recovered delta slot can
         // lose access to its side-file while its on-disk frames still start above
         // zero. hasReplayDictionaryDependency preserves that distinction while
@@ -4394,6 +4405,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             fail(t);
             return false;
         }
+        highestSentFsn = fsnAtZero + nextWireSeq - 1L;
         lastFrameOrPingNanos = System.nanoTime();
         counters.framesSent.addAndGet(batchFrames);
         if (batchReplayed > 0) {

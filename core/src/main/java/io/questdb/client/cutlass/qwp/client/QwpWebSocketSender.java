@@ -153,8 +153,8 @@ public class QwpWebSocketSender implements Sender {
     // user left connect_timeout unset. See effectiveConnectTimeoutMs.
     public static final int DEFAULT_BACKGROUND_CONNECT_TIMEOUT_MS = 15_000;
     // Upper bound for a row's first setter to wait on the initial handshake
-    // and a schema DESCRIBE round trip. A healthy lookup takes milliseconds;
-    // this only bounds a dead or still-connecting link.
+    // and a schema DESCRIBE round trip. A lookup on a caught-up wire takes
+    // milliseconds; this bounds a dead, slow, or still-connecting link.
     public static final long DEFAULT_SCHEMA_WAIT_MILLIS = 30_000L;
     // Default for symbol_dict_reset -- periodic symbol-dictionary recycling is
     // on by default so a long-lived sender's dictionary does not grow without
@@ -402,7 +402,11 @@ public class QwpWebSocketSender implements Sender {
     private SenderErrorHandler errorHandler = DefaultSenderErrorHandler.INSTANCE;
     private int errorInboxCapacity = SenderErrorDispatcher.DEFAULT_CAPACITY;
     private long firstPendingRowTimeNanos;
-    // Clock for the auto-flush age check only (sendRow / shouldAutoFlush).
+    // Clock for live send-backlog age detection (QwpSendBacklog), separate from
+    // nanoClock so tests that advance schema-freshness time on a fast wire do
+    // not simulate a stalled socket.
+    private LongSupplier backlogNanoClock = System::nanoTime;
+    // Clock for the auto-flush age check and schema-freshness tracking.
     // Test seam: setNanoClockForTesting swaps it to count or steer the reads.
     private LongSupplier nanoClock = System::nanoTime;
     // Additive offset applied to every user-visible FSN this sender reports
@@ -678,6 +682,7 @@ public class QwpWebSocketSender implements Sender {
     // resolveSchemaForCurrentTable().
     private Sender.SchemaMode schemaMode = Sender.SchemaMode.AUTO;
     private long schemaWaitMillis = DEFAULT_SCHEMA_WAIT_MILLIS;
+    private final QwpSendBacklog sendBacklog = new QwpSendBacklog();
     // Monotonic per-attempt counter snapshotted onto every connection event
     // fired from buildAndConnect. Counts every FOREGROUND endpoint try --
     // successes and failures alike -- across this sender's lifetime.
@@ -2810,6 +2815,11 @@ public class QwpWebSocketSender implements Sender {
     @TestOnly
     public void setChunkPublishFaultForTesting(Runnable fault) {
         this.chunkPublishFaultForTesting = fault;
+    }
+
+    @TestOnly
+    public void setBacklogNanoClockForTesting(LongSupplier backlogNanoClock) {
+        this.backlogNanoClock = backlogNanoClock == null ? System::nanoTime : backlogNanoClock;
     }
 
     @TestOnly
@@ -5696,9 +5706,10 @@ public class QwpWebSocketSender implements Sender {
         // The caller ran ensureConnected(), which installs a loop; the lookup after
         // this re-check dereferences it the same way.
         assert cursorSendLoop != null;
-        // A lookup on a wire that is down or replaying a backlog would stall behind
-        // the reconnect or replay. Keep the rejection due until the wire catches up.
-        if (!cursorSendLoop.isWireUp() || cursorSendLoop.isCatchingUp() || !cursorSendLoop.isSchemaEnabled()) {
+        // A lookup on a wire that is down, replaying a backlog, or backed up
+        // behind unsent/unacked frames would stall the producer. Keep the
+        // rejection due until the wire catches up.
+        if (!cursorSendLoop.isWireUp() || isWireBacklogged() || !cursorSendLoop.isSchemaEnabled()) {
             return false;
         }
         final long nowNanos = nanoClock.getAsLong();
@@ -5717,7 +5728,7 @@ public class QwpWebSocketSender implements Sender {
             deferFailedCheck(freshness, nowNanos, connectionEpoch);
             return false;
         }
-        freshness.confirm(nowNanos);
+        freshness.confirmRecheck(nanoClock.getAsLong());
         if (!isSnapshotOf(pinned, latest)) {
             freshness.markPendingSchemaRefresh();
             return true;
@@ -5735,9 +5746,9 @@ public class QwpWebSocketSender implements Sender {
      * for the first upgrade and then for the lookup within one
      * {@code schemaWaitMillis} budget, and lets lookup failures propagate. AUTO
      * never waits on a dead wire: before the first upgrade it takes the legacy
-     * contract outright, while the wire is down or replaying a backlog it
-     * consults only the cache, and
-     * a lookup that ends in {@code SCHEMA_UNAVAILABLE} (a drop under it, a timeout,
+     * contract outright, while the wire is down, replaying a backlog, or backed
+     * up behind unsent or unacknowledged frames it consults only the cache, and a
+     * lookup that ends in {@code SCHEMA_UNAVAILABLE} (a drop under it, a timeout,
      * a server-side unavailability) or {@code UNSUPPORTED_FEATURE} (an oversized
      * or unsupported schema response) selects the legacy contract instead of failing
      * the row. A failed cold lookup in AUTO defers retries on the same connection
@@ -5792,8 +5803,11 @@ public class QwpWebSocketSender implements Sender {
         if (cursorSendLoop.isCatchingUp()) {
             return peekCachedOrAutoFallback(key, "replay_catch_up");
         }
-        final long startNanos = System.nanoTime();
         final QwpSchemaResponse cached = cursorSendLoop.peekSchema(key);
+        if (cached == null && isLiveWireBacklogged()) {
+            return peekCachedOrAutoFallback(key, "send_backlog");
+        }
+        final long startNanos = System.nanoTime();
         final long connectionEpoch = cursorSendLoop.getConnectionEpoch();
         final QwpSchemaFreshness freshness = currentTableBuffer.getSchemaFreshness();
         final long checkStartNanos = nanoClock.getAsLong();
@@ -5839,9 +5853,10 @@ public class QwpWebSocketSender implements Sender {
 
     /**
      * Returns {@code cached} if the server confirmed it within
-     * {@link #SCHEMA_MAX_AGE_MILLIS} or the wire is down or replaying a backlog.
-     * Otherwise looks the table up, which confirms the result as of the moment
-     * before the request.
+     * {@link #SCHEMA_MAX_AGE_MILLIS} or the wire is down, replaying a backlog,
+     * or backed up behind unsent or unacknowledged frames. Otherwise looks the
+     * table up and confirms the result as of the lookup's completion so a wait
+     * past the age limit does not leave the schema immediately stale again.
      * <p>
      * A lookup that fails with {@code SCHEMA_UNAVAILABLE} says nothing about the
      * schema: the batch keeps the cached entry, and the next re-check waits out the
@@ -5862,12 +5877,12 @@ public class QwpWebSocketSender implements Sender {
         if (cached != null
                 && (!freshness.isExpired(nowNanos, SCHEMA_MAX_AGE_NANOS, schemaOkFsn(), connectionEpoch)
                 || !cursorSendLoop.isWireUp()
-                || cursorSendLoop.isCatchingUp())) {
+                || isWireBacklogged())) {
             return cached;
         }
         try {
             QwpSchemaResponse fresh = cursorSendLoop.revalidateSchema(key, remainingSchemaMillis(startNanos, budgetNanos));
-            freshness.confirm(nowNanos);
+            freshness.confirm(nanoClock.getAsLong());
             return fresh;
         } catch (LineSenderSchemaException e) {
             if (e.getReason() == LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE) {
@@ -5960,7 +5975,7 @@ public class QwpWebSocketSender implements Sender {
             freshness.markPendingSchemaRefresh();
             return schemaChangedException(tableBuffer.getTableName(), binding.getColumnName(rejectedColumnIndex));
         }
-        if (!loop.isWireUp() || loop.isCatchingUp() || !loop.isSchemaEnabled()) {
+        if (!loop.isWireUp() || isWireBacklogged() || !loop.isSchemaEnabled()) {
             freshness.onRowRejected();
             return null;
         }
@@ -5980,7 +5995,7 @@ public class QwpWebSocketSender implements Sender {
             freshness.onRowRejected();
             return null;
         }
-        freshness.confirm(nowNanos);
+        freshness.confirmRecheck(nanoClock.getAsLong());
         if (!binding.isColumnUnchangedIn(latest, rejectedColumnIndex)) {
             freshness.markPendingSchemaRefresh();
             return schemaChangedException(tableBuffer.getTableName(), binding.getColumnName(rejectedColumnIndex));
@@ -6419,6 +6434,36 @@ public class QwpWebSocketSender implements Sender {
                 freshness.onFramePublished(frameFsn, schemaFlushNanos, okFsn);
             }
         }
+    }
+
+    private boolean isLiveWireBacklogged() {
+        CursorWebSocketSendLoop loop = cursorSendLoop;
+        assert loop != null && cursorEngine != null;
+        long publishedRaw = cursorEngine.publishedFsn();
+        long sentRaw = loop.getHighestSentFsn();
+        long unsentFrames = publishedRaw > sentRaw ? publishedRaw - sentRaw : 0L;
+        return sendBacklog.isBacklogged(
+                backlogNanoClock.getAsLong(),
+                okFsn(),
+                unsentFrames,
+                loop.getConnectionEpoch()
+        );
+    }
+
+    private boolean isWireBacklogged() {
+        return cursorSendLoop.isCatchingUp() || isLiveWireBacklogged();
+    }
+
+    /**
+     * Highest external FSN acknowledged at the OK level across both legacy and
+     * schema-enabled connections, or -1. {@link #sendBacklog} reads this so
+     * frames acknowledged on a legacy server clear before a failover to a
+     * schema-enabled peer.
+     */
+    private long okFsn() {
+        CursorWebSocketSendLoop loop = cursorSendLoop;
+        long ok = loop != null ? loop.getHighestOkFsn() : -1L;
+        return ok < 0 ? lastRecycleDurableFsn : Math.max(lastRecycleDurableFsn, fsnEpochBase + ok);
     }
 
     /**
@@ -8015,8 +8060,11 @@ public class QwpWebSocketSender implements Sender {
         // (durable mmap append, returns once published).
         try {
             toSend.markSending();
-            cursorEngine.appendBlocking(toSend.getBufferPtr(), toSend.getBufferPos());
+            long fsn = cursorEngine.appendBlocking(toSend.getBufferPtr(), toSend.getBufferPos());
             toSend.markRecycled();
+            if (schemaMode != Sender.SchemaMode.OFF) {
+                sendBacklog.onFramePublished(fsnEpochBase + fsn, backlogNanoClock.getAsLong(), okFsn());
+            }
         } catch (Throwable t) {
             // appendBlocking failed synchronously on the user thread — the
             // payload never reached the engine, so no I/O thread will

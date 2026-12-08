@@ -32,9 +32,9 @@ package io.questdb.client.cutlass.qwp.client;
  * The server reports a change in its reply to a frame that writes the table,
  * and the client applies that feedback before it advances the OK watermark.
  * Once the watermark covers such a frame, the cached snapshot was current when
- * the frame was flushed. A DESCRIBE confirms the snapshot as of the moment
- * before its request. Both times precede the server's read of the schema, so
- * the computed age never understates the real one.
+ * the frame was flushed. A DESCRIBE confirms the snapshot when its reply
+ * arrives, so a lookup that waited past the age limit does not leave the
+ * snapshot immediately stale on the next batch.
  * <p>
  * One frame at a time waits for confirmation, the oldest uncovered one, since
  * its reply arrives first. Frames published while it waits are not recorded.
@@ -92,6 +92,19 @@ public final class QwpSchemaFreshness {
         if (!hasConfirmation || nanos - confirmedNanos > 0) {
             confirmedNanos = nanos;
             hasConfirmation = true;
+        }
+    }
+
+    /**
+     * Records that a rejection-triggered DESCRIBE completed at {@code nanos},
+     * confirming the snapshot and anchoring the rate-limit interval from
+     * completion so a slow lookup does not trigger another immediately.
+     */
+    public void confirmRecheck(long nanos) {
+        confirm(nanos);
+        if (!hasRechecked || nanos - recheckNanos > 0) {
+            recheckNanos = nanos;
+            hasRechecked = true;
         }
     }
 

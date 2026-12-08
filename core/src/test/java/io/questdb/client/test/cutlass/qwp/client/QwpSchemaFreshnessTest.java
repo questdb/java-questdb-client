@@ -72,6 +72,24 @@ public class QwpSchemaFreshnessTest {
     }
 
     @Test
+    public void testConfirmRecheckConfirmsAndAnchorsRateLimitFromCompletion() {
+        QwpSchemaFreshness freshness = new QwpSchemaFreshness();
+        Assert.assertTrue(freshness.tryTakeRecheck(100, MAX_AGE, EPOCH));
+        // Slow lookup completed 2 * MAX_AGE later.
+        long completedAt = 100 + 2 * MAX_AGE;
+        freshness.confirmRecheck(completedAt);
+        Assert.assertFalse(freshness.isExpired(completedAt + MAX_AGE, MAX_AGE, -1, EPOCH));
+        Assert.assertTrue(freshness.isExpired(completedAt + MAX_AGE + 1, MAX_AGE, -1, EPOCH));
+        Assert.assertFalse(freshness.tryTakeRecheck(completedAt + MAX_AGE, MAX_AGE, EPOCH));
+        Assert.assertTrue(freshness.takeRecheck(completedAt + MAX_AGE + 1, MAX_AGE, EPOCH));
+
+        // Earlier completion timestamp never regresses recheckNanos.
+        freshness.confirmRecheck(completedAt);
+        Assert.assertFalse(freshness.tryTakeRecheck(completedAt + MAX_AGE + 1 + MAX_AGE, MAX_AGE, EPOCH));
+        Assert.assertTrue(freshness.takeRecheck(completedAt + MAX_AGE + 1 + MAX_AGE + 1, MAX_AGE, EPOCH));
+    }
+
+    @Test
     public void testConfirmationsSurviveClockWrap() {
         QwpSchemaFreshness freshness = new QwpSchemaFreshness();
         freshness.confirm(Long.MAX_VALUE - 10);
