@@ -34,7 +34,7 @@ final class QwpSchemaCoordinator {
     private final HashMap<String, QwpSchemaResponse> cache = new HashMap<>();
     // Ends the I/O loop's idle wait; see resolve().
     private final Runnable ioWakeup;
-    private volatile boolean closed;
+    private volatile boolean isClosed;
     private volatile boolean hasPendingRequest;
     private boolean isAbandonOnDisconnectByDefault;
     private boolean isWireUp;
@@ -76,7 +76,7 @@ final class QwpSchemaCoordinator {
         final String key = normalize(tableName);
         final long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
         synchronized (this) {
-            if (closed) {
+            if (isClosed) {
                 throw failure(SCHEMA_UNAVAILABLE, key, "schema coordinator is closed");
             }
             if (lookup == LOOKUP_CACHED) {
@@ -105,7 +105,7 @@ final class QwpSchemaCoordinator {
             // request or gets this wake. The wake ends only the idle wait, never a
             // reconnect backoff.
             ioWakeup.run();
-            while (!own.done) {
+            while (!own.isDone) {
                 try {
                     await(own, key);
                 } catch (LineSenderSchemaException e) {
@@ -125,7 +125,7 @@ final class QwpSchemaCoordinator {
     }
 
     synchronized Request requestToSend(WebSocketClient client) {
-        if (request == null || request.done || request.sentClient != null) {
+        if (request == null || request.isDone || request.sentClient != null) {
             return null;
         }
         if (request.remainingNanos() <= 0) {
@@ -156,18 +156,18 @@ final class QwpSchemaCoordinator {
      * the I/O thread's idle wait on their own.
      */
     synchronized boolean hasUnsentRequest() {
-        return request != null && !request.done && request.sentClient == null;
+        return request != null && !request.isDone && request.sentClient == null;
     }
 
     synchronized boolean isLiveResponse(WebSocketClient client, long requestId) {
         Request current = request;
-        return current != null && !current.done && current.sentClient == client
+        return current != null && !current.isDone && current.sentClient == client
                 && current.id == requestId && current.remainingNanos() > 0;
     }
 
     synchronized void completeResponse(WebSocketClient client, QwpSchemaResponse response) {
         Request current = request;
-        if (current == null || current.done || current.sentClient != client
+        if (current == null || current.isDone || current.sentClient != client
                 || current.id != response.getRequestId()) {
             return;
         }
@@ -198,7 +198,7 @@ final class QwpSchemaCoordinator {
     }
 
     synchronized void fail(Request own, LineSenderSchemaException.Reason reason, String detail) {
-        if (request == own && !own.done) {
+        if (request == own && !own.isDone) {
             complete(own, null, failure(reason, own.key, detail));
         }
     }
@@ -211,7 +211,7 @@ final class QwpSchemaCoordinator {
             QwpSchemaResponse schema = feedback.getSchemaUpdate(i);
             String key = normalize(feedback.getSchemaUpdateTableName(i));
             synchronized (this) {
-                if (closed) {
+                if (isClosed) {
                     return;
                 }
                 if (isCacheable(schema.getResult())) {
@@ -240,7 +240,7 @@ final class QwpSchemaCoordinator {
      */
     synchronized void connectionLost(WebSocketClient client) {
         isWireUp = false;
-        if (request == null || request.done) {
+        if (request == null || request.isDone) {
             return;
         }
         if (shouldAbandonOnDisconnect(request.isAbandonOnDisconnect, request.isRevalidation, request.key)) {
@@ -260,7 +260,7 @@ final class QwpSchemaCoordinator {
      * or {@code null}. Never sends a request and never waits.
      */
     synchronized QwpSchemaResponse peek(CharSequence tableName) {
-        if (closed) {
+        if (isClosed) {
             return null;
         }
         return cache.get(normalize(tableName));
@@ -287,21 +287,21 @@ final class QwpSchemaCoordinator {
      * the new connection refreshes any entry that went stale meanwhile.
      */
     synchronized void importCache(Map<String, QwpSchemaResponse> source) {
-        if (!closed) {
+        if (!isClosed) {
             cache.putAll(source);
         }
     }
 
     synchronized void clearCache() {
-        if (!closed) {
+        if (!isClosed) {
             cache.clear();
         }
     }
 
     synchronized void close() {
-        // Keeps the cache: every read path checks closed first, and a
+        // Keeps the cache: every read path checks isClosed first, and a
         // symbol-dictionary recycle exports the entries after close.
-        closed = true;
+        isClosed = true;
         if (request != null) {
             complete(request, null, failure(SCHEMA_UNAVAILABLE, request.key, "schema coordinator is closed"));
         }
@@ -363,7 +363,7 @@ final class QwpSchemaCoordinator {
     private void complete(Request own, QwpSchemaResponse response, LineSenderSchemaException error) {
         own.response = response;
         own.error = error;
-        own.done = true;
+        own.isDone = true;
         if (request == own) {
             request = null;
             hasPendingRequest = false;
@@ -387,7 +387,7 @@ final class QwpSchemaCoordinator {
         final String key;
         final String tableName;
         byte[] message;
-        boolean done;
+        boolean isDone;
         LineSenderSchemaException error;
         QwpSchemaResponse response;
         WebSocketClient sentClient;

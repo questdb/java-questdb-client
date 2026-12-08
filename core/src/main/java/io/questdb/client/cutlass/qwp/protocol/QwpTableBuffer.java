@@ -784,7 +784,7 @@ public class QwpTableBuffer implements QuietCloseable {
         private OffHeapAppendMemory dataBuffer;
         // Decimal storage
         private byte decimalScale = -1;
-        private boolean schemaDecimalScaleLocked;
+        private boolean isSchemaDecimalScaleLocked;
         // Schema column index the binding resolved this column to, -1 when the
         // schema lacks it, or SCHEMA_UNRESOLVED before any binding resolved it.
         private int schemaIndex = SCHEMA_UNRESOLVED;
@@ -1777,7 +1777,7 @@ public class QwpTableBuffer implements QuietCloseable {
             maxGlobalSymbolId = -1;
             arrayShapeOffset = 0;
             arrayDataOffset = 0;
-            if (!schemaDecimalScaleLocked) {
+            if (!isSchemaDecimalScaleLocked) {
                 decimalScale = -1;
             }
             // Preserve geohashPrecision across batches and lock it once set so a
@@ -2146,18 +2146,18 @@ public class QwpTableBuffer implements QuietCloseable {
         }
 
         private void lockSchemaDecimalScale(int targetScale) {
-            if (schemaDecimalScaleLocked) {
+            if (isSchemaDecimalScaleLocked) {
                 if ((decimalScale & 0xFF) != targetScale) {
                     throw new IllegalStateException("schema decimal scale changed");
                 }
                 return;
             }
             decimalScale = (byte) targetScale;
-            schemaDecimalScaleLocked = true;
+            isSchemaDecimalScaleLocked = true;
         }
 
         private void resetEmptyMetadata() {
-            if (!schemaDecimalScaleLocked) {
+            if (!isSchemaDecimalScaleLocked) {
                 decimalScale = -1;
             }
             if (!isGeoHashPrecisionLocked) {

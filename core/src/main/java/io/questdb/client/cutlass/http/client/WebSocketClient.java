@@ -163,7 +163,7 @@ public abstract class WebSocketClient implements QuietCloseable {
     private int qwpDurableAckTiers = DurableAckTiers.NONE;
     // Sent as X-QWP-Request-Schema: true. Off by default; QwpWebSocketSender
     // turns it on unless schema_mode=off.
-    private boolean qwpRequestSchema;
+    private boolean isQwpRequestSchema;
     // Receive buffer (native memory)
     private long recvBufPtr;
     private int recvBufSize;
@@ -181,7 +181,7 @@ public abstract class WebSocketClient implements QuietCloseable {
     // durable-ack-driven trim. Absence (after requesting tiers via
     // setQwpDurableAckTiers) is the early-fail signal.
     private boolean serverDurableAckEnabled;
-    private boolean serverQwpSchemaEnabled;
+    private boolean isServerQwpSchemaEnabled;
     // Server's hard cap on ingest QWP message payload bytes, extracted from
     // X-QWP-Max-Batch-Size on the 101 upgrade response. 0 when the server did
     // not advertise the header (older builds), in which case the sender falls
@@ -397,7 +397,7 @@ public abstract class WebSocketClient implements QuietCloseable {
     public void disconnect() {
         Misc.free(socket);
         upgraded = false;
-        serverQwpSchemaEnabled = false;
+        isServerQwpSchemaEnabled = false;
         host = null;
         port = 0;
         recvPos = 0;
@@ -548,7 +548,7 @@ public abstract class WebSocketClient implements QuietCloseable {
 
     /** Returns whether a requested schema extension was confirmed by this connection. */
     public boolean isQwpSchemaEnabled() {
-        return serverQwpSchemaEnabled;
+        return isServerQwpSchemaEnabled;
     }
 
     /**
@@ -770,7 +770,7 @@ public abstract class WebSocketClient implements QuietCloseable {
      * no way to turn the request off again.
      */
     public void requestQwpSchema() {
-        this.qwpRequestSchema = true;
+        this.isQwpRequestSchema = true;
     }
 
     /**
@@ -839,7 +839,7 @@ public abstract class WebSocketClient implements QuietCloseable {
         upgradeRejectWwwAuthenticate = null;
         upgradeRejectZone = null;
         upgradeStatusCode = 0;
-        serverQwpSchemaEnabled = false;
+        isServerQwpSchemaEnabled = false;
 
         // Generate random key
         byte[] keyBytes = new byte[16];
@@ -889,7 +889,7 @@ public abstract class WebSocketClient implements QuietCloseable {
             sendBuffer.putAscii(DurableAckTiers.requestHeaderValue(qwpDurableAckTiers));
             sendBuffer.putAscii("\r\n");
         }
-        if (qwpRequestSchema) {
+        if (isQwpRequestSchema) {
             sendBuffer.putAscii("X-QWP-Request-Schema: true\r\n");
         }
         if (qwpOwnedByHeaderValue != null) {
@@ -1702,12 +1702,12 @@ public abstract class WebSocketClient implements QuietCloseable {
         // An absent confirmation means an older server. A present value is a
         // protocol assertion, so a requested handshake must reject anything
         // other than the single defined value instead of treating it as legacy.
-        if (qwpRequestSchema) {
+        if (isQwpRequestSchema) {
             String schemaValue = extractUniqueHeaderValue(response, QWP_SCHEMA_HEADER_NAME);
             if (schemaValue != null && !schemaValue.equalsIgnoreCase(QWP_SCHEMA_ENABLED_VALUE)) {
                 throw new HttpClientException("Invalid X-QWP-Schema header value: ").put(schemaValue);
             }
-            serverQwpSchemaEnabled = schemaValue != null;
+            isServerQwpSchemaEnabled = schemaValue != null;
         }
 
         // Extract X-QWP-Max-Batch-Size (optional). Older servers omit it; the

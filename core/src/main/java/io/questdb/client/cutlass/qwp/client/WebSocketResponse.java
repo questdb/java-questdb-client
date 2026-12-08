@@ -125,7 +125,7 @@ public class WebSocketResponse {
     private String errorMessage;
     private int errorMessageUtf8Length;
     private long sequence;
-    private boolean schemaInvalidation;
+    private boolean isSchemaInvalidation;
     private byte status;
 
     public WebSocketResponse() {
@@ -302,7 +302,7 @@ public class WebSocketResponse {
     }
 
     public boolean isSchemaInvalidation() {
-        return schemaInvalidation;
+        return isSchemaInvalidation;
     }
 
     /**
@@ -353,7 +353,7 @@ public class WebSocketResponse {
         tableSeqTxns.clear();
         schemaUpdateTableNames.clear();
         schemaUpdates.clear();
-        schemaInvalidation = false;
+        isSchemaInvalidation = false;
 
         if (length < 1) {
             return false;
@@ -528,7 +528,7 @@ public class WebSocketResponse {
             if (offset != length) {
                 return false;
             }
-            schemaInvalidation = true;
+            isSchemaInvalidation = true;
             return true;
         }
         if (length - offset < 2) {

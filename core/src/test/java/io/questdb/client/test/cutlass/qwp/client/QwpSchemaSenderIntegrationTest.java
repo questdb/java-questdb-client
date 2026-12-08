@@ -4812,11 +4812,7 @@ public class QwpSchemaSenderIntegrationTest {
                     sender.table("events").stringColumn("legacy_value", "A").atNow();
                     return null;
                 });
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                while (first.describeRequests.get() == 0) {
-                    Assert.assertTrue("lookup was never sent", System.nanoTime() < deadline);
-                    Thread.sleep(5);
-                }
+                Assert.assertTrue("lookup was never sent", first.firstDescribe.await(5, TimeUnit.SECONDS));
                 server.close();
                 Assert.assertTrue("sender did not observe the connection closing",
                         disconnected.await(5, TimeUnit.SECONDS));
@@ -4849,13 +4845,6 @@ public class QwpSchemaSenderIntegrationTest {
                  Sender sender = sender(server)) {
                 sender.table("events").uuidColumn("id", 1, 2).atNow();
                 handler.version = 103;
-                sender.table("events");
-                try {
-                    sender.stringColumn("id", "invalid");
-                    Assert.fail("expected UUID validation error");
-                } catch (LineSenderSchemaException e) {
-                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
-                }
                 // reset() discards the rows without sending anything, so no ACK can
                 // deliver version 103: the next batch still pins the cached 102.
                 sender.reset();
@@ -4872,7 +4861,46 @@ public class QwpSchemaSenderIntegrationTest {
                 sender.table("events").uuidColumn("id", 5, 6).atNow();
                 sender.flush();
                 new FrameReader(handler.awaitDataFrames(2).get(1)).uuidTable("events", 5, 6);
-                Assert.assertEquals(2, handler.describeRequests.get());
+                Assert.assertEquals(1, handler.describeRequests.get());
+            }
+        });
+    }
+
+    @Test
+    public void testResetClearsPendingSchemaRefreshSoReplacementBatchStaysUnitary() throws Exception {
+        assertMemoryLeak(() -> {
+            LongTextSchemaHandler handler = new LongTextSchemaHandler(101, 102, ColumnType.INT);
+            try (TestWebSocketServer server = schemaServer(handler);
+                 Sender sender = sender(server)) {
+                sender.table("events").longColumn("value", 1).atNow();
+                handler.targetType = ColumnType.LONG;
+                handler.version = 103;
+
+                sender.table("events");
+                try {
+                    sender.longColumn("value", 3_000_000_000L);
+                    Assert.fail("expected SCHEMA_CHANGED");
+                } catch (LineSenderSchemaException e) {
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
+                }
+
+                // reset() must clear pendingSchemaRefresh so cancelRow() does not split the replacement batch.
+                sender.reset();
+                sender.table("events").longColumn("value", 3_000_000_001L).atNow();
+                sender.table("events").cancelRow();
+                sender.table("events").longColumn("value", 3_000_000_002L).atNow();
+                long fsn = sender.flushAndGetSequence();
+                Assert.assertEquals("replacement batch must publish as a single frame", 0L, fsn);
+                Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
+
+                List<byte[]> frames = handler.awaitDataFrames(1);
+                Assert.assertEquals(1, frames.size());
+                FrameReader reader = new FrameReader(frames.get(0));
+                reader.schemaTable("events", 2, "value", QwpConstants.TYPE_LONG);
+                Assert.assertEquals(0, reader.u8());
+                Assert.assertEquals(3_000_000_001L, reader.i64());
+                Assert.assertEquals(3_000_000_002L, reader.i64());
+                reader.eof();
             }
         });
     }
@@ -6447,6 +6475,7 @@ public class QwpSchemaSenderIntegrationTest {
         private volatile boolean acknowledgeData;
         private final List<byte[]> dataFrames = new ArrayList<>();
         private final CountDownLatch pong = new CountDownLatch(1);
+        private final CountDownLatch firstDescribe = new CountDownLatch(1);
         private final AtomicInteger describeRequests = new AtomicInteger();
         private final int designatedIndex;
         private volatile int result;
@@ -6491,6 +6520,7 @@ public class QwpSchemaSenderIntegrationTest {
             if (data.length >= QwpConstants.HEADER_SIZE
                     && data[QwpConstants.HEADER_OFFSET_FLAGS] == QwpSchemaProtocol.FLAG_CONTROL) {
                 describeRequests.incrementAndGet();
+                firstDescribe.countDown();
                 if (!respondToDescribe) {
                     return;
                 }

@@ -56,10 +56,6 @@ public final class Compat {
     }
 
     /**
-     * Spin-loop pause hint. No-op on Java 8 — {@code Thread.onSpinWait()} does
-     * not exist there. The parallel Java 9+ variant delegates to it.
-     */
-    /**
      * Returns the most significant 64 bits of the 128-bit product of two longs.
      * Java 8 has no {@code Math.multiplyHigh()}, so this splits both operands
      * into 32-bit halves and reassembles the high word from the partial
@@ -78,6 +74,10 @@ public final class Compat {
         return x1 * y1 + z0 + (z1 >> 32);
     }
 
+    /**
+     * Spin-loop pause hint. No-op on Java 8 -- {@code Thread.onSpinWait()} does
+     * not exist there. The parallel Java 9+ variant delegates to it.
+     */
     public static void onSpinWait() {
     }
 }
