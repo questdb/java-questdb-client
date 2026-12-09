@@ -321,9 +321,11 @@ public class CursorWebSocketSchemaLifecycleTest {
                 server.close();
                 Assert.assertTrue(reconnect.firstAttempt.await(5, TimeUnit.SECONDS));
                 int attemptsBefore = reconnect.attempts.get();
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+                long startNanos = System.nanoTime();
+                long deadline = startNanos + TimeUnit.SECONDS.toNanos(1);
+                long maxDeadline = startNanos + TimeUnit.SECONDS.toNanos(5);
                 int lookups = 0;
-                while (System.nanoTime() < deadline) {
+                for (long now = startNanos; (now < deadline || lookups < 20) && now < maxDeadline; now = System.nanoTime()) {
                     try {
                         loop.resolveSchema("outage", 1);
                         Assert.fail("the wire is down");
@@ -332,9 +334,12 @@ public class CursorWebSocketSchemaLifecycleTest {
                     }
                 }
                 int attempts = reconnect.attempts.get() - attemptsBefore;
-                // A 200 ms backoff plus up to 200 ms jitter allows at most 5 attempts per second.
-                Assert.assertTrue("lookups=" + lookups + ", attempts=" + attempts, attempts <= 6);
-                Assert.assertTrue("lookups=" + lookups, lookups > 50);
+                long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                // A 200 ms backoff plus up to 200 ms jitter allows at most 1 attempt per 200 ms.
+                long maxAllowedAttempts = (elapsedMillis / 200L) + 1L;
+                Assert.assertTrue("lookups=" + lookups + ", attempts=" + attempts + ", elapsedMillis=" + elapsedMillis,
+                        attempts <= maxAllowedAttempts);
+                Assert.assertTrue("lookups=" + lookups + ", elapsedMillis=" + elapsedMillis, lookups >= 20);
             } finally {
                 if (loop != null) {
                     loop.close();

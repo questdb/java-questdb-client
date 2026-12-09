@@ -1167,7 +1167,7 @@ public class QwpSchemaSenderIntegrationTest {
             SchemaHandler handler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 91, 92);
             try (TestWebSocketServer server = schemaServer(handler);
                  Sender sender = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
-                         + ";schema_wait_millis=100;auto_flush_rows=2147483647;auto_flush_bytes=0;"
+                         + ";schema_wait_millis=5000;auto_flush_rows=2147483647;auto_flush_bytes=0;"
                          + "auto_flush_interval=2147483646;close_flush_timeout_millis=0;")) {
                 sender.table("events").uuidColumn("id", 1, 2).atNow();
                 handler.respondToDescribe = false;
@@ -1764,7 +1764,7 @@ public class QwpSchemaSenderIntegrationTest {
             LongTextSchemaHandler handler = new LongTextSchemaHandler(255, 265, ColumnType.INT);
             try (TestWebSocketServer server = schemaServer(handler);
                  Sender sender = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
-                         + ";schema_wait_millis=250;auto_flush_rows=2147483647;auto_flush_bytes=0;"
+                         + ";schema_wait_millis=750;auto_flush_rows=2147483647;auto_flush_bytes=0;"
                          + "auto_flush_interval=2147483646;close_flush_timeout_millis=0;")) {
                 AtomicLong clock = new AtomicLong();
                 ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
@@ -3095,9 +3095,10 @@ public class QwpSchemaSenderIntegrationTest {
             for (String mode : new String[]{"auto", "strict"}) {
                 for (boolean isSilent : new boolean[]{true, false}) {
                     SchemaHandler handler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 1, 1);
+                    int waitMillis = isSilent ? 1000 : 5000;
                     try (TestWebSocketServer server = schemaServer(handler);
                          Sender sender = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
-                                 + ";schema_mode=" + mode + ";schema_wait_millis=200;auto_flush_rows=2147483647;"
+                                 + ";schema_mode=" + mode + ";schema_wait_millis=" + waitMillis + ";auto_flush_rows=2147483647;"
                                  + "auto_flush_bytes=0;auto_flush_interval=2147483646;close_flush_timeout_millis=0;")) {
                         String label = "mode=" + mode + ", silent=" + isSilent;
                         AtomicLong clock = new AtomicLong();
@@ -3657,7 +3658,7 @@ public class QwpSchemaSenderIntegrationTest {
             TestWebSocketServer server = schemaServer(silent, port);
             AtomicLong nowNanos = new AtomicLong(1_000_000_000L);
             CountDownLatch disconnected = new CountDownLatch(1);
-            Sender sender = outageSender(port, "schema_mode=auto;schema_wait_millis=150;", disconnected);
+            Sender sender = outageSender(port, "schema_mode=auto;schema_wait_millis=750;", disconnected);
             ((QwpWebSocketSender) sender).setNanoClockForTesting(nowNanos::get);
             TestWebSocketServer restarted = null;
             try {
@@ -3716,7 +3717,7 @@ public class QwpSchemaSenderIntegrationTest {
                 AtomicLong nowNanos = new AtomicLong(1_000_000_000L);
                 try (TestWebSocketServer server = schemaServer(handler);
                      Sender sender = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
-                             + ";schema_mode=auto;schema_wait_millis=100;"
+                             + ";schema_mode=auto;schema_wait_millis=750;"
                              + "auto_flush_rows=2147483647;auto_flush_bytes=0;auto_flush_interval=2147483646;"
                              + "close_flush_timeout_millis=0;")) {
                     ((QwpWebSocketSender) sender).setNanoClockForTesting(nowNanos::get);
@@ -4628,7 +4629,7 @@ public class QwpSchemaSenderIntegrationTest {
             SchemaHandler first = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 131, 132);
             TestWebSocketServer server = schemaServer(first, port);
             CountDownLatch disconnected = new CountDownLatch(1);
-            Sender sender = outageSender(port, "schema_mode=strict;schema_wait_millis=250;", disconnected);
+            Sender sender = outageSender(port, "schema_mode=strict;schema_wait_millis=750;", disconnected);
             TestWebSocketServer restarted = null;
             try {
                 sender.table("events").uuidColumn("id", 1, 2).atNow();

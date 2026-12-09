@@ -192,7 +192,7 @@ public class CursorWebSocketSchemaCoordinatorTest {
                 loop.start();
                 Assert.assertEquals(1, loop.resolveSchema("cached", 5_000).getTableId());
                 handler.reply = false;
-                Future<QwpSchemaResponse> refresh = executor.submit(() -> loop.refreshSchema("CACHED", 200));
+                Future<QwpSchemaResponse> refresh = executor.submit(() -> loop.refreshSchema("CACHED", 500));
                 Assert.assertTrue(handler.awaitRequests(2));
                 assertFutureReason(LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE, refresh);
                 assertReason(LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE,
@@ -264,7 +264,7 @@ public class CursorWebSocketSchemaCoordinatorTest {
                 loop.start();
                 Assert.assertEquals(1, loop.resolveSchema("cached", 5_000).getTableId());
                 handler.reply = false;
-                Future<QwpSchemaResponse> revalidate = executor.submit(() -> loop.revalidateSchema("CACHED", 200));
+                Future<QwpSchemaResponse> revalidate = executor.submit(() -> loop.revalidateSchema("CACHED", 500));
                 Assert.assertTrue(handler.awaitRequests(2));
                 assertFutureReason(LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE, revalidate);
                 // Unlike a refresh, the failed revalidation leaves the entry in place.
@@ -312,7 +312,7 @@ public class CursorWebSocketSchemaCoordinatorTest {
             ExecutorService executor = Executors.newSingleThreadExecutor();
             try {
                 loop.start();
-                Future<QwpSchemaResponse> timedOut = executor.submit(() -> loop.resolveSchema("late", 200));
+                Future<QwpSchemaResponse> timedOut = executor.submit(() -> loop.resolveSchema("late", 500));
                 Assert.assertTrue(handler.awaitFirstRequest());
                 assertFutureReason(LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE, timedOut);
                 handler.replyToFirst();

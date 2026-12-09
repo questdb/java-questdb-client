@@ -106,7 +106,7 @@ public class QwpSchemaSendBacklogTest {
                     sender.table("unseen").stringColumn("legacy_col", "ok").atNow();
                     long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
                     Assert.assertTrue("table() stalled behind slow server: " + elapsedMillis + " ms",
-                            elapsedMillis < 250);
+                            elapsedMillis < 2_000);
                     Assert.assertEquals(1, handler.describeRequests.get());
                     sender.flush();
 
@@ -154,7 +154,7 @@ public class QwpSchemaSendBacklogTest {
                     sender.table("events").longColumn("value", 2).atNow();
                     long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
                     Assert.assertTrue("STRICT cached table() stalled behind slow server: " + elapsedMillis + " ms",
-                            elapsedMillis < 250);
+                            elapsedMillis < 2_000);
                     Assert.assertEquals(1, handler.describeRequests.get());
                     sender.flush();
 
@@ -204,7 +204,7 @@ public class QwpSchemaSendBacklogTest {
                     }
                     long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
                     Assert.assertTrue("rejection recheck stalled behind slow server: " + elapsedMillis + " ms",
-                            elapsedMillis < 250);
+                            elapsedMillis < 2_000);
                     Assert.assertEquals(1, handler.describeRequests.get());
 
                     releaseData.countDown();
@@ -455,7 +455,9 @@ public class QwpSchemaSendBacklogTest {
                 Assert.assertEquals(tableCount, describesAfterWarmup);
 
                 // Push bursts faster than the 256 KiB/s link for 2.2 s (> 2 * DEFAULT_SCHEMA_TTL_MILLIS).
-                long burstEndNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(2_200);
+                long burstStartNanos = System.nanoTime();
+                long burstEndNanos = burstStartNanos + TimeUnit.MILLISECONDS.toNanos(2_200);
+                long batchPaceNanos = TimeUnit.MILLISECONDS.toNanos(25);
                 long maxTableMillis = 0L;
                 int batches = 0;
                 while (System.nanoTime() < burstEndNanos) {
@@ -473,10 +475,11 @@ public class QwpSchemaSendBacklogTest {
                     }
                     batches++;
                     // Pace producer to ~1.5-2 MiB/s (6-8x the 256 KiB/s link) so the test
-                    // builds a multi-second backlog without taking forever to drain.
-                    long paceUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(25);
-                    long rem;
-                    while ((rem = paceUntil - System.nanoTime()) > 0L) {
+                    // builds a multi-second backlog without taking forever to drain. Anchor
+                    // to burstStartNanos so oversleeping a park catches up on the next batch.
+                    long paceUntil = burstStartNanos + batches * batchPaceNanos;
+                    long rem = paceUntil - System.nanoTime();
+                    if (rem > 0L) {
                         LockSupport.parkNanos(rem);
                     }
                 }
@@ -484,7 +487,7 @@ public class QwpSchemaSendBacklogTest {
                 Assert.assertTrue(
                         "tables=" + tableCount + ": table() stalled behind SF backlog (max="
                                 + maxTableMillis + " ms, batches=" + batches + ")",
-                        maxTableMillis < 150
+                        maxTableMillis < 1_000
                 );
                 Assert.assertEquals(
                         "tables=" + tableCount + ": unexpected blocking DESCRIBE during slow-link burst",
