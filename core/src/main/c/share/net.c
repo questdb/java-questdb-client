@@ -136,7 +136,24 @@ JNIEXPORT jint JNICALL Java_io_questdb_client_network_Net_send
 JNIEXPORT jint JNICALL Java_io_questdb_client_network_Net_shutdown
         (JNIEnv *e, jclass cl, jint fd) {
     const int result = shutdown((int) fd, SHUT_RDWR);
-    return result == -1 && errno == ENOTCONN ? 0 : result;
+    if (result == -1) {
+        const int error = errno;
+        // Treat already-disconnected or reset sockets as shut down.
+        if (error == ENOTCONN
+                || error == ECONNRESET
+                || error == ECONNABORTED
+                || error == ESHUTDOWN) {
+            return 0;
+        }
+        // macOS/FreeBSD tcp_usr_shutdown() returns EINVAL after a peer RST drops the PCB;
+        // invalid or non-socket fds fail earlier with EBADF or ENOTSOCK.
+#if defined(__APPLE__) || defined(__FreeBSD__)
+        if (error == EINVAL) {
+            return 0;
+        }
+#endif
+    }
+    return result;
 }
 
 JNIEXPORT jint JNICALL Java_io_questdb_client_network_Net_recv
