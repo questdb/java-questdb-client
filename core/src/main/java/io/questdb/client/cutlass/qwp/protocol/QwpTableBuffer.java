@@ -41,6 +41,7 @@ import io.questdb.client.std.Decimal64;
 import io.questdb.client.std.Decimals;
 import io.questdb.client.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.client.std.MemoryTag;
+import io.questdb.client.std.Numbers;
 import io.questdb.client.std.NumericException;
 import io.questdb.client.std.ObjList;
 import io.questdb.client.std.QuietCloseable;
@@ -1003,6 +1004,18 @@ public class QwpTableBuffer implements QuietCloseable {
             addNull();
         }
 
+        public void addSchemaDoubleDecimal(double value, int targetPrecision, int targetScale) throws NumericException {
+            if (type == TYPE_DECIMAL64) {
+                long unscaled = Numbers.doubleToDecimal64(value, targetPrecision, targetScale, false);
+                lockSchemaDecimalScale(targetScale);
+                dataBuffer.putLong(unscaled);
+                valueCount++;
+                size++;
+                return;
+            }
+            addSchemaWideDoubleDecimal(value, targetPrecision, targetScale);
+        }
+
         public boolean addSchemaLongDecimal(long value, int targetPrecision, int targetScale) throws NumericException {
             rescaleTemp.ofLong(value, 0);
             return appendSchemaDecimal(targetPrecision, targetScale);
@@ -1917,6 +1930,38 @@ public class QwpTableBuffer implements QuietCloseable {
                 throw new LineSenderException("string column data exceeds 2 GiB per batch, flush more frequently");
             }
             return (int) offset;
+        }
+
+        private void addSchemaWideDoubleDecimal(double value, int targetPrecision, int targetScale) throws NumericException {
+            int maxPrecision;
+            switch (type) {
+                case TYPE_DECIMAL128:
+                    maxPrecision = Decimal128.MAX_PRECISION;
+                    break;
+                case TYPE_DECIMAL256:
+                    maxPrecision = Decimals.MAX_PRECISION;
+                    break;
+                default:
+                    throw new IllegalStateException("not a decimal column: " + type);
+            }
+            if (targetPrecision > maxPrecision) {
+                throw NumericException.instance()
+                        .put("target precision exceeds column capacity: ")
+                        .put(targetPrecision).put(" > ").put(maxPrecision);
+            }
+            Numbers.doubleToDecimal(value, rescaleTemp, targetPrecision, targetScale, false);
+            lockSchemaDecimalScale(targetScale);
+            if (type == TYPE_DECIMAL128) {
+                dataBuffer.putLong(rescaleTemp.getLh());
+                dataBuffer.putLong(rescaleTemp.getLl());
+            } else {
+                dataBuffer.putLong(rescaleTemp.getHh());
+                dataBuffer.putLong(rescaleTemp.getHl());
+                dataBuffer.putLong(rescaleTemp.getLh());
+                dataBuffer.putLong(rescaleTemp.getLl());
+            }
+            valueCount++;
+            size++;
         }
 
         private void allocateStorage(byte type) {

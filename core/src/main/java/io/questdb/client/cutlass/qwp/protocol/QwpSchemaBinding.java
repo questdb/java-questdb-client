@@ -2015,9 +2015,7 @@ public final class QwpSchemaBinding {
                 return this;
             }
             try {
-                if (!column.addSchemaStringDecimal(formatFloating(value), targetPrecision, targetScale)) {
-                    throw error(INVALID_VALUE, name, inputType, targetType, "decimal value exceeds target precision");
-                }
+                column.addSchemaDoubleDecimal(value, targetPrecision, targetScale);
             } catch (NumericException e) {
                 throw error(INVALID_VALUE, name, inputType, targetType,
                         "floating value cannot be represented exactly by target decimal precision and scale");

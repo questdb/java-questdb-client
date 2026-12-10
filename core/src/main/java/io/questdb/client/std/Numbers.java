@@ -61,6 +61,10 @@ public final class Numbers {
             21, 22, 23, 24, 25, 26, 27, 28, // 'p'..'w'
             29, 30, 31                      // 'x','y','z'
     };
+    private static final double[] POW10_DOUBLE = {
+            1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+            1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18
+    };
     private static final long SIGNIF_BIT_MASK = 0x000FFFFFFFFFFFFFL;
     private static final LongHexAppender[] longHexAppender = new LongHexAppender[Long.SIZE + 1];
     private static final LongHexAppender[] longHexAppenderPad64 = new LongHexAppender[Long.SIZE + 1];
@@ -207,6 +211,128 @@ public final class Numbers {
 
     public static int decodeLowInt(long val) {
         return (int) (val & 0xffffffffL);
+    }
+
+    /**
+     * Converts a double directly to a {@link Decimal} with the specified target precision and scale,
+     * bypassing string formatting and re-parsing.
+     *
+     * @param value     the double value to convert
+     * @param target    the Decimal sink to populate
+     * @param precision the target precision (max total digits)
+     * @param scale     the target scale (digits after decimal point)
+     * @param lossy     if true, truncates (not rounds) extra fractional digits to fit the target scale
+     * @throws NumericException if value is non-finite or precision/scale validation fails
+     */
+    public static void doubleToDecimal(
+            double value,
+            Decimal target,
+            int precision,
+            int scale,
+            boolean lossy
+    ) throws NumericException {
+        final long doubleBits = Double.doubleToRawLongBits(value);
+        final int ieeeExponent = (int) ((doubleBits & EXP_BIT_MASK) >> EXP_SHIFT);
+        if (ieeeExponent == 2047) {
+            throw NumericException.instance().put("not a finite double");
+        }
+        if (scale < 0 || scale > target.getMaxScale()) {
+            throw NumericException.instance().put("scale out of range: ").put(scale);
+        }
+        if (precision < 1 || precision > target.getMaxPrecision() || scale > precision) {
+            throw NumericException.instance().put("precision out of range: ").put(precision);
+        }
+
+        final long ieeeMantissa = doubleBits & SIGNIF_BIT_MASK;
+        if (ieeeExponent == 0 && ieeeMantissa == 0L) {
+            target.ofZero();
+            target.setScale(scale);
+            return;
+        }
+
+        final boolean negative = (doubleBits & SIGN_BIT_MASK) != 0L;
+        final double abs = Math.abs(value);
+        if (scale <= Decimal64.MAX_SCALE) {
+            final double scalePow = POW10_DOUBLE[scale];
+            final double scaled = abs * scalePow;
+            if (scaled < 0x1.0p51) {
+                final long m = (long) (scaled + 0.5);
+                if ((double) m / scalePow == abs) {
+                    if (precision <= Decimal64.MAX_PRECISION && m >= pow10[precision]) {
+                        throw NumericException.instance()
+                                .put("precision overflow for target precision ").put(precision);
+                    }
+                    target.ofDigitsAndPower(m, 0);
+                    target.setScale(scale);
+                    if (negative) {
+                        target.negate();
+                    }
+                    return;
+                }
+                if (!lossy) {
+                    throw NumericException.instance()
+                            .put("scale overflow for target scale ").put(scale);
+                }
+            }
+        }
+
+        doubleToDecimalSlow(abs, negative, ieeeMantissa, ieeeExponent, target, precision, scale, lossy);
+    }
+
+    /**
+     * Converts a double to a signed 64-bit unscaled decimal value at {@code scale}
+     * for targets with {@code precision <= 18} and {@code 0 <= scale <= precision}.
+     *
+     * @param value     the double value to convert
+     * @param precision the target precision (1..18)
+     * @param scale     the target scale (0..precision)
+     * @param lossy     if true, truncates (not rounds) extra fractional digits to fit the target scale
+     * @return the unscaled signed 64-bit decimal value at {@code scale}
+     * @throws NumericException if value is non-finite or precision/scale validation fails
+     */
+    public static long doubleToDecimal64(
+            double value,
+            int precision,
+            int scale,
+            boolean lossy
+    ) throws NumericException {
+        final long doubleBits = Double.doubleToRawLongBits(value);
+        final int ieeeExponent = (int) ((doubleBits & EXP_BIT_MASK) >> EXP_SHIFT);
+        if (ieeeExponent == 2047) {
+            throw NumericException.instance().put("not a finite double");
+        }
+        if (scale < 0 || scale > Decimal64.MAX_SCALE) {
+            throw NumericException.instance().put("scale out of range: ").put(scale);
+        }
+        if (precision < 1 || precision > Decimal64.MAX_PRECISION || scale > precision) {
+            throw NumericException.instance().put("precision out of range: ").put(precision);
+        }
+
+        final long ieeeMantissa = doubleBits & SIGNIF_BIT_MASK;
+        if (ieeeExponent == 0 && ieeeMantissa == 0L) {
+            return 0L;
+        }
+
+        final boolean negative = (doubleBits & SIGN_BIT_MASK) != 0L;
+        final double abs = Math.abs(value);
+        final double scalePow = POW10_DOUBLE[scale];
+        final double scaled = abs * scalePow;
+        if (scaled < 0x1.0p51) {
+            final long m = (long) (scaled + 0.5);
+            if ((double) m / scalePow == abs) {
+                if (m >= pow10[precision]) {
+                    throw NumericException.instance()
+                            .put("precision overflow for target precision ").put(precision);
+                }
+                return negative ? -m : m;
+            }
+            if (!lossy) {
+                throw NumericException.instance()
+                        .put("scale overflow for target scale ").put(scale);
+            }
+        }
+
+        return doubleToDecimal64Slow(abs, negative, ieeeMantissa, ieeeExponent, precision, scale, lossy);
     }
 
     public static long encodeLowHighInts(int low, int high) {
@@ -1079,6 +1205,105 @@ public final class Numbers {
             chars[--pos] = (char) (pair >>> 8);
         } else if (count == 1) {
             chars[--pos] = (char) ('0' + out32);
+        }
+    }
+
+    private static long decomposeAndValidate(
+            double abs,
+            long ieeeMantissa,
+            int ieeeExponent,
+            int precision,
+            int scale,
+            boolean lossy,
+            int[] e10Scratch
+    ) throws NumericException {
+        long output = 0;
+        if (abs < 1e7) {
+            int intVal = (int) abs;
+            if (intVal == abs) {
+                e10Scratch[0] = 0;
+                output = intVal;
+            } else {
+                output = shortDecimal(abs, intVal, e10Scratch);
+            }
+        }
+        if (output == 0) {
+            output = RyuDouble.d2d(ieeeMantissa, ieeeExponent, e10Scratch);
+        }
+
+        int e10 = e10Scratch[0];
+        int olength = RyuDouble.decimalLength17(output);
+        int decExp = e10 + olength;
+        int naturalScale = Math.max(0, -e10);
+
+        if (lossy && naturalScale > scale) {
+            int excess = naturalScale - scale;
+            if (excess >= olength) {
+                e10Scratch[0] = 0;
+                return 0L;
+            }
+            output /= pow10[excess];
+            olength -= excess;
+            e10 += excess;
+            decExp = e10 + olength;
+            naturalScale = scale;
+        }
+
+        if (naturalScale > scale) {
+            throw NumericException.instance()
+                    .put("scale overflow: ").put(naturalScale).put(" > ").put(scale);
+        }
+
+        int integerDigits = Math.max(0, decExp);
+        int requiredPrecision = integerDigits + scale;
+        if (requiredPrecision > precision) {
+            throw NumericException.instance()
+                    .put("precision overflow: ").put(requiredPrecision).put(" > ").put(precision);
+        }
+
+        e10Scratch[0] = e10 + scale;
+        return output;
+    }
+
+    private static long doubleToDecimal64Slow(
+            double abs,
+            boolean negative,
+            long ieeeMantissa,
+            int ieeeExponent,
+            int precision,
+            int scale,
+            boolean lossy
+    ) throws NumericException {
+        int[] scratch = tlDoubleScratch.get().e10;
+        long output = decomposeAndValidate(abs, ieeeMantissa, ieeeExponent, precision, scale, lossy, scratch);
+        if (output == 0L) {
+            return 0L;
+        }
+        long unscaled = output * pow10[scratch[0]];
+        return negative ? -unscaled : unscaled;
+    }
+
+    private static void doubleToDecimalSlow(
+            double abs,
+            boolean negative,
+            long ieeeMantissa,
+            int ieeeExponent,
+            Decimal target,
+            int precision,
+            int scale,
+            boolean lossy
+    ) throws NumericException {
+        int[] scratch = target.ryuScratch();
+        long output = decomposeAndValidate(abs, ieeeMantissa, ieeeExponent, precision, scale, lossy, scratch);
+        if (output == 0L) {
+            target.ofZero();
+            target.setScale(scale);
+            return;
+        }
+        target.ofDigitsAndPower(output, scratch[0]);
+        target.setScale(scale);
+        if (negative) {
+            target.negate();
         }
     }
 
