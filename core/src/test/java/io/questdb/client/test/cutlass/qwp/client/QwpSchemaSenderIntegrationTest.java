@@ -2237,6 +2237,67 @@ public class QwpSchemaSenderIntegrationTest {
     }
 
     @Test
+    public void testStringToIpv4UsesNativeWireAndRebindsOnSchemaChange() throws Exception {
+        assertMemoryLeak(() -> {
+            // Unchanged IPv4 schema rejects "0.0.0.0" as non-retryable INVALID_VALUE
+            // while encoding valid string IPs as native TYPE_IPv4.
+            LongTextSchemaHandler unchangedHandler = new LongTextSchemaHandler(243, 244, ColumnType.IPv4);
+            try (TestWebSocketServer server = schemaServer(unchangedHandler);
+                 Sender sender = sender(server)) {
+                sender.table("events").stringColumn("value", "1.2.3.4").atNow();
+                sender.table("events");
+                try {
+                    sender.stringColumn("value", "0.0.0.0");
+                    Assert.fail("expected invalid IPv4 text rejection");
+                } catch (LineSenderSchemaException e) {
+                    Assert.assertEquals(LineSenderSchemaException.Reason.INVALID_VALUE, e.getReason());
+                    Assert.assertFalse(e.isRetryable());
+                }
+                sender.table("events").stringColumn("value", null).atNow();
+                sender.flush();
+                byte[] frame = unchangedHandler.awaitDataFrame();
+                FrameReader reader = new FrameReader(frame);
+                reader.messageHeader(1);
+                Assert.assertEquals(0, reader.varint());
+                Assert.assertEquals(0, reader.varint());
+                reader.schemaBlockHeader("events", 2, "value", QwpConstants.TYPE_IPv4);
+                Assert.assertEquals(1, reader.u8());
+                Assert.assertEquals(0x02, reader.u8());
+                Assert.assertEquals(0x01020304, reader.in.getInt());
+                reader.eof();
+            }
+
+            // Schema altered from IPv4 to VARCHAR triggers retryable SCHEMA_CHANGED and rebinds.
+            LongTextSchemaHandler evolveHandler = new LongTextSchemaHandler(245, 246, ColumnType.IPv4);
+            try (TestWebSocketServer server = schemaServer(evolveHandler);
+                 Sender sender = sender(server)) {
+                sender.table("events").stringColumn("value", "1.2.3.4").atNow();
+
+                evolveHandler.targetType = ColumnType.VARCHAR;
+                evolveHandler.version = 247;
+                sender.table("events");
+                try {
+                    sender.stringColumn("value", "not-an-ip");
+                    Assert.fail("expected SCHEMA_CHANGED against stale IPv4 snapshot");
+                } catch (LineSenderSchemaException e) {
+                    Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, e.getReason());
+                    Assert.assertTrue(e.isRetryable());
+                }
+                Assert.assertEquals("first rejected setter verifies schema once", 2,
+                        evolveHandler.describeRequests.get());
+                long fsn = sender.flushAndGetSequence();
+                Assert.assertTrue(sender.awaitAckedFsn(fsn, 5_000));
+                sender.table("events").stringColumn("value", "5.6.7.8").atNow();
+                sender.flush();
+
+                new FrameReader(evolveHandler.awaitDataFrames(2)).twoIpv4AndVarcharBlocks("events");
+                Assert.assertEquals("no extra lookup after rejection verification", 2,
+                        evolveHandler.describeRequests.get());
+            }
+        });
+    }
+
+    @Test
     public void testGeoHashTargetsUsePinnedTargetWireAndRollback() throws Exception {
         assertMemoryLeak(() -> {
             int geo20 = ColumnType.getGeoHashTypeWithBits(20);

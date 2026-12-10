@@ -701,6 +701,9 @@ public final class QwpSchemaBinding {
                 case ColumnType.TIMESTAMP_NANO:
                     appendStringTimestamp(column, name, value, targetType);
                     break;
+                case ColumnType.IPv4:
+                    appendStringIPv4(column, name, value);
+                    break;
                 case ColumnType.UUID:
                     long lo;
                     long hi;
@@ -1702,6 +1705,18 @@ public final class QwpSchemaBinding {
         }
     }
 
+    private void appendStringIPv4(
+            QwpTableBuffer.ColumnBuffer column,
+            CharSequence name,
+            CharSequence value
+    ) {
+        int packed = parseStrictIPv4(value);
+        if (packed == Numbers.IPv4_NULL) {
+            throw error(INVALID_VALUE, name, "STRING", (int) ColumnType.IPv4, "invalid IPv4 text");
+        }
+        column.addIPv4(packed);
+    }
+
     private void appendStringLong256(
             QwpTableBuffer.ColumnBuffer column,
             CharSequence name,
@@ -1899,6 +1914,44 @@ public final class QwpSchemaBinding {
             throw NumericException.instance();
         }
         return (short) parsed;
+    }
+
+    private static int parseStrictIPv4(CharSequence value) {
+        int len = value.length();
+        if (len < 7 || len > 15) {
+            return Numbers.IPv4_NULL;
+        }
+        int ipv4 = 0;
+        int octet = 0;
+        int digits = 0;
+        int dots = 0;
+        for (int i = 0; i < len; i++) {
+            char c = value.charAt(i);
+            if (c >= '0' && c <= '9') {
+                if (digits == 3) {
+                    return Numbers.IPv4_NULL;
+                }
+                octet = octet * 10 + (c - '0');
+                if (octet > 255) {
+                    return Numbers.IPv4_NULL;
+                }
+                digits++;
+            } else if (c == '.') {
+                if (digits == 0 || dots == 3) {
+                    return Numbers.IPv4_NULL;
+                }
+                ipv4 = (ipv4 << 8) | octet;
+                octet = 0;
+                digits = 0;
+                dots++;
+            } else {
+                return Numbers.IPv4_NULL;
+            }
+        }
+        if (digits == 0 || dots != 3) {
+            return Numbers.IPv4_NULL;
+        }
+        return (ipv4 << 8) | octet;
     }
 
     private QwpSchemaBinding floatingNumericColumn(CharSequence name, double value, String inputType) {
