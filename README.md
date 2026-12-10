@@ -775,6 +775,17 @@ that group instead of the authenticated user, and an external user, such as one 
 one of its groups to auto-create anything. See the [QuestDB documentation](https://questdb.com/docs/) for the full
 reference.
 
+**Store-and-forward error handling and schema changes.** Stop producing and drain (or close) senders before running an
+`ALTER TABLE ... ALTER COLUMN ... TYPE` that the server does not convert from the old wire type. If an in-flight,
+buffered, or persisted batch still carries the old wire type, the server rejects it with `SCHEMA_MISMATCH`; the
+sender halts immediately and throws `LineSenderServerException` on the next producer call. The sender also halts when a
+retriable rejection repeats without acknowledgement progress and hits `max_frame_rejections` across at least
+`poison_min_escalation_window_millis`. In the default memory-backed mode, rebuilding the sender discards all
+unacknowledged buffered frames. With `sf_dir`, the rejected frame and every frame queued behind it stay on disk in
+`<sf_dir>/<sender_id>/` (`sender_id` defaults to `default`), or `<sf_dir>/<sender_id>-<index>/` in a `QuestDB` pool. A
+restarted sender replays them and halts again until you fix the server-side cause (for example, revert the `ALTER`) or
+stop the sender/pool and remove that slot directory (discarding its unacknowledged frames).
+
 ## Requirements
 
 - Java 8 or later (the artifact ships as Java 8 bytecode)

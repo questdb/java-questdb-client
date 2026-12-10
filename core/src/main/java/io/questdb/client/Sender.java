@@ -992,6 +992,18 @@ public interface Sender extends Closeable, ArraySender<Sender> {
      * (for example, FLOAT into a column widened to DOUBLE) and rejects the batch
      * otherwise.
      * <p>
+     * The sender treats that rejection
+     * ({@link SenderError.Category#SCHEMA_MISMATCH}) as
+     * {@link SenderError.Policy#TERMINAL}, stops draining, and throws
+     * {@link LineSenderServerException} on the next producer call. In
+     * memory-backed mode (no {@code sf_dir}), rebuilding the sender discards
+     * all unacknowledged buffered frames. With {@code sf_dir}, a restarted
+     * sender keeps replaying the rejected frame and halting until you recover
+     * the slot (see {@link LineSenderBuilder#storeAndForwardDir(String)}).
+     * Stop producing and drain (or close) senders before running an
+     * {@code ALTER COLUMN TYPE} that the server does not convert from the old
+     * wire type.
+     * <p>
      * A change can also show as a row the cached schema rejects, such as a
      * fractional value for a column just widened from INT to DOUBLE. On a
      * known-column rejection, the sender rolls back the row and checks the
@@ -3173,6 +3185,21 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * watermark can replay, so applications that require row-level
          * idempotence should configure server-side deduplication.
          * WebSocket transport only.
+         * <p>
+         * When the sender treats a frame rejection as {@link SenderError.Policy#TERMINAL}
+         * (such as {@link SenderError.Category#SCHEMA_MISMATCH} after an
+         * unsupported {@code ALTER COLUMN TYPE}, or a retriable rejection that
+         * hits {@link #maxFrameRejections(int)} across at least
+         * {@link #poisonMinEscalationWindowMillis(long)}), the sender halts
+         * without discarding queued frames. A restarted sender replays the
+         * rejected frame and halts again until you fix the server-side cause
+         * (for example, revert the {@code ALTER}) or stop the sender (or
+         * {@link QuestDB} pool) and remove its slot directory. The slot
+         * directory is {@code <sf_dir>/<sender_id>/} (where
+         * {@link #senderId(String)} defaults to {@code default}) for a
+         * standalone {@link Sender}, or {@code <sf_dir>/<sender_id>-<index>/}
+         * in a {@link QuestDB} pool; removing it discards all unacknowledged
+         * frames in that slot.
          * <p>
          * The sender takes ownership of the underlying SF storage and closes
          * it when the sender itself is closed.
