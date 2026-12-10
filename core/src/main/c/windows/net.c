@@ -243,7 +243,12 @@ JNIEXPORT jint JNICALL Java_io_questdb_client_network_Net_shutdown
     const int result = shutdown((SOCKET) fd, SD_BOTH);
     if (result == SOCKET_ERROR) {
         const int error = WSAGetLastError();
-        if (error == WSAENOTCONN) {
+        // Treat already-disconnected or reset sockets as shut down.
+        if (error == WSAENOTCONN
+                || error == WSAECONNRESET
+                || error == WSAECONNABORTED
+                || error == WSAESHUTDOWN
+                || error == WSAENETRESET) {
             return 0;
         }
         WSASetLastError(error);

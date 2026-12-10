@@ -27,6 +27,7 @@ package io.questdb.client.cutlass.qwp.client;
 import io.questdb.client.ClientTlsConfiguration;
 import io.questdb.client.ConnectionHealth;
 import io.questdb.client.HttpTokenProvider;
+import io.questdb.client.LineSenderSchemaException;
 import io.questdb.client.Sender;
 import io.questdb.client.SenderConnectionEvent;
 import io.questdb.client.SenderConnectionListener;
@@ -52,6 +53,9 @@ import io.questdb.client.cutlass.qwp.client.sf.cursor.DefaultSenderConnectionLis
 import io.questdb.client.cutlass.qwp.client.sf.cursor.DefaultSenderErrorHandler;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.DefaultSenderProgressHandler;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.MmapSegment;
+import io.questdb.client.cutlass.qwp.protocol.QwpSchemaBinding;
+import io.questdb.client.cutlass.qwp.protocol.QwpSchemaProtocol;
+import io.questdb.client.cutlass.qwp.protocol.QwpSchemaResponse;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.PersistedSymbolDict;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.SenderConnectionDispatcher;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.SenderErrorDispatcher;
@@ -83,6 +87,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -147,6 +152,14 @@ public class QwpWebSocketSender implements Sender {
     // Finite fallback (ms) for BACKGROUND (drainer) TCP connects when the
     // user left connect_timeout unset. See effectiveConnectTimeoutMs.
     public static final int DEFAULT_BACKGROUND_CONNECT_TIMEOUT_MS = 15_000;
+    // Default for schema_ttl_millis: longest a batch converts against a cached
+    // table schema the server has not confirmed, while the wire is up; see
+    // QwpSchemaFreshness.
+    public static final long DEFAULT_SCHEMA_TTL_MILLIS = 1_000L;
+    // Upper bound for a row's first setter to wait on the initial handshake
+    // and a schema DESCRIBE round trip. A lookup on a caught-up wire takes
+    // milliseconds; this bounds a dead, slow, or still-connecting link.
+    public static final long DEFAULT_SCHEMA_WAIT_MILLIS = 30_000L;
     // Default for symbol_dict_reset -- periodic symbol-dictionary recycling is
     // on by default so a long-lived sender's dictionary does not grow without
     // bound. The recycle runs at a table() call that finds the backlog
@@ -189,6 +202,13 @@ public class QwpWebSocketSender implements Sender {
     // past any transient disk/NFS stall the deferred-close machinery exists
     // to survive.
     private static final long RECYCLE_DEFERRED_CLOSE_MAX_WAIT_MILLIS = 30_000L;
+    // Minimum interval between rejection-triggered schema re-checks and minimum
+    // deferral after a failed lookup, independent of a longer schema_ttl_millis.
+    private static final long SCHEMA_RECHECK_MIN_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(1_000L);
+    // Sentinel for an unresolved table/batch contract. Referencing QwpSchemaBinding.class
+    // loads QwpSchemaBinding eagerly so C2 inlines bindingForEffectiveWrite() on legacy
+    // connections instead of bailing out on an unloaded return type.
+    private static final Object UNRESOLVED_SCHEMA_BINDING = QwpSchemaBinding.class;
     private static final String WRITE_PATH = "/write/v4";
     // Yields the Authorization header value presented on each WebSocket upgrade. A constant for a
     // fixed token or Basic credential; for an httpTokenProvider it pulls a freshly refreshed token,
@@ -258,6 +278,9 @@ public class QwpWebSocketSender implements Sender {
     // null means plain text (no TLS)
     private final ClientTlsConfiguration tlsConfig;
     private MicrobatchBuffer activeBuffer;
+    // Cached contract for the current table/batch: null when resolved to legacy,
+    // UNRESOLVED_SCHEMA_BINDING when unresolved, or the pinned QwpSchemaBinding.
+    private Object activeSchemaBinding = UNRESOLVED_SCHEMA_BINDING;
     private long authTimeoutMs = DEFAULT_AUTH_TIMEOUT_MS;
     // Upper bound (ms) on each TCP connect attempt. 0 (default) falls back to
     // the OS connect timeout. Applied to every WebSocketClient before connect.
@@ -382,7 +405,11 @@ public class QwpWebSocketSender implements Sender {
     private SenderErrorHandler errorHandler = DefaultSenderErrorHandler.INSTANCE;
     private int errorInboxCapacity = SenderErrorDispatcher.DEFAULT_CAPACITY;
     private long firstPendingRowTimeNanos;
-    // Clock for the auto-flush age check only (sendRow / shouldAutoFlush).
+    // Clock for live send-backlog age detection (QwpSendBacklog), separate from
+    // nanoClock so tests that advance schema-freshness time on a fast wire do
+    // not simulate a stalled socket.
+    private LongSupplier backlogNanoClock = System::nanoTime;
+    // Clock for the auto-flush age check and schema-freshness tracking.
     // Test seam: setNanoClockForTesting swaps it to count or steer the reads.
     private LongSupplier nanoClock = System::nanoTime;
     // Additive offset applied to every user-visible FSN this sender reports
@@ -431,6 +458,9 @@ public class QwpWebSocketSender implements Sender {
     // wasEverConnected() for the whole post-recycle outage window. Volatile:
     // wasEverConnected() is consulted from the error-dispatcher daemon.
     private volatile boolean hasLoopEverConnected;
+    // retireCursorSendLoop() exports and startCursorSendLoop() imports this
+    // cache across a symbol-dictionary recycle. Producer thread only.
+    private final HashMap<String, QwpSchemaResponse> recycledSchemaCache = new HashMap<>();
     // FSN of the last commit-bearing (non-FLAG_DEFER_COMMIT) frame this session
     // published, or -1 when none. Frames above it are deferred and uncommitted:
     // the server withholds their acks by design (their rows are rolled back on
@@ -649,6 +679,14 @@ public class QwpWebSocketSender implements Sender {
     // Owner of the tables and columns this sender auto-creates, sent as X-QWP-Owned-By on every upgrade, or
     // null. Set once before the first connect, like durableAckTiers.
     private String ownedBy;
+    // nanoClock reading taken before a flush publishes; see recordSchemaFramesAfterFlush().
+    private long schemaFlushNanos;
+    // Row-encoding contract when a schema is not obtainable; see
+    // resolveSchemaForCurrentTable().
+    private Sender.SchemaMode schemaMode = Sender.SchemaMode.AUTO;
+    private long schemaTtlNanos = TimeUnit.MILLISECONDS.toNanos(DEFAULT_SCHEMA_TTL_MILLIS);
+    private long schemaWaitMillis = DEFAULT_SCHEMA_WAIT_MILLIS;
+    private final QwpSendBacklog sendBacklog = new QwpSendBacklog();
     // Monotonic per-attempt counter snapshotted onto every connection event
     // fired from buildAndConnect. Counts every FOREGROUND endpoint try --
     // successes and failures alike -- across this sender's lifetime.
@@ -1195,29 +1233,9 @@ public class QwpWebSocketSender implements Sender {
     }
 
     /**
-     * Master connect entry point — also accepts the poison-frame detector
-     * threshold ({@code max_frame_rejections}) and the symbol-dictionary
-     * recycle knobs ({@code symbol_dict_reset}, {@code symbol_dict_reset_threshold},
-     * {@code symbol_dict_reset_max_wait_millis}): consecutive server-active
-     * rejections of the same head-of-line frame, with no ack progress in
-     * between, before the loop escalates to a typed terminal. Also takes the
-     * idle keepalive PING cadence ({@code keepalive_interval_millis}).
-     * <p>
-     * Named apart from {@code connect} for the reason given on
-     * {@link #connectWithCredentialSupplier(List, ClientTlsConfiguration, int, int, long, Supplier,
-     * int, CursorSendEngine, long, long, long, long, Sender.InitialConnectMode, SenderErrorHandler,
-     * int, long, long, int, SenderConnectionListener, int)}.
-     * <p>
-     * Recycling requires a non-null engine rebuild factory installed via
-     * {@link #setEngineRebuildFactory(EngineRebuildFactory)};
-     * {@link io.questdb.client.Sender.LineSenderBuilder#build() Sender.LineSenderBuilder.build()}
-     * installs one automatically for WebSocket senders.
-     * <p>
-     * {@code symbolDictResetThresholdSymbols} must be between {@code 1} and half of
-     * {@link QwpConstants#MAX_SYMBOL_DICTIONARY_SIZE}, and {@code symbolDictResetMaxWaitMillis} between
-     * {@code 0} (never wait) and {@code Long.MAX_VALUE / 1_000_000}: the ranges the builder enforces.
-     *
-     * @throws LineSenderException if either recycle setting is out of range
+     * As the master overload below, with the default {@link Sender.SchemaMode#AUTO}
+     * schema contract and the default schema wait. Kept as its own overload so a
+     * caller compiled before the schema knobs moved into the master keeps linking.
      */
     public static QwpWebSocketSender connectWithCredentialSupplier(
             List<Endpoint> endpoints,
@@ -1256,19 +1274,62 @@ public class QwpWebSocketSender implements Sender {
                 durableAckKeepaliveIntervalMillis, authTimeoutMs, connectTimeoutMs,
                 connectionListener, connectionListenerInboxCapacity,
                 maxFrameRejections, poisonMinEscalationWindowMillis,
-                catchUpCapGapMinEscalationWindowMillis, symbolDictResetEnabled,
-                symbolDictResetThresholdSymbols, symbolDictResetMaxWaitMillis,
-                keepaliveIntervalMillis, null);
+                catchUpCapGapMinEscalationWindowMillis,
+                symbolDictResetEnabled, symbolDictResetThresholdSymbols,
+                symbolDictResetMaxWaitMillis, keepaliveIntervalMillis,
+                Sender.SchemaMode.AUTO, DEFAULT_SCHEMA_WAIT_MILLIS);
     }
 
     /**
-     * As the master overload above, but also names the owner of the tables and columns the sender
-     * auto-creates ({@code owned_by}): the server grants them to {@code ownedBy} instead of the
-     * authenticated principal. Sent as {@code X-QWP-Owned-By} on every upgrade; an upgrade the server does
-     * not confirm it on fails with a {@link WebSocketUpgradeException}. {@code null} names no owner. The
-     * overload above is kept, delegating here, so a caller compiled before {@code ownedBy} keeps linking.
-     *
-     * @throws LineSenderException if a symbol-dictionary recycle setting is out of range
+     * As the master overload below, with no {@code owned_by} override.
+     */
+    public static QwpWebSocketSender connectWithCredentialSupplier(
+            List<Endpoint> endpoints,
+            ClientTlsConfiguration tlsConfig,
+            int autoFlushRows,
+            int autoFlushBytes,
+            long autoFlushIntervalNanos,
+            Supplier<String> authorizationHeaderSupplier,
+            int durableAckTiers,
+            CursorSendEngine cursorEngine,
+            long closeFlushTimeoutMillis,
+            long reconnectMaxDurationMillis,
+            long reconnectInitialBackoffMillis,
+            long reconnectMaxBackoffMillis,
+            Sender.InitialConnectMode initialConnectMode,
+            SenderErrorHandler errorHandler,
+            int errorInboxCapacity,
+            long durableAckKeepaliveIntervalMillis,
+            long authTimeoutMs,
+            int connectTimeoutMs,
+            SenderConnectionListener connectionListener,
+            int connectionListenerInboxCapacity,
+            int maxFrameRejections,
+            long poisonMinEscalationWindowMillis,
+            long catchUpCapGapMinEscalationWindowMillis,
+            boolean symbolDictResetEnabled,
+            int symbolDictResetThresholdSymbols,
+            long symbolDictResetMaxWaitMillis,
+            long keepaliveIntervalMillis,
+            Sender.SchemaMode schemaMode,
+            long schemaWaitMillis
+    ) {
+        return connectWithCredentialSupplier(endpoints, tlsConfig, autoFlushRows, autoFlushBytes,
+                autoFlushIntervalNanos, authorizationHeaderSupplier, durableAckTiers,
+                cursorEngine, closeFlushTimeoutMillis, reconnectMaxDurationMillis,
+                reconnectInitialBackoffMillis, reconnectMaxBackoffMillis,
+                initialConnectMode, errorHandler, errorInboxCapacity,
+                durableAckKeepaliveIntervalMillis, authTimeoutMs, connectTimeoutMs,
+                connectionListener, connectionListenerInboxCapacity,
+                maxFrameRejections, poisonMinEscalationWindowMillis,
+                catchUpCapGapMinEscalationWindowMillis, symbolDictResetEnabled,
+                symbolDictResetThresholdSymbols, symbolDictResetMaxWaitMillis,
+                keepaliveIntervalMillis, null, schemaMode, schemaWaitMillis, DEFAULT_SCHEMA_TTL_MILLIS);
+    }
+
+    /**
+     * As the master overload below, with the default {@link Sender.SchemaMode#AUTO}
+     * schema contract and default schema wait.
      */
     public static QwpWebSocketSender connectWithCredentialSupplier(
             List<Endpoint> endpoints,
@@ -1300,6 +1361,66 @@ public class QwpWebSocketSender implements Sender {
             long keepaliveIntervalMillis,
             @Nullable String ownedBy
     ) {
+        return connectWithCredentialSupplier(endpoints, tlsConfig, autoFlushRows, autoFlushBytes,
+                autoFlushIntervalNanos, authorizationHeaderSupplier, durableAckTiers,
+                cursorEngine, closeFlushTimeoutMillis, reconnectMaxDurationMillis,
+                reconnectInitialBackoffMillis, reconnectMaxBackoffMillis,
+                initialConnectMode, errorHandler, errorInboxCapacity,
+                durableAckKeepaliveIntervalMillis, authTimeoutMs, connectTimeoutMs,
+                connectionListener, connectionListenerInboxCapacity,
+                maxFrameRejections, poisonMinEscalationWindowMillis,
+                catchUpCapGapMinEscalationWindowMillis, symbolDictResetEnabled,
+                symbolDictResetThresholdSymbols, symbolDictResetMaxWaitMillis,
+                keepaliveIntervalMillis, ownedBy, Sender.SchemaMode.AUTO, DEFAULT_SCHEMA_WAIT_MILLIS,
+                DEFAULT_SCHEMA_TTL_MILLIS);
+    }
+
+    /**
+     * Master connect entry point — accepts the poison-frame detector threshold,
+     * symbol-dictionary recycle knobs, idle keepalive PING cadence, auto-create owner
+     * ({@code owned_by}), and schema contract ({@code schema_mode}, {@code schema_wait_millis},
+     * {@code schema_ttl_millis}).
+     * <p>
+     * Named apart from {@code connect} for the reason given on
+     * {@link #connectWithCredentialSupplier(List, ClientTlsConfiguration, int, int, long, Supplier,
+     * int, CursorSendEngine, long, long, long, long, Sender.InitialConnectMode, SenderErrorHandler,
+     * int, long, long, int, SenderConnectionListener, int)}.
+     *
+     * @throws LineSenderException if a symbol-dictionary recycle or schema setting is out of range
+     */
+    public static QwpWebSocketSender connectWithCredentialSupplier(
+            List<Endpoint> endpoints,
+            ClientTlsConfiguration tlsConfig,
+            int autoFlushRows,
+            int autoFlushBytes,
+            long autoFlushIntervalNanos,
+            Supplier<String> authorizationHeaderSupplier,
+            int durableAckTiers,
+            CursorSendEngine cursorEngine,
+            long closeFlushTimeoutMillis,
+            long reconnectMaxDurationMillis,
+            long reconnectInitialBackoffMillis,
+            long reconnectMaxBackoffMillis,
+            Sender.InitialConnectMode initialConnectMode,
+            SenderErrorHandler errorHandler,
+            int errorInboxCapacity,
+            long durableAckKeepaliveIntervalMillis,
+            long authTimeoutMs,
+            int connectTimeoutMs,
+            SenderConnectionListener connectionListener,
+            int connectionListenerInboxCapacity,
+            int maxFrameRejections,
+            long poisonMinEscalationWindowMillis,
+            long catchUpCapGapMinEscalationWindowMillis,
+            boolean symbolDictResetEnabled,
+            int symbolDictResetThresholdSymbols,
+            long symbolDictResetMaxWaitMillis,
+            long keepaliveIntervalMillis,
+            @Nullable String ownedBy,
+            Sender.SchemaMode schemaMode,
+            long schemaWaitMillis,
+            long schemaTtlMillis
+    ) {
         if (symbolDictResetThresholdSymbols <= 0
                 || symbolDictResetThresholdSymbols > QwpConstants.MAX_SYMBOL_DICTIONARY_SIZE / 2) {
             throw new LineSenderException("symbol_dict_reset_threshold must be > 0 and <= ")
@@ -1312,6 +1433,10 @@ public class QwpWebSocketSender implements Sender {
         if (symbolDictResetMaxWaitMillis > Long.MAX_VALUE / 1_000_000L) {
             throw new LineSenderException("symbol_dict_reset_max_wait_millis is out of range: ")
                     .put(symbolDictResetMaxWaitMillis);
+        }
+        if (schemaTtlMillis <= 0) {
+            throw new LineSenderException("schema_ttl_millis must be > 0: ")
+                    .put(schemaTtlMillis);
         }
         QwpWebSocketSender sender = new QwpWebSocketSender(
                 endpoints, tlsConfig,
@@ -1338,6 +1463,10 @@ public class QwpWebSocketSender implements Sender {
             sender.initialConnectMode = initialConnectMode == null
                     ? Sender.InitialConnectMode.OFF
                     : initialConnectMode;
+            sender.schemaMode = schemaMode == null ? Sender.SchemaMode.AUTO : schemaMode;
+            sender.invalidateRowContract();
+            sender.schemaWaitMillis = schemaWaitMillis;
+            sender.schemaTtlNanos = TimeUnit.MILLISECONDS.toNanos(schemaTtlMillis);
             if (errorHandler != null) {
                 sender.setErrorHandler(errorHandler);
             }
@@ -1453,6 +1582,12 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.designatedTimestamp(timestamp, unit);
+                sendRow();
+                return;
+            }
             if (unit == ChronoUnit.NANOS) {
                 atNanos(timestamp);
             } else {
@@ -1460,8 +1595,7 @@ public class QwpWebSocketSender implements Sender {
                 atMicros(micros);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
     }
 
@@ -1470,11 +1604,16 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.designatedTimestamp(timestamp);
+                sendRow();
+                return;
+            }
             long micros = timestamp.getEpochSecond() * 1_000_000L + timestamp.getNano() / 1000L;
             atMicros(micros);
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
     }
 
@@ -1483,11 +1622,11 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
+            bindingForEffectiveWrite();
             // Server-assigned timestamp - just send the row without designated timestamp
             sendRow();
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
     }
 
@@ -1532,7 +1671,10 @@ public class QwpWebSocketSender implements Sender {
         if (timeoutMillis <= 0L) {
             return false;
         }
-        long deadlineNanos = System.nanoTime() + timeoutMillis * 1_000_000L;
+        // Elapsed-versus-budget, not an absolute deadline: toNanos saturates, so
+        // Long.MAX_VALUE waits indefinitely instead of wrapping to no wait.
+        final long startNanos = System.nanoTime();
+        final long budgetNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
         Thread me = Thread.currentThread();
         // Registered before the first check: an ack that lands after a check
         // unparks us (or leaves the permit), one that landed before is seen by it.
@@ -1547,7 +1689,7 @@ public class QwpWebSocketSender implements Sender {
                     return true;
                 }
                 checkAwaitAckedFsnErrors();
-                long remaining = deadlineNanos - System.nanoTime();
+                long remaining = budgetNanos - (System.nanoTime() - startNanos);
                 if (remaining <= 0L) {
                     return false;
                 }
@@ -1594,26 +1736,29 @@ public class QwpWebSocketSender implements Sender {
      * Adds a BINARY column value to the current row. The bytes are written
      * verbatim with no encoding or transformation. A {@code null} array
      * reference is rejected so the NULL contract stays explicit (use the null
-     * bitmap instead). An empty array is accepted on the wire but QuestDB's
-     * BINARY storage uses the same NULL sentinel for zero-length and absent
-     * values, so an empty payload round-trips as NULL on read.
+     * bitmap instead). An empty array is accepted and remains a present,
+     * zero-length BINARY value, distinct from an omitted/null value.
      */
     @Override
     public QwpWebSocketSender binaryColumn(CharSequence columnName, byte[] value) {
         checkNotClosed();
         checkTableSelected();
-        if (value == null) {
-            throw new LineSenderException(
-                    "BINARY value cannot be null; mark the row null via the null bitmap instead");
-        }
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.binaryColumn(columnName, value);
+                return this;
+            }
+            if (value == null) {
+                throw new LineSenderException(
+                        "BINARY value cannot be null; mark the row null via the null bitmap instead");
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_BINARY, true);
             if (col != null) {
                 col.addBinary(value);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -1628,11 +1773,20 @@ public class QwpWebSocketSender implements Sender {
     public QwpWebSocketSender binaryColumn(CharSequence columnName, DirectByteSlice slice) {
         checkNotClosed();
         checkTableSelected();
-        if (slice == null) {
-            throw new LineSenderException(
-                    "BINARY slice cannot be null; mark the row null via the null bitmap instead");
+        try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.binaryColumn(columnName, slice);
+                return this;
+            }
+            if (slice == null) {
+                throw new LineSenderException(
+                        "BINARY slice cannot be null; mark the row null via the null bitmap instead");
+            }
+            return binaryColumn(columnName, slice.ptr(), slice.size());
+        } catch (RuntimeException | Error e) {
+            throw onRowFailure(e);
         }
-        return binaryColumn(columnName, slice.ptr(), slice.size());
     }
 
     /**
@@ -1645,13 +1799,17 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.binaryColumn(columnName, ptr, len);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_BINARY, true);
             if (col != null) {
                 col.addBinary(ptr, len);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -1661,13 +1819,17 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.boolColumn(columnName, value);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_BOOLEAN, false);
             if (col != null) {
                 col.addBoolean(value);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -1688,13 +1850,17 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.byteColumn(columnName, value);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_BYTE, false);
             if (col != null) {
                 col.addByte(value);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -1706,6 +1872,7 @@ public class QwpWebSocketSender implements Sender {
             currentTableBuffer.cancelCurrentRow();
             currentTableBuffer.rollbackUncommittedColumns();
         }
+        invalidateRowContract();
     }
 
     /**
@@ -1721,13 +1888,17 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.charColumn(columnName, value);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_CHAR, false);
             if (col != null) {
                 col.addShort((short) value);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -1736,6 +1907,10 @@ public class QwpWebSocketSender implements Sender {
      * Closes the sender: flushes user-thread state into the engine, drains
      * acked data within {@code close_flush_timeout}, stops the I/O loop,
      * closes the orphan-drainer pool, and frees buffers.
+     * <p>
+     * A row the caller started and did not finish with {@code at()} or
+     * {@code atNow()} is dropped, as {@link #cancelRow()} drops it. The rows
+     * that are complete are flushed.
      * <p>
      * Worst-case latency budget (dominant contributors, sequential):
      * <ul>
@@ -1852,7 +2027,11 @@ public class QwpWebSocketSender implements Sender {
                 //    sender to discard the batch, so honour that:
                 //    discard it, remember the error, and let the rest of
                 //    close() run. rethrowTerminal below still surfaces it.
+                //    A row the caller started and never finished with at()
+                //    or atNow() is not part of the batch. Drop it, as
+                //    cancelRow() does, so the complete rows still go out.
                 try {
+                    rollbackRow();
                     flushPendingRows(deferCommit);
                 } catch (BatchTooLargeForCapException e) {
                     resetTableBuffersAfterFlush();
@@ -2111,13 +2290,17 @@ public class QwpWebSocketSender implements Sender {
         if (value == null || value.isNull()) return this;
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.decimalColumn(name, value);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_DECIMAL64, true);
             if (col != null) {
                 col.addDecimal64(value);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -2128,13 +2311,17 @@ public class QwpWebSocketSender implements Sender {
         if (value == null || value.isNull()) return this;
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.decimalColumn(name, value);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_DECIMAL128, true);
             if (col != null) {
                 col.addDecimal128(value);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -2145,13 +2332,17 @@ public class QwpWebSocketSender implements Sender {
         if (value == null || value.isNull()) return this;
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.decimalColumn(name, value);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_DECIMAL256, true);
             if (col != null) {
                 col.addDecimal256(value);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -2162,14 +2353,18 @@ public class QwpWebSocketSender implements Sender {
         if (value == null || value.length() == 0) return this;
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.decimalColumn(name, value, currentDecimal256);
+                return this;
+            }
             currentDecimal256.ofString(value);
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_DECIMAL256, true);
             if (col != null) {
                 col.addDecimal256(currentDecimal256);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -2180,13 +2375,17 @@ public class QwpWebSocketSender implements Sender {
         if (values == null) return this;
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.doubleArray(name, values);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_DOUBLE_ARRAY, true);
             if (col != null) {
                 col.addDoubleArray(values);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -2197,13 +2396,17 @@ public class QwpWebSocketSender implements Sender {
         if (values == null) return this;
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.doubleArray(name, values);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_DOUBLE_ARRAY, true);
             if (col != null) {
                 col.addDoubleArray(values);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -2214,13 +2417,17 @@ public class QwpWebSocketSender implements Sender {
         if (values == null) return this;
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.doubleArray(name, values);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_DOUBLE_ARRAY, true);
             if (col != null) {
                 col.addDoubleArray(values);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -2231,13 +2438,17 @@ public class QwpWebSocketSender implements Sender {
         if (array == null) return this;
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.doubleArray(name, array);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_DOUBLE_ARRAY, true);
             if (col != null) {
                 col.addDoubleArray(array);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -2247,13 +2458,17 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.doubleColumn(columnName, value);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_DOUBLE, true);
             if (col != null) {
                 col.addDouble(value);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -2269,13 +2484,17 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.floatColumn(columnName, value);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_FLOAT, true);
             if (col != null) {
                 col.addFloat(value);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -2343,6 +2562,7 @@ public class QwpWebSocketSender implements Sender {
         // run independently in the manager. No processingCount to drain and no
         // awaitPendingAcks here; just surface any I/O thread error.
         flushPendingRows(deferCommit);
+        invalidateRowContract();
         if (!deferCommit && hasDeferredMessages) {
             sendCommitMessage();
         }
@@ -2414,18 +2634,22 @@ public class QwpWebSocketSender implements Sender {
     public QwpWebSocketSender geoHashColumn(CharSequence columnName, long bits, int precisionBits) {
         checkNotClosed();
         checkTableSelected();
-        if (precisionBits < 1 || precisionBits > 60) {
-            throw new LineSenderException(
-                    "invalid GEOHASH precision: " + precisionBits + " (must be 1-60)");
-        }
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.geoHashColumn(columnName, bits, precisionBits);
+                return this;
+            }
+            if (precisionBits < 1 || precisionBits > 60) {
+                throw new LineSenderException(
+                        "invalid GEOHASH precision: " + precisionBits + " (must be 1-60)");
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_GEOHASH, true);
             if (col != null) {
                 col.addGeoHash(maskGeoHashBits(bits, precisionBits), precisionBits);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -2448,23 +2672,33 @@ public class QwpWebSocketSender implements Sender {
     public QwpWebSocketSender geoHashColumn(CharSequence columnName, CharSequence value) {
         checkNotClosed();
         checkTableSelected();
-        if (value == null) {
-            throw new LineSenderException(
-                    "GEOHASH string cannot be null; mark the row null via the null bitmap instead");
-        }
-        int len = value.length();
-        if (len == 0) {
-            throw new LineSenderException("GEOHASH string cannot be empty");
-        }
-        if (len > 12) {
-            throw new LineSenderException(
-                    "GEOHASH string exceeds 12 characters: " + len);
-        }
-        long bits;
+        final long bits;
+        final int len;
         try {
-            bits = Numbers.parseGeoHashBase32(value, 0, len);
-        } catch (NumericException e) {
-            throw new LineSenderException("invalid GEOHASH string: ").put(value);
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.geoHashColumn(columnName, value);
+                return this;
+            }
+            if (value == null) {
+                throw new LineSenderException(
+                        "GEOHASH string cannot be null; mark the row null via the null bitmap instead");
+            }
+            len = value.length();
+            if (len == 0) {
+                throw new LineSenderException("GEOHASH string cannot be empty");
+            }
+            if (len > 12) {
+                throw new LineSenderException(
+                        "GEOHASH string exceeds 12 characters: " + len);
+            }
+            try {
+                bits = Numbers.parseGeoHashBase32(value, 0, len);
+            } catch (NumericException e) {
+                throw new LineSenderException("invalid GEOHASH string: ").put(value);
+            }
+        } catch (RuntimeException | Error e) {
+            throw onRowFailure(e);
         }
         return geoHashColumn(columnName, bits, len * 5);
     }
@@ -2593,6 +2827,11 @@ public class QwpWebSocketSender implements Sender {
     @TestOnly
     public void setChunkPublishFaultForTesting(Runnable fault) {
         this.chunkPublishFaultForTesting = fault;
+    }
+
+    @TestOnly
+    public void setBacklogNanoClockForTesting(LongSupplier backlogNanoClock) {
+        this.backlogNanoClock = backlogNanoClock == null ? System::nanoTime : backlogNanoClock;
     }
 
     @TestOnly
@@ -2775,6 +3014,7 @@ public class QwpWebSocketSender implements Sender {
         currentTableBuffer = buffer;
         currentTableBufferSnapshotBytes = buffer.getBufferedBytes();
         currentTableName = tableName;
+        invalidateRowContract();
         return buffer;
     }
 
@@ -3044,13 +3284,17 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.intColumn(columnName, value);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_INT, true);
             if (col != null) {
                 col.addInt(value);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -3073,13 +3317,17 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.ipv4Column(columnName, address);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_IPv4, true);
             if (col != null) {
                 col.addIPv4(address);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -3118,23 +3366,38 @@ public class QwpWebSocketSender implements Sender {
             return this;
         }
         checkTableSelected();
-        if (Chars.equalsIgnoreCase("null", address) || Chars.equals("0.0.0.0", address)) {
-            throw new LineSenderException(
-                    "invalid IPv4 address: NULL sentinel inputs are rejected"
-                            + "; pass a null reference or omit the setter to mark the row null [address=")
-                    .put(address).put(']');
-        }
-        int packed;
+        final int packed;
         try {
-            packed = Numbers.parseIPv4(address);
-        } catch (NumericException e) {
-            throw new LineSenderException("invalid IPv4 address: ").put(address);
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.ipv4Column(columnName, address);
+                return this;
+            }
+            if (Chars.equalsIgnoreCase("null", address) || Chars.equals("0.0.0.0", address)) {
+                throw new LineSenderException(
+                        "invalid IPv4 address: NULL sentinel inputs are rejected"
+                                + "; pass a null reference or omit the setter to mark the row null [address=")
+                        .put(address).put(']');
+            }
+            try {
+                packed = Numbers.parseIPv4(address);
+            } catch (NumericException e) {
+                throw new LineSenderException("invalid IPv4 address: ").put(address);
+            }
+        } catch (RuntimeException | Error e) {
+            throw onRowFailure(e);
         }
         return ipv4Column(columnName, packed);
     }
 
     /**
      * Adds a LONG256 column value to the current row.
+     * <p>
+     * In schema-aware mode, setting all four limbs to {@link Long#MIN_VALUE}
+     * writes SQL NULL. Any other limb combination, including a partial match,
+     * is a value. Legacy mode preserves its existing behavior: the four limbs
+     * are emitted as native LONG256 wire data and server-side null/conversion
+     * handling applies.
      *
      * @param columnName the column name
      * @param l0         the least significant 64 bits
@@ -3143,17 +3406,22 @@ public class QwpWebSocketSender implements Sender {
      * @param l3         the most significant 64 bits
      * @return this sender for method chaining
      */
+    @Override
     public QwpWebSocketSender long256Column(CharSequence columnName, long l0, long l1, long l2, long l3) {
         checkNotClosed();
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.long256Column(columnName, l0, l1, l2, l3);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_LONG256, true);
             if (col != null) {
                 col.addLong256(l0, l1, l2, l3);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -3164,13 +3432,18 @@ public class QwpWebSocketSender implements Sender {
         if (values == null) return this;
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.unsupportedColumn(name, "LONG_ARRAY");
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_LONG_ARRAY, true);
             if (col != null) {
                 col.addLongArray(values);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            // LONG_ARRAY is unimplemented; a schema refresh cannot make it valid.
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -3181,13 +3454,17 @@ public class QwpWebSocketSender implements Sender {
         if (values == null) return this;
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.unsupportedColumn(name, "LONG_ARRAY");
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_LONG_ARRAY, true);
             if (col != null) {
                 col.addLongArray(values);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -3198,13 +3475,17 @@ public class QwpWebSocketSender implements Sender {
         if (values == null) return this;
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.unsupportedColumn(name, "LONG_ARRAY");
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_LONG_ARRAY, true);
             if (col != null) {
                 col.addLongArray(values);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -3215,13 +3496,17 @@ public class QwpWebSocketSender implements Sender {
         if (array == null) return this;
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.unsupportedColumn(name, "LONG_ARRAY");
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(name, QwpConstants.TYPE_LONG_ARRAY, true);
             if (col != null) {
                 col.addLongArray(array);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -3231,13 +3516,17 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.longColumn(columnName, value);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_LONG, true);
             if (col != null) {
                 col.addLong(value);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -3315,7 +3604,14 @@ public class QwpWebSocketSender implements Sender {
         for (int i = 0, n = keys.size(); i < n; i++) {
             QwpTableBuffer buf = tableBuffers.get(keys.getQuick(i));
             if (buf != null) {
-                buf.reset();
+                if (buf.getSchemaBinding() != null) {
+                    buf.clear();
+                } else {
+                    buf.reset();
+                }
+                QwpSchemaFreshness freshness = buf.getSchemaFreshness();
+                freshness.clearConsulted();
+                freshness.clearPendingSchemaRefresh();
             }
         }
         // Drop the batch's symbol watermark along with the rows that raised it. A
@@ -3337,6 +3633,7 @@ public class QwpWebSocketSender implements Sender {
         currentTableName = null;
         cachedTimestampColumn = null;
         cachedTimestampNanosColumn = null;
+        invalidateRowContract();
     }
 
     /**
@@ -3642,13 +3939,17 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.shortColumn(columnName, value);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_SHORT, false);
             if (col != null) {
                 col.addShort(value);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -3758,13 +4059,17 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.stringColumn(columnName, value);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_VARCHAR, true);
             if (col != null) {
                 col.addString(value);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -3774,13 +4079,17 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.symbol(columnName, value);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_SYMBOL, true);
             if (col != null) {
                 col.addSymbol(value);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -3794,17 +4103,23 @@ public class QwpWebSocketSender implements Sender {
         } else if (resetArmed) {
             maybeRecycleForDictReset();
         }
-        // Fast path: if table name matches current, skip hashmap lookup
+        // Fast path: if table name matches current, skip hashmap lookup.
         if (currentTableName != null && currentTableBuffer != null && Chars.equals(tableName, currentTableName)) {
+            if (activeSchemaBinding == UNRESOLVED_SCHEMA_BINDING
+                    || (schemaMode != Sender.SchemaMode.OFF
+                    && currentTableBuffer.getRowCount() == 0
+                    && !currentTableBuffer.hasInProgressRow())) {
+                resolveRowContract();
+            }
             return this;
         }
-        // Prevent switching tables while a row is in progress
+        // Prevent switching tables while a row is in progress.
         if (currentTableBuffer != null && currentTableBuffer.hasInProgressRow()) {
             throw new LineSenderException("cannot switch tables while row is in progress"
                     + " [currentTable=").put(currentTableName).put(']');
         }
-        // Table changed - invalidate cached column references
         validateTableName(tableName);
+        // Table changed - invalidate cached column references.
         cachedTimestampColumn = null;
         cachedTimestampNanosColumn = null;
         currentTableBuffer = tableBuffers.get(tableName);
@@ -3820,7 +4135,15 @@ public class QwpWebSocketSender implements Sender {
         // its last-snapped value (the in-progress-row guard above ensures
         // no column setters ran on it since the last consistency point).
         currentTableBufferSnapshotBytes = currentTableBuffer.getBufferedBytes();
-        // Both modes accumulate rows until flush
+        // Resolve schema at the explicit table boundary. Setters retain the
+        // same lookup as a fallback because the selected table also starts
+        // implicit rows after completion, cancellation, and batch flushes.
+        if (schemaMode != Sender.SchemaMode.OFF) {
+            // Clear the previous table's cached contract first so a lookup
+            // failure leaves the new table unresolved rather than stale.
+            activeSchemaBinding = UNRESOLVED_SCHEMA_BINDING;
+            resolveRowContract();
+        }
         return this;
     }
 
@@ -3829,6 +4152,11 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.timestampColumn(columnName, value, unit);
+                return this;
+            }
             if (unit == ChronoUnit.NANOS) {
                 QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_TIMESTAMP_NANOS, true);
                 if (col != null) {
@@ -3842,8 +4170,7 @@ public class QwpWebSocketSender implements Sender {
                 }
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -3853,14 +4180,18 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.timestampColumn(columnName, value);
+                return this;
+            }
             long micros = value.getEpochSecond() * 1_000_000L + value.getNano() / 1000L;
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_TIMESTAMP, true);
             if (col != null) {
                 col.addLong(micros);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -3877,13 +4208,17 @@ public class QwpWebSocketSender implements Sender {
         checkNotClosed();
         checkTableSelected();
         try {
+            QwpSchemaBinding binding = bindingForEffectiveWrite();
+            if (binding != null) {
+                binding.uuidColumn(columnName, lo, hi);
+                return this;
+            }
             QwpTableBuffer.ColumnBuffer col = currentTableBuffer.getOrCreateColumn(columnName, QwpConstants.TYPE_UUID, true);
             if (col != null) {
                 col.addUuid(hi, lo);
             }
         } catch (RuntimeException | Error e) {
-            rollbackRow();
-            throw e;
+            throw onRowFailure(e);
         }
         return this;
     }
@@ -4318,6 +4653,9 @@ public class QwpWebSocketSender implements Sender {
                 newClient.setQwpMaxVersion(QwpConstants.VERSION);
                 newClient.setQwpClientId(QwpConstants.CLIENT_ID);
                 newClient.setQwpDurableAckTiers(durableAckTiers);
+                if (!background && schemaMode != Sender.SchemaMode.OFF) {
+                    newClient.requestQwpSchema();
+                }
                 newClient.setQwpOwnedBy(ownedBy);
                 newClient.setConnectTimeout(effectiveConnectTimeoutMs(background, connectTimeoutMs));
                 if (cancellation != null) {
@@ -4481,6 +4819,23 @@ public class QwpWebSocketSender implements Sender {
                                 ep.host, ep.port, null, SenderConnectionEvent.NO_PORT,
                                 attemptNumber, roundSeq, ackErr);
                     }
+                    continue;
+                }
+                if (!background && schemaMode == Sender.SchemaMode.STRICT && !newClient.isQwpSchemaEnabled()) {
+                    newClient.close();
+                    hostTracker.recordRoleReject(idx, false, true);
+                    QwpSchemaMismatchException schemaErr = new QwpSchemaMismatchException(ep.host, ep.port);
+                    if (terminalUpgradeError == null) {
+                        terminalUpgradeError = schemaErr;
+                    }
+                    if (capabilityGapError == null) {
+                        capabilityGapError = schemaErr;
+                    }
+                    lastError = schemaErr;
+                    dispatchConnectionEvent(
+                            SenderConnectionEvent.Kind.ENDPOINT_ATTEMPT_FAILED,
+                            ep.host, ep.port, null, SenderConnectionEvent.NO_PORT,
+                            attemptNumber, roundSeq, schemaErr);
                     continue;
                 }
                 hostTracker.recordSuccess(idx, !background);
@@ -4963,7 +5318,8 @@ public class QwpWebSocketSender implements Sender {
                 LOG.error("Error in close-drain-waiting test hook: {}", String.valueOf(t));
             }
         }
-        long deadlineNanos = System.nanoTime() + closeFlushTimeoutMillis * 1_000_000L;
+        final long startNanos = System.nanoTime();
+        final long budgetNanos = TimeUnit.MILLISECONDS.toNanos(closeFlushTimeoutMillis);
         restoreInterrupt[0] |= Thread.interrupted();
         try {
             Thread me = Thread.currentThread();
@@ -4989,7 +5345,8 @@ public class QwpWebSocketSender implements Sender {
                     } else {
                         cursorSendLoop.checkError();
                     }
-                    if (System.nanoTime() >= deadlineNanos) {
+                    long remainingNanos = budgetNanos - (System.nanoTime() - startNanos);
+                    if (remainingNanos <= 0L) {
                         long acked = cursorEngine.ackedFsn();
                         long externalTarget = fsnEpochBase + target;
                         long externalAcked = fsnEpochBase + acked;
@@ -5011,7 +5368,7 @@ public class QwpWebSocketSender implements Sender {
                                         ? " pending batches; data may be lost (use larger closeFlushTimeoutMillis or smaller batches)"
                                         : " pending batches; the wire is not draining: " + outage.getMessage());
                     }
-                    java.util.concurrent.locks.LockSupport.parkNanos(this, deadlineNanos - System.nanoTime());
+                    java.util.concurrent.locks.LockSupport.parkNanos(this, remainingNanos);
                 }
             } finally {
                 ackWaiters.remove(me);
@@ -5169,6 +5526,10 @@ public class QwpWebSocketSender implements Sender {
             // the loop no longer fires a terminal budget-exhaustion event -- it
             // retries indefinitely.)
             cursorSendLoop.setConnectionDispatcher(connectionDispatcher);
+            // AUTO falls back to the legacy contract when the wire drops under a
+            // lookup, so the lookup must fail right away rather than ride the
+            // reconnect. STRICT keeps it pending for the replacement connection.
+            cursorSendLoop.setAbandonSchemaLookupOnDisconnect(schemaMode == Sender.SchemaMode.AUTO);
             cursorSendLoop.setConnectionHealthTracker(healthTracker);
             // Seed the fresh loop's own hasEverConnected before it can observe
             // any endpoint-policy failure: without this, a symbol-dict
@@ -5180,10 +5541,13 @@ public class QwpWebSocketSender implements Sender {
             if (hasLoopEverConnected) {
                 cursorSendLoop.markEverConnected();
             }
+            cursorSendLoop.seedSchemaCache(recycledSchemaCache);
             if (loopStartFault != null) {
                 loopStartFault.run();
             }
             cursorSendLoop.start();
+            // The started loop owns its copy; a failed start keeps this one for the retry.
+            recycledSchemaCache.clear();
         } catch (Throwable t) {
             // start() (or dispatcher construction) failed after cursorSendLoop was
             // assigned. Close it so a caller that retries -- re-entering
@@ -5253,6 +5617,437 @@ public class QwpWebSocketSender implements Sender {
         hasInitialConnectRun = true;
     }
 
+    /**
+     * Selects the wire contract at an explicit table boundary or before the first
+     * effective value of an implicit row.
+     * <p>
+     * A table pins one schema snapshot per batch. Once the table holds pending rows,
+     * later rows of the same batch validate against that snapshot without consulting
+     * the cache; the first row after a flush or reset adopts whatever the cache holds
+     * by then, which ACK schema feedback keeps current. While the wire is up, a cached
+     * snapshot the server has not confirmed for {@code schema_ttl_millis}
+     * (default {@link #DEFAULT_SCHEMA_TTL_MILLIS}) is looked
+     * up again first; see {@link #resolveConfirmedSchema}. A known-column rejection
+     * verifies the schema immediately (capped at 1/s) and schedules a deferred flush
+     * and rebind via {@code SCHEMA_CHANGED}; see {@link #onRowFailure} and
+     * {@link #recheckRejectingSchema}.
+     * <p>
+     * When no snapshot is pinned, the configured {@link Sender.SchemaMode} decides
+     * between a schema lookup and the legacy contract; see
+     * {@link #resolveSchemaForCurrentTable()}.
+     */
+    private QwpSchemaBinding bindingForEffectiveWrite() {
+        Object binding = activeSchemaBinding;
+        if (binding == null) {
+            return null;
+        }
+        return binding == UNRESOLVED_SCHEMA_BINDING ? resolveRowContract() : (QwpSchemaBinding) binding;
+    }
+
+    private void invalidateRowContract() {
+        activeSchemaBinding = schemaMode == Sender.SchemaMode.OFF ? null : UNRESOLVED_SCHEMA_BINDING;
+    }
+
+    private QwpSchemaBinding resolveRowContract() {
+        QwpSchemaBinding binding = resolveBindingForEffectiveWrite();
+        if (binding != null && currentTableBuffer.getSchemaFreshness().isRecheckDue()) {
+            activeSchemaBinding = UNRESOLVED_SCHEMA_BINDING;
+        } else {
+            activeSchemaBinding = binding;
+        }
+        return binding;
+    }
+
+    private QwpSchemaBinding resolveBindingForEffectiveWrite() {
+        QwpSchemaBinding pinned = currentTableBuffer.getSchemaBinding();
+        if (currentTableBuffer.hasInProgressRow()) {
+            return pinned;
+        }
+        ensureConnected();
+        QwpSchemaFreshness freshness = currentTableBuffer.getSchemaFreshness();
+        if (pinned != null && (freshness.hasPendingSchemaRefresh() || recheckRejectingSchema(pinned))) {
+            if (currentTableBuffer.getRowCount() > 0) {
+                // Flush the pending rows encoded under the previous schema so the
+                // buffer is empty and can bind to the refreshed schema below.
+                flushPendingRows(transactional || deferCommit);
+            }
+            freshness.clearPendingSchemaRefresh();
+        }
+        // A table buffer keeps one contract while it holds rows; the first row
+        // after the flush consults the schema again.
+        if (currentTableBuffer.getRowCount() > 0) {
+            return pinned;
+        }
+        QwpSchemaResponse latest = resolveSchemaForCurrentTable();
+        if (latest == null) {
+            return selectLegacyContract();
+        }
+        currentTableBuffer.getSchemaFreshness().clearLegacyFallback();
+        if (pinned != null && isSnapshotOf(pinned, latest)) {
+            return pinned;
+        }
+        return installSchemaBinding(latest);
+    }
+
+    private static boolean isSnapshotOf(QwpSchemaBinding binding, QwpSchemaResponse schema) {
+        return binding.getTableId() == schema.getTableId()
+                && binding.getMetadataVersion() == schema.getMetadataVersion();
+    }
+
+    /**
+     * Looks the current table up again after a prior rejection could not verify
+     * against the server immediately, and reports whether the server's schema
+     * differs from the snapshot.
+     * <p>
+     * After a column type change, a sender whose rows all fail against the old
+     * type never reaches the {@code at()} that could flush its batch, so no reply
+     * reports the change, and the batch keeps the snapshot while it holds rows.
+     * The re-check needs a connected wire, waits up to {@code schemaWaitMillis}
+     * (abandoning immediately on disconnect), and runs at most once per
+     * second per table, so values that are invalid under
+     * the current schema cost little. A failed lookup, including one on a wire
+     * without schema support, says nothing about the schema, so it keeps the
+     * snapshot. It defers the table's next lookup from the end of its wait by at
+     * least the time it waited, as a failed lookup in {@link #resolveConfirmedSchema}
+     * does, so a server that never answers does not stall every second.
+     */
+    private boolean recheckRejectingSchema(QwpSchemaBinding pinned) {
+        QwpSchemaFreshness freshness = currentTableBuffer.getSchemaFreshness();
+        if (!freshness.isRecheckDue()) {
+            return false;
+        }
+        // The caller ran ensureConnected(), which installs a loop; the lookup after
+        // this re-check dereferences it the same way.
+        assert cursorSendLoop != null;
+        // A lookup on a wire that is down, replaying a backlog, or backed up
+        // behind unsent/unacked frames would stall the producer. Keep the
+        // rejection due until the wire catches up.
+        if (!cursorSendLoop.isWireUp() || isWireBacklogged() || !cursorSendLoop.isSchemaEnabled()) {
+            return false;
+        }
+        final long nowNanos = nanoClock.getAsLong();
+        final long connectionEpoch = cursorSendLoop.getConnectionEpoch();
+        if (!freshness.takeRecheck(nowNanos, SCHEMA_RECHECK_MIN_INTERVAL_NANOS, connectionEpoch)) {
+            return false;
+        }
+        final QwpSchemaResponse latest;
+        try {
+            latest = cursorSendLoop.revalidateSchema(currentTableBuffer.getSchemaKey(), schemaWaitMillis, true);
+        } catch (LineSenderSchemaException e) {
+            freshness.onRowRejected();
+            if (e.getReason() == LineSenderSchemaException.Reason.ACCESS_DENIED) {
+                throw e;
+            }
+            deferFailedCheck(freshness, nowNanos, connectionEpoch);
+            return false;
+        }
+        freshness.confirmRecheck(nanoClock.getAsLong());
+        if (!isSnapshotOf(pinned, latest)) {
+            freshness.markPendingSchemaRefresh();
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Resolves the current table's schema under the configured
+     * {@link Sender.SchemaMode}, or returns {@code null} when the row must take the
+     * legacy contract: the mode is OFF, or, in AUTO, the server negotiated legacy
+     * QWP or the schema is not obtainable.
+     * <p>
+     * STRICT enforces {@code X-QWP-Schema: enabled} at WebSocket upgrade, waits
+     * for the first upgrade and then for the lookup within one
+     * {@code schemaWaitMillis} budget, and lets lookup failures propagate. AUTO
+     * never waits on a dead wire: before the first upgrade it takes the legacy
+     * contract outright, while the wire is down, replaying a backlog, or backed
+     * up behind unsent or unacknowledged frames it consults only the cache, and a
+     * lookup that ends in {@code SCHEMA_UNAVAILABLE} (a drop under it, a timeout,
+     * a server-side unavailability) or {@code UNSUPPORTED_FEATURE} (an oversized
+     * or unsupported schema response) selects the legacy contract instead of failing
+     * the row. A failed cold lookup in AUTO defers retries on the same connection
+     * epoch by one second so a silent peer does not stall both
+     * {@code table()} and the first setter. Access denial still fails the row.
+     */
+    private QwpSchemaResponse resolveSchemaForCurrentTable() {
+        QwpSchemaResponse schema = lookUpSchemaForCurrentTable();
+        if (schema == null || schema.getResult() != QwpSchemaProtocol.RESULT_TOO_LARGE) {
+            return schema;
+        }
+        // The coordinator caches TOO_LARGE, so this costs no round trip per batch.
+        if (schemaMode == Sender.SchemaMode.STRICT) {
+            throw new LineSenderSchemaException(LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE,
+                    currentTableName, null,
+                    "schema lookup failed [reason=UNSUPPORTED_FEATURE, table=" + currentTableName
+                            + ", detail=schema could not be returned within the discovery response limit]");
+        }
+        logAutoLegacyFallback("too_large");
+        return null;
+    }
+
+    private QwpSchemaResponse lookUpSchemaForCurrentTable() {
+        if (schemaMode == Sender.SchemaMode.OFF) {
+            return null;
+        }
+        final long budgetNanos = TimeUnit.MILLISECONDS.toNanos(schemaWaitMillis);
+        final String key = currentTableBuffer.getSchemaKey();
+        if (schemaMode == Sender.SchemaMode.STRICT) {
+            final long startNanos = System.nanoTime();
+            cursorSendLoop.awaitInitialConnection(remainingSchemaMillis(startNanos, budgetNanos));
+            // STRICT writes no rows to a table it cannot describe, so no ACK feedback
+            // ever reports that the table shrank: ask again instead of trusting a
+            // cached TOO_LARGE. AUTO keeps the cache hit; its legacy rows earn feedback.
+            QwpSchemaResponse cached = cursorSendLoop.peekSchema(key);
+            if (cached != null && cached.getResult() == QwpSchemaProtocol.RESULT_TOO_LARGE) {
+                return cursorSendLoop.refreshSchema(key, remainingSchemaMillis(startNanos, budgetNanos));
+            }
+            return resolveConfirmedSchema(key, cached, startNanos, budgetNanos, cursorSendLoop.getConnectionEpoch());
+        }
+        if (!cursorSendLoop.hasEverConnected()) {
+            logAutoLegacyFallback("before_initial_connect");
+            return null;
+        }
+        if (!cursorSendLoop.isWireUp()) {
+            return peekCachedOrAutoFallback(key, "wire_down");
+        }
+        if (!cursorSendLoop.isSchemaEnabled()) {
+            logAutoLegacyFallback("legacy_server");
+            return null;
+        }
+        if (cursorSendLoop.isCatchingUp()) {
+            return peekCachedOrAutoFallback(key, "replay_catch_up");
+        }
+        final QwpSchemaResponse cached = cursorSendLoop.peekSchema(key);
+        if (cached == null && isLiveWireBacklogged()) {
+            return peekCachedOrAutoFallback(key, "send_backlog");
+        }
+        final long startNanos = System.nanoTime();
+        final long connectionEpoch = cursorSendLoop.getConnectionEpoch();
+        final QwpSchemaFreshness freshness = currentTableBuffer.getSchemaFreshness();
+        final long checkStartNanos = nanoClock.getAsLong();
+        if (cached == null
+                && freshness.isCheckDeferred(checkStartNanos, SCHEMA_RECHECK_MIN_INTERVAL_NANOS, connectionEpoch)) {
+            logAutoLegacyFallback("schema_unavailable");
+            return null;
+        }
+        try {
+            return resolveConfirmedSchema(key, cached, startNanos, budgetNanos, connectionEpoch);
+        } catch (LineSenderSchemaException e) {
+            if (e.getReason() == LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE) {
+                deferFailedCheck(freshness, checkStartNanos, connectionEpoch);
+                logAutoLegacyFallback("schema_unavailable");
+                return null;
+            }
+            if (e.getReason() == LineSenderSchemaException.Reason.UNSUPPORTED_FEATURE) {
+                logAutoLegacyFallback("unsupported_feature");
+                return null;
+            }
+            throw e;
+        }
+    }
+
+    private QwpSchemaResponse peekCachedOrAutoFallback(String key, String fallbackReason) {
+        cursorSendLoop.checkError();
+        // Frames of this batch reach the server after the reconnect or replay, and
+        // their replies confirm the cache as of their flush.
+        currentTableBuffer.getSchemaFreshness().markConsulted();
+        QwpSchemaResponse cached = cursorSendLoop.peekSchema(key);
+        if (cached == null) {
+            logAutoLegacyFallback(fallbackReason);
+        }
+        return cached;
+    }
+
+    private void logAutoLegacyFallback(String reason) {
+        if (currentTableBuffer.getSchemaFreshness().recordLegacyFallback(reason)) {
+            LOG.warn("QWP schema_mode=auto fell back to legacy encoding [table={}, reason={}]",
+                    currentTableName, reason);
+        }
+    }
+
+    /**
+     * Returns {@code cached} if the server confirmed it within
+     * {@code schema_ttl_millis} (default {@link #DEFAULT_SCHEMA_TTL_MILLIS}) or
+     * the wire is down, replaying a backlog,
+     * or backed up behind unsent or unacknowledged frames. Otherwise looks the
+     * table up and confirms the result as of the lookup's completion so a wait
+     * past the age limit does not leave the schema immediately stale again.
+     * <p>
+     * A lookup that fails with {@code SCHEMA_UNAVAILABLE} says nothing about the
+     * schema: the batch keeps the cached entry, and the next re-check waits out the
+     * age limit on the same connection epoch, so {@code table()} and the first setter
+     * do not both wait on a silent server. Other failures, and any failure without a
+     * cached entry, propagate as for a cold lookup.
+     */
+    private QwpSchemaResponse resolveConfirmedSchema(
+            String key,
+            QwpSchemaResponse cached,
+            long startNanos,
+            long budgetNanos,
+            long connectionEpoch
+    ) {
+        QwpSchemaFreshness freshness = currentTableBuffer.getSchemaFreshness();
+        freshness.markConsulted();
+        final long nowNanos = nanoClock.getAsLong();
+        if (cached != null
+                && (!freshness.isExpired(
+                        nowNanos,
+                        schemaTtlNanos,
+                        Math.min(schemaTtlNanos, SCHEMA_RECHECK_MIN_INTERVAL_NANOS),
+                        schemaOkFsn(),
+                        connectionEpoch)
+                || !cursorSendLoop.isWireUp()
+                || isWireBacklogged())) {
+            return cached;
+        }
+        try {
+            QwpSchemaResponse fresh = cursorSendLoop.revalidateSchema(key, remainingSchemaMillis(startNanos, budgetNanos));
+            freshness.confirm(nanoClock.getAsLong());
+            return fresh;
+        } catch (LineSenderSchemaException e) {
+            if (e.getReason() == LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE) {
+                QwpSchemaResponse current = cursorSendLoop.peekSchema(key);
+                if (current != null) {
+                    deferFailedCheck(freshness, nowNanos, connectionEpoch);
+                    return current;
+                }
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * Commits the current table's next row to the legacy contract. A buffer still
+     * bound to an earlier batch's snapshot is unbound so the legacy setters lay out
+     * its columns afresh.
+     */
+    private QwpSchemaBinding selectLegacyContract() {
+        if (currentTableBuffer.getSchemaBinding() != null) {
+            unbindCurrentTableBuffer();
+        }
+        return null;
+    }
+
+    /**
+     * Binds the row-less current table buffer to {@code latest}. A buffer that has
+     * been bound before, or that a flushed legacy batch left with a column layout
+     * ({@link QwpTableBuffer#reset()} keeps columns), cannot take a new binding in
+     * place; {@link QwpTableBuffer#clear()} drops both before rebinding.
+     */
+    private QwpSchemaBinding installSchemaBinding(QwpSchemaResponse latest) {
+        if (currentTableBuffer.getSchemaBinding() != null || currentTableBuffer.getColumnCount() != 0) {
+            unbindCurrentTableBuffer();
+        }
+        return new QwpSchemaBinding(currentTableBuffer, latest);
+    }
+
+    /**
+     * Drops the row-less current table buffer's binding and column layout so the
+     * next contract lays it out afresh.
+     */
+    private void unbindCurrentTableBuffer() {
+        assert currentTableBuffer.getRowCount() == 0 : "table buffer unbound under pending rows";
+        currentTableBuffer.clear();
+        currentTableBufferSnapshotBytes = 0;
+        cachedTimestampColumn = null;
+        cachedTimestampNanosColumn = null;
+        currentTableBuffer.getSchemaFreshness().clearRecheckDue();
+    }
+
+    // Single home of the row-failure policy: roll the whole row back, then verify
+    // known-column rejections against ACK-updated cache or a 1/s bounded DESCRIBE.
+    // When the offending column changed or disappeared (or the table became missing
+    // or too large), mark the table to flush old pending rows on the next row and
+    // throw SCHEMA_CHANGED so the caller can retry without losing data.
+    private RuntimeException onRowFailure(Throwable e) {
+        QwpTableBuffer tableBuffer = currentTableBuffer;
+        QwpSchemaBinding binding = tableBuffer != null ? tableBuffer.getSchemaBinding() : null;
+        int rejectedColumnIndex = -1;
+        if (binding != null) {
+            rejectedColumnIndex = binding.getRejectedColumnIndex();
+            binding.clearRejectedColumnIndex();
+        }
+        rollbackRow();
+        invalidateRowContract();
+        if (e instanceof Error) {
+            throw (Error) e;
+        }
+        if (e instanceof LineSenderSchemaException && binding != null && rejectedColumnIndex >= 0) {
+            LineSenderSchemaException verified = verifySchemaOnRejection(tableBuffer, binding, rejectedColumnIndex);
+            if (verified != null) {
+                return verified;
+            }
+        }
+        return (RuntimeException) e;
+    }
+
+    private LineSenderSchemaException verifySchemaOnRejection(
+            QwpTableBuffer tableBuffer,
+            QwpSchemaBinding binding,
+            int rejectedColumnIndex
+    ) {
+        CursorWebSocketSendLoop loop = cursorSendLoop;
+        assert loop != null;
+        QwpSchemaFreshness freshness = tableBuffer.getSchemaFreshness();
+        String key = tableBuffer.getSchemaKey();
+        QwpSchemaResponse cached = loop.peekSchema(key);
+        if (cached != null && !binding.isColumnUnchangedIn(cached, rejectedColumnIndex)) {
+            freshness.markPendingSchemaRefresh();
+            return schemaChangedException(tableBuffer.getTableName(), binding.getColumnName(rejectedColumnIndex));
+        }
+        if (!loop.isWireUp() || isWireBacklogged() || !loop.isSchemaEnabled()) {
+            freshness.onRowRejected();
+            return null;
+        }
+        final long nowNanos = nanoClock.getAsLong();
+        final long connectionEpoch = loop.getConnectionEpoch();
+        if (!freshness.tryTakeRecheck(nowNanos, SCHEMA_RECHECK_MIN_INTERVAL_NANOS, connectionEpoch)) {
+            return null;
+        }
+        final QwpSchemaResponse latest;
+        try {
+            latest = loop.revalidateSchema(key, schemaWaitMillis, true);
+        } catch (LineSenderSchemaException lookupError) {
+            if (lookupError.getReason() == LineSenderSchemaException.Reason.ACCESS_DENIED) {
+                return lookupError;
+            }
+            deferFailedCheck(freshness, nowNanos, connectionEpoch);
+            freshness.onRowRejected();
+            return null;
+        }
+        freshness.confirmRecheck(nanoClock.getAsLong());
+        if (!binding.isColumnUnchangedIn(latest, rejectedColumnIndex)) {
+            freshness.markPendingSchemaRefresh();
+            return schemaChangedException(tableBuffer.getTableName(), binding.getColumnName(rejectedColumnIndex));
+        }
+        return null;
+    }
+
+    private void deferFailedCheck(QwpSchemaFreshness freshness, long startNanos, long connectionEpoch) {
+        long endNanos = nanoClock.getAsLong();
+        freshness.deferCheck(endNanos, endNanos - startNanos, connectionEpoch);
+    }
+
+    private static LineSenderSchemaException schemaChangedException(String tableName, String columnName) {
+        return new LineSenderSchemaException(
+                LineSenderSchemaException.Reason.SCHEMA_CHANGED,
+                tableName,
+                columnName,
+                "schema changed [reason=SCHEMA_CHANGED, table=" + tableName
+                        + ", column=" + columnName
+                        + ", detail=cached column schema is stale; retry the row]"
+        );
+    }
+
+    /**
+     * Milliseconds left of a saturated nanosecond budget, rounded up. Comparing
+     * elapsed time against the budget cannot wrap, unlike an absolute deadline,
+     * so a budget of Long.MAX_VALUE millis means no limit.
+     */
+    private static long remainingSchemaMillis(long startNanos, long budgetNanos) {
+        long remaining = budgetNanos - (System.nanoTime() - startNanos);
+        return remaining <= 0 ? 0 : 1L + (remaining - 1L) / 1_000_000L;
+    }
+
     private void ensureNoInProgressRow() {
         if (currentTableBuffer != null && currentTableBuffer.hasInProgressRow()) {
             throw new LineSenderException(
@@ -5293,11 +6088,16 @@ public class QwpWebSocketSender implements Sender {
             firstPendingRowTimeNanos = 0;
             return;
         }
+        if (tableCount > 0xffff) {
+            throw new LineSenderException("too many table blocks in one QWP message [count=")
+                    .put(tableCount).put("]");
+        }
 
         if (LOG.isDebugEnabled()) {
             LOG.debug("Flushing pending rows [count={}, tables={}, defer={}]", pendingRowCount, tableCount, deferCommit);
         }
 
+        readSchemaFlushClock(tableCount);
         ensureActiveBufferReady();
         // In full-dict mode every frame is self-sufficient: it carries the whole
         // symbol dictionary from id 0 so orphan-drain / recovery replay to a fresh
@@ -5388,6 +6188,7 @@ public class QwpWebSocketSender implements Sender {
                 lastCommitBoundaryFsn = cursorEngine.publishedFsn();
             }
 
+            recordSchemaFramesAfterFlush();
             resetTableBuffersAfterFlush();
         } catch (Throwable t) {
             if (dictionaryChunksAwaitCommit) {
@@ -5616,7 +6417,86 @@ public class QwpWebSocketSender implements Sender {
             // committed the whole group.
             lastCommitBoundaryFsn = cursorEngine.publishedFsn();
         }
+        recordSchemaFramesAfterFlush();
         resetTableBuffersAfterFlush();
+    }
+
+    /**
+     * Reads the clock before the flush publishes, and only when a flushed table
+     * consulted its schema: a sender on the legacy contract reads no clock here.
+     */
+    private void readSchemaFlushClock(int tableCount) {
+        for (int i = 0; i < tableCount; i++) {
+            if (flushTableBuffers.getQuick(i).getSchemaFreshness().isConsulted()) {
+                schemaFlushNanos = nanoClock.getAsLong();
+                return;
+            }
+        }
+    }
+
+    /**
+     * Records the highest FSN this flush published against each flushed table
+     * that consulted its schema, as of {@link #schemaFlushNanos}. A split flush
+     * publishes a table's own frame earlier, but replies are cumulative, so the
+     * reply covering the highest FSN also delivers that frame's feedback.
+     */
+    private void recordSchemaFramesAfterFlush() {
+        long frameFsn = -1L;
+        long okFsn = -1L;
+        for (int i = 0, n = flushTableBuffers.size(); i < n; i++) {
+            QwpSchemaFreshness freshness = flushTableBuffers.getQuick(i).getSchemaFreshness();
+            if (freshness.isConsulted()) {
+                if (frameFsn < 0) {
+                    frameFsn = fsnEpochBase + cursorEngine.publishedFsn();
+                    okFsn = schemaOkFsn();
+                }
+                freshness.onFramePublished(frameFsn, schemaFlushNanos, okFsn);
+            }
+        }
+    }
+
+    private boolean isLiveWireBacklogged() {
+        CursorWebSocketSendLoop loop = cursorSendLoop;
+        assert loop != null && cursorEngine != null;
+        long publishedRaw = cursorEngine.publishedFsn();
+        long sentRaw = loop.getHighestSentFsn();
+        long unsentFrames = publishedRaw > sentRaw ? publishedRaw - sentRaw : 0L;
+        return sendBacklog.isBacklogged(
+                backlogNanoClock.getAsLong(),
+                okFsn(),
+                unsentFrames,
+                loop.getConnectionEpoch()
+        );
+    }
+
+    private boolean isWireBacklogged() {
+        return cursorSendLoop.isCatchingUp() || isLiveWireBacklogged();
+    }
+
+    /**
+     * Highest external FSN acknowledged at the OK level across both legacy and
+     * schema-enabled connections, or -1. {@link #sendBacklog} reads this so
+     * frames acknowledged on a legacy server clear before a failover to a
+     * schema-enabled peer.
+     */
+    private long okFsn() {
+        CursorWebSocketSendLoop loop = cursorSendLoop;
+        long ok = loop != null ? loop.getHighestOkFsn() : -1L;
+        return ok < 0 ? lastRecycleDurableFsn : Math.max(lastRecycleDurableFsn, fsnEpochBase + ok);
+    }
+
+    /**
+     * Highest external FSN the server acknowledged at the OK level, or -1. A
+     * symbol-dictionary recycle restarts the engine's FSNs, and
+     * {@link #lastRecycleDurableFsn} covers every frame of the retired epoch. The
+     * producer thread runs the recycle, so it never reads a torn base and engine
+     * pair. The loop is null between a recycle retiring it and the next connect,
+     * which a flush on close can reach.
+     */
+    private long schemaOkFsn() {
+        CursorWebSocketSendLoop loop = cursorSendLoop;
+        long ok = loop != null ? loop.getHighestSchemaOkFsn() : -1L;
+        return ok < 0 ? lastRecycleDurableFsn : Math.max(lastRecycleDurableFsn, fsnEpochBase + ok);
     }
 
     private void onSlotLockReleased() {
@@ -5642,6 +6522,7 @@ public class QwpWebSocketSender implements Sender {
         currentTableBufferSnapshotBytes = 0;
         pendingRowCount = 0;
         firstPendingRowTimeNanos = 0;
+        invalidateRowContract();
         armIfEligible();
     }
 
@@ -6489,7 +7370,8 @@ public class QwpWebSocketSender implements Sender {
      * ever-connected sticky over: close joins the I/O thread, so a connect
      * that landed mid-window is final here, and this is the only place an
      * ASYNC-initial sender's connect (observed only by the I/O thread)
-     * reaches {@code hasLoopEverConnected}. A loop that latched a terminal
+     * reaches {@code hasLoopEverConnected}. It carries the schema state over
+     * the same way; see {@code hasLoopNegotiatedSchema}. A loop that latched a terminal
      * error while it was stopping is kept instead and its error thrown, so
      * {@link #checkConnectionError()} throws it from every later call, as on
      * a sender that never recycled.
@@ -6498,6 +7380,8 @@ public class QwpWebSocketSender implements Sender {
         cursorSendLoop.checkError();
         healthTracker.connectionLost();
         hasLoopEverConnected |= cursorSendLoop.hasEverConnected();
+        recycledSchemaCache.clear();
+        cursorSendLoop.exportSchemaCache(recycledSchemaCache);
         cursorSendLoop = null;
     }
 
@@ -7195,8 +8079,11 @@ public class QwpWebSocketSender implements Sender {
         // (durable mmap append, returns once published).
         try {
             toSend.markSending();
-            cursorEngine.appendBlocking(toSend.getBufferPtr(), toSend.getBufferPos());
+            long fsn = cursorEngine.appendBlocking(toSend.getBufferPtr(), toSend.getBufferPos());
             toSend.markRecycled();
+            if (schemaMode != Sender.SchemaMode.OFF) {
+                sendBacklog.onFramePublished(fsnEpochBase + fsn, backlogNanoClock.getAsLong(), okFsn());
+            }
         } catch (Throwable t) {
             // appendBlocking failed synchronously on the user thread — the
             // payload never reached the engine, so no I/O thread will
@@ -7243,6 +8130,12 @@ public class QwpWebSocketSender implements Sender {
         int cap = serverMaxBatchSize;
         long bufferedNow = currentTableBuffer.nextRow(
                 currentTableBufferSnapshotBytes, cap > 0 ? cap : Long.MAX_VALUE);
+        if (activeSchemaBinding != null) {
+            currentTableBuffer.getSchemaFreshness().onRowAccepted();
+            if (activeSchemaBinding == UNRESOLVED_SCHEMA_BINDING) {
+                activeSchemaBinding = currentTableBuffer.getSchemaBinding();
+            }
+        }
 
         // Interval off (0): no clock read on the row path at all.
         if (pendingRowCount == 0 && autoFlushIntervalNanos > 0) {
