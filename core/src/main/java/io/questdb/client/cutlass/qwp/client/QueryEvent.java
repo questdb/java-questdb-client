@@ -24,6 +24,8 @@
 
 package io.questdb.client.cutlass.qwp.client;
 
+import io.questdb.client.std.str.StringSink;
+
 /**
  * Tagged event pushed from the I/O thread onto the user-facing event queue.
  * One event per {@code RESULT_BATCH} / {@code RESULT_END} / {@code QUERY_ERROR}
@@ -60,11 +62,17 @@ public class QueryEvent {
     // valid for KIND_END and KIND_EXEC_DONE: the row count, statistics and
     // designated timestamp trailers
     public final QwpQueryDetails details = new QwpQueryDetails();
+    // valid when hasServiceAccount: the service_account trailer, empty for the
+    // user the connection authenticated as
+    public final StringSink serviceAccount = new StringSink();
     public QwpBatchBuffer buffer;     // valid for KIND_BATCH (must be released to pool by consumer)
     public String errorMessage;       // valid for KIND_ERROR
     // valid for KIND_ERROR: the position trailer, NO_ERROR_POSITION when absent
     public int errorPosition = QwpEgressMsgKind.NO_ERROR_POSITION;
     public byte errorStatus;          // valid for KIND_ERROR
+    // valid for KIND_END, KIND_EXEC_DONE and KIND_ERROR: whether the frame
+    // carried the service_account trailer of QUERY_FLAG_SERVICE_ACCOUNT
+    public boolean hasServiceAccount;
     public int kind;
     public short opType;              // valid for KIND_EXEC_DONE (matches CompiledQuery.SELECT/INSERT/etc.)
     public long requestId = ANY_REQUEST; // query the event belongs to; see forRequest()
@@ -74,6 +82,7 @@ public class QueryEvent {
     public QueryEvent asBatch(QwpBatchBuffer buffer) {
         this.kind = KIND_BATCH;
         this.buffer = buffer;
+        this.hasServiceAccount = false;
         this.requestId = ANY_REQUEST;
         return this;
     }
@@ -83,6 +92,7 @@ public class QueryEvent {
         this.buffer = null;
         this.totalRows = totalRows;
         this.details.clear();
+        this.hasServiceAccount = false;
         this.requestId = ANY_REQUEST;
         return this;
     }
@@ -97,6 +107,7 @@ public class QueryEvent {
         this.errorStatus = status;
         this.errorMessage = message;
         this.errorPosition = position;
+        this.hasServiceAccount = false;
         this.requestId = ANY_REQUEST;
         return this;
     }
@@ -107,6 +118,7 @@ public class QueryEvent {
         this.opType = opType;
         this.rowsAffected = rowsAffected;
         this.details.clear();
+        this.hasServiceAccount = false;
         this.requestId = ANY_REQUEST;
         return this;
     }
@@ -117,6 +129,7 @@ public class QueryEvent {
         this.errorStatus = status;
         this.errorMessage = message;
         this.errorPosition = QwpEgressMsgKind.NO_ERROR_POSITION;
+        this.hasServiceAccount = false;
         this.requestId = ANY_REQUEST;
         return this;
     }
@@ -159,6 +172,8 @@ public class QueryEvent {
         this.totalRows = 0;
         this.requestId = ANY_REQUEST;
         this.details.clear();
+        this.hasServiceAccount = false;
+        this.serviceAccount.clear();
     }
 
     /**

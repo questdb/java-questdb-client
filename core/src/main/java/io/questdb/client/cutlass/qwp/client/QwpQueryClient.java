@@ -350,6 +350,13 @@ public class QwpQueryClient implements QuietCloseable {
     // from any thread, observes the latest reconnect's value.
     private volatile QwpServerInfo serverInfo;
     private int serverInfoTimeoutMs = DEFAULT_SERVER_INFO_TIMEOUT_MS;
+    // The service account the client's queries run as; null runs them as the
+    // user the client authenticated as. Every query names it, and the server
+    // reports with the query's last frame what the connection runs as after it,
+    // which replaces it. Written on the executing thread and by
+    // setServiceAccount(); volatile so getServiceAccount() reads it from any
+    // thread.
+    private volatile String serviceAccount;
     // Maximum time close() will wait for the I/O thread to exit before giving up
     // and leaking the (daemon) thread + its native buffer pool + WebSocket socket.
     // 5 seconds is generous given the I/O thread polls on a 100 ms cadence; if
@@ -1079,6 +1086,25 @@ public class QwpQueryClient implements QuietCloseable {
     }
 
     /**
+     * Returns the service account the client's queries run as, or {@code null}
+     * when they run as the user the client authenticated as.
+     * {@code ASSUME SERVICE ACCOUNT} and {@code EXIT SERVICE ACCOUNT} change it,
+     * as does {@link #setServiceAccount(String)}. So does the server, when the
+     * user can no longer assume the account: the query that finds out fails,
+     * and the client runs as the user again. The server reports the account
+     * with the last frame of every query, and the client sends it with every
+     * query, so it holds across failover reconnects.
+     * <p>
+     * This needs a server that speaks QWP version 3. On a connection to an older
+     * server, {@code ASSUME SERVICE ACCOUNT} lasts only as long as the
+     * connection, this method does not see it, and a query fails before it is
+     * sent while the client runs as a service account.
+     */
+    public String getServiceAccount() {
+        return serviceAccount;
+    }
+
+    /**
      * Returns {@code true} when the bound connection has latched a terminal
      * transport failure: the server closed it, a protocol fault occurred, or the
      * I/O thread stopped responding. The next {@link #execute} then
@@ -1164,6 +1190,20 @@ public class QwpQueryClient implements QuietCloseable {
     @TestOnly
     public void setBeforeCloseHookForTest(Runnable hook) {
         beforeCloseHook = hook;
+    }
+
+    /**
+     * Runs the client's next queries as the given service account, as
+     * {@code ASSUME SERVICE ACCOUNT} does, or, with {@code null} or an empty
+     * name, as the user the client authenticated as, as
+     * {@code EXIT SERVICE ACCOUNT} does. The server checks the account with the
+     * next query: when the user may not assume it, that query fails, and the
+     * client runs as the user again. See {@link #getServiceAccount()}.
+     *
+     * @param serviceAccount name of the service account, looked up verbatim
+     */
+    public void setServiceAccount(String serviceAccount) {
+        this.serviceAccount = serviceAccount == null || serviceAccount.isEmpty() ? null : serviceAccount;
     }
 
     /**
@@ -1610,12 +1650,14 @@ public class QwpQueryClient implements QuietCloseable {
      * {@link QwpEgressMsgKind#CAP_QUERY_DETAILS}, and of those,
      * {@link QwpEgressMsgKind#QUERY_FLAG_DESIGNATED_TIMESTAMP} and
      * {@link QwpEgressMsgKind#QUERY_FLAG_OMIT_BINARY_VALUES} also need
-     * {@link QwpConstants#VERSION_3}.
+     * {@link QwpConstants#VERSION_3}, and
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT} needs
+     * {@link QwpEgressMsgKind#CAP_QUERY_FLAGS} and {@link QwpConstants#VERSION_3}.
      */
     private static long resolveQueryFlags(long queryFlags, int capabilities, int version) {
         long resolved = queryFlags;
         if ((capabilities & QwpEgressMsgKind.CAP_QUERY_FLAGS) == 0) {
-            resolved &= ~QwpEgressMsgKind.QUERY_FLAG_RESET_DICT;
+            resolved &= ~(QwpEgressMsgKind.QUERY_FLAG_RESET_DICT | QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT);
         }
         if ((capabilities & QwpEgressMsgKind.CAP_QUERY_TIMEOUT) == 0) {
             resolved &= ~QwpEgressMsgKind.QUERY_FLAG_TIMEOUT;
@@ -1624,7 +1666,7 @@ public class QwpQueryClient implements QuietCloseable {
             resolved &= ~QUERY_DETAILS_FLAGS;
         }
         if (version < QwpConstants.VERSION_3) {
-            resolved &= ~VERSION_3_QUERY_FLAGS;
+            resolved &= ~(VERSION_3_QUERY_FLAGS | QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT);
         }
         return resolved;
     }
@@ -1674,6 +1716,22 @@ public class QwpQueryClient implements QuietCloseable {
         }
         if (interrupted) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Takes the service account the server reported with the last frame of a
+     * query: the account the connection runs as after it, empty for the user.
+     * Allocates only when the account changes.
+     */
+    private void adoptServiceAccount(CharSequence reported) {
+        if (reported.length() == 0) {
+            serviceAccount = null;
+            return;
+        }
+        final String current = serviceAccount;
+        if (current == null || !current.contentEquals(reported)) {
+            serviceAccount = reported.toString();
         }
     }
 
@@ -2273,10 +2331,13 @@ public class QwpQueryClient implements QuietCloseable {
         // Read after serverInfo, which the connect publishes after the version.
         final int version = negotiatedQwpVersion;
         // A server without CAP_QUERY_TIMEOUT never sees the timeout and applies
-        // its own default (see resolveQueryFlags).
-        final long requestedQueryFlags = timeoutMs > 0
+        // its own default (see resolveQueryFlags). Every query names the service
+        // account it runs as, so the account holds whichever connection runs it,
+        // and asks for the account the connection runs as afterwards.
+        final long requestedQueryFlags = (timeoutMs > 0
                 ? queryFlags | QwpEgressMsgKind.QUERY_FLAG_TIMEOUT
-                : queryFlags & ~QwpEgressMsgKind.QUERY_FLAG_TIMEOUT;
+                : queryFlags & ~QwpEgressMsgKind.QUERY_FLAG_TIMEOUT)
+                | QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT;
         final long wireQueryFlags = resolveQueryFlags(requestedQueryFlags, capabilities, version);
         final long wireTimeoutMs = (wireQueryFlags & QwpEgressMsgKind.QUERY_FLAG_TIMEOUT) != 0 ? timeoutMs : 0L;
         if ((wireQueryFlags & ROW_WINDOW_QUERY_FLAGS) != (queryFlags & ROW_WINDOW_QUERY_FLAGS)) {
@@ -2285,6 +2346,15 @@ public class QwpQueryClient implements QuietCloseable {
             // on this server, not a transport failure.
             probe.deliverFinal(-1L, "server does not support skipRows and maxRows [capabilities=0x"
                     + Integer.toHexString(capabilities) + "]; they need a server that advertises CAP_QUERY_DETAILS");
+            return;
+        }
+        final String runAs = serviceAccount;
+        if (runAs != null && (wireQueryFlags & QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT) == 0) {
+            // A server that does not read the service account would run the
+            // query as the user. Deterministic on this server, as above.
+            probe.deliverFinal(-1L, "server cannot run the query as service account " + runAs
+                    + " [qwpVersion=" + version + ", capabilities=0x" + Integer.toHexString(capabilities)
+                    + "]; it needs a server that speaks QWP version 3 and advertises CAP_QUERY_FLAGS");
             return;
         }
         bindValues.reset();
@@ -2323,7 +2393,7 @@ public class QwpQueryClient implements QuietCloseable {
         boolean settled = false;
         try {
             io.submitQuery(sql, requestId, initialCreditBytes, bindValues.count(), bindValues.bufferPtr(), bindValues.bufferLen(),
-                    wireQueryFlags, wireTimeoutMs, skipRows, maxRows);
+                    wireQueryFlags, wireTimeoutMs, skipRows, maxRows, runAs);
             submitted = true;
             boolean isBatchSkipped = false;
             while (true) {
@@ -2338,6 +2408,11 @@ public class QwpQueryClient implements QuietCloseable {
                     // Every other event ends the query on the connection, and the
                     // attempt returns once the switch below handles it.
                     settled = true;
+                }
+                if (ev.hasServiceAccount) {
+                    // Before the handler hears how the query ended, so that it
+                    // sees the account the next query runs as.
+                    adoptServiceAccount(ev.serviceAccount);
                 }
                 try {
                     switch (ev.kind) {

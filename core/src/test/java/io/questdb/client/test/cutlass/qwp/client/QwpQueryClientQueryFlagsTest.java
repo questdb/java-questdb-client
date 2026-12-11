@@ -71,10 +71,13 @@ import java.util.concurrent.atomic.AtomicReference;
  * connection gets none of the bits that came with version 3, and a row window
  * the server would ignore fails the query before it is sent. Unless a test
  * names another, the mock server negotiates version 3, as the server does with
- * this client.
+ * this client, so every query also names the service account it runs as,
+ * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}, when the server
+ * advertises {@link QwpEgressMsgKind#CAP_QUERY_FLAGS}.
  */
 public class QwpQueryClientQueryFlagsTest {
     private static final int ALL_CAPABILITIES = QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_DETAILS;
+    private static final int SERVICE_ACCOUNT = QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT;
     private static final QwpColumnBatchHandler NOOP_HANDLER = new QwpColumnBatchHandler() {
         @Override
         public void onBatch(QwpColumnBatch batch) {
@@ -96,12 +99,14 @@ public class QwpQueryClientQueryFlagsTest {
         QwpQueryOptions options = new QwpQueryOptions().errorPosition(true).stats(true).countRows(true)
                 .designatedTimestamp(true).omitBinaryValues(true).resetSymbolDict(true);
         QwpEgressFrames.QueryRequest r = executeOnce(QwpEgressMsgKind.CAP_QUERY_FLAGS, options);
-        Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_RESET_DICT, r.queryFlags);
+        Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_RESET_DICT | SERVICE_ACCOUNT, r.queryFlags);
+        Assert.assertEquals("", r.serviceAccount);
         Assert.assertEquals(0, r.trailingBytes);
 
         // a server with per-query timeouts, but without the query details
         r = executeOnce(QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_TIMEOUT, options);
-        Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_RESET_DICT, r.queryFlags);
+        Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_RESET_DICT | SERVICE_ACCOUNT, r.queryFlags);
+        Assert.assertEquals("", r.serviceAccount);
         Assert.assertEquals(0, r.trailingBytes);
 
         r = executeOnce(0, options);
@@ -121,7 +126,7 @@ public class QwpQueryClientQueryFlagsTest {
         };
         for (Object[] c : cases) {
             QwpEgressFrames.QueryRequest r = executeOnce(ALL_CAPABILITIES, (QwpQueryOptions) c[0]);
-            Assert.assertEquals(c[0].toString(), (long) (int) c[1], r.queryFlags);
+            Assert.assertEquals(c[0].toString(), (long) ((int) c[1] | SERVICE_ACCOUNT), r.queryFlags);
             Assert.assertEquals(-1, r.skipRows);
             Assert.assertEquals(-1, r.maxRows);
             Assert.assertEquals(0, r.trailingBytes);
@@ -135,14 +140,17 @@ public class QwpQueryClientQueryFlagsTest {
                 .omitBinaryValues(true).skipRows(300).maxRows(16_384);
         QwpEgressFrames.QueryRequest r = executeOnce(ALL_CAPABILITIES, options);
         // every bit but 0x02, which per-query timeouts own
-        Assert.assertEquals(0x1FD, r.queryFlags);
+        Assert.assertEquals(0x3FD, r.queryFlags);
         Assert.assertEquals(300, r.skipRows);
         Assert.assertEquals(16_384, r.maxRows);
+        Assert.assertEquals("", r.serviceAccount);
         Assert.assertEquals(0, r.trailingBytes);
-        // flags, skip_rows, max_rows: the last bytes of the request, in that
-        // order; the bits from 0x80 up make the flags two bytes long
-        byte[] tail = new QwpEgressFrames.Body().varint(0x1FD).varint(300).varint(16_384).toBody();
-        Assert.assertArrayEquals(new byte[]{(byte) 0xFD, 0x03}, Arrays.copyOf(tail, 2));
+        // flags, skip_rows, max_rows, then the empty service_account: the last
+        // bytes of the request, in that order; the bits from 0x80 up make the
+        // flags two bytes long
+        byte[] tail = new QwpEgressFrames.Body().varint(0x3FD).varint(300).varint(16_384).serviceAccount(null).toBody();
+        Assert.assertArrayEquals(new byte[]{(byte) 0xFD, 0x07}, Arrays.copyOf(tail, 2));
+        Assert.assertEquals(0, tail[tail.length - 1]);
         Assert.assertArrayEquals(tail, Arrays.copyOfRange(r.payload, r.payload.length - tail.length, r.payload.length));
     }
 
@@ -170,14 +178,15 @@ public class QwpQueryClientQueryFlagsTest {
         // zero streams only the schema, so it goes on the wire like any bound
         for (long maxRows : new long[]{0, 1, 127, 128, 16_383, 16_384, Long.MAX_VALUE - 1}) {
             QwpEgressFrames.QueryRequest r = executeOnce(ALL_CAPABILITIES, new QwpQueryOptions().maxRows(maxRows));
-            Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS, r.queryFlags);
+            Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS | SERVICE_ACCOUNT, r.queryFlags);
             Assert.assertEquals(-1, r.skipRows);
             Assert.assertEquals(maxRows, r.maxRows);
             Assert.assertEquals(0, r.trailingBytes);
         }
-        // the unbounded default sends nothing
+        // the unbounded default sends no max_rows
         QwpEgressFrames.QueryRequest r = executeOnce(ALL_CAPABILITIES, new QwpQueryOptions().maxRows(5).maxRows(Long.MAX_VALUE));
-        Assert.assertFalse(r.hasQueryFlags);
+        Assert.assertEquals(SERVICE_ACCOUNT, r.queryFlags);
+        Assert.assertEquals(-1, r.maxRows);
         Assert.assertEquals(0, r.trailingBytes);
     }
 
@@ -303,14 +312,14 @@ public class QwpQueryClientQueryFlagsTest {
     public void testSkipRowsOnTheWire() throws Exception {
         for (long skipRows : new long[]{1, 127, 128, 16_383, 16_384, Long.MAX_VALUE}) {
             QwpEgressFrames.QueryRequest r = executeOnce(ALL_CAPABILITIES, new QwpQueryOptions().skipRows(skipRows));
-            Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS, r.queryFlags);
+            Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS | SERVICE_ACCOUNT, r.queryFlags);
             Assert.assertEquals(skipRows, r.skipRows);
             Assert.assertEquals(-1, r.maxRows);
             Assert.assertEquals(0, r.trailingBytes);
         }
         // skipping no rows sends nothing
         QwpEgressFrames.QueryRequest r = executeOnce(ALL_CAPABILITIES, new QwpQueryOptions().skipRows(5).skipRows(0).maxRows(10));
-        Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS, r.queryFlags);
+        Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS | SERVICE_ACCOUNT, r.queryFlags);
         Assert.assertEquals(-1, r.skipRows);
         Assert.assertEquals(10, r.maxRows);
     }

@@ -57,10 +57,13 @@ import java.util.Set;
  * {@code QUERY_FLAG_ERROR_POSITION}; and a BINARY column whose non-NULL values
  * go out empty under {@code QUERY_FLAG_OMIT_BINARY_VALUES}. The mock server
  * negotiates QWP version 3, as the server does with this client, unless a test
- * names another. The questdb repo checks the same against a live server.
+ * names another, so every query also carries
+ * {@code QUERY_FLAG_SERVICE_ACCOUNT}. The questdb repo checks the same against
+ * a live server.
  */
 public class QwpQueryClientQueryDetailsTest {
     private static final int ALL_CAPABILITIES = QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_DETAILS;
+    private static final int SERVICE_ACCOUNT = QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT;
     // a query of the model whose result is one BINARY column of BINARY_VALUES
     private static final String BINARY_SQL = "SELECT b FROM blobs";
     // a NULL, an empty value and two values with bytes
@@ -92,7 +95,8 @@ public class QwpQueryClientQueryDetailsTest {
                 Assert.assertEquals(0, designated.designatedTimestampIndex);
                 Assert.assertFalse(designated.hasRowCount);
                 Assert.assertFalse(designated.hasStats);
-                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP, server.getRequests().get(0).queryFlags);
+                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP | SERVICE_ACCOUNT,
+                        server.getRequests().get(0).queryFlags);
 
                 // a result without a designated timestamp reports that it has none
                 RecordingQueryHandler none = new RecordingQueryHandler();
@@ -126,7 +130,7 @@ public class QwpQueryClientQueryDetailsTest {
     @Test
     public void testDetailsAbsentWithoutCapability() throws Exception {
         // the client leaves out what the server cannot report, and the server
-        // answers with the baseline frames
+        // answers with the frames of a request without them
         TestUtils.assertMemoryLeak(() -> {
             try (QwpEgressMockServer server = newServer(QwpEgressMsgKind.CAP_QUERY_FLAGS,
                     QwpQueryClientQueryDetailsTest::model);
@@ -158,8 +162,9 @@ public class QwpQueryClientQueryDetailsTest {
                 Assert.assertEquals("[7] " + ERROR_MESSAGE, failed.errorMessage);
                 Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION, failed.errorPosition);
 
+                // only the service account, which needs CAP_QUERY_FLAGS alone
                 for (QwpEgressFrames.QueryRequest r : server.getRequests()) {
-                    Assert.assertFalse(r.toString(), r.hasQueryFlags);
+                    Assert.assertEquals(r.toString(), SERVICE_ACCOUNT, r.queryFlags);
                 }
                 server.assertNoFailure();
             }
@@ -295,9 +300,9 @@ public class QwpQueryClientQueryDetailsTest {
                     handler.assertNoDetails();
                     Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_STATS | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS
                                     | QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP
-                                    | QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES,
+                                    | QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES | SERVICE_ACCOUNT,
                             dying.getRequests().get(0).queryFlags);
-                    Assert.assertFalse(old.getRequests().get(0).hasQueryFlags);
+                    Assert.assertEquals(SERVICE_ACCOUNT, old.getRequests().get(0).queryFlags);
                 }
                 try (QwpQueryClient client = QwpQueryClient.fromConfig(config)) {
                     client.connect();
@@ -356,13 +361,15 @@ public class QwpQueryClientQueryDetailsTest {
     @Test
     public void testFlaggedRequestAnsweredWithBaselineError() throws Exception {
         // the server answers a request it could not decode with the baseline
-        // frame, although the request asked for the position
+        // frame, although the request asked for the position and the service
+        // account
         TestUtils.assertMemoryLeak(() -> {
             try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES, r -> new byte[][]{
                     QwpEgressFrames.queryError(r.requestId, WebSocketResponse.STATUS_PARSE_ERROR,
                             "incomplete varint: buffer underflow").toFrame()
             });
                  QwpQueryClient client = newClient(server, "")) {
+                server.setServiceAccountReporter(null);
                 client.connect();
                 RecordingQueryHandler handler = new RecordingQueryHandler();
                 client.execute("SELECT x FROM t", handler, new QwpQueryOptions().errorPosition(true).maxRows(1));
@@ -472,12 +479,17 @@ public class QwpQueryClientQueryDetailsTest {
                 {"SELECT x FROM t", new QwpQueryOptions().stats(true), "RESULT_END frame truncated mid compile_ns varint"},
                 {"INSERT INTO t VALUES (1)", new QwpQueryOptions().stats(true), "EXEC_DONE frame truncated mid compile_ns varint"},
                 {DESIGNATED_SQL, new QwpQueryOptions().designatedTimestamp(true), "RESULT_END frame truncated before designated_timestamp"},
+                // a version 3 server must report the service account of every query
+                {"SELECT x FROM t", new QwpQueryOptions(), "RESULT_END frame truncated mid service_account length varint"},
+                {"INSERT INTO t VALUES (1)", new QwpQueryOptions(), "EXEC_DONE frame truncated mid service_account length varint"},
         };
         for (Object[] c : cases) {
             TestUtils.assertMemoryLeak(() -> {
                 try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES,
                         r -> model(r, 0));
                      QwpQueryClient client = newClient(server, "failover=off;")) {
+                    // the frames lack the service account as much as the other trailers
+                    server.setServiceAccountReporter(null);
                     client.connect();
                     RecordingQueryHandler handler = new RecordingQueryHandler();
                     client.execute((String) c[0], handler, (QwpQueryOptions) c[1]);
@@ -501,8 +513,8 @@ public class QwpQueryClientQueryDetailsTest {
                 client.connect();
                 BinaryCollector omitted = new BinaryCollector();
                 client.execute(BINARY_SQL, omitted, new QwpQueryOptions().omitBinaryValues(true).countRows(true));
-                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS,
-                        server.getRequests().get(0).queryFlags);
+                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS
+                        | SERVICE_ACCOUNT, server.getRequests().get(0).queryFlags);
                 omitted.assertBinaries(new byte[0], null, new byte[0], new byte[0]);
                 Assert.assertEquals(1, omitted.endCount);
                 Assert.assertEquals(BINARY_VALUES.length, omitted.totalRows);
@@ -511,7 +523,7 @@ public class QwpQueryClientQueryDetailsTest {
                 // a query without the option gets the values in full
                 BinaryCollector full = new BinaryCollector();
                 client.execute(BINARY_SQL, full, new QwpQueryOptions().countRows(true));
-                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS, server.getRequests().get(1).queryFlags);
+                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | SERVICE_ACCOUNT, server.getRequests().get(1).queryFlags);
                 full.assertBinaries(BINARY_VALUES);
                 Assert.assertEquals(BINARY_VALUES.length, full.rowCount);
 
@@ -521,7 +533,8 @@ public class QwpQueryClientQueryDetailsTest {
                 Assert.assertEquals(1, insert.execDoneCount);
                 Assert.assertEquals(ROWS_AFFECTED, insert.rowsAffected);
                 insert.assertNoDetails();
-                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES, server.getRequests().get(2).queryFlags);
+                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES | SERVICE_ACCOUNT,
+                        server.getRequests().get(2).queryFlags);
                 server.assertNoFailure();
             }
         });

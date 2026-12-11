@@ -166,6 +166,24 @@ public final class QwpEgressMsgKind {
      */
     public static final int QUERY_FLAG_RESET_DICT = 0x01;
     /**
+     * {@code QUERY_REQUEST.query_flags} bit: run the query as the service
+     * account the request names, and report the account the connection runs as
+     * after the query. The request carries
+     * {@code service_account:varint_len+utf8} after {@code query_flags}, behind
+     * the fields of the lower flag bits: after {@code max_rows} when
+     * {@link #QUERY_FLAG_MAX_ROWS} is set too. An empty name runs the query as
+     * the user the connection authenticated as. {@code RESULT_END},
+     * {@code EXEC_DONE} and {@code QUERY_ERROR} then end with
+     * {@code service_account:varint_len+utf8}, after the trailers of the other
+     * flags: the account the connection runs as after the query, empty for the
+     * user. A {@code QUERY_ERROR} the server sends without having read the
+     * request's flags ends with its message instead. Sent only on a connection
+     * that negotiated
+     * {@link io.questdb.client.cutlass.qwp.protocol.QwpConstants#VERSION_3},
+     * when the server advertised {@link #CAP_QUERY_FLAGS}.
+     */
+    public static final int QUERY_FLAG_SERVICE_ACCOUNT = 0x200;
+    /**
      * {@code QUERY_REQUEST.query_flags} bit: leave out the first
      * {@code skip_rows} rows of the result set. The request carries
      * {@code skip_rows:varint} after {@code query_flags}, behind the fields of

@@ -45,11 +45,17 @@ import java.util.List;
  * Decoding of the trailers the query-details flags add to the terminator
  * frames: {@code row_count}, the statistics block and
  * {@code designated_timestamp} on {@code RESULT_END}, the statistics block on
- * {@code EXEC_DONE}, and {@code position} on {@code QUERY_ERROR}. The frames are built byte by byte in the layout of the
- * server's {@code QwpEgressFrameWriter}, and decoded through the same static
- * decoders the I/O thread runs, with the flags the request carried.
+ * {@code EXEC_DONE}, and {@code position} on {@code QUERY_ERROR}, and the
+ * {@code service_account} that {@code QUERY_FLAG_SERVICE_ACCOUNT} adds to all
+ * three. The frames are built byte by byte in the layout of the server's
+ * {@code QwpEgressFrameWriter}, and decoded through the same static decoders
+ * the I/O thread runs, with the flags the request carried.
  */
 public class QwpEgressTerminatorDecodeTest {
+    // an empty name, as for the user, an ASCII name, a name of 2-, 3- and 4-byte
+    // UTF-8 characters, and one of 200 bytes, whose length takes a 2-byte varint
+    private static final String[] SERVICE_ACCOUNTS = {"", "sa", "s\u00e9rvice_\u20ac_\uD834\uDD1E", repeat('n', 200)};
+    private static final int SERVICE_ACCOUNT = QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT;
     private static final int ALL_FLAGS = QwpEgressMsgKind.QUERY_FLAG_RESET_DICT
             | QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION
             | QwpEgressMsgKind.QUERY_FLAG_STATS
@@ -474,6 +480,114 @@ public class QwpEgressTerminatorDecodeTest {
     }
 
     @Test
+    public void testServiceAccountEndsEveryTerminator() throws Exception {
+        // the last trailer of each, after those of the other flags
+        TestUtils.assertMemoryLeak(() -> {
+            for (String account : SERVICE_ACCOUNTS) {
+                byte[] end = QwpEgressFrames.resultEnd(7, 0, 5).varint(10).stats(1, 2, 3, 4, 0).i32(1)
+                        .serviceAccount(account).toFrame();
+                QueryEvent ev = decodeResultEnd(end, RESULT_END_TRAILER_FLAGS | SERVICE_ACCOUNT);
+                Assert.assertEquals(10, ev.details.getRowCount());
+                Assert.assertEquals(1, ev.details.getDesignatedTimestampIndex());
+                Assert.assertTrue(ev.hasServiceAccount);
+                TestUtils.assertEquals(account, ev.serviceAccount);
+
+                byte[] done = QwpEgressFrames.execDone(7, 2, 30).stats(1, 2, 3, 4, 0).serviceAccount(account).toFrame();
+                ev = decodeExecDone(done, QwpEgressMsgKind.QUERY_FLAG_STATS | SERVICE_ACCOUNT);
+                Assert.assertEquals(30, ev.rowsAffected);
+                Assert.assertTrue(ev.details.hasStats());
+                Assert.assertTrue(ev.hasServiceAccount);
+                TestUtils.assertEquals(account, ev.serviceAccount);
+
+                // with and without the position ahead of it
+                byte[] error = QwpEgressFrames.queryError(7, WebSocketResponse.STATUS_PARSE_ERROR, "Invalid column: nope")
+                        .i32(7).serviceAccount(account).toFrame();
+                ev = decodeError(error, QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION | SERVICE_ACCOUNT);
+                Assert.assertEquals(WebSocketResponse.STATUS_PARSE_ERROR, ev.errorStatus);
+                Assert.assertEquals("Invalid column: nope", ev.errorMessage);
+                Assert.assertEquals(7, ev.errorPosition);
+                Assert.assertTrue(ev.hasServiceAccount);
+                TestUtils.assertEquals(account, ev.serviceAccount);
+
+                error = QwpEgressFrames.queryError(7, WebSocketResponse.STATUS_SECURITY_ERROR, "Access denied")
+                        .serviceAccount(account).toFrame();
+                ev = decodeError(error, SERVICE_ACCOUNT);
+                Assert.assertEquals(WebSocketResponse.STATUS_SECURITY_ERROR, ev.errorStatus);
+                Assert.assertEquals("Access denied", ev.errorMessage);
+                Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION, ev.errorPosition);
+                Assert.assertTrue(ev.hasServiceAccount);
+                TestUtils.assertEquals(account, ev.serviceAccount);
+            }
+        });
+    }
+
+    @Test
+    public void testServiceAccountIgnoredWhenNotRequested() throws Exception {
+        // a request without the flag gets no trailer to read, and bytes after
+        // the known fields are ignored
+        TestUtils.assertMemoryLeak(() -> {
+            QueryEvent ev = decodeResultEnd(QwpEgressFrames.resultEnd(7, 0, 5).serviceAccount("sa").toFrame(), 0);
+            Assert.assertFalse(ev.hasServiceAccount);
+            Assert.assertEquals(0, ev.serviceAccount.length());
+            ev = decodeExecDone(QwpEgressFrames.execDone(7, 2, 30).serviceAccount("sa").toFrame(), 0);
+            Assert.assertFalse(ev.hasServiceAccount);
+            ev = decodeError(QwpEgressFrames.queryError(7, WebSocketResponse.STATUS_PARSE_ERROR, "boom")
+                    .i32(3).serviceAccount("sa").toFrame(), QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION);
+            Assert.assertEquals(3, ev.errorPosition);
+            Assert.assertFalse(ev.hasServiceAccount);
+        });
+    }
+
+    @Test
+    public void testServiceAccountMalformed() throws Exception {
+        // a service_account cut short, or that is not UTF-8, breaks the stream:
+        // the client cannot tell which account its next query runs as
+        TestUtils.assertMemoryLeak(() -> {
+            // {trailer bytes, the field the error names}
+            Object[][] cases = {
+                    {new byte[]{}, "truncated mid service_account length varint"},
+                    {new byte[]{(byte) 0x80}, "truncated mid service_account length varint"},
+                    {new byte[]{3, 's', 'a'}, "truncated mid service_account"},
+                    {new byte[]{2, 's', (byte) 0x80}, "service_account is not valid UTF-8"},
+            };
+            for (Object[] c : cases) {
+                byte[] trailer = (byte[]) c[0];
+                String suffix = (String) c[1];
+                String frameSuffix = suffix.startsWith("truncated") ? " frame " + suffix : " " + suffix;
+                assertDecodeFails("RESULT_END" + frameSuffix,
+                        QwpEgressFrames.resultEnd(7, 0, 5).bytes(trailer).toFrame(), SERVICE_ACCOUNT, false);
+                assertDecodeFails("EXEC_DONE" + frameSuffix,
+                        QwpEgressFrames.execDone(7, 2, 30).bytes(trailer).toFrame(), SERVICE_ACCOUNT, true);
+                if (trailer.length > 0) {
+                    // QUERY_ERROR reports the defect as the error, keeping what the server said
+                    QueryEvent ev = decodeError(QwpEgressFrames.queryError(7, WebSocketResponse.STATUS_PARSE_ERROR, "boom")
+                            .bytes(trailer).toFrame(), SERVICE_ACCOUNT);
+                    Assert.assertEquals(WebSocketResponse.STATUS_INTERNAL_ERROR, ev.errorStatus);
+                    Assert.assertEquals("QUERY_ERROR" + frameSuffix + " [status=5, message=boom]", ev.errorMessage);
+                    Assert.assertFalse(ev.hasServiceAccount);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testServiceAccountMissingFromBaselineError() throws Exception {
+        // the server answers a request whose flags it could not read with the
+        // baseline frame: it reports no account, as the request changed nothing
+        TestUtils.assertMemoryLeak(() -> {
+            String message = "Phase 1 egress supports a single in-flight query per connection";
+            byte[] frame = QwpEgressFrames.queryError(5, WebSocketResponse.STATUS_PARSE_ERROR, message).toFrame();
+            for (long flags : new long[]{SERVICE_ACCOUNT, SERVICE_ACCOUNT | QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION}) {
+                QueryEvent ev = decodeError(frame, flags);
+                Assert.assertEquals(WebSocketResponse.STATUS_PARSE_ERROR, ev.errorStatus);
+                Assert.assertEquals(message, ev.errorMessage);
+                Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION, ev.errorPosition);
+                Assert.assertFalse(ev.hasServiceAccount);
+            }
+        });
+    }
+
+    @Test
     public void testStatsFlagsReservedBitsIgnored() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             int[] statsFlags = {0x00, 0x01, 0x02, 0x80, 0x81, 0xFE, 0xFF};
@@ -636,6 +750,12 @@ public class QwpEgressTerminatorDecodeTest {
             }
         }
         return body.u8(0);
+    }
+
+    private static String repeat(char c, int count) {
+        char[] chars = new char[count];
+        Arrays.fill(chars, c);
+        return new String(chars);
     }
 
     private static long toNative(byte[] frame) {

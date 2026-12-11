@@ -52,10 +52,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * reach the wire, the details the server reports reach the handler, the
  * error position reaches {@link QueryException#getPosition()}, and the handle
  * keeps its own copy of the options for its lifetime only. The mock server
- * negotiates QWP version 3, as the server does with this client.
+ * negotiates QWP version 3, as the server does with this client, so every
+ * query also carries {@code QUERY_FLAG_SERVICE_ACCOUNT}.
  */
 public class QuestDBQueryOptionsTest {
     private static final int ALL_CAPABILITIES = QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_DETAILS;
+    private static final int SERVICE_ACCOUNT = QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT;
     private static final int WINDOW_FLAGS = QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS;
 
     @Test
@@ -69,7 +71,7 @@ public class QuestDBQueryOptionsTest {
                 RecordingQueryHandler handler = new RecordingQueryHandler();
                 q.sql("SELECT x").handler(handler).submit().await();
                 handler.assertNoWrongOverloads();
-                Assert.assertFalse(server.getRequests().get(0).hasQueryFlags);
+                Assert.assertEquals(SERVICE_ACCOUNT, server.getRequests().get(0).queryFlags);
                 server.assertNoFailure();
             }
         });
@@ -87,7 +89,8 @@ public class QuestDBQueryOptionsTest {
                 Assert.assertEquals(1, handler.endCount);
                 Assert.assertTrue(handler.hasDesignatedTimestampIndex);
                 Assert.assertEquals(0, handler.designatedTimestampIndex);
-                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP, server.getRequests().get(0).queryFlags);
+                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP | SERVICE_ACCOUNT,
+                        server.getRequests().get(0).queryFlags);
 
                 // the next query without the option reports none
                 q.options(null).submit().await();
@@ -155,11 +158,12 @@ public class QuestDBQueryOptionsTest {
                 handler.assertNoWrongOverloads();
                 Assert.assertEquals(1, handler.endCount);
                 Assert.assertEquals(10, handler.values.size());
-                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES, server.getRequests().get(0).queryFlags);
+                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES | SERVICE_ACCOUNT,
+                        server.getRequests().get(0).queryFlags);
 
-                // the next query without the option sends no flags
+                // the next query without the option sends only the service account
                 q.options(null).submit().await();
-                Assert.assertFalse(server.getRequests().get(1).hasQueryFlags);
+                Assert.assertEquals(SERVICE_ACCOUNT, server.getRequests().get(1).queryFlags);
                 server.assertNoFailure();
             }
         });
@@ -209,15 +213,15 @@ public class QuestDBQueryOptionsTest {
                 Assert.assertEquals(5, requests.size());
                 for (int i = 0; i < 2; i++) {
                     QwpEgressFrames.QueryRequest r = requests.get(i);
-                    Assert.assertEquals(WINDOW_FLAGS | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | QwpEgressMsgKind.QUERY_FLAG_STATS,
-                            r.queryFlags);
+                    Assert.assertEquals(WINDOW_FLAGS | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | QwpEgressMsgKind.QUERY_FLAG_STATS
+                            | SERVICE_ACCOUNT, r.queryFlags);
                     Assert.assertEquals(1, r.skipRows);
                     Assert.assertEquals(2, r.maxRows);
                 }
-                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS, requests.get(2).queryFlags);
+                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS | SERVICE_ACCOUNT, requests.get(2).queryFlags);
                 Assert.assertEquals(9, requests.get(2).maxRows);
-                Assert.assertFalse(requests.get(3).hasQueryFlags);
-                Assert.assertFalse(requests.get(4).hasQueryFlags);
+                Assert.assertEquals(SERVICE_ACCOUNT, requests.get(3).queryFlags);
+                Assert.assertEquals(SERVICE_ACCOUNT, requests.get(4).queryFlags);
                 server.assertNoFailure();
             }
         });
@@ -245,7 +249,7 @@ public class QuestDBQueryOptionsTest {
                     Assert.assertEquals(10, handler.values.size());
                 }
                 Assert.assertEquals(1, server.getRequests().size());
-                Assert.assertFalse(server.getRequests().get(0).hasQueryFlags);
+                Assert.assertEquals(SERVICE_ACCOUNT, server.getRequests().get(0).queryFlags);
                 server.assertNoFailure();
             }
         });
@@ -300,14 +304,14 @@ public class QuestDBQueryOptionsTest {
                 Assert.assertEquals(6, requests.size());
                 for (int i : new int[]{0, 1, 3, 4}) {
                     QwpEgressFrames.QueryRequest r = requests.get(i);
-                    Assert.assertEquals("request " + i, QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS, r.queryFlags);
+                    Assert.assertEquals("request " + i, QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS | SERVICE_ACCOUNT, r.queryFlags);
                     Assert.assertEquals("request " + i, 1, r.maxRows);
                 }
                 QwpEgressFrames.QueryRequest next = requests.get(2);
-                Assert.assertEquals(WINDOW_FLAGS | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS, next.queryFlags);
+                Assert.assertEquals(WINDOW_FLAGS | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | SERVICE_ACCOUNT, next.queryFlags);
                 Assert.assertEquals(5, next.skipRows);
                 Assert.assertEquals(5, next.maxRows);
-                Assert.assertFalse(requests.get(5).hasQueryFlags);
+                Assert.assertEquals(SERVICE_ACCOUNT, requests.get(5).queryFlags);
                 server.assertNoFailure();
             }
         });

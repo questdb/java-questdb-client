@@ -566,6 +566,9 @@ public final class QueryClientPool implements AutoCloseable {
             // same generation is also dropped and the in-flight handle can no
             // longer drive this worker.
             w.bumpGeneration();
+            // A service account the borrower assumed lasts for its borrow only:
+            // the next borrower starts as the user the pool authenticates as.
+            w.client().setServiceAccount(null);
             w.markIdleAt(System.currentTimeMillis());
             assert !available.contains(w) : "worker already present in available deque on release";
             available.addLast(w);

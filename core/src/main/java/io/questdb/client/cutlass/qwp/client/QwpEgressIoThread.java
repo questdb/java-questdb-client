@@ -29,6 +29,7 @@ import io.questdb.client.cutlass.http.client.WebSocketFrameHandler;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.std.Misc;
 import io.questdb.client.std.Unsafe;
+import io.questdb.client.std.str.Utf8s;
 
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -192,8 +193,11 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
      * Decodes a QUERY_ERROR payload into a {@link QueryEvent}. Visible for testing.
      * Body: {@code msg_kind(1) + request_id(8) + status(1) + msg_len(u16) + msg},
      * then {@code position(i32)} when {@code queryFlags} has
-     * {@link QwpEgressMsgKind#QUERY_FLAG_ERROR_POSITION}. Bytes after the known
-     * fields are ignored.
+     * {@link QwpEgressMsgKind#QUERY_FLAG_ERROR_POSITION}, then
+     * {@code service_account(varint_len + utf8)} when it has
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}. A frame that ends
+     * with the message carries none of them. Bytes after the known fields are
+     * ignored.
      * <p>
      * Bound-checks msgLen against the actual payload: a hostile or buggy server
      * can encode msgLen=0xFFFF with a tiny payload, which would otherwise read
@@ -223,14 +227,28 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
         p += msgLen;
         // A frame that ends with the message is a baseline frame, which the
         // server also sends for a request whose flags it could not read.
-        if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION) == 0 || p == payloadEnd) {
+        if (p == payloadEnd) {
             return new QueryEvent().asError(status, message);
         }
-        if (p + Integer.BYTES > payloadEnd) {
-            return new QueryEvent().asError(WebSocketResponse.STATUS_INTERNAL_ERROR,
-                    "QUERY_ERROR frame truncated mid position [status=" + status + ", message=" + message + ']');
+        int position = QwpEgressMsgKind.NO_ERROR_POSITION;
+        if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION) != 0) {
+            if (p + Integer.BYTES > payloadEnd) {
+                return new QueryEvent().asError(WebSocketResponse.STATUS_INTERNAL_ERROR,
+                        "QUERY_ERROR frame truncated mid position [status=" + status + ", message=" + message + ']');
+            }
+            position = Unsafe.getUnsafe().getInt(p);
+            p += Integer.BYTES;
         }
-        return new QueryEvent().asError(status, message, Unsafe.getUnsafe().getInt(p));
+        final QueryEvent ev = new QueryEvent().asError(status, message, position);
+        if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT) != 0) {
+            try {
+                readServiceAccount(new TerminatorReader("QUERY_ERROR", p, payloadEnd), ev);
+            } catch (QwpDecodeException e) {
+                return new QueryEvent().asError(WebSocketResponse.STATUS_INTERNAL_ERROR,
+                        e.getMessage() + " [status=" + status + ", message=" + message + ']');
+            }
+        }
+        return ev;
     }
 
     /**
@@ -238,12 +256,15 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
      * pool recycled, and returns it. Visible for testing. Body:
      * {@code msg_kind(1) + request_id(8) + op_type(1) + rows_affected(varint)},
      * then the statistics block when {@code queryFlags} has
-     * {@link QwpEgressMsgKind#QUERY_FLAG_STATS}. Statements that produce no
-     * rows carry no {@code row_count}, whatever the flags. Bytes after the known
-     * fields are ignored.
+     * {@link QwpEgressMsgKind#QUERY_FLAG_STATS}, then
+     * {@code service_account(varint_len + utf8)} when it has
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}. Statements that produce
+     * no rows carry no {@code row_count}, whatever the flags. Bytes after the
+     * known fields are ignored.
      *
      * @throws QwpDecodeException if the frame ends inside a field the flags call
-     *                            for, or a varint does not fit in 64 bits
+     *                            for, a varint does not fit in 64 bits, or the
+     *                            service account is not valid UTF-8
      */
     public static QueryEvent decodeExecDone(QueryEvent ev, long payload, int payloadLen, long queryFlags) throws QwpDecodeException {
         TerminatorReader rd = new TerminatorReader("EXEC_DONE", payload + QwpConstants.HEADER_SIZE + 1 + 8, payload + payloadLen);
@@ -251,6 +272,9 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
         ev.asExecDone(opType, rd.varint("rows_affected"));
         if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_STATS) != 0) {
             readStats(rd, ev);
+        }
+        if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT) != 0) {
+            readServiceAccount(rd, ev);
         }
         return ev;
     }
@@ -263,14 +287,17 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
      * {@link QwpEgressMsgKind#QUERY_FLAG_COUNT_ROWS}, then the statistics block
      * when it has {@link QwpEgressMsgKind#QUERY_FLAG_STATS}, then
      * {@code designated_timestamp(i32)} when it has
-     * {@link QwpEgressMsgKind#QUERY_FLAG_DESIGNATED_TIMESTAMP}. Bytes after the
-     * known fields are ignored.
+     * {@link QwpEgressMsgKind#QUERY_FLAG_DESIGNATED_TIMESTAMP}, then
+     * {@code service_account(varint_len + utf8)} when it has
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}. Bytes after the known
+     * fields are ignored.
      *
      * @throws QwpDecodeException if the frame ends inside a field the flags call
-     *                            for, a varint does not fit in 64 bits, or the
+     *                            for, a varint does not fit in 64 bits, the
      *                            designated timestamp is outside -1 to
      *                            {@link QwpConstants#MAX_COLUMNS_PER_TABLE} - 1,
-     *                            where it can name no column of any result
+     *                            where it can name no column of any result, or
+     *                            the service account is not valid UTF-8
      */
     public static QueryEvent decodeResultEnd(QueryEvent ev, long payload, int payloadLen, long queryFlags) throws QwpDecodeException {
         TerminatorReader rd = new TerminatorReader("RESULT_END", payload + QwpConstants.HEADER_SIZE + 1 + 8, payload + payloadLen);
@@ -290,6 +317,9 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
                 throw new QwpDecodeException("RESULT_END designated_timestamp out of range: " + index);
             }
             ev.withDesignatedTimestampIndex(index);
+        }
+        if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT) != 0) {
+            readServiceAccount(rd, ev);
         }
         return ev;
     }
@@ -503,7 +533,9 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
      * goes on the wire only with {@link QwpEgressMsgKind#QUERY_FLAG_TIMEOUT},
      * {@code skipRows} only with {@link QwpEgressMsgKind#QUERY_FLAG_SKIP_ROWS} and
      * {@code maxRows} only with {@link QwpEgressMsgKind#QUERY_FLAG_MAX_ROWS}; all
-     * must be non-negative.
+     * must be non-negative. {@code serviceAccount} goes on the wire only with
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}, null as the empty
+     * name.
      */
     public void submitQuery(
             CharSequence sql,
@@ -515,7 +547,8 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
             long queryFlags,
             long timeoutMs,
             long skipRows,
-            long maxRows
+            long maxRows,
+            CharSequence serviceAccount
     ) throws InterruptedException {
         pendingRequest.sql = sql;
         pendingRequest.requestId = requestId;
@@ -527,6 +560,7 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
         pendingRequest.timeoutMs = timeoutMs;
         pendingRequest.skipRows = skipRows;
         pendingRequest.maxRows = maxRows;
+        pendingRequest.serviceAccount = serviceAccount;
         requests.put(pendingRequest);
     }
 
@@ -558,6 +592,23 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
      */
     public boolean withdrawRequest(long requestId) {
         return pendingRequest.requestId == requestId && requests.remove(pendingRequest);
+    }
+
+    /**
+     * Reads the {@code service_account} trailer of
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT} into {@code ev}: a
+     * varint length, then as many bytes of UTF-8, none for the user the
+     * connection authenticated as.
+     */
+    private static void readServiceAccount(TerminatorReader rd, QueryEvent ev) throws QwpDecodeException {
+        final long len = rd.varint("service_account length");
+        final long lo = rd.bytes("service_account", len);
+        ev.serviceAccount.clear();
+        if (!Utf8s.utf8ToUtf16(lo, lo + len, ev.serviceAccount)) {
+            ev.serviceAccount.clear();
+            throw new QwpDecodeException(rd.frame + " service_account is not valid UTF-8");
+        }
+        ev.hasServiceAccount = true;
     }
 
     /**
@@ -851,6 +902,10 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
             if ((req.queryFlags & QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS) != 0) {
                 sendScratch.putVarint(req.maxRows);
             }
+            if ((req.queryFlags & QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT) != 0) {
+                // varint(utf8 length) + utf8; null writes the empty name
+                sendScratch.putString(req.serviceAccount);
+            }
         }
         // The request no longer references the caller's SQL text or bind scratch.
         encodedRequestId = req.requestId;
@@ -916,6 +971,7 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
         long maxRows;
         long queryFlags;
         long requestId;
+        CharSequence serviceAccount;
         long skipRows;
         CharSequence sql;
         long timeoutMs;
@@ -923,9 +979,9 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
 
     /**
      * Bounds-checked cursor over the body of a terminator frame (RESULT_END,
-     * EXEC_DONE). Every read fails with a {@link QwpDecodeException} that names
-     * the frame and the field, rather than read past the frame or return a
-     * partial value.
+     * EXEC_DONE) or the trailers of a QUERY_ERROR. Every read fails with a
+     * {@link QwpDecodeException} that names the frame and the field, rather than
+     * read past the frame or return a partial value.
      */
     private static final class TerminatorReader {
         private final String frame;
@@ -936,6 +992,20 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
             this.frame = frame;
             this.p = p;
             this.limit = limit;
+        }
+
+        /**
+         * Reads past a field of {@code len} bytes and returns the address of its
+         * first byte. A length that runs past the frame, or that the varint
+         * decoded negative, fails.
+         */
+        long bytes(String field, long len) throws QwpDecodeException {
+            if (len < 0 || len > limit - p) {
+                throw new QwpDecodeException(frame + " frame truncated mid " + field);
+            }
+            final long lo = p;
+            p += len;
+            return lo;
         }
 
         /**

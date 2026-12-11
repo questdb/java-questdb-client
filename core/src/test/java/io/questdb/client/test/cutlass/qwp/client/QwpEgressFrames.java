@@ -30,6 +30,7 @@ import org.junit.Assert;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 /**
  * Builds QWP egress server frames byte by byte, and parses the
@@ -39,6 +40,8 @@ import java.nio.charset.StandardCharsets;
  * {@code QwpEgressRequestDecoder}.
  */
 public final class QwpEgressFrames {
+    // offset of payload_length in the QWP message header
+    private static final int HEADER_OFFSET_PAYLOAD_LENGTH = 8;
 
     private QwpEgressFrames() {
     }
@@ -60,9 +63,26 @@ public final class QwpEgressFrames {
     }
 
     /**
+     * Returns {@code frame} with the {@code service_account} trailer of
+     * {@code QUERY_FLAG_SERVICE_ACCOUNT} appended, {@code serviceAccount}
+     * (null as the empty name) as UTF-8 after its length as a varint, and the
+     * payload length of the QWP header grown to match.
+     */
+    public static byte[] appendServiceAccount(byte[] frame, String serviceAccount) {
+        byte[] trailer = new Body().serviceAccount(serviceAccount).toBody();
+        byte[] grown = Arrays.copyOf(frame, frame.length + trailer.length);
+        System.arraycopy(trailer, 0, grown, frame.length, trailer.length);
+        int payloadLength = grown.length - QwpConstants.HEADER_SIZE;
+        for (int i = 0; i < 4; i++) {
+            grown[HEADER_OFFSET_PAYLOAD_LENGTH + i] = (byte) (payloadLength >>> (8 * i));
+        }
+        return grown;
+    }
+
+    /**
      * Parses a {@code QUERY_REQUEST} payload. Supports the LONG binds tests
-     * send; the {@code query_flags} trailer, the timeout and the row-window
-     * values follow the binds.
+     * send; the {@code query_flags} trailer, the timeout, the row-window
+     * values and the service account follow the binds.
      */
     public static QueryRequest parseQueryRequest(byte[] payload) {
         Reader rd = new Reader(payload);
@@ -82,7 +102,11 @@ public final class QwpEgressFrames {
         long timeoutMs = (queryFlags & QwpEgressMsgKind.QUERY_FLAG_TIMEOUT) != 0 ? rd.varint() : -1;
         long skipRows = (queryFlags & QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS) != 0 ? rd.varint() : -1;
         long maxRows = (queryFlags & QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS) != 0 ? rd.varint() : -1;
-        return new QueryRequest(payload, requestId, sql, longBinds, hasQueryFlags, queryFlags, timeoutMs, skipRows, maxRows, rd.remaining());
+        String serviceAccount = (queryFlags & QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT) != 0
+                ? rd.utf8((int) rd.varint())
+                : null;
+        return new QueryRequest(payload, requestId, sql, longBinds, hasQueryFlags, queryFlags, timeoutMs, skipRows, maxRows,
+                serviceAccount, rd.remaining());
     }
 
     /**
@@ -189,6 +213,16 @@ public final class QwpEgressFrames {
             return this;
         }
 
+        /**
+         * Appends the {@code QUERY_FLAG_SERVICE_ACCOUNT} trailer: the UTF-8
+         * length of {@code serviceAccount} as a varint, then its UTF-8 bytes;
+         * null writes the empty name.
+         */
+        public Body serviceAccount(String serviceAccount) {
+            byte[] utf8 = serviceAccount == null ? new byte[0] : serviceAccount.getBytes(StandardCharsets.UTF_8);
+            return varint(utf8.length).bytes(utf8);
+        }
+
         public int size() {
             return out.size();
         }
@@ -243,7 +277,8 @@ public final class QwpEgressFrames {
 
     /**
      * A {@code QUERY_REQUEST} as the server decodes it. {@link #skipRows} and
-     * {@link #maxRows} are -1 when the request does not carry them.
+     * {@link #maxRows} are -1, and {@link #serviceAccount} null, when the
+     * request does not carry them.
      */
     public static final class QueryRequest {
         public final boolean hasQueryFlags;
@@ -253,6 +288,8 @@ public final class QwpEgressFrames {
         public final byte[] payload;
         public final long queryFlags;
         public final long requestId;
+        // the service account the request runs as, "" for the user
+        public final String serviceAccount;
         public final long skipRows;
         public final String sql;
         public final long timeoutMs;
@@ -268,6 +305,7 @@ public final class QwpEgressFrames {
                 long timeoutMs,
                 long skipRows,
                 long maxRows,
+                String serviceAccount,
                 int trailingBytes
         ) {
             this.payload = payload;
@@ -279,6 +317,7 @@ public final class QwpEgressFrames {
             this.timeoutMs = timeoutMs;
             this.skipRows = skipRows;
             this.maxRows = maxRows;
+            this.serviceAccount = serviceAccount;
             this.trailingBytes = trailingBytes;
         }
 
@@ -295,6 +334,7 @@ public final class QwpEgressFrames {
                     + ", timeoutMs=" + timeoutMs
                     + ", skipRows=" + skipRows
                     + ", maxRows=" + maxRows
+                    + ", serviceAccount=" + serviceAccount
                     + ", trailingBytes=" + trailingBytes
                     + '}';
         }
