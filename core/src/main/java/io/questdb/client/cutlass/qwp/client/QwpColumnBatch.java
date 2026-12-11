@@ -173,6 +173,18 @@ public class QwpColumnBatch {
     }
 
     /**
+     * Number of dimensions of a DOUBLE_ARRAY or LONG_ARRAY column, as the
+     * column's type declares them: 1 to 32, the same for every row, NULL rows
+     * and empty arrays included. 0 when unknown: the column's type leaves the
+     * dimensions open, or the connection negotiated QWP version 1, whose schema
+     * does not carry them. {@link #getArrayNDims} reads the dimensions of one
+     * value. Undefined for other columns.
+     */
+    public int getArrayDimensionality(int col) {
+        return columns.getQuick(col).arrayDimensionality;
+    }
+
+    /**
      * Returns the dimensionality of the ARRAY value at {@code (col, row)}, or 0 if
      * the row is null. Caller must know the column is an ARRAY type.
      */
@@ -341,6 +353,16 @@ public class QwpColumnBatch {
     }
 
     /**
+     * Precision (total number of digits) of a DECIMAL64 / DECIMAL128 / DECIMAL256
+     * column, the {@code p} of its {@code DECIMAL(p, s)} type: 1 to 76. 0 when the
+     * connection negotiated QWP version 1, whose schema does not carry it.
+     * Undefined for non-DECIMAL columns.
+     */
+    public int getDecimalPrecision(int col) {
+        return columns.getQuick(col).decimalPrecision;
+    }
+
+    /**
      * Scale (number of fractional digits) for DECIMAL64 / DECIMAL128 / DECIMAL256
      * columns. Same across every row in the batch. Undefined for non-DECIMAL columns.
      */
@@ -421,6 +443,41 @@ public class QwpColumnBatch {
         QwpColumnLayout l = columnLayouts.getQuick(col);
         if (isLayoutNull(l, row)) return 0;
         return Unsafe.getUnsafe().getInt(l.valuesAddr + 4L * l.denseIndex(row));
+    }
+
+    /**
+     * Returns the upper bound of an INTERVAL value in the unit
+     * {@link #getIntervalUnit} names: inclusive for TIMESTAMP and TIMESTAMP_NS
+     * bounds, exclusive for a raw {@code lo:hi} range, see
+     * {@link QwpConstants#INTERVAL_UNIT_RAW}. A bound of {@code Long.MIN_VALUE}
+     * is NULL. Caller must know the column is INTERVAL.
+     */
+    public long getIntervalHi(int col, int row) {
+        QwpColumnLayout l = columnLayouts.getQuick(col);
+        if (isLayoutNull(l, row)) return 0L;
+        return Unsafe.getUnsafe().getLong(l.valuesAddr + 16L * l.denseIndex(row) + 8L);
+    }
+
+    /**
+     * Returns the lower bound of an INTERVAL value, inclusive, in the unit
+     * {@link #getIntervalUnit} names. A bound of {@code Long.MIN_VALUE} is NULL.
+     * Caller must know the column is INTERVAL.
+     */
+    public long getIntervalLo(int col, int row) {
+        QwpColumnLayout l = columnLayouts.getQuick(col);
+        if (isLayoutNull(l, row)) return 0L;
+        return Unsafe.getUnsafe().getLong(l.valuesAddr + 16L * l.denseIndex(row));
+    }
+
+    /**
+     * Unit of the bounds of an INTERVAL column:
+     * {@link QwpConstants#INTERVAL_UNIT_MICROS} for TIMESTAMP bounds,
+     * {@link QwpConstants#INTERVAL_UNIT_NANOS} for TIMESTAMP_NS bounds, or
+     * {@link QwpConstants#INTERVAL_UNIT_RAW} for plain integers. Same across
+     * every row in the batch. Undefined for non-INTERVAL columns.
+     */
+    public byte getIntervalUnit(int col) {
+        return columns.getQuick(col).intervalUnit;
     }
 
     /**
@@ -712,6 +769,8 @@ public class QwpColumnBatch {
      *   <li>STRING / VARCHAR: points to the (N+1) x uint32 offsets array; use  for the bytes region.</li>
      *   <li>GEOHASH: {@code ceil(precisionBits / 8)} bytes per value; index by {@code nonNullIndex(col)[row] * bytesPerValue}.</li>
      *   <li>DECIMAL64/128/256: the scale byte has already been consumed; this is the first unscaled value.</li>
+     *   <li>INTERVAL: 16 bytes per value, lo then hi; the unit byte has already been consumed.</li>
+     *   <li>NULL: 0 -- the column carries no values.</li>
      *   <li>SYMBOL: not meaningful -- use {@link #getStrA} / {@link #getStrB} instead.</li>
      *   <li>ARRAY: not meaningful -- use the per-row {@code arrayRowAddr} accessors (forthcoming).</li>
      * </ul>
@@ -780,7 +839,7 @@ public class QwpColumnBatch {
         QwpColumnLayout l = columnLayouts.getQuick(col);
         byte wt = l.info.wireType;
         int denseIdx = l.denseIndex(row);
-        if (wt == QwpConstants.TYPE_VARCHAR) {
+        if (wt == QwpConstants.TYPE_VARCHAR || wt == QwpConstants.TYPE_STRING) {
             int startOff = Unsafe.getUnsafe().getInt(l.valuesAddr + 4L * denseIdx);
             int endOff = Unsafe.getUnsafe().getInt(l.valuesAddr + 4L * (denseIdx + 1));
             return view.of(l.stringBytesAddr + startOff, l.stringBytesAddr + endOff);

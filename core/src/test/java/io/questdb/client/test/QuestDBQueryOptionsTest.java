@@ -31,6 +31,7 @@ import io.questdb.client.QuestDB;
 import io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind;
 import io.questdb.client.cutlass.qwp.client.QwpQueryOptions;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
+import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.impl.QuestDBImpl;
 import io.questdb.client.test.cutlass.qwp.client.QwpEgressFrames;
 import io.questdb.client.test.cutlass.qwp.client.QwpEgressMockServer;
@@ -39,6 +40,7 @@ import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -49,7 +51,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * {@link Query#options(QwpQueryOptions)} on the pooled facade: the options
  * reach the wire, the details the server reports reach the handler, the
  * error position reaches {@link QueryException#getPosition()}, and the handle
- * keeps its own copy of the options for its lifetime only.
+ * keeps its own copy of the options for its lifetime only. The mock server
+ * negotiates QWP version 3, as the server does with this client.
  */
 public class QuestDBQueryOptionsTest {
     private static final int ALL_CAPABILITIES = QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_DETAILS;
@@ -58,7 +61,7 @@ public class QuestDBQueryOptionsTest {
     @Test
     public void testAbandonDropsOptions() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QuestDBQueryOptionsTest::model);
+            try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES, QuestDBQueryOptionsTest::model);
                  QuestDB db = connect(server);
                  Query q = db.borrowQuery()) {
                 q.sql("SELECT x").options(new QwpQueryOptions().maxRows(1)).handler(new RecordingQueryHandler());
@@ -73,9 +76,31 @@ public class QuestDBQueryOptionsTest {
     }
 
     @Test
+    public void testDesignatedTimestampReachesOnEnd() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES, QuestDBQueryOptionsTest::model);
+                 QuestDB db = connect(server);
+                 Query q = db.borrowQuery()) {
+                RecordingQueryHandler handler = new RecordingQueryHandler();
+                q.sql("SELECT x").options(new QwpQueryOptions().designatedTimestamp(true)).handler(handler).submit().await();
+                handler.assertNoWrongOverloads();
+                Assert.assertEquals(1, handler.endCount);
+                Assert.assertTrue(handler.hasDesignatedTimestampIndex);
+                Assert.assertEquals(0, handler.designatedTimestampIndex);
+                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP, server.getRequests().get(0).queryFlags);
+
+                // the next query without the option reports none
+                q.options(null).submit().await();
+                handler.assertNoDetails();
+                server.assertNoFailure();
+            }
+        });
+    }
+
+    @Test
     public void testErrorPositionReachesQueryException() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QuestDBQueryOptionsTest::model);
+            try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES, QuestDBQueryOptionsTest::model);
                  QuestDB db = connect(server);
                  Query q = db.borrowQuery()) {
                 RecordingQueryHandler handler = new RecordingQueryHandler();
@@ -120,9 +145,30 @@ public class QuestDBQueryOptionsTest {
     }
 
     @Test
+    public void testOmitBinaryValuesReachesTheWire() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES, QuestDBQueryOptionsTest::model);
+                 QuestDB db = connect(server);
+                 Query q = db.borrowQuery()) {
+                RecordingQueryHandler handler = new RecordingQueryHandler();
+                q.sql("SELECT x").options(new QwpQueryOptions().omitBinaryValues(true)).handler(handler).submit().await();
+                handler.assertNoWrongOverloads();
+                Assert.assertEquals(1, handler.endCount);
+                Assert.assertEquals(10, handler.values.size());
+                Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES, server.getRequests().get(0).queryFlags);
+
+                // the next query without the option sends no flags
+                q.options(null).submit().await();
+                Assert.assertFalse(server.getRequests().get(1).hasQueryFlags);
+                server.assertNoFailure();
+            }
+        });
+    }
+
+    @Test
     public void testOptionsAreCopiedAndKeptAcrossSubmits() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QuestDBQueryOptionsTest::model)) {
+            try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES, QuestDBQueryOptionsTest::model)) {
                 try (QuestDB db = connect(server)) {
                     try (Query q = db.borrowQuery()) {
                         QwpQueryOptions options = new QwpQueryOptions().skipRows(1).maxRows(2).countRows(true).stats(true);
@@ -182,7 +228,7 @@ public class QuestDBQueryOptionsTest {
         // The pool holds one client, so the second borrow gets the client the
         // closed handle had: its options must not reach that borrower's query.
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QuestDBQueryOptionsTest::model);
+            try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES, QuestDBQueryOptionsTest::model);
                  QuestDB db = connect(server)) {
                 Query closed = db.borrowQuery();
                 closed.close();
@@ -213,7 +259,7 @@ public class QuestDBQueryOptionsTest {
         // options it was submitted with.
         QwpQueryOptions[] changes = {new QwpQueryOptions().skipRows(5).maxRows(5).countRows(true), null};
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QuestDBQueryOptionsTest::model)) {
+            try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES, QuestDBQueryOptionsTest::model)) {
                 for (QwpQueryOptions change : changes) {
                     // one facade per case: its single worker parks once, after the first query
                     try (QuestDB db = connect(server);
@@ -270,7 +316,7 @@ public class QuestDBQueryOptionsTest {
     @Test
     public void testStatsReachExecDone() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, QuestDBQueryOptionsTest::model);
+            try (QwpEgressMockServer server = newServer(ALL_CAPABILITIES, QuestDBQueryOptionsTest::model);
                  QuestDB db = connect(server);
                  Query q = db.borrowQuery()) {
                 RecordingQueryHandler handler = new RecordingQueryHandler();
@@ -292,9 +338,10 @@ public class QuestDBQueryOptionsTest {
     }
 
     /**
-     * A 10-row table {@code x = 0..9} in one batch per query; an
-     * {@code INSERT} that reports 4 rows; anything else fails at position 7.
-     * Trailers follow the flags of the request, as on the server.
+     * A 10-row table {@code x = 0..9} in one batch per query, whose designated
+     * timestamp is {@code x}; an {@code INSERT} that reports 4 rows; anything
+     * else fails at position 7. Trailers follow the flags of the request, as on
+     * the server.
      */
     private static byte[][] model(QwpEgressFrames.QueryRequest r) {
         boolean hasStats = r.has(QwpEgressMsgKind.QUERY_FLAG_STATS);
@@ -312,6 +359,9 @@ public class QuestDBQueryOptionsTest {
             if (hasStats) {
                 end.stats(123, 456, 0, 0, 0);
             }
+            if (r.has(QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP)) {
+                end.i32(0);
+            }
             return new byte[][]{QwpEgressFrames.resultBatchOfLongs(r.requestId, 0, values), end.toFrame()};
         }
         if (r.sql.startsWith("INSERT")) {
@@ -326,5 +376,15 @@ public class QuestDBQueryOptionsTest {
             return new byte[][]{QwpEgressFrames.queryError(r.requestId, WebSocketResponse.STATUS_PARSE_ERROR, message).i32(7).toFrame()};
         }
         return new byte[][]{QwpEgressFrames.queryError(r.requestId, WebSocketResponse.STATUS_PARSE_ERROR, "[7] " + message).toFrame()};
+    }
+
+    /**
+     * A mock server that advertises {@code capabilities}, answers with
+     * {@code responder}, and negotiates QWP version 3, as the server does with
+     * this client.
+     */
+    private static QwpEgressMockServer newServer(int capabilities, QwpEgressMockServer.Responder responder)
+            throws IOException, InterruptedException {
+        return new QwpEgressMockServer(capabilities, QwpConstants.VERSION_3, responder);
     }
 }

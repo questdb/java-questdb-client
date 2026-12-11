@@ -43,9 +43,9 @@ import java.util.List;
 
 /**
  * Decoding of the trailers the query-details flags add to the terminator
- * frames: {@code row_count} and the statistics block on {@code RESULT_END},
- * the statistics block on {@code EXEC_DONE}, and {@code position} on
- * {@code QUERY_ERROR}. The frames are built byte by byte in the layout of the
+ * frames: {@code row_count}, the statistics block and
+ * {@code designated_timestamp} on {@code RESULT_END}, the statistics block on
+ * {@code EXEC_DONE}, and {@code position} on {@code QUERY_ERROR}. The frames are built byte by byte in the layout of the
  * server's {@code QwpEgressFrameWriter}, and decoded through the same static
  * decoders the I/O thread runs, with the flags the request carried.
  */
@@ -55,11 +55,35 @@ public class QwpEgressTerminatorDecodeTest {
             | QwpEgressMsgKind.QUERY_FLAG_STATS
             | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS
             | QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS
-            | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS;
+            | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS
+            | QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP;
+    private static final int DESIGNATED_TIMESTAMP = QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP;
+    // the flags of the trailers RESULT_END can carry
+    private static final int RESULT_END_TRAILER_FLAGS = QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS
+            | QwpEgressMsgKind.QUERY_FLAG_STATS
+            | DESIGNATED_TIMESTAMP;
     private static final int PRELUDE = QwpConstants.HEADER_SIZE + 1 + 8;
     private static final long[] VARINT_VALUES = {
             0, 1, 127, 128, 16_383, 16_384, 1_000_000_000L, Long.MAX_VALUE - 1, Long.MAX_VALUE
     };
+
+    @Test
+    public void testExecDoneCarriesNoDesignatedTimestamp() throws Exception {
+        // a statement produces no rows: the statistics follow rows_affected,
+        // and a frame without trailers is whole, whatever the flags
+        TestUtils.assertMemoryLeak(() -> {
+            byte[] withStats = QwpEgressFrames.execDone(3, 2, 30).stats(11, 22, 0, 44, 1).toFrame();
+            QueryEvent ev = decodeExecDone(withStats, DESIGNATED_TIMESTAMP | QwpEgressMsgKind.QUERY_FLAG_STATS);
+            Assert.assertEquals(30, ev.rowsAffected);
+            assertStats(ev.details, 11, 22, 0, 44, true);
+            Assert.assertFalse(ev.details.hasDesignatedTimestampIndex());
+            Assert.assertEquals(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, ev.details.getDesignatedTimestampIndex());
+
+            ev = decodeExecDone(QwpEgressFrames.execDone(3, 2, 30).toFrame(), DESIGNATED_TIMESTAMP);
+            Assert.assertEquals(30, ev.rowsAffected);
+            RecordingQueryHandler.assertNoDetails(ev.details);
+        });
+    }
 
     @Test
     public void testExecDoneCarriesNoRowCount() throws Exception {
@@ -258,6 +282,36 @@ public class QwpEgressTerminatorDecodeTest {
     }
 
     @Test
+    public void testResultEndDesignatedTimestamp() throws Exception {
+        // a column index, or NO_DESIGNATED_TIMESTAMP for a result without one
+        TestUtils.assertMemoryLeak(() -> {
+            for (int index : new int[]{QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, 0, 1, 255, 256, QwpConstants.MAX_COLUMNS_PER_TABLE - 1}) {
+                byte[] frame = QwpEgressFrames.resultEnd(7, 0, 5).i32(index).toFrame();
+                QueryEvent ev = decodeResultEnd(frame, DESIGNATED_TIMESTAMP);
+                Assert.assertEquals(QueryEvent.KIND_END, ev.kind);
+                Assert.assertEquals(5, ev.totalRows);
+                Assert.assertTrue(ev.details.hasDesignatedTimestampIndex());
+                Assert.assertEquals(index, ev.details.getDesignatedTimestampIndex());
+                Assert.assertFalse(ev.details.hasRowCount());
+                Assert.assertFalse(ev.details.hasStats());
+                Assert.assertEquals("QwpQueryDetails{designatedTimestampIndex=" + index + '}', ev.details.toString());
+            }
+        });
+    }
+
+    @Test
+    public void testResultEndDesignatedTimestampOutOfRange() throws Exception {
+        // a result has at most MAX_COLUMNS_PER_TABLE columns, and -1 is the only
+        // index that names none
+        TestUtils.assertMemoryLeak(() -> {
+            for (int index : new int[]{-2, QwpConstants.MAX_COLUMNS_PER_TABLE, Integer.MIN_VALUE, Integer.MAX_VALUE}) {
+                byte[] frame = QwpEgressFrames.resultEnd(7, 0, 5).i32(index).toFrame();
+                assertDecodeFails("RESULT_END designated_timestamp out of range: " + index, frame, DESIGNATED_TIMESTAMP, false);
+            }
+        });
+    }
+
+    @Test
     public void testResultEndRowCount() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             for (long rowCount : VARINT_VALUES) {
@@ -276,7 +330,8 @@ public class QwpEgressTerminatorDecodeTest {
     public void testResultEndRowCountThenStats() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             byte[] frame = QwpEgressFrames.resultEnd(7, 2, 50).varint(100).stats(1_500, 900_000, 300, 0, 0).toFrame();
-            for (long flags : new long[]{QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | QwpEgressMsgKind.QUERY_FLAG_STATS, ALL_FLAGS}) {
+            // the flags that add no RESULT_END trailer leave the decode alone
+            for (long flags : new long[]{QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | QwpEgressMsgKind.QUERY_FLAG_STATS, ALL_FLAGS & ~DESIGNATED_TIMESTAMP}) {
                 QueryEvent ev = decodeResultEnd(frame, flags);
                 Assert.assertEquals(50, ev.totalRows);
                 Assert.assertTrue(ev.details.hasRowCount());
@@ -285,6 +340,41 @@ public class QwpEgressTerminatorDecodeTest {
                 Assert.assertEquals("QwpQueryDetails{rowCount=100, compileNanos=1500, executeNanos=900000, "
                         + "countNanos=300, clientWaitNanos=0, jitCompiled=false}", ev.details.toString());
             }
+        });
+    }
+
+    @Test
+    public void testResultEndRowCountThenStatsThenDesignatedTimestamp() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            byte[] frame = QwpEgressFrames.resultEnd(7, 2, 50).varint(100).stats(1_500, 900_000, 300, 0, 0).i32(2).toFrame();
+            for (long flags : new long[]{RESULT_END_TRAILER_FLAGS, ALL_FLAGS}) {
+                QueryEvent ev = decodeResultEnd(frame, flags);
+                Assert.assertEquals(50, ev.totalRows);
+                Assert.assertTrue(ev.details.hasRowCount());
+                Assert.assertEquals(100, ev.details.getRowCount());
+                assertStats(ev.details, 1_500, 900_000, 300, 0, false);
+                Assert.assertTrue(ev.details.hasDesignatedTimestampIndex());
+                Assert.assertEquals(2, ev.details.getDesignatedTimestampIndex());
+                Assert.assertEquals("QwpQueryDetails{rowCount=100, compileNanos=1500, executeNanos=900000, "
+                        + "countNanos=300, clientWaitNanos=0, jitCompiled=false, designatedTimestampIndex=2}", ev.details.toString());
+            }
+
+            // the statistics, then the designated timestamp, without a row count
+            frame = QwpEgressFrames.resultEnd(7, 0, 5).stats(1, 2, 3, 4, 1).i32(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP).toFrame();
+            QueryEvent ev = decodeResultEnd(frame, QwpEgressMsgKind.QUERY_FLAG_STATS | DESIGNATED_TIMESTAMP);
+            Assert.assertFalse(ev.details.hasRowCount());
+            assertStats(ev.details, 1, 2, 3, 4, true);
+            Assert.assertEquals(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, ev.details.getDesignatedTimestampIndex());
+            Assert.assertEquals("QwpQueryDetails{compileNanos=1, executeNanos=2, countNanos=3, clientWaitNanos=4, "
+                    + "jitCompiled=true, designatedTimestampIndex=-1}", ev.details.toString());
+
+            // the row count, then the designated timestamp, without statistics
+            frame = QwpEgressFrames.resultEnd(7, 0, 5).varint(9).i32(0).toFrame();
+            ev = decodeResultEnd(frame, QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | DESIGNATED_TIMESTAMP);
+            Assert.assertEquals(9, ev.details.getRowCount());
+            Assert.assertFalse(ev.details.hasStats());
+            Assert.assertEquals(0, ev.details.getDesignatedTimestampIndex());
+            Assert.assertEquals("QwpQueryDetails{rowCount=9, designatedTimestampIndex=0}", ev.details.toString());
         });
     }
 
@@ -325,8 +415,8 @@ public class QwpEgressTerminatorDecodeTest {
             appendField(body, fields, "total_rows", b -> b.varint(16_384));
             appendField(body, fields, "row_count", b -> b.varint(1_000_000));
             appendStatsFields(body, fields);
-            assertTruncatedAtEveryByte(body.toFrame(), fields, "RESULT_END",
-                    QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | QwpEgressMsgKind.QUERY_FLAG_STATS, false);
+            appendField(body, fields, "designated_timestamp", b -> b.i32(1));
+            assertTruncatedAtEveryByte(body.toFrame(), fields, "RESULT_END", RESULT_END_TRAILER_FLAGS, false);
         });
     }
 
@@ -367,9 +457,9 @@ public class QwpEgressTerminatorDecodeTest {
     public void testResultEndWithoutFlagsIgnoresTrailers() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             byte[] baseline = QwpEgressFrames.resultEnd(7, 2, 30).toFrame();
-            byte[] withTrailers = QwpEgressFrames.resultEnd(7, 2, 30).varint(100).stats(1, 2, 3, 4, 1).toFrame();
+            byte[] withTrailers = QwpEgressFrames.resultEnd(7, 2, 30).varint(100).stats(1, 2, 3, 4, 1).i32(1).toFrame();
             for (byte[] frame : new byte[][]{baseline, withTrailers}) {
-                for (long flags : new long[]{0, ALL_FLAGS & ~(QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | QwpEgressMsgKind.QUERY_FLAG_STATS)}) {
+                for (long flags : new long[]{0, ALL_FLAGS & ~RESULT_END_TRAILER_FLAGS}) {
                     QueryEvent ev = decodeResultEnd(frame, flags);
                     Assert.assertEquals(QueryEvent.KIND_END, ev.kind);
                     Assert.assertEquals(30, ev.totalRows);
@@ -457,8 +547,16 @@ public class QwpEgressTerminatorDecodeTest {
         Assert.assertEquals(PRELUDE + fields.size(), frame.length);
         for (int len = PRELUDE; len < frame.length; len++) {
             String field = fields.get(len - PRELUDE);
-            boolean isByteField = "op_type".equals(field) || "stats_flags".equals(field);
-            String expected = frameName + " frame truncated " + (isByteField ? "before " + field : "mid " + field + " varint");
+            String expected;
+            if ("op_type".equals(field) || "stats_flags".equals(field)) {
+                expected = frameName + " frame truncated before " + field;
+            } else if ("designated_timestamp".equals(field)) {
+                // a fixed-width i32: cut before its first byte, or inside it
+                boolean isFirstByte = !field.equals(fields.get(len - PRELUDE - 1));
+                expected = frameName + " frame truncated " + (isFirstByte ? "before " : "mid ") + field;
+            } else {
+                expected = frameName + " frame truncated mid " + field + " varint";
+            }
             assertDecodeFails(expected, Arrays.copyOf(frame, len), flags, isExecDone);
         }
         // the whole frame decodes

@@ -114,6 +114,7 @@ public class TypedResultExample {
                 out.append(batch.getDoubleValue(col, row));
                 break;
             case QwpConstants.TYPE_SYMBOL:
+            case QwpConstants.TYPE_STRING:
             case QwpConstants.TYPE_VARCHAR:
                 out.append(batch.getString(col, row));
                 break;
@@ -139,6 +140,15 @@ public class TypedResultExample {
                         .append(batch.getDecimal128Low(col, row)).append(',')
                         .append(batch.getDecimal128High(col, row)).append(')');
                 break;
+            case QwpConstants.TYPE_INTERVAL:
+                // in the unit getIntervalUnit(col) names: TIMESTAMP bounds are both
+                // included, while a raw lo:hi range excludes its upper bound
+                out.append('[').append(batch.getIntervalLo(col, row))
+                        .append(", ").append(batch.getIntervalHi(col, row))
+                        .append(batch.getIntervalUnit(col) == QwpConstants.INTERVAL_UNIT_RAW ? ')' : ']');
+                break;
+            // A TYPE_NULL column, the type of an untyped NULL such as SELECT NULL,
+            // never gets here: isNull() is true for its every cell.
             default:
                 out.append("(type 0x").append(Integer.toHexString(type & 0xFF)).append(")");
                 break;

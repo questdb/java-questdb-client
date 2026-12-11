@@ -33,6 +33,22 @@ import static io.questdb.client.cutlass.qwp.protocol.QwpConstants.*;
 public class QwpConstantsTest {
 
     @Test
+    public void testEgressVersion3Constants() {
+        // Wire constants: the server sends these values to a version 3 query client.
+        Assert.assertEquals(1, VERSION);
+        // QuestDB 9.4.0 to 9.4.2 negotiate version 2 for another wire format
+        Assert.assertEquals(2, VERSION_2_RETIRED);
+        Assert.assertEquals(3, VERSION_3);
+        Assert.assertEquals(VERSION_3, EGRESS_MAX_VERSION);
+        Assert.assertEquals(0x19, TYPE_INTERVAL);
+        Assert.assertEquals(0x1A, TYPE_NULL);
+        Assert.assertEquals(0x1B, TYPE_STRING);
+        Assert.assertEquals(0, INTERVAL_UNIT_RAW);
+        Assert.assertEquals(1, INTERVAL_UNIT_MICROS);
+        Assert.assertEquals(2, INTERVAL_UNIT_NANOS);
+    }
+
+    @Test
     public void testFlagBitPositions() {
         // Verify flag bits are at correct positions
         Assert.assertEquals(0x04, FLAG_GORILLA);
@@ -57,8 +73,12 @@ public class QwpConstantsTest {
         Assert.assertEquals(8, QwpConstants.getFixedTypeSize(TYPE_DECIMAL64));
         Assert.assertEquals(16, QwpConstants.getFixedTypeSize(TYPE_DECIMAL128));
         Assert.assertEquals(32, QwpConstants.getFixedTypeSize(TYPE_DECIMAL256));
+        Assert.assertEquals(16, QwpConstants.getFixedTypeSize(TYPE_INTERVAL));
 
         Assert.assertEquals(-1, QwpConstants.getFixedTypeSize(TYPE_SYMBOL));
+        Assert.assertEquals(-1, QwpConstants.getFixedTypeSize(TYPE_STRING));
+        // a NULL column carries no values
+        Assert.assertEquals(-1, QwpConstants.getFixedTypeSize(TYPE_NULL));
         Assert.assertEquals(-1, QwpConstants.getFixedTypeSize(TYPE_DOUBLE_ARRAY));
         Assert.assertEquals(-1, QwpConstants.getFixedTypeSize(TYPE_LONG_ARRAY));
     }
@@ -76,6 +96,9 @@ public class QwpConstantsTest {
         Assert.assertEquals("DECIMAL128", QwpConstants.getTypeName(TYPE_DECIMAL128));
         Assert.assertEquals("DECIMAL256", QwpConstants.getTypeName(TYPE_DECIMAL256));
         Assert.assertEquals("CHAR", QwpConstants.getTypeName(TYPE_CHAR));
+        Assert.assertEquals("INTERVAL", QwpConstants.getTypeName(TYPE_INTERVAL));
+        Assert.assertEquals("NULL", QwpConstants.getTypeName(TYPE_NULL));
+        Assert.assertEquals("STRING", QwpConstants.getTypeName(TYPE_STRING));
 
         // Type codes with high bit set are unknown — the high bit is not used
         byte badInt = (byte) (TYPE_INT | 0x80);
@@ -105,12 +128,37 @@ public class QwpConstantsTest {
         Assert.assertTrue(QwpConstants.isFixedWidthType(TYPE_DECIMAL64));
         Assert.assertTrue(QwpConstants.isFixedWidthType(TYPE_DECIMAL128));
         Assert.assertTrue(QwpConstants.isFixedWidthType(TYPE_DECIMAL256));
+        Assert.assertTrue(QwpConstants.isFixedWidthType(TYPE_INTERVAL));
 
         Assert.assertFalse(QwpConstants.isFixedWidthType(TYPE_SYMBOL));
+        Assert.assertFalse(QwpConstants.isFixedWidthType(TYPE_NULL));
         Assert.assertFalse(QwpConstants.isFixedWidthType(TYPE_GEOHASH));
         Assert.assertFalse(QwpConstants.isFixedWidthType(TYPE_VARCHAR));
+        Assert.assertFalse(QwpConstants.isFixedWidthType(TYPE_STRING));
         Assert.assertFalse(QwpConstants.isFixedWidthType(TYPE_DOUBLE_ARRAY));
         Assert.assertFalse(QwpConstants.isFixedWidthType(TYPE_LONG_ARRAY));
+    }
+
+    @Test
+    public void testIsSupportedVersion() {
+        // the query client asks for version 3 and speaks versions 1 and 3:
+        // QuestDB 9.4.0 to 9.4.2 negotiate version 2 for an earlier wire format
+        Assert.assertFalse(QwpConstants.isSupportedVersion(Integer.MIN_VALUE, 3));
+        Assert.assertFalse(QwpConstants.isSupportedVersion(-1, 3));
+        Assert.assertFalse(QwpConstants.isSupportedVersion(0, 3));
+        Assert.assertTrue(QwpConstants.isSupportedVersion(1, 3));
+        Assert.assertFalse(QwpConstants.isSupportedVersion(2, 3));
+        Assert.assertTrue(QwpConstants.isSupportedVersion(3, 3));
+        Assert.assertFalse(QwpConstants.isSupportedVersion(4, 3));
+        Assert.assertFalse(QwpConstants.isSupportedVersion(Integer.MAX_VALUE, 3));
+        // the sender asks for version 1, and speaks only that
+        Assert.assertFalse(QwpConstants.isSupportedVersion(0, 1));
+        Assert.assertTrue(QwpConstants.isSupportedVersion(1, 1));
+        Assert.assertFalse(QwpConstants.isSupportedVersion(2, 1));
+        Assert.assertFalse(QwpConstants.isSupportedVersion(3, 1));
+        // asking for version 2 at most does not make the client speak it
+        Assert.assertTrue(QwpConstants.isSupportedVersion(1, 2));
+        Assert.assertFalse(QwpConstants.isSupportedVersion(2, 2));
     }
 
     @Test

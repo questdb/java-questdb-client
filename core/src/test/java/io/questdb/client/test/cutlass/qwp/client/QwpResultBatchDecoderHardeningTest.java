@@ -227,30 +227,51 @@ public class QwpResultBatchDecoderHardeningTest {
     }
 
     /**
-     * The protocol collapsed to a single version. Version 2 -- accepted by the
-     * pre-collapse range check ({@code >= VERSION_1 && <= MAX_SUPPORTED_VERSION})
-     * -- must now be rejected by the flattened {@code != VERSION} check, the same
-     * as any other non-1 version byte. Pins the boundary that actually changed.
+     * A connection runs at the one version its upgrade negotiated, so a frame
+     * of another version the client speaks is as corrupt as one of a version it
+     * does not: version 3 on a version 1 connection, and version 1 on a
+     * version 3 connection, are both rejected, and each decodes on a connection
+     * of its own version. Version 2, which QuestDB 9.4.0 to 9.4.2 negotiate
+     * for an earlier wire format, is a version the client does not speak.
      */
     @Test
-    public void testVersionTwoIsRejected() throws Exception {
+    public void testVersionMustMatchTheNegotiatedVersion() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             QwpResultBatchDecoder decoder = new QwpResultBatchDecoder();
             QwpBatchBuffer buffer = new QwpBatchBuffer(128);
             long staging = Unsafe.malloc(128, MemoryTag.NATIVE_DEFAULT);
             try {
                 int len = writeMinimalResultBatch(staging);
-                Unsafe.getUnsafe().putByte(staging + 4, (byte) 2);
+                Unsafe.getUnsafe().putByte(staging + 4, QwpConstants.VERSION_3);
                 buffer.copyFromPayload(staging, len);
                 try {
+                    // the decoder starts at version 1
                     decoder.decode(buffer);
-                    Assert.fail("decoder must reject protocol version 2");
+                    Assert.fail("decoder must reject version 3 on a version 1 connection");
                 } catch (QwpProtocolVersionException expected) {
-                    Assert.assertTrue("error must reference unsupported version: " + expected.getMessage(),
-                            expected.getMessage().contains("unsupported version"));
+                    Assert.assertEquals("frame version 3 does not match the negotiated version 1", expected.getMessage());
                     Assert.assertTrue("must extend QwpDecodeException",
                             expected instanceof QwpDecodeException);
                 }
+                assertUnsupportedVersion(decoder, buffer, staging, len, QwpConstants.VERSION_2_RETIRED);
+
+                decoder.setNegotiatedVersion(QwpConstants.VERSION_3);
+                Unsafe.getUnsafe().putByte(staging + 4, QwpConstants.VERSION_3);
+                buffer.copyFromPayload(staging, len);
+                decoder.decode(buffer);
+
+                Unsafe.getUnsafe().putByte(staging + 4, QwpConstants.VERSION);
+                buffer.copyFromPayload(staging, len);
+                try {
+                    decoder.decode(buffer);
+                    Assert.fail("decoder must reject version 1 on a version 3 connection");
+                } catch (QwpProtocolVersionException expected) {
+                    Assert.assertEquals("frame version 1 does not match the negotiated version 3", expected.getMessage());
+                }
+
+                // versions the client does not speak
+                assertUnsupportedVersion(decoder, buffer, staging, len, QwpConstants.VERSION_2_RETIRED);
+                assertUnsupportedVersion(decoder, buffer, staging, len, 4);
             } finally {
                 Unsafe.free(staging, 128, MemoryTag.NATIVE_DEFAULT);
                 buffer.close();
@@ -845,6 +866,31 @@ public class QwpResultBatchDecoderHardeningTest {
                 decoder.close();
             }
         });
+    }
+
+    /**
+     * Asserts that {@code decoder} rejects the minimal RESULT_BATCH of
+     * {@code len} bytes at {@code staging} when it carries {@code version}, a
+     * version the client does not speak, whatever version its connection
+     * negotiated.
+     */
+    private static void assertUnsupportedVersion(
+            QwpResultBatchDecoder decoder,
+            QwpBatchBuffer buffer,
+            long staging,
+            int len,
+            int version
+    ) {
+        Unsafe.getUnsafe().putByte(staging + 4, (byte) version);
+        buffer.copyFromPayload(staging, len);
+        try {
+            decoder.decode(buffer);
+            Assert.fail("decoder must reject version " + version);
+        } catch (QwpDecodeException expected) {
+            Assert.assertTrue("must be a QwpProtocolVersionException: " + expected,
+                    expected instanceof QwpProtocolVersionException);
+            Assert.assertEquals("unsupported version " + version, expected.getMessage());
+        }
     }
 
     /**

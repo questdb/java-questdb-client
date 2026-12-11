@@ -115,10 +115,11 @@ import java.util.concurrent.locks.LockSupport;
  * <p>
  * Per-query options:
  * {@link #execute(CharSequence, QwpBindSetter, QwpColumnBatchHandler, QwpQueryOptions)}
- * pages through a result set with a row window, and asks the server for what
- * the {@code /exec} HTTP endpoint reports besides the rows: the row count of
- * the whole result set, execution statistics and the error position. See
- * {@link QwpQueryOptions}.
+ * pages through a result set with a row window, asks the server for what the
+ * {@code /exec} HTTP endpoint reports besides the rows: the row count of the
+ * whole result set, execution statistics, the designated timestamp column and
+ * the error position, and can ask it to leave the bytes of BINARY values out.
+ * See {@link QwpQueryOptions}.
  */
 public class QwpQueryClient implements QuietCloseable {
 
@@ -132,7 +133,15 @@ public class QwpQueryClient implements QuietCloseable {
      * sanity bound.
      */
     public static final int MAX_BATCH_ROWS_UPPER_BOUND = 1_048_576;
-    public static final int QWP_MAX_VERSION = QwpConstants.VERSION;
+    /**
+     * The highest QWP version the query client asks for. Version 3 adds INTERVAL
+     * and NULL result columns; a server that only speaks version 1 negotiates
+     * that, and fails a query whose result has a column of either type. A
+     * server that negotiates version 2, QuestDB 9.4.0 to 9.4.2, speaks an
+     * earlier wire format: the upgrade fails, see
+     * {@link QwpConstants#VERSION_2_RETIRED}.
+     */
+    public static final int QWP_MAX_VERSION = QwpConstants.EGRESS_MAX_VERSION;
     public static final String TARGET_ANY = "any";
     public static final String TARGET_PRIMARY = "primary";
     public static final String TARGET_REPLICA = "replica";
@@ -180,13 +189,21 @@ public class QwpQueryClient implements QuietCloseable {
             | QwpEgressMsgKind.QUERY_FLAG_STATS
             | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS
             | QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS
-            | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS;
+            | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS
+            | QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP
+            | QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES;
     // How often an interrupted execute() checks whether the I/O thread has
     // encoded its request (see retractRequest).
     private static final long REQUEST_ENCODED_POLL_NANOS = TimeUnit.MICROSECONDS.toNanos(100);
     // query_flags bits of the row window, which change what the server streams
     private static final int ROW_WINDOW_QUERY_FLAGS = QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS
             | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS;
+    // query_flags bits of the CAP_QUERY_DETAILS family that came with QWP version 3: a
+    // server honours them only on a connection that negotiated version 3. One that
+    // advertises CAP_QUERY_DETAILS but speaks only version 1 ignores them, and its
+    // RESULT_END lacks the trailer the client would wait for.
+    private static final int VERSION_3_QUERY_FLAGS = QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP
+            | QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES;
     // Reusable typed bind-value sink. Populated on the user thread by the
     // {@link QwpBindSetter} passed to execute(); the pre-encoded bytes are
     // handed to the I/O thread via QueryRequest. Allocated once per client to
@@ -880,12 +897,14 @@ public class QwpQueryClient implements QuietCloseable {
     /**
      * As {@link #execute(CharSequence, QwpBindSetter, QwpColumnBatchHandler)},
      * with per-query {@code options}: a row window that pages through the
-     * result set, and what the server reports besides the rows -- the row count
-     * of the whole result set and execution statistics, which reach
+     * result set, what the server reports besides the rows -- the row count of
+     * the whole result set, execution statistics and the designated timestamp
+     * column, which reach
      * {@link QwpColumnBatchHandler#onEnd(long, long, QwpQueryDetails)} and
      * {@link QwpColumnBatchHandler#onExecDone(long, short, long, QwpQueryDetails)},
      * and the error position, which reaches
-     * {@link QwpColumnBatchHandler#onError(long, byte, String, int)}. The client
+     * {@link QwpColumnBatchHandler#onError(long, byte, String, int)} -- and
+     * whether the server leaves the bytes of BINARY values out. The client
      * reads {@code options} when the call starts; null runs the query without
      * options.
      * <p>
@@ -895,8 +914,10 @@ public class QwpQueryClient implements QuietCloseable {
      * {@link QwpColumnBatchHandler#onError(long, byte, String, int)} with
      * {@link WebSocketResponse#STATUS_INTERNAL_ERROR} before it is sent, since
      * the server would stream every row; the other options are left out and the
-     * query runs without them. After a failover reconnect the client checks the
-     * new server again.
+     * query runs without them. The designated timestamp and leaving out BINARY
+     * values also need a connection that negotiated QWP version 3: on a version 1
+     * connection the client leaves them out too. After a failover reconnect the
+     * client checks the new server again.
      */
     public void execute(CharSequence sql, QwpBindSetter binds, QwpColumnBatchHandler handler, QwpQueryOptions options) {
         execute(sql, binds, handler, options, queryTimeoutMs);
@@ -1581,13 +1602,17 @@ public class QwpQueryClient implements QuietCloseable {
 
     /**
      * Returns the bits of {@code queryFlags} a server with {@code capabilities}
-     * honours: {@link QwpEgressMsgKind#QUERY_FLAG_RESET_DICT} needs
+     * honours on a connection that negotiated QWP {@code version}:
+     * {@link QwpEgressMsgKind#QUERY_FLAG_RESET_DICT} needs
      * {@link QwpEgressMsgKind#CAP_QUERY_FLAGS},
      * {@link QwpEgressMsgKind#QUERY_FLAG_TIMEOUT} needs
-     * {@link QwpEgressMsgKind#CAP_QUERY_TIMEOUT}, and the query-details bits need
-     * {@link QwpEgressMsgKind#CAP_QUERY_DETAILS}.
+     * {@link QwpEgressMsgKind#CAP_QUERY_TIMEOUT}, the query-details bits need
+     * {@link QwpEgressMsgKind#CAP_QUERY_DETAILS}, and of those,
+     * {@link QwpEgressMsgKind#QUERY_FLAG_DESIGNATED_TIMESTAMP} and
+     * {@link QwpEgressMsgKind#QUERY_FLAG_OMIT_BINARY_VALUES} also need
+     * {@link QwpConstants#VERSION_3}.
      */
-    private static long resolveQueryFlags(long queryFlags, int capabilities) {
+    private static long resolveQueryFlags(long queryFlags, int capabilities, int version) {
         long resolved = queryFlags;
         if ((capabilities & QwpEgressMsgKind.CAP_QUERY_FLAGS) == 0) {
             resolved &= ~QwpEgressMsgKind.QUERY_FLAG_RESET_DICT;
@@ -1597,6 +1622,9 @@ public class QwpQueryClient implements QuietCloseable {
         }
         if ((capabilities & QwpEgressMsgKind.CAP_QUERY_DETAILS) == 0) {
             resolved &= ~QUERY_DETAILS_FLAGS;
+        }
+        if (version < QwpConstants.VERSION_3) {
+            resolved &= ~VERSION_3_QUERY_FLAGS;
         }
         return resolved;
     }
@@ -2242,12 +2270,14 @@ public class QwpQueryClient implements QuietCloseable {
         // could clear it, and then no flag goes out.
         final QwpServerInfo info = serverInfo;
         final int capabilities = info != null ? info.getCapabilities() : 0;
+        // Read after serverInfo, which the connect publishes after the version.
+        final int version = negotiatedQwpVersion;
         // A server without CAP_QUERY_TIMEOUT never sees the timeout and applies
         // its own default (see resolveQueryFlags).
         final long requestedQueryFlags = timeoutMs > 0
                 ? queryFlags | QwpEgressMsgKind.QUERY_FLAG_TIMEOUT
                 : queryFlags & ~QwpEgressMsgKind.QUERY_FLAG_TIMEOUT;
-        final long wireQueryFlags = resolveQueryFlags(requestedQueryFlags, capabilities);
+        final long wireQueryFlags = resolveQueryFlags(requestedQueryFlags, capabilities, version);
         final long wireTimeoutMs = (wireQueryFlags & QwpEgressMsgKind.QUERY_FLAG_TIMEOUT) != 0 ? timeoutMs : 0L;
         if ((wireQueryFlags & ROW_WINDOW_QUERY_FLAGS) != (queryFlags & ROW_WINDOW_QUERY_FLAGS)) {
             // A server that does not know the row window would stream every

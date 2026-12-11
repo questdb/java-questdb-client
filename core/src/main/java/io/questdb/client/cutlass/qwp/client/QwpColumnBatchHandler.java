@@ -85,15 +85,16 @@ public interface QwpColumnBatchHandler {
     /**
      * Details-aware overload of {@link #onEnd(long, long)}. Receives what the
      * query reported besides its rows on the request of {@link QwpQueryOptions}:
-     * the row count of the whole result set and execution statistics. The
-     * default delegates to {@link #onEnd(long, long)} for backwards
-     * compatibility; override this method when you need the details.
+     * the row count of the whole result set, execution statistics and the
+     * designated timestamp column. The default delegates to
+     * {@link #onEnd(long, long)} for backwards compatibility; override this
+     * method when you need the details.
      *
      * @param requestId client-assigned request id (matches {@link QwpColumnBatch#requestId()})
      * @param totalRows server-reported number of rows streamed, which a row window
      *                  of {@link QwpQueryOptions} bounds
-     * @param details   the row count and statistics the server reported; never null,
-     *                  and valid only for the duration of this call
+     * @param details   the row count, statistics and designated timestamp the server
+     *                  reported; never null, and valid only for the duration of this call
      */
     default void onEnd(long requestId, long totalRows, QwpQueryDetails details) {
         onEnd(requestId, totalRows);

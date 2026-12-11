@@ -268,21 +268,25 @@ try (Query q = db.borrowQuery()) {
 ### Page Through a Result
 
 `QwpQueryOptions` asks the server for one page of the result set, and for what the `/exec` HTTP endpoint reports
-besides the rows: the row count of the whole result set, execution statistics, and the position of an error in the SQL
-text. The handler receives them through the detailed overloads of its callbacks, and a failed `await()` throws a
-`QueryException` whose `getPosition()` carries the position. The options need a QuestDB server that supports them; an
-older server fails a query that sets `skipRows` or `maxRows`, and runs the others without the details.
+besides the rows: the row count of the whole result set, execution statistics, the designated timestamp column, and the
+position of an error in the SQL text. The handler receives them through the detailed overloads of its callbacks, and a
+failed `await()` throws a `QueryException` whose `getPosition()` carries the position. `omitBinaryValues` asks the
+server to leave the bytes of BINARY values out, as `/exec` does: each non-NULL BINARY value then arrives empty, and a NULL
+stays NULL. The options need a QuestDB server that supports them; an older server fails a query that sets `skipRows` or
+`maxRows`, and runs the others without the details and with the BINARY values.
 
 ```java
 import io.questdb.client.cutlass.qwp.client.QwpQueryDetails;
 import io.questdb.client.cutlass.qwp.client.QwpQueryOptions;
 
 QwpQueryOptions page = new QwpQueryOptions()
-        .skipRows(100)        // leave out the first 100 rows
-        .maxRows(50)          // stream at most 50 rows
-        .countRows(true)      // count the rows of the whole result set
-        .stats(true)          // report compile and execution times
-        .errorPosition(true); // report where in the SQL text an error is
+        .skipRows(100)             // leave out the first 100 rows
+        .maxRows(50)               // stream at most 50 rows
+        .countRows(true)           // count the rows of the whole result set
+        .stats(true)               // report compile and execution times
+        .designatedTimestamp(true) // report which column is the designated timestamp
+        .omitBinaryValues(true)    // send BINARY values empty, without their bytes
+        .errorPosition(true);      // report where in the SQL text an error is
 
 QwpColumnBatchHandler pageHandler = new QwpColumnBatchHandler() {
     @Override
@@ -299,6 +303,8 @@ QwpColumnBatchHandler pageHandler = new QwpColumnBatchHandler() {
     public void onEnd(long requestId, long totalRows, QwpQueryDetails details) {
         System.out.println(totalRows + " of " + details.getRowCount() + " rows in "
                 + details.getExecuteNanos() / 1_000 + " us");
+        // the column index, or -1 when the result has no designated timestamp
+        System.out.println("designated timestamp: column " + details.getDesignatedTimestampIndex());
     }
 
     @Override

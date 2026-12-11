@@ -27,6 +27,7 @@ package io.questdb.client.cutlass.qwp.client;
 import io.questdb.client.cairo.ColumnType;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.cutlass.qwp.protocol.QwpGorillaDecoder;
+import io.questdb.client.std.Decimals;
 import io.questdb.client.std.MemoryTag;
 import io.questdb.client.std.ObjList;
 import io.questdb.client.std.QuietCloseable;
@@ -34,6 +35,7 @@ import io.questdb.client.std.Unsafe;
 import io.questdb.client.std.Zstd;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 /**
  * Zero-alloc (after warmup) decoder for inbound QWP egress {@code RESULT_BATCH} frames.
@@ -51,6 +53,11 @@ import java.nio.charset.StandardCharsets;
  */
 public class QwpResultBatchDecoder implements QuietCloseable {
 
+    // Bounds of the all-NULL bitmap, see allNullBitmapAddr: it starts at 64
+    // bytes, which cover 512 rows, and grows up to the largest batch the
+    // decoder accepts.
+    private static final int ALL_NULL_BITMAP_MAX_BYTES = (QwpResultBatchDecoder.MAX_ROWS_PER_BATCH + 7) >>> 3;
+    private static final int ALL_NULL_BITMAP_MIN_BYTES = 64;
     private static final int CONN_DICT_INITIAL_BYTES = 4096;
     private static final int CONN_DICT_INITIAL_ENTRIES = 512;
     /**
@@ -134,6 +141,18 @@ public class QwpResultBatchDecoder implements QuietCloseable {
     // interleave, this must become a map keyed by request_id; the single
     // querySchemaValid flag would otherwise mis-bind rows across queries.
     private final ObjList<QwpEgressColumnInfo> querySchema = new ObjList<>();
+    // NULL columns: a null bitmap with every bit set and a dense-index table of
+    // -1s, which every NULL column of a batch shares, so a batch of many NULL
+    // columns, which carry no bytes on the wire, costs one bitmap and one table
+    // rather than one per column. Both grow with the largest NULL batch seen.
+    // The bitmap moves when it grows, as the connection dict and the zstd
+    // scratch do: a batch reads them only until the next decode. The table
+    // grows by replacement, and no layout writes into it, the current one or
+    // one it replaced: a column with NULL rows fills the table its layout owns,
+    // QwpColumnLayout.ownedNonNullIdx.
+    private long allNullBitmapAddr;
+    private int allNullBitmapCapacity;
+    private int[] allNullIdx;
     private long connDictEntriesAddr;
     private int connDictEntriesCapacity;
     // Monotonic generation counter for the connection-scoped dict. Incremented
@@ -161,6 +180,9 @@ public class QwpResultBatchDecoder implements QuietCloseable {
     // TIMESTAMP / TIMESTAMP_NANOS / DATE columns are prefixed by a 1-byte
     // encoding discriminator (0x00 raw, 0x01 Gorilla).
     private boolean gorillaMode;
+    // QWP version the connection negotiated at the upgrade. Every RESULT_BATCH
+    // header must carry it; see setNegotiatedVersion().
+    private int negotiatedVersion = QwpConstants.VERSION;
     // True once the schema-bearing batch_seq == 0 of the current query has been
     // parsed into {@link #querySchema}. Reset by {@link #resetQuerySchema()} when
     // a new query starts, so a continuation batch can never bind to a stale schema.
@@ -194,6 +216,12 @@ public class QwpResultBatchDecoder implements QuietCloseable {
 
     @Override
     public void close() {
+        if (allNullBitmapAddr != 0) {
+            Unsafe.free(allNullBitmapAddr, allNullBitmapCapacity, MemoryTag.NATIVE_DEFAULT);
+            allNullBitmapAddr = 0;
+            allNullBitmapCapacity = 0;
+        }
+        allNullIdx = null;
         if (connDictHeapAddr != 0) {
             Unsafe.free(connDictHeapAddr, connDictHeapCapacity, MemoryTag.NATIVE_DEFAULT);
             connDictHeapAddr = 0;
@@ -224,7 +252,10 @@ public class QwpResultBatchDecoder implements QuietCloseable {
     /**
      * Decodes the RESULT_BATCH frame whose payload has been copied into {@code buffer}.
      * Populates {@code buffer.batch} and {@code buffer.layoutPool}. The resulting
-     * batch view stays valid as long as the buffer is not reused.
+     * batch view stays valid until this decoder decodes the next frame, into any
+     * buffer: that decode can move or overwrite the decoder-owned memory the
+     * view reads, such as the connection-scoped SYMBOL dictionary, the zstd
+     * scratch and the all-NULL bitmap.
      */
     public void decode(QwpBatchBuffer buffer) throws QwpDecodeException {
         decodePayload(buffer, buffer.getScratchAddr(), buffer.getPayloadLen());
@@ -249,6 +280,15 @@ public class QwpResultBatchDecoder implements QuietCloseable {
      */
     public void resetQuerySchema() {
         querySchemaValid = false;
+    }
+
+    /**
+     * Sets the QWP version the connection negotiated at the upgrade, which
+     * every RESULT_BATCH header must carry. The I/O thread sets it before
+     * reading the first frame; it defaults to version 1.
+     */
+    public void setNegotiatedVersion(int negotiatedVersion) {
+        this.negotiatedVersion = negotiatedVersion;
     }
 
     // Pool helpers
@@ -278,8 +318,8 @@ public class QwpResultBatchDecoder implements QuietCloseable {
     }
 
     /**
-     * STRING / VARCHAR: the offsets array is (nonNullCount+1) x uint32 starting at {@code p},
-     * followed by the concatenated UTF-8 bytes.
+     * STRING / VARCHAR / BINARY: the offsets array is (nonNullCount+1) x uint32 starting at
+     * {@code p}, followed by the concatenated bytes.
      */
     private static long parseStringColumn(QwpColumnLayout layout, long p, long limit) throws QwpDecodeException {
         int nonNull = layout.nonNullCount;
@@ -316,6 +356,46 @@ public class QwpResultBatchDecoder implements QuietCloseable {
         return layout.stringBytesAddr + totalBytes;
     }
 
+    /**
+     * Reads the type detail a version 3 column descriptor carries after its
+     * type code: the precision of a DECIMAL column, from 1 to the digits its
+     * width holds, 18, 38 or 76, or the dimensions of an array column, 1 to
+     * 32, 0 when its type leaves them open. Other types carry none. Returns
+     * the position past the descriptor.
+     */
+    private static long parseTypeDetail(QwpEgressColumnInfo info, long p, long limit) throws QwpDecodeException {
+        switch (info.wireType) {
+            case QwpConstants.TYPE_DECIMAL64:
+            case QwpConstants.TYPE_DECIMAL128:
+            case QwpConstants.TYPE_DECIMAL256: {
+                if (p >= limit) throw new QwpDecodeException("truncated DECIMAL precision");
+                int precision = Unsafe.getUnsafe().getByte(p) & 0xFF;
+                int maxPrecision = info.wireType == QwpConstants.TYPE_DECIMAL64 ? 18
+                        : info.wireType == QwpConstants.TYPE_DECIMAL128 ? 38
+                        : Decimals.MAX_PRECISION;
+                if (precision < 1 || precision > maxPrecision) {
+                    throw new QwpDecodeException(QwpConstants.getTypeName(info.wireType)
+                            + " precision out of range (1.." + maxPrecision + "): " + precision);
+                }
+                info.decimalPrecision = precision;
+                return p + 1;
+            }
+            case QwpConstants.TYPE_DOUBLE_ARRAY:
+            case QwpConstants.TYPE_LONG_ARRAY: {
+                if (p >= limit) throw new QwpDecodeException("truncated ARRAY dimensionality");
+                int dimensionality = Unsafe.getUnsafe().getByte(p) & 0xFF;
+                if (dimensionality > ColumnType.ARRAY_NDIMS_LIMIT) {
+                    throw new QwpDecodeException("ARRAY dimensionality out of range (0.."
+                            + ColumnType.ARRAY_NDIMS_LIMIT + "): " + dimensionality);
+                }
+                info.arrayDimensionality = dimensionality;
+                return p + 1;
+            }
+            default:
+                return p;
+        }
+    }
+
     private void decodePayload(QwpBatchBuffer buffer, long payload, int payloadLen) throws QwpDecodeException {
         if (payloadLen < QwpConstants.HEADER_SIZE + 10) {
             throw new QwpDecodeException("RESULT_BATCH payload too short: " + payloadLen);
@@ -325,9 +405,11 @@ public class QwpResultBatchDecoder implements QuietCloseable {
         if (magic != QwpConstants.MAGIC_MESSAGE) {
             throw new QwpDecodeException("bad magic 0x" + Integer.toHexString(magic));
         }
-        byte version = Unsafe.getUnsafe().getByte(payload + 4);
-        if (version != QwpConstants.VERSION) {
-            throw QwpProtocolVersionException.unsupported(version & 0xFF);
+        int version = Unsafe.getUnsafe().getByte(payload + 4) & 0xFF;
+        if (version != negotiatedVersion) {
+            throw QwpConstants.isSupportedVersion(version, QwpConstants.EGRESS_MAX_VERSION)
+                    ? QwpProtocolVersionException.mismatch(version, negotiatedVersion)
+                    : QwpProtocolVersionException.unsupported(version);
         }
         byte flags = Unsafe.getUnsafe().getByte(payload + QwpConstants.HEADER_OFFSET_FLAGS);
         deltaMode = (flags & QwpConstants.FLAG_DELTA_SYMBOL_DICT) != 0;
@@ -471,7 +553,10 @@ public class QwpResultBatchDecoder implements QuietCloseable {
         int columnCount;
         if (batchSeq == 0) {
             // First batch carries the full schema: column_count then one
-            // (name_length, name, wire_type) descriptor per column.
+            // (name_length, name, wire_type) descriptor per column, which a
+            // version 3 connection follows with the type detail of a DECIMAL
+            // or array column, see parseTypeDetail().
+            final boolean hasTypeDetails = version >= QwpConstants.VERSION_3;
             decodeVarint(p, limit);
             if (varintValue < 0 || varintValue > QwpConstants.MAX_COLUMNS_PER_TABLE) {
                 throw new QwpDecodeException("column_count out of range: " + varintValue);
@@ -493,7 +578,11 @@ public class QwpResultBatchDecoder implements QuietCloseable {
                 String colName = readColumnName(p, colNameLen);
                 p += colNameLen;
                 byte wireType = Unsafe.getUnsafe().getByte(p++);
-                columns.getQuick(i).of(colName, wireType);
+                QwpEgressColumnInfo info = columns.getQuick(i);
+                info.of(colName, wireType);
+                if (hasTypeDetails) {
+                    p = parseTypeDetail(info, p, limit);
+                }
             }
             querySchemaValid = true;
         } else {
@@ -643,8 +732,11 @@ public class QwpResultBatchDecoder implements QuietCloseable {
     }
 
     private long parseColumn(QwpColumnLayout layout, int rowCount, long p, long limit) throws QwpDecodeException {
-        p = parseNullSection(layout, rowCount, p, limit);
         byte wt = layout.info.wireType;
+        if (wt == QwpConstants.TYPE_NULL) {
+            return parseNullTypeColumn(layout, rowCount, p);
+        }
+        p = parseNullSection(layout, rowCount, p, limit);
         if (wt == QwpConstants.TYPE_BOOLEAN) {
             layout.valuesAddr = p;
             int bytes = (layout.nonNullCount + 7) >>> 3;
@@ -680,8 +772,8 @@ public class QwpResultBatchDecoder implements QuietCloseable {
             layout.info.scale = Unsafe.getUnsafe().getByte(p++) & 0xFF;
             return advanceFixed(layout, p, limit, 32);
         }
-        if (wt == QwpConstants.TYPE_VARCHAR || wt == QwpConstants.TYPE_BINARY) {
-            // VARCHAR/BINARY share the (N+1) x uint32 offsets + concatenated bytes layout.
+        if (wt == QwpConstants.TYPE_VARCHAR || wt == QwpConstants.TYPE_STRING || wt == QwpConstants.TYPE_BINARY) {
+            // VARCHAR/STRING/BINARY share the (N+1) x uint32 offsets + concatenated bytes layout.
             // BINARY differs only in that the bytes are opaque (no UTF-8 contract).
             return parseStringColumn(layout, p, limit);
         }
@@ -707,6 +799,15 @@ public class QwpResultBatchDecoder implements QuietCloseable {
         }
         if (wt == QwpConstants.TYPE_DOUBLE_ARRAY || wt == QwpConstants.TYPE_LONG_ARRAY) {
             return parseArrayColumn(layout, rowCount, p, limit);
+        }
+        if (wt == QwpConstants.TYPE_INTERVAL) {
+            if (p >= limit) throw new QwpDecodeException("truncated INTERVAL unit");
+            int unit = Unsafe.getUnsafe().getByte(p++) & 0xFF;
+            if (unit > QwpConstants.INTERVAL_UNIT_NANOS) {
+                throw new QwpDecodeException("INTERVAL unit out of range (0..2): " + unit);
+            }
+            layout.info.intervalUnit = (byte) unit;
+            return advanceFixed(layout, p, limit, 16);
         }
         throw new QwpDecodeException("unsupported wire type 0x" + Integer.toHexString(wt & 0xFF));
     }
@@ -803,6 +904,8 @@ public class QwpResultBatchDecoder implements QuietCloseable {
             // raw-API caller of {@code QwpColumnBatch.nonNullIndex(col)} can
             // distinguish "needs identity-fill" from "fully populated by a
             // prior with-nulls batch"; that path lazy-materialises on demand.
+            // The table the layout owns stays in ownedNonNullIdx for the next
+            // batch with NULL rows.
             layout.nullBitmapAddr = 0;
             layout.nonNullIdx = null;
             layout.nonNullCount = rowCount;
@@ -811,20 +914,53 @@ public class QwpResultBatchDecoder implements QuietCloseable {
         int bitmapBytes = (rowCount + 7) >>> 3;
         if (p + bitmapBytes > limit) throw new QwpDecodeException("truncated null bitmap");
         layout.nullBitmapAddr = p;
-        layout.nonNullIdx = ensureIntArray(layout.nonNullIdx, rowCount);
+        // Fill the table the layout owns, never nonNullIdx: after a NULL column,
+        // that is a table NULL columns share, which must stay all -1.
+        int[] nonNullIdx = ensureIntArray(layout.ownedNonNullIdx, rowCount);
+        layout.ownedNonNullIdx = nonNullIdx;
+        layout.nonNullIdx = nonNullIdx;
         int denseIdx = 0;
         for (int i = 0; i < rowCount; i++) {
             int bi = i >>> 3;
             int bit = i & 7;
             byte bm = Unsafe.getUnsafe().getByte(p + bi);
             if ((bm & (1 << bit)) != 0) {
-                layout.nonNullIdx[i] = -1;
+                nonNullIdx[i] = -1;
             } else {
-                layout.nonNullIdx[i] = denseIdx++;
+                nonNullIdx[i] = denseIdx++;
             }
         }
         layout.nonNullCount = denseIdx;
         return p + bitmapBytes;
+    }
+
+    /**
+     * NULL: the type of an untyped NULL, whose every row is NULL. The column
+     * has no data on the wire, not even the null flag, so nothing is consumed;
+     * the layout reads as a column whose null bitmap has every bit set.
+     */
+    private long parseNullTypeColumn(QwpColumnLayout layout, int rowCount, long p) {
+        int bitmapBytes = (rowCount + 7) >>> 3;
+        // Allocated even for an empty batch: a NULL column always has a bitmap.
+        if (allNullBitmapAddr == 0 || allNullBitmapCapacity < bitmapBytes) {
+            int newCapacity = Math.min(
+                    Math.max(bitmapBytes, Math.max(ALL_NULL_BITMAP_MIN_BYTES, allNullBitmapCapacity * 2)),
+                    ALL_NULL_BITMAP_MAX_BYTES
+            );
+            allNullBitmapAddr = Unsafe.realloc(allNullBitmapAddr, allNullBitmapCapacity, newCapacity, MemoryTag.NATIVE_DEFAULT);
+            // realloc keeps the bytes already set
+            Unsafe.getUnsafe().setMemory(allNullBitmapAddr + allNullBitmapCapacity, newCapacity - allNullBitmapCapacity, (byte) 0xFF);
+            allNullBitmapCapacity = newCapacity;
+        }
+        if (allNullIdx == null || allNullIdx.length < rowCount) {
+            allNullIdx = new int[Math.max(rowCount, allNullIdx == null ? 16 : allNullIdx.length * 2)];
+            Arrays.fill(allNullIdx, -1);
+        }
+        layout.nullBitmapAddr = allNullBitmapAddr;
+        layout.nonNullIdx = allNullIdx;
+        layout.nonNullCount = 0;
+        layout.valuesAddr = 0;
+        return p;
     }
 
     /**

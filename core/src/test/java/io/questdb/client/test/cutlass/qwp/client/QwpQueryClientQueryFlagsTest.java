@@ -67,8 +67,11 @@ import java.util.concurrent.atomic.AtomicReference;
  * row-window values the server's {@code QwpEgressRequestDecoder} reads after
  * the flags: each option sets its own bit, {@code skip_rows} and
  * {@code max_rows} follow the flags in that order, a server without
- * {@link QwpEgressMsgKind#CAP_QUERY_DETAILS} gets none of them, and a row
- * window it would ignore fails the query before it is sent.
+ * {@link QwpEgressMsgKind#CAP_QUERY_DETAILS} gets none of them, a version 1
+ * connection gets none of the bits that came with version 3, and a row window
+ * the server would ignore fails the query before it is sent. Unless a test
+ * names another, the mock server negotiates version 3, as the server does with
+ * this client.
  */
 public class QwpQueryClientQueryFlagsTest {
     private static final int ALL_CAPABILITIES = QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_DETAILS;
@@ -90,7 +93,8 @@ public class QwpQueryClientQueryFlagsTest {
     @Test
     public void testDetailOptionsDroppedWithoutCapability() throws Exception {
         // the query runs without what the server cannot report
-        QwpQueryOptions options = new QwpQueryOptions().errorPosition(true).stats(true).countRows(true).resetSymbolDict(true);
+        QwpQueryOptions options = new QwpQueryOptions().errorPosition(true).stats(true).countRows(true)
+                .designatedTimestamp(true).omitBinaryValues(true).resetSymbolDict(true);
         QwpEgressFrames.QueryRequest r = executeOnce(QwpEgressMsgKind.CAP_QUERY_FLAGS, options);
         Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_RESET_DICT, r.queryFlags);
         Assert.assertEquals(0, r.trailingBytes);
@@ -111,6 +115,8 @@ public class QwpQueryClientQueryFlagsTest {
                 {new QwpQueryOptions().errorPosition(true), QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION},
                 {new QwpQueryOptions().stats(true), QwpEgressMsgKind.QUERY_FLAG_STATS},
                 {new QwpQueryOptions().countRows(true), QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS},
+                {new QwpQueryOptions().designatedTimestamp(true), QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP},
+                {new QwpQueryOptions().omitBinaryValues(true), QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES},
                 {new QwpQueryOptions().resetSymbolDict(true), QwpEgressMsgKind.QUERY_FLAG_RESET_DICT},
         };
         for (Object[] c : cases) {
@@ -125,16 +131,18 @@ public class QwpQueryClientQueryFlagsTest {
     @Test
     public void testEveryOptionOnTheWire() throws Exception {
         QwpQueryOptions options = new QwpQueryOptions()
-                .resetSymbolDict(true).errorPosition(true).stats(true).countRows(true)
-                .skipRows(300).maxRows(16_384);
+                .resetSymbolDict(true).errorPosition(true).stats(true).countRows(true).designatedTimestamp(true)
+                .omitBinaryValues(true).skipRows(300).maxRows(16_384);
         QwpEgressFrames.QueryRequest r = executeOnce(ALL_CAPABILITIES, options);
         // every bit but 0x02, which per-query timeouts own
-        Assert.assertEquals(0x7D, r.queryFlags);
+        Assert.assertEquals(0x1FD, r.queryFlags);
         Assert.assertEquals(300, r.skipRows);
         Assert.assertEquals(16_384, r.maxRows);
         Assert.assertEquals(0, r.trailingBytes);
-        // flags, skip_rows, max_rows: the last bytes of the request, in that order
-        byte[] tail = new QwpEgressFrames.Body().varint(0x7D).varint(300).varint(16_384).toBody();
+        // flags, skip_rows, max_rows: the last bytes of the request, in that
+        // order; the bits from 0x80 up make the flags two bytes long
+        byte[] tail = new QwpEgressFrames.Body().varint(0x1FD).varint(300).varint(16_384).toBody();
+        Assert.assertArrayEquals(new byte[]{(byte) 0xFD, 0x03}, Arrays.copyOf(tail, 2));
         Assert.assertArrayEquals(tail, Arrays.copyOfRange(r.payload, r.payload.length - tail.length, r.payload.length));
     }
 
@@ -341,6 +349,32 @@ public class QwpQueryClientQueryFlagsTest {
         });
     }
 
+    @Test
+    public void testVersion3OptionsDroppedOnVersion1Connection() throws Exception {
+        // A server that advertises CAP_QUERY_DETAILS at version 1 predates the designated
+        // timestamp and leaving out BINARY values: it would ignore them, and its RESULT_END
+        // would lack the trailer the client waits for. It gets the other details.
+        QwpQueryOptions options = new QwpQueryOptions().errorPosition(true).stats(true).countRows(true)
+                .designatedTimestamp(true).omitBinaryValues(true).resetSymbolDict(true).maxRows(5);
+        QwpEgressFrames.QueryRequest r = executeOnce(QwpConstants.VERSION, ALL_CAPABILITIES, options);
+        Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_RESET_DICT | QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION
+                        | QwpEgressMsgKind.QUERY_FLAG_STATS | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS
+                        | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS,
+                r.queryFlags);
+        Assert.assertEquals(5, r.maxRows);
+        Assert.assertEquals(0, r.trailingBytes);
+
+        for (QwpQueryOptions option : new QwpQueryOptions[]{
+                new QwpQueryOptions().designatedTimestamp(true),
+                new QwpQueryOptions().omitBinaryValues(true)
+        }) {
+            r = executeOnce(QwpConstants.VERSION, ALL_CAPABILITIES, option);
+            // nothing left to send: the request is the baseline one
+            Assert.assertFalse(option.toString(), r.hasQueryFlags);
+            Assert.assertEquals(0, r.trailingBytes);
+        }
+    }
+
     /**
      * Each capability and each query flag is a bit of its own, and the query
      * details leave alone the per-query timeout bits that released clients
@@ -365,7 +399,9 @@ public class QwpQueryClientQueryFlagsTest {
                 QwpEgressMsgKind.QUERY_FLAG_STATS,
                 QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS,
                 QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS,
-                QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS
+                QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS,
+                QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP,
+                QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES
         );
     }
 
@@ -408,12 +444,21 @@ public class QwpQueryClientQueryFlagsTest {
 
     /**
      * Runs {@link #SQL} once with {@code options} against a server that
-     * advertises {@code capabilities}, and returns the request it received.
+     * advertises {@code capabilities} and negotiates version 3, and returns the
+     * request it received.
      */
     private static QwpEgressFrames.QueryRequest executeOnce(int capabilities, QwpQueryOptions options) throws Exception {
+        return executeOnce(QwpConstants.VERSION_3, capabilities, options);
+    }
+
+    /**
+     * As {@link #executeOnce(int, QwpQueryOptions)}, against a server that
+     * negotiates QWP {@code version}.
+     */
+    private static QwpEgressFrames.QueryRequest executeOnce(int version, int capabilities, QwpQueryOptions options) throws Exception {
         AtomicReference<QwpEgressFrames.QueryRequest> request = new AtomicReference<>();
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(capabilities, QwpQueryClientQueryFlagsTest::execDone);
+            try (QwpEgressMockServer server = new QwpEgressMockServer(capabilities, version, QwpQueryClientQueryFlagsTest::execDone);
                  QwpQueryClient client = newClient(server)) {
                 client.connect();
                 RecordingQueryHandler handler = new RecordingQueryHandler();

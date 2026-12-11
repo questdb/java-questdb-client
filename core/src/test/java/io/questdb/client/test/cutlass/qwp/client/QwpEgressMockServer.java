@@ -40,14 +40,26 @@ import java.util.function.ToIntFunction;
  * records every {@code QUERY_REQUEST} it receives, and answers each with the
  * frames a test-supplied {@link Responder} builds from it. A responder that
  * returns null drops the connection instead, the way a node that dies
- * mid-query does.
+ * mid-query does. Like a real server, it stamps the QWP version the upgrade
+ * negotiated, see {@link #setAdvertisedQwpVersion}, on every frame it sends.
  */
 public final class QwpEgressMockServer implements AutoCloseable {
+    // offset of the version byte in the QWP message header
+    private static final int HEADER_OFFSET_VERSION = 4;
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
     private final List<QwpEgressFrames.QueryRequest> requests = new CopyOnWriteArrayList<>();
     private final TestWebSocketServer server;
 
     public QwpEgressMockServer(int capabilities, Responder responder) throws IOException, InterruptedException {
+        this(capabilities, 0, responder);
+    }
+
+    /**
+     * As {@link #QwpEgressMockServer(int, Responder)}, naming {@code qwpVersion}
+     * as the negotiated QWP version from the first upgrade on, see
+     * {@link #setAdvertisedQwpVersion}.
+     */
+    public QwpEgressMockServer(int capabilities, int qwpVersion, Responder responder) throws IOException, InterruptedException {
         server = new TestWebSocketServer(new TestWebSocketServer.WebSocketServerHandler() {
             @Override
             public void onBinaryMessage(TestWebSocketServer.ClientHandler client, byte[] data) {
@@ -70,6 +82,7 @@ public final class QwpEgressMockServer implements AutoCloseable {
                 }
                 try {
                     for (byte[] frame : frames) {
+                        frame[HEADER_OFFSET_VERSION] = (byte) client.getQwpVersion();
                         client.sendBinary(frame);
                     }
                 } catch (IOException e) {
@@ -79,6 +92,7 @@ public final class QwpEgressMockServer implements AutoCloseable {
         });
         server.setSendServerInfo(true);
         server.setCapabilities(capabilities);
+        server.setAdvertisedQwpVersion(qwpVersion);
         server.start();
         Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
     }
@@ -112,6 +126,24 @@ public final class QwpEgressMockServer implements AutoCloseable {
      */
     public int handshakeCount() {
         return server.handshakeCount();
+    }
+
+    /**
+     * Blocks up to {@code timeout} for the {@code X-QWP-Max-Version} value of
+     * the next upgrade request, "" when it carried none.
+     */
+    public String pollMaxVersionRequest(long timeout, TimeUnit unit) throws InterruptedException {
+        return server.pollMaxVersionRequest(timeout, unit);
+    }
+
+    /**
+     * Names {@code version} as the negotiated QWP version on new upgrades, in
+     * {@code X-QWP-Version}, and stamps it on every frame of those connections;
+     * 0 names none, which clients read as version 1. See
+     * {@link TestWebSocketServer#setAdvertisedQwpVersion}.
+     */
+    public void setAdvertisedQwpVersion(int version) {
+        server.setAdvertisedQwpVersion(version);
     }
 
     /**
