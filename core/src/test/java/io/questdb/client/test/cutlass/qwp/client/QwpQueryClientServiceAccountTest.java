@@ -325,9 +325,9 @@ public class QwpQueryClientServiceAccountTest {
         }
 
         @Override
-        public void onError(long requestId, byte status, String message, int position) {
+        public void onError(long requestId, byte status, String message, int position, byte errorSource) {
             accounts.add(client.getServiceAccount());
-            super.onError(requestId, status, message, position);
+            super.onError(requestId, status, message, position, errorSource);
         }
 
         @Override

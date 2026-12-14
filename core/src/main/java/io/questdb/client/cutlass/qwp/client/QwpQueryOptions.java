@@ -24,6 +24,8 @@
 
 package io.questdb.client.cutlass.qwp.client;
 
+import io.questdb.client.std.str.StringSink;
+
 /**
  * Per-query options of
  * {@link QwpQueryClient#execute(CharSequence, QwpBindSetter, QwpColumnBatchHandler, QwpQueryOptions)}
@@ -51,12 +53,18 @@ package io.questdb.client.cutlass.qwp.client;
  * {@link QwpQueryDetails#hasDesignatedTimestampIndex()} false and BINARY
  * values in full.
  * <p>
+ * The variables need a server that advertises
+ * {@link QwpEgressMsgKind#CAP_QUERY_FLAGS} on a connection that negotiated QWP
+ * version 3. Against any other, the client fails a query that declares
+ * variables before it is sent, since the server would run it without them.
+ * <p>
  * The client reads the options when the query starts, so one instance can be
  * reused for any number of queries, and changing it does not affect a query
  * already running. Not thread-safe.
  */
 public final class QwpQueryOptions {
 
+    private final StringSink variables = new StringSink();
     private boolean isBinaryValueOmissionRequested;
     private boolean isDesignatedTimestampRequested;
     private boolean isErrorPositionRequested;
@@ -81,6 +89,7 @@ public final class QwpQueryOptions {
         isSymbolDictResetRequested = false;
         maxRows = Long.MAX_VALUE;
         skipRows = 0;
+        variables.clear();
         return this;
     }
 
@@ -102,6 +111,11 @@ public final class QwpQueryOptions {
         isSymbolDictResetRequested = other.isSymbolDictResetRequested;
         maxRows = other.maxRows;
         skipRows = other.skipRows;
+        if (other != this) {
+            // clearing first would empty the text a copy of itself reads
+            variables.clear();
+            variables.put(other.variables);
+        }
         return this;
     }
 
@@ -167,6 +181,15 @@ public final class QwpQueryOptions {
      */
     public long getSkipRows() {
         return skipRows;
+    }
+
+    /**
+     * Returns the variables the query declares outside its text, see
+     * {@link #variables(CharSequence)}: empty when it declares none. Valid until
+     * the next change of these options.
+     */
+    public CharSequence getVariables() {
+        return variables;
     }
 
     public boolean isBinaryValueOmissionRequested() {
@@ -286,7 +309,36 @@ public final class QwpQueryOptions {
                 + ", designatedTimestamp=" + isDesignatedTimestampRequested
                 + ", omitBinaryValues=" + isBinaryValueOmissionRequested
                 + ", resetSymbolDict=" + isSymbolDictResetRequested
+                + ", variables=" + variables
                 + '}';
+    }
+
+    /**
+     * Declares variables for the query outside its text, as the
+     * {@code variables} parameter of the {@code /exec} HTTP endpoint does: the
+     * assignments of a DECLARE block without the DECLARE keyword, such as
+     * {@code @lo := 10, @sym := 'BTC-USD'}. The server reads them as a DECLARE
+     * block that opens the query. An error in them reaches
+     * {@link QwpColumnBatchHandler#onError(long, byte, String, int, byte)} with
+     * {@link QwpEgressMsgKind#ERROR_SOURCE_VARIABLES}, and the position, when the
+     * query asked for it with {@link #errorPosition(boolean)}, as a {@code char}
+     * index into {@code variables}. The options keep a copy of the text. Null or
+     * empty text declares none, the default.
+     * <p>
+     * Needs a server that advertises {@link QwpEgressMsgKind#CAP_QUERY_FLAGS} on a
+     * connection that negotiated QWP version 3. Against any other, the query fails
+     * through {@link QwpColumnBatchHandler#onError(long, byte, String, int, byte)}
+     * before it is sent, since the server would run it without the variables.
+     *
+     * @param variables the assignments, or null for none
+     * @return this instance
+     */
+    public QwpQueryOptions variables(CharSequence variables) {
+        this.variables.clear();
+        if (variables != null) {
+            this.variables.put(variables);
+        }
+        return this;
     }
 
     /**
@@ -318,6 +370,9 @@ public final class QwpQueryOptions {
         }
         if (isBinaryValueOmissionRequested) {
             flags |= QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES;
+        }
+        if (variables.length() > 0) {
+            flags |= QwpEgressMsgKind.QUERY_FLAG_VARIABLES;
         }
         return flags;
     }

@@ -84,6 +84,24 @@ public final class QwpEgressMsgKind {
     public static final int CAP_ZONE = 0x00000001;
     public static final byte CREDIT = 0x15;
     /**
+     * {@code error_source} value of the {@code QUERY_ERROR} trailer of
+     * {@link #QUERY_FLAG_VARIABLES}: the error does not lie in the variables.
+     * Its position, when the server reports one, points into the SQL text.
+     * Mirrors the server-side constant
+     * {@code io.questdb.cutlass.qwp.codec.QwpEgressMsgKind#ERROR_SOURCE_SQL}.
+     */
+    public static final byte ERROR_SOURCE_SQL = 0;
+    /**
+     * {@code error_source} value of the {@code QUERY_ERROR} trailer of
+     * {@link #QUERY_FLAG_VARIABLES}: the error lies in the variables the query
+     * declared outside its text. Its position, when the server reports one,
+     * points into the text of the variables, as the {@code position} of the
+     * {@code /exec} HTTP endpoint does when it reports
+     * {@code "errorSource":"variables"}. Mirrors the server-side constant
+     * {@code io.questdb.cutlass.qwp.codec.QwpEgressMsgKind#ERROR_SOURCE_VARIABLES}.
+     */
+    public static final byte ERROR_SOURCE_VARIABLES = 1;
+    /**
      * Server -> client. Ack for a successful non-SELECT query. Body:
      * {@code request_id:u64, op_type:u8, rows_affected:varint}.
      */
@@ -214,6 +232,28 @@ public final class QwpEgressMsgKind {
      * {@code io.questdb.cutlass.qwp.codec.QwpEgressMsgKind#QUERY_FLAG_TIMEOUT}.
      */
     public static final int QUERY_FLAG_TIMEOUT = 0x02;
+    /**
+     * {@code QUERY_REQUEST.query_flags} bit: compile the query with variables it
+     * declares outside its text, as the {@code variables} parameter of the
+     * {@code /exec} HTTP endpoint does. The request carries
+     * {@code variables:varint_len+utf8} after {@code query_flags}, behind the
+     * fields of the lower flag bits: after {@code service_account} when
+     * {@link #QUERY_FLAG_SERVICE_ACCOUNT} is set too. The text holds the
+     * assignments of a DECLARE block without the DECLARE keyword, such as
+     * {@code @lo := 10, @sym := 'BTC-USD'}, which the server reads as a DECLARE
+     * block that opens the query. A {@code QUERY_ERROR} then ends with
+     * {@code error_source:u8}, after the trailers of the other flags:
+     * {@link #ERROR_SOURCE_VARIABLES} when the error lies in the variables,
+     * whose text the {@code position} of {@link #QUERY_FLAG_ERROR_POSITION}
+     * then points into, {@link #ERROR_SOURCE_SQL} otherwise. A
+     * {@code QUERY_ERROR} the server sends without having read the request's
+     * flags ends with its message instead. Sent only on a connection that
+     * negotiated
+     * {@link io.questdb.client.cutlass.qwp.protocol.QwpConstants#VERSION_3},
+     * when the server advertised {@link #CAP_QUERY_FLAGS}: any other server
+     * would run the query without the variables.
+     */
+    public static final int QUERY_FLAG_VARIABLES = 0x400;
     public static final byte QUERY_REQUEST = 0x10;
     /**
      * Reset mask bit: clear the connection-scoped SYMBOL dict.

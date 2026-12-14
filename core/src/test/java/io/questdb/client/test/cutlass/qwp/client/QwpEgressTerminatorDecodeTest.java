@@ -56,6 +56,7 @@ public class QwpEgressTerminatorDecodeTest {
     // UTF-8 characters, and one of 200 bytes, whose length takes a 2-byte varint
     private static final String[] SERVICE_ACCOUNTS = {"", "sa", "s\u00e9rvice_\u20ac_\uD834\uDD1E", repeat('n', 200)};
     private static final int SERVICE_ACCOUNT = QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT;
+    private static final int VARIABLES = QwpEgressMsgKind.QUERY_FLAG_VARIABLES;
     private static final int ALL_FLAGS = QwpEgressMsgKind.QUERY_FLAG_RESET_DICT
             | QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION
             | QwpEgressMsgKind.QUERY_FLAG_STATS
@@ -250,6 +251,99 @@ public class QwpEgressTerminatorDecodeTest {
                 Assert.assertEquals(WebSocketResponse.STATUS_INTERNAL_ERROR, ev.errorStatus);
                 Assert.assertEquals("QUERY_ERROR frame truncated mid position [status=5, message=Invalid column: nope]", ev.errorMessage);
                 Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION, ev.errorPosition);
+            }
+        });
+    }
+
+    @Test
+    public void testQueryErrorSource() throws Exception {
+        // the last trailer, after the position and the service account
+        TestUtils.assertMemoryLeak(() -> {
+            final int position = QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION;
+            for (byte source : new byte[]{QwpEgressMsgKind.ERROR_SOURCE_SQL, QwpEgressMsgKind.ERROR_SOURCE_VARIABLES}) {
+                for (long flags : new long[]{VARIABLES, VARIABLES | position, VARIABLES | SERVICE_ACCOUNT,
+                        VARIABLES | position | SERVICE_ACCOUNT}) {
+                    QwpEgressFrames.Body body = QwpEgressFrames.queryError(7, WebSocketResponse.STATUS_PARSE_ERROR, "unexpected token [)]");
+                    if ((flags & position) != 0) {
+                        body.i32(9);
+                    }
+                    if ((flags & SERVICE_ACCOUNT) != 0) {
+                        body.serviceAccount("sa");
+                    }
+                    QueryEvent ev = decodeError(body.u8(source).toFrame(), flags);
+                    String what = "flags=0x" + Long.toHexString(flags) + ", source=" + source;
+                    Assert.assertEquals(what, QueryEvent.KIND_ERROR, ev.kind);
+                    Assert.assertEquals(what, WebSocketResponse.STATUS_PARSE_ERROR, ev.errorStatus);
+                    Assert.assertEquals(what, "unexpected token [)]", ev.errorMessage);
+                    Assert.assertEquals(what, (flags & position) != 0 ? 9 : QwpEgressMsgKind.NO_ERROR_POSITION, ev.errorPosition);
+                    Assert.assertEquals(what, (flags & SERVICE_ACCOUNT) != 0, ev.hasServiceAccount);
+                    Assert.assertEquals(what, source, ev.errorSource);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testQueryErrorSourceIgnoredWhenNotRequested() throws Exception {
+        // a request without variables gets no trailer to read, and bytes after
+        // the known fields are ignored
+        TestUtils.assertMemoryLeak(() -> {
+            QueryEvent ev = decodeError(QwpEgressFrames.queryError(7, WebSocketResponse.STATUS_PARSE_ERROR, "boom")
+                    .i32(3).u8(QwpEgressMsgKind.ERROR_SOURCE_VARIABLES).toFrame(), QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION);
+            Assert.assertEquals(3, ev.errorPosition);
+            Assert.assertEquals(QwpEgressMsgKind.ERROR_SOURCE_SQL, ev.errorSource);
+            ev = decodeError(QwpEgressFrames.queryError(7, WebSocketResponse.STATUS_PARSE_ERROR, "boom")
+                    .serviceAccount("sa").u8(QwpEgressMsgKind.ERROR_SOURCE_VARIABLES).toFrame(), SERVICE_ACCOUNT);
+            Assert.assertTrue(ev.hasServiceAccount);
+            Assert.assertEquals(QwpEgressMsgKind.ERROR_SOURCE_SQL, ev.errorSource);
+        });
+    }
+
+    @Test
+    public void testQueryErrorSourceMalformed() throws Exception {
+        // a QUERY_ERROR that leaves the trailer out, or names a source the
+        // request cannot have, reports the defect as the error, keeping what the
+        // server said
+        TestUtils.assertMemoryLeak(() -> {
+            // {trailer bytes after the service account, the defect}
+            Object[][] cases = {
+                    {new byte[]{}, "QUERY_ERROR frame truncated before error_source"},
+                    {new byte[]{2}, "QUERY_ERROR error_source out of range: 2"},
+                    {new byte[]{0x7F}, "QUERY_ERROR error_source out of range: 127"},
+                    {new byte[]{(byte) 0x80}, "QUERY_ERROR error_source out of range: -128"},
+                    {new byte[]{(byte) 0xFF}, "QUERY_ERROR error_source out of range: -1"},
+            };
+            for (Object[] c : cases) {
+                byte[] frame = QwpEgressFrames.queryError(7, WebSocketResponse.STATUS_PARSE_ERROR, "boom")
+                        .i32(4).serviceAccount("sa").bytes((byte[]) c[0]).toFrame();
+                QueryEvent ev = decodeError(frame, VARIABLES | SERVICE_ACCOUNT | QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION);
+                Assert.assertEquals(WebSocketResponse.STATUS_INTERNAL_ERROR, ev.errorStatus);
+                Assert.assertEquals(c[1] + " [status=5, message=boom]", ev.errorMessage);
+                Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION, ev.errorPosition);
+                Assert.assertEquals(QwpEgressMsgKind.ERROR_SOURCE_SQL, ev.errorSource);
+                Assert.assertFalse(ev.hasServiceAccount);
+            }
+            // with no other trailer ahead of it
+            QueryEvent ev = decodeError(QwpEgressFrames.queryError(7, WebSocketResponse.STATUS_PARSE_ERROR, "boom")
+                    .u8(3).toFrame(), VARIABLES);
+            Assert.assertEquals(WebSocketResponse.STATUS_INTERNAL_ERROR, ev.errorStatus);
+            Assert.assertEquals("QUERY_ERROR error_source out of range: 3 [status=5, message=boom]", ev.errorMessage);
+        });
+    }
+
+    @Test
+    public void testQueryErrorSourceMissingFromBaselineError() throws Exception {
+        // the server answers a request whose flags it could not read with the
+        // baseline frame, which ends with its message
+        TestUtils.assertMemoryLeak(() -> {
+            String message = "Phase 1 egress supports a single in-flight query per connection";
+            byte[] frame = QwpEgressFrames.queryError(5, WebSocketResponse.STATUS_PARSE_ERROR, message).toFrame();
+            for (long flags : new long[]{VARIABLES, VARIABLES | SERVICE_ACCOUNT | QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION}) {
+                QueryEvent ev = decodeError(frame, flags);
+                Assert.assertEquals(WebSocketResponse.STATUS_PARSE_ERROR, ev.errorStatus);
+                Assert.assertEquals(message, ev.errorMessage);
+                Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION, ev.errorPosition);
+                Assert.assertEquals(QwpEgressMsgKind.ERROR_SOURCE_SQL, ev.errorSource);
             }
         });
     }

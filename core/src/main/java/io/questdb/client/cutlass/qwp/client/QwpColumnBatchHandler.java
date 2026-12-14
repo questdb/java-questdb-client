@@ -34,7 +34,7 @@ package io.questdb.client.cutlass.qwp.client;
  * <p>
  * The client calls the most detailed overload of each terminal callback --
  * {@link #onEnd(long, long, QwpQueryDetails)},
- * {@link #onError(long, byte, String, int)} and
+ * {@link #onError(long, byte, String, int, byte)} and
  * {@link #onExecDone(long, short, long, QwpQueryDetails)} -- and each overload
  * delegates by default to the next simpler one, down to the abstract
  * {@link #onEnd(long)} and {@link #onError(byte, String)} and the no-op
@@ -153,6 +153,30 @@ public interface QwpColumnBatchHandler {
      */
     default void onError(long requestId, byte status, String message, int position) {
         onError(requestId, status, message);
+    }
+
+    /**
+     * Source-aware overload of {@link #onError(long, byte, String, int)}. When
+     * the query declared variables with
+     * {@link QwpQueryOptions#variables(CharSequence)} and the error lies in them,
+     * {@code errorSource} is {@link QwpEgressMsgKind#ERROR_SOURCE_VARIABLES}, and
+     * {@code position}, when the server reported one, is a {@code char} index
+     * into the text of the variables rather than into the SQL text. Otherwise it
+     * is {@link QwpEgressMsgKind#ERROR_SOURCE_SQL}. The default delegates to
+     * {@link #onError(long, byte, String, int)} for backwards compatibility;
+     * override this method when you need the source.
+     *
+     * @param requestId   client-assigned request id, or {@code -1} if no request was in flight
+     * @param status      one of the QWP status codes (e.g., {@code STATUS_PARSE_ERROR})
+     * @param message     server-supplied error message (may be empty)
+     * @param position    {@code char} index into the SQL text, or into the variables
+     *                    when {@code errorSource} says so, or
+     *                    {@link QwpEgressMsgKind#NO_ERROR_POSITION}
+     * @param errorSource {@link QwpEgressMsgKind#ERROR_SOURCE_SQL} or
+     *                    {@link QwpEgressMsgKind#ERROR_SOURCE_VARIABLES}
+     */
+    default void onError(long requestId, byte status, String message, int position, byte errorSource) {
+        onError(requestId, status, message, position);
     }
 
     /**

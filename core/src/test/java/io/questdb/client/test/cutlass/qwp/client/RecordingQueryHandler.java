@@ -59,6 +59,7 @@ public class RecordingQueryHandler implements QwpColumnBatchHandler {
     public String errorMessage;
     public int errorPosition;
     public long errorRequestId;
+    public byte errorSource;
     public byte errorStatus;
     public int execDoneCount;
     public long executeNanos;
@@ -143,16 +144,22 @@ public class RecordingQueryHandler implements QwpColumnBatchHandler {
 
     @Override
     public void onError(byte status, String message) {
-        wrongOverload("the client must call onError(requestId, status, message, position)");
+        wrongOverload("the client must call onError(requestId, status, message, position, errorSource)");
     }
 
     @Override
     public void onError(long requestId, byte status, String message, int position) {
+        wrongOverload("the client must call onError(requestId, status, message, position, errorSource)");
+    }
+
+    @Override
+    public void onError(long requestId, byte status, String message, int position, byte errorSource) {
         errorCount++;
         errorRequestId = requestId;
         errorStatus = status;
         errorMessage = message;
         errorPosition = position;
+        this.errorSource = errorSource;
     }
 
     @Override

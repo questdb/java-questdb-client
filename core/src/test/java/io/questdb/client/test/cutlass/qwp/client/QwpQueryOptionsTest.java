@@ -68,7 +68,7 @@ public class QwpQueryOptionsTest {
         assertDefaults(options);
         Assert.assertEquals("QwpQueryOptions{skipRows=0, maxRows=9223372036854775807, countRows=false, "
                 + "stats=false, errorPosition=false, designatedTimestamp=false, omitBinaryValues=false, "
-                + "resetSymbolDict=false}", options.toString());
+                + "resetSymbolDict=false, variables=}", options.toString());
     }
 
     @Test
@@ -119,13 +119,33 @@ public class QwpQueryOptionsTest {
         Assert.assertTrue(options.isBinaryValueOmissionRequested());
         Assert.assertSame(options, options.resetSymbolDict(true));
         Assert.assertTrue(options.isSymbolDictResetRequested());
+        Assert.assertSame(options, options.variables("@lo := 10"));
+        Assert.assertEquals("@lo := 10", options.getVariables().toString());
         Assert.assertEquals("QwpQueryOptions{skipRows=0, maxRows=9223372036854775807, countRows=true, "
                 + "stats=true, errorPosition=true, designatedTimestamp=true, omitBinaryValues=true, "
-                + "resetSymbolDict=true}", options.toString());
+                + "resetSymbolDict=true, variables=@lo := 10}", options.toString());
 
         options.countRows(false).stats(false).errorPosition(false).designatedTimestamp(false)
-                .omitBinaryValues(false).resetSymbolDict(false);
+                .omitBinaryValues(false).resetSymbolDict(false).variables(null);
         assertDefaults(options);
+    }
+
+    @Test
+    public void testVariables() {
+        QwpQueryOptions options = new QwpQueryOptions();
+        // the options keep a copy: changing the text passed in leaves them
+        StringBuilder text = new StringBuilder("@sym := '\u0104\u00e9\u20ac\uD83D\uDE00'");
+        options.variables(text);
+        text.setLength(0);
+        Assert.assertEquals("@sym := '\u0104\u00e9\u20ac\uD83D\uDE00'", options.getVariables().toString());
+        // empty and null text both declare none
+        options.variables("");
+        Assert.assertEquals("", options.getVariables().toString());
+        options.variables("@a := 1").variables(null);
+        Assert.assertEquals("", options.getVariables().toString());
+        // a blank text is still text: the server reads it, and declares nothing
+        options.variables(" ");
+        Assert.assertEquals(" ", options.getVariables().toString());
     }
 
     private static QwpQueryOptions allSet() {
@@ -137,7 +157,8 @@ public class QwpQueryOptionsTest {
                 .errorPosition(true)
                 .designatedTimestamp(true)
                 .omitBinaryValues(true)
-                .resetSymbolDict(true);
+                .resetSymbolDict(true)
+                .variables("@lo := 1, @hi := @lo + 1");
     }
 
     private static void assertAllSet(QwpQueryOptions options) {
@@ -149,6 +170,7 @@ public class QwpQueryOptionsTest {
         Assert.assertTrue(options.isDesignatedTimestampRequested());
         Assert.assertTrue(options.isBinaryValueOmissionRequested());
         Assert.assertTrue(options.isSymbolDictResetRequested());
+        Assert.assertEquals("@lo := 1, @hi := @lo + 1", options.getVariables().toString());
     }
 
     private static void assertDefaults(QwpQueryOptions options) {
@@ -160,5 +182,6 @@ public class QwpQueryOptionsTest {
         Assert.assertFalse(options.isDesignatedTimestampRequested());
         Assert.assertFalse(options.isBinaryValueOmissionRequested());
         Assert.assertFalse(options.isSymbolDictResetRequested());
+        Assert.assertEquals("", options.getVariables().toString());
     }
 }

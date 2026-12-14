@@ -63,13 +63,29 @@ public final class QwpEgressFrames {
     }
 
     /**
+     * Returns {@code frame} with the {@code error_source} trailer of
+     * {@code QUERY_FLAG_VARIABLES} appended, one byte, and the payload length of
+     * the QWP header grown to match.
+     */
+    public static byte[] appendErrorSource(byte[] frame, byte errorSource) {
+        return appendTrailer(frame, new Body().u8(errorSource).toBody());
+    }
+
+    /**
      * Returns {@code frame} with the {@code service_account} trailer of
      * {@code QUERY_FLAG_SERVICE_ACCOUNT} appended, {@code serviceAccount}
      * (null as the empty name) as UTF-8 after its length as a varint, and the
      * payload length of the QWP header grown to match.
      */
     public static byte[] appendServiceAccount(byte[] frame, String serviceAccount) {
-        byte[] trailer = new Body().serviceAccount(serviceAccount).toBody();
+        return appendTrailer(frame, new Body().serviceAccount(serviceAccount).toBody());
+    }
+
+    /**
+     * Returns {@code frame} with {@code trailer} appended, and the payload
+     * length of the QWP header grown to match.
+     */
+    public static byte[] appendTrailer(byte[] frame, byte[] trailer) {
         byte[] grown = Arrays.copyOf(frame, frame.length + trailer.length);
         System.arraycopy(trailer, 0, grown, frame.length, trailer.length);
         int payloadLength = grown.length - QwpConstants.HEADER_SIZE;
@@ -82,7 +98,7 @@ public final class QwpEgressFrames {
     /**
      * Parses a {@code QUERY_REQUEST} payload. Supports the LONG binds tests
      * send; the {@code query_flags} trailer, the timeout, the row-window
-     * values and the service account follow the binds.
+     * values, the service account and the variables follow the binds.
      */
     public static QueryRequest parseQueryRequest(byte[] payload) {
         Reader rd = new Reader(payload);
@@ -105,8 +121,11 @@ public final class QwpEgressFrames {
         String serviceAccount = (queryFlags & QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT) != 0
                 ? rd.utf8((int) rd.varint())
                 : null;
+        String variables = (queryFlags & QwpEgressMsgKind.QUERY_FLAG_VARIABLES) != 0
+                ? rd.utf8((int) rd.varint())
+                : null;
         return new QueryRequest(payload, requestId, sql, longBinds, hasQueryFlags, queryFlags, timeoutMs, skipRows, maxRows,
-                serviceAccount, rd.remaining());
+                serviceAccount, variables, rd.remaining());
     }
 
     /**
@@ -277,8 +296,8 @@ public final class QwpEgressFrames {
 
     /**
      * A {@code QUERY_REQUEST} as the server decodes it. {@link #skipRows} and
-     * {@link #maxRows} are -1, and {@link #serviceAccount} null, when the
-     * request does not carry them.
+     * {@link #maxRows} are -1, and {@link #serviceAccount} and
+     * {@link #variables} null, when the request does not carry them.
      */
     public static final class QueryRequest {
         public final boolean hasQueryFlags;
@@ -294,6 +313,8 @@ public final class QwpEgressFrames {
         public final String sql;
         public final long timeoutMs;
         public final int trailingBytes;
+        // the variables the request declares outside its SQL text
+        public final String variables;
 
         QueryRequest(
                 byte[] payload,
@@ -306,6 +327,7 @@ public final class QwpEgressFrames {
                 long skipRows,
                 long maxRows,
                 String serviceAccount,
+                String variables,
                 int trailingBytes
         ) {
             this.payload = payload;
@@ -318,6 +340,7 @@ public final class QwpEgressFrames {
             this.skipRows = skipRows;
             this.maxRows = maxRows;
             this.serviceAccount = serviceAccount;
+            this.variables = variables;
             this.trailingBytes = trailingBytes;
         }
 
@@ -335,6 +358,7 @@ public final class QwpEgressFrames {
                     + ", skipRows=" + skipRows
                     + ", maxRows=" + maxRows
                     + ", serviceAccount=" + serviceAccount
+                    + ", variables=" + variables
                     + ", trailingBytes=" + trailingBytes
                     + '}';
         }

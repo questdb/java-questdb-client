@@ -69,6 +69,9 @@ public class QueryEvent {
     public String errorMessage;       // valid for KIND_ERROR
     // valid for KIND_ERROR: the position trailer, NO_ERROR_POSITION when absent
     public int errorPosition = QwpEgressMsgKind.NO_ERROR_POSITION;
+    // valid for KIND_ERROR: the error_source trailer of QUERY_FLAG_VARIABLES,
+    // ERROR_SOURCE_SQL when absent
+    public byte errorSource = QwpEgressMsgKind.ERROR_SOURCE_SQL;
     public byte errorStatus;          // valid for KIND_ERROR
     // valid for KIND_END, KIND_EXEC_DONE and KIND_ERROR: whether the frame
     // carried the service_account trailer of QUERY_FLAG_SERVICE_ACCOUNT
@@ -107,6 +110,7 @@ public class QueryEvent {
         this.errorStatus = status;
         this.errorMessage = message;
         this.errorPosition = position;
+        this.errorSource = QwpEgressMsgKind.ERROR_SOURCE_SQL;
         this.hasServiceAccount = false;
         this.requestId = ANY_REQUEST;
         return this;
@@ -129,6 +133,7 @@ public class QueryEvent {
         this.errorStatus = status;
         this.errorMessage = message;
         this.errorPosition = QwpEgressMsgKind.NO_ERROR_POSITION;
+        this.errorSource = QwpEgressMsgKind.ERROR_SOURCE_SQL;
         this.hasServiceAccount = false;
         this.requestId = ANY_REQUEST;
         return this;
@@ -166,6 +171,7 @@ public class QueryEvent {
         this.buffer = null;
         this.errorMessage = null;
         this.errorPosition = QwpEgressMsgKind.NO_ERROR_POSITION;
+        this.errorSource = QwpEgressMsgKind.ERROR_SOURCE_SQL;
         this.errorStatus = 0;
         this.opType = 0;
         this.rowsAffected = 0;

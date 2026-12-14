@@ -195,9 +195,10 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
      * then {@code position(i32)} when {@code queryFlags} has
      * {@link QwpEgressMsgKind#QUERY_FLAG_ERROR_POSITION}, then
      * {@code service_account(varint_len + utf8)} when it has
-     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}. A frame that ends
-     * with the message carries none of them. Bytes after the known fields are
-     * ignored.
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}, then
+     * {@code error_source(u8)} when it has
+     * {@link QwpEgressMsgKind#QUERY_FLAG_VARIABLES}. A frame that ends with the
+     * message carries none of them. Bytes after the known fields are ignored.
      * <p>
      * Bound-checks msgLen against the actual payload: a hostile or buggy server
      * can encode msgLen=0xFFFF with a tiny payload, which would otherwise read
@@ -240,13 +241,22 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
             p += Integer.BYTES;
         }
         final QueryEvent ev = new QueryEvent().asError(status, message, position);
-        if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT) != 0) {
-            try {
-                readServiceAccount(new TerminatorReader("QUERY_ERROR", p, payloadEnd), ev);
-            } catch (QwpDecodeException e) {
-                return new QueryEvent().asError(WebSocketResponse.STATUS_INTERNAL_ERROR,
-                        e.getMessage() + " [status=" + status + ", message=" + message + ']');
+        final TerminatorReader rd = new TerminatorReader("QUERY_ERROR", p, payloadEnd);
+        try {
+            if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT) != 0) {
+                readServiceAccount(rd, ev);
             }
+            if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_VARIABLES) != 0) {
+                final byte errorSource = rd.int8("error_source");
+                // the request names no other source: any other value is no answer to it
+                if (errorSource != QwpEgressMsgKind.ERROR_SOURCE_SQL && errorSource != QwpEgressMsgKind.ERROR_SOURCE_VARIABLES) {
+                    throw new QwpDecodeException("QUERY_ERROR error_source out of range: " + errorSource);
+                }
+                ev.errorSource = errorSource;
+            }
+        } catch (QwpDecodeException e) {
+            return new QueryEvent().asError(WebSocketResponse.STATUS_INTERNAL_ERROR,
+                    e.getMessage() + " [status=" + status + ", message=" + message + ']');
         }
         return ev;
     }
@@ -535,7 +545,9 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
      * {@code maxRows} only with {@link QwpEgressMsgKind#QUERY_FLAG_MAX_ROWS}; all
      * must be non-negative. {@code serviceAccount} goes on the wire only with
      * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}, null as the empty
-     * name.
+     * name, and {@code variables} only with
+     * {@link QwpEgressMsgKind#QUERY_FLAG_VARIABLES}. This thread reads both until
+     * {@link #isRequestEncoded} holds.
      */
     public void submitQuery(
             CharSequence sql,
@@ -548,7 +560,8 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
             long timeoutMs,
             long skipRows,
             long maxRows,
-            CharSequence serviceAccount
+            CharSequence serviceAccount,
+            CharSequence variables
     ) throws InterruptedException {
         pendingRequest.sql = sql;
         pendingRequest.requestId = requestId;
@@ -561,6 +574,7 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
         pendingRequest.skipRows = skipRows;
         pendingRequest.maxRows = maxRows;
         pendingRequest.serviceAccount = serviceAccount;
+        pendingRequest.variables = variables;
         requests.put(pendingRequest);
     }
 
@@ -906,6 +920,9 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
                 // varint(utf8 length) + utf8; null writes the empty name
                 sendScratch.putString(req.serviceAccount);
             }
+            if ((req.queryFlags & QwpEgressMsgKind.QUERY_FLAG_VARIABLES) != 0) {
+                sendScratch.putString(req.variables);
+            }
         }
         // The request no longer references the caller's SQL text or bind scratch.
         encodedRequestId = req.requestId;
@@ -975,6 +992,7 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
         long skipRows;
         CharSequence sql;
         long timeoutMs;
+        CharSequence variables;
     }
 
     /**
