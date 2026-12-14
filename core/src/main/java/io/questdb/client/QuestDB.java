@@ -119,8 +119,11 @@ public interface QuestDB extends Closeable {
      * Service accounts: the handle's queries run as the user the pool
      * authenticates as. A service account that one of them assumes, with
      * {@code ASSUME SERVICE ACCOUNT}, holds for the handle's later queries until
-     * {@code EXIT SERVICE ACCOUNT} or {@link Query#close()}: the next borrower
-     * starts as the user again. See
+     * {@code EXIT SERVICE ACCOUNT}. On a server that speaks QWP version 3, it
+     * also ends with {@link Query#close()}: the next borrower starts as the user
+     * again. An older server keeps it for as long as the pooled connection
+     * lasts, and the next borrower of that connection runs as it, so run
+     * {@code EXIT SERVICE ACCOUNT} before closing a handle that assumed one. See
      * {@link io.questdb.client.cutlass.qwp.client.QwpQueryClient#getServiceAccount()}.
      * <p>
      * Allocation: zero at steady state -- the returned instance is a
