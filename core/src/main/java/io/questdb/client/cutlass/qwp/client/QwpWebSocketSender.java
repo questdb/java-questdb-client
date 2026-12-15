@@ -1702,10 +1702,7 @@ public class QwpWebSocketSender implements Sender {
     @Override
     public void cancelRow() {
         checkNotClosed();
-        if (currentTableBuffer != null) {
-            currentTableBuffer.cancelCurrentRow();
-            currentTableBuffer.rollbackUncommittedColumns();
-        }
+        rollbackRow();
     }
 
     /**
@@ -7146,6 +7143,9 @@ public class QwpWebSocketSender implements Sender {
     private void rollbackRow() {
         if (currentTableBuffer != null) {
             currentTableBuffer.cancelCurrentRow();
+            // Rollback closes any timestamp column first created by the rejected row.
+            cachedTimestampColumn = null;
+            cachedTimestampNanosColumn = null;
             currentTableBuffer.rollbackUncommittedColumns();
         }
     }
