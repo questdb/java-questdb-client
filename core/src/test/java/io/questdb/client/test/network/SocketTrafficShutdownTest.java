@@ -57,6 +57,20 @@ import java.util.concurrent.atomic.AtomicReference;
 public class SocketTrafficShutdownTest {
     private static final NetworkFacade NF = NetworkFacadeImpl.INSTANCE;
 
+    private static final class CloseRecordingNetworkFacade extends NetworkFacadeImpl {
+        private int closeCount;
+        private int lastCloseResult = Integer.MIN_VALUE;
+        private int lastClosedFd = -1;
+
+        @Override
+        public int close(int fd) {
+            closeCount++;
+            lastClosedFd = fd;
+            lastCloseResult = super.close(fd);
+            return lastCloseResult;
+        }
+    }
+
     private static class CompatibilityNetworkFacade implements NetworkFacade {
         private final AtomicInteger closeCount;
 
@@ -303,7 +317,8 @@ public class SocketTrafficShutdownTest {
 
     @Test(timeout = 30_000L)
     public void testPlainSocketShutdownBeforeRecvOnPeerResetRetainsFd() throws Exception {
-        Socket socket = new PlainSocket(NF, LoggerFactory.getLogger(SocketTrafficShutdownTest.class));
+        CloseRecordingNetworkFacade nf = new CloseRecordingNetworkFacade();
+        Socket socket = new PlainSocket(nf, LoggerFactory.getLogger(SocketTrafficShutdownTest.class));
 
         int fd = -1;
         int doorbell = -1;
@@ -340,7 +355,7 @@ public class SocketTrafficShutdownTest {
                 }
                 Assert.assertTrue("client must observe peer reset readiness before recv", rc > 0);
 
-                assertCloseTrafficRetainsFdAndCloseReleases(socket, retainedFd);
+                assertCloseTrafficRetainsFdAndCloseReleases(socket, nf, retainedFd);
             }
         } finally {
             socket.close();
@@ -355,12 +370,13 @@ public class SocketTrafficShutdownTest {
 
     @Test(timeout = 30_000L)
     public void testPlainSocketShutdownOnUnconnectedSocketRetainsFd() {
-        Socket socket = new PlainSocket(NF, LoggerFactory.getLogger(SocketTrafficShutdownTest.class));
+        CloseRecordingNetworkFacade nf = new CloseRecordingNetworkFacade();
+        Socket socket = new PlainSocket(nf, LoggerFactory.getLogger(SocketTrafficShutdownTest.class));
         int fd = NF.socketTcp(true);
         Assert.assertTrue("could not allocate client socket", fd > -1);
         socket.of(fd);
         try {
-            assertCloseTrafficRetainsFdAndCloseReleases(socket, fd);
+            assertCloseTrafficRetainsFdAndCloseReleases(socket, nf, fd);
         } finally {
             socket.close();
         }
@@ -540,20 +556,30 @@ public class SocketTrafficShutdownTest {
         ));
     }
 
-    private static void assertCloseTrafficRetainsFdAndCloseReleases(Socket socket, int retainedFd) {
+    private static void assertCloseTrafficRetainsFdAndCloseReleases(
+            Socket socket,
+            CloseRecordingNetworkFacade nf,
+            int retainedFd
+    ) {
         socket.closeTraffic();
         socket.closeTraffic();
         Assert.assertEquals("traffic cancellation must retain fd ownership", retainedFd, socket.getFd());
         Assert.assertFalse("traffic cancellation must not perform full close", socket.isClosed());
+        Assert.assertEquals("traffic cancellation must not close the fd", 0, nf.closeCount);
         Assert.assertTrue("shutdown must leave the descriptor allocated", NF.getSndBuf(retainedFd) > 0);
 
         socket.close();
         Assert.assertTrue("full close must release the retained fd", socket.isClosed());
-        Assert.assertEquals("released descriptor must reject socket operations", -1, NF.getSndBuf(retainedFd));
+        // Check the OS close result rather than probing the fd afterwards: on Windows,
+        // getsockopt() still succeeds on a never-connected socket closed with CloseHandle().
+        Assert.assertEquals("full close must close the fd exactly once", 1, nf.closeCount);
+        Assert.assertEquals("full close must close the retained fd", retainedFd, nf.lastClosedFd);
+        Assert.assertEquals("OS close of the retained fd must succeed", 0, nf.lastCloseResult);
     }
 
     private static void assertPlainSocketShutdownAfterPeerCloseRetainsFd(boolean resetPeer) throws Exception {
-        Socket socket = new PlainSocket(NF, LoggerFactory.getLogger(SocketTrafficShutdownTest.class));
+        CloseRecordingNetworkFacade nf = new CloseRecordingNetworkFacade();
+        Socket socket = new PlainSocket(nf, LoggerFactory.getLogger(SocketTrafficShutdownTest.class));
 
         long buffer = 0;
         int fd = -1;
@@ -584,7 +610,7 @@ public class SocketTrafficShutdownTest {
                         socket.recv(buffer, 1) < 0
                 );
 
-                assertCloseTrafficRetainsFdAndCloseReleases(socket, retainedFd);
+                assertCloseTrafficRetainsFdAndCloseReleases(socket, nf, retainedFd);
             }
         } finally {
             socket.close();
