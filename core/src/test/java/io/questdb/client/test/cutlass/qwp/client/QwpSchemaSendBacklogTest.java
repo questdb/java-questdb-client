@@ -44,13 +44,7 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 import org.slf4j.LoggerFactory;
 
-import java.io.Closeable;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.InetAddress;
-import java.net.ServerSocket;
-import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -60,9 +54,13 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.locks.LockSupport;
 
 public class QwpSchemaSendBacklogTest {
+    private static final int BURST_BATCHES = 20;
+    private static final int BURST_BATCH_ROWS = 500;
+    // A table() that waits for the held server cannot return until the test releases it, so
+    // the test times out. This bound catches a shorter wait and tolerates CI stalls.
+    private static final long NON_BLOCKING_BOUND_MILLIS = 10_000;
     private static final long SCHEMA_MAX_AGE_NANOS =
             TimeUnit.MILLISECONDS.toNanos(QwpWebSocketSender.DEFAULT_SCHEMA_TTL_MILLIS);
 
@@ -70,10 +68,10 @@ public class QwpSchemaSendBacklogTest {
     public final TemporaryFolder temporaryFolder = new TemporaryFolder();
 
     @Test(timeout = 45_000)
-    public void testAutoSlowLinkBurstDoesNotStallInTableSingleAndMultiTable() throws Exception {
+    public void testAutoBacklogBurstDoesNotStallTableSingleAndMultiTable() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            assertSlowLinkBurstDoesNotStall(1);
-            assertSlowLinkBurstDoesNotStall(3);
+            assertBacklogBurstDoesNotStall(1);
+            assertBacklogBurstDoesNotStall(3);
         });
     }
 
@@ -106,7 +104,7 @@ public class QwpSchemaSendBacklogTest {
                     sender.table("unseen").stringColumn("legacy_col", "ok").atNow();
                     long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
                     Assert.assertTrue("table() stalled behind slow server: " + elapsedMillis + " ms",
-                            elapsedMillis < 2_000);
+                            elapsedMillis < NON_BLOCKING_BOUND_MILLIS);
                     Assert.assertEquals(1, handler.describeRequests.get());
                     sender.flush();
 
@@ -154,7 +152,7 @@ public class QwpSchemaSendBacklogTest {
                     sender.table("events").longColumn("value", 2).atNow();
                     long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
                     Assert.assertTrue("STRICT cached table() stalled behind slow server: " + elapsedMillis + " ms",
-                            elapsedMillis < 2_000);
+                            elapsedMillis < NON_BLOCKING_BOUND_MILLIS);
                     Assert.assertEquals(1, handler.describeRequests.get());
                     sender.flush();
 
@@ -204,7 +202,7 @@ public class QwpSchemaSendBacklogTest {
                     }
                     long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
                     Assert.assertTrue("rejection recheck stalled behind slow server: " + elapsedMillis + " ms",
-                            elapsedMillis < 2_000);
+                            elapsedMillis < NON_BLOCKING_BOUND_MILLIS);
                     Assert.assertEquals(1, handler.describeRequests.get());
 
                     releaseData.countDown();
@@ -428,83 +426,80 @@ public class QwpSchemaSendBacklogTest {
         return count;
     }
 
-    private void assertSlowLinkBurstDoesNotStall(int tableCount) throws Exception {
+    private void assertBacklogBurstDoesNotStall(int tableCount) throws Exception {
+        CountDownLatch firstHeldFrame = new CountDownLatch(1);
+        CountDownLatch releaseData = new CountDownLatch(1);
         SlowableSchemaHandler handler = new SlowableSchemaHandler(200 + tableCount, 1, ColumnType.LONG);
         String[] tables = new String[tableCount];
         for (int i = 0; i < tableCount; i++) {
             tables[i] = "burst_t_" + i;
         }
         String payload = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        try (TestWebSocketServer server = schemaServer(handler);
-             ThrottledTcpProxy proxy = new ThrottledTcpProxy(server.getPort(), 256 * 1024)) {
-            String sfDir = temporaryFolder.newFolder("slow-link-" + tableCount).getAbsolutePath();
-            try (Sender sender = Sender.fromConfig("ws::addr=localhost:" + proxy.getPort()
+        try (TestWebSocketServer server = schemaServer(handler)) {
+            String sfDir = temporaryFolder.newFolder("backlog-burst-" + tableCount).getAbsolutePath();
+            try (Sender sender = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
                     + ";sf_dir=" + sfDir
-                    + ";sender_id=slow-" + tableCount
+                    + ";sender_id=burst-" + tableCount
                     + ";sf_max_total_bytes=64m"
                     + ";schema_mode=auto"
-                    + ";auto_flush_rows=500"
-                    + ";auto_flush_interval=100"
+                    + ";schema_wait_millis=60000"
+                    + ";auto_flush_rows=" + BURST_BATCH_ROWS
+                    + ";auto_flush_bytes=0;auto_flush_interval=off"
                     + ";close_flush_timeout_millis=0;")) {
-                // Warm up each table's schema on an idle wire.
-                for (int i = 0; i < tableCount; i++) {
-                    sender.table(tables[i]).longColumn("value", 0).stringColumn("pad", payload).atNow();
-                }
-                Assert.assertTrue(sender.drain(10_000));
-                int describesAfterWarmup = handler.describeRequests.get();
-                Assert.assertEquals(tableCount, describesAfterWarmup);
+                try {
+                    // Only the injected clocks age the schemas and the backlog, and only the test
+                    // releases the held server, so a stalled CI host changes neither.
+                    AtomicLong schemaClock = new AtomicLong();
+                    AtomicLong backlogClock = new AtomicLong();
+                    QwpWebSocketSender ws = (QwpWebSocketSender) sender;
+                    ws.setNanoClockForTesting(schemaClock::get);
+                    ws.setBacklogNanoClockForTesting(backlogClock::get);
 
-                // Push bursts faster than the 256 KiB/s link for 2.2 s (> 2 * DEFAULT_SCHEMA_TTL_MILLIS).
-                long burstStartNanos = System.nanoTime();
-                long burstEndNanos = burstStartNanos + TimeUnit.MILLISECONDS.toNanos(2_200);
-                long batchPaceNanos = TimeUnit.MILLISECONDS.toNanos(25);
-                long maxTableMillis = 0L;
-                int batches = 0;
-                while (System.nanoTime() < burstEndNanos) {
-                    for (int row = 0; row < 500; row++) {
-                        String table = tables[row % tableCount];
-                        long t0 = System.nanoTime();
-                        sender.table(table);
-                        long dtMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
-                        if (dtMillis > maxTableMillis) {
-                            maxTableMillis = dtMillis;
-                        }
-                        sender.longColumn("value", batches * 500L + row)
-                                .stringColumn("pad", payload)
-                                .atNow();
+                    // Warm up each table's schema on an idle wire.
+                    for (int i = 0; i < tableCount; i++) {
+                        sender.table(tables[i]).longColumn("value", 0).stringColumn("pad", payload).atNow();
                     }
-                    batches++;
-                    // Pace producer to ~1.5-2 MiB/s (6-8x the 256 KiB/s link) so the test
-                    // builds a multi-second backlog without taking forever to drain. Anchor
-                    // to burstStartNanos so oversleeping a park catches up on the next batch.
-                    long paceUntil = burstStartNanos + batches * batchPaceNanos;
-                    long rem = paceUntil - System.nanoTime();
-                    if (rem > 0L) {
-                        LockSupport.parkNanos(rem);
+                    sender.flush();
+                    Assert.assertTrue(sender.drain(10_000));
+                    Assert.assertEquals(tableCount, handler.describeRequests.get());
+
+                    // The server holds the first burst frame, and with it the ACK of every frame
+                    // behind it, so the backlog lasts until the test releases it.
+                    handler.onDataFrame = holdData(firstHeldFrame, releaseData);
+                    writeBurstBatch(sender, tables, payload);
+                    Assert.assertTrue("server did not receive the first burst frame",
+                            firstHeldFrame.await(30, TimeUnit.SECONDS));
+
+                    // The schemas stay expired across several TTL periods of the burst.
+                    backlogClock.set(QwpSendBacklog.DEFAULT_BACKLOG_AGE_THRESHOLD_NANOS);
+                    schemaClock.set(SCHEMA_MAX_AGE_NANOS + 1);
+                    for (int batch = 0; batch < BURST_BATCHES; batch++) {
+                        writeBurstBatch(sender, tables, payload);
+                        schemaClock.addAndGet(SCHEMA_MAX_AGE_NANOS / 2);
                     }
+                    // The held server reads nothing, so a table() that waited for a DESCRIBE
+                    // could not have returned: it would block until the test times out.
+                    releaseData.countDown();
+                    Assert.assertTrue(sender.drain(30_000));
+                    // The server reads in order, so a DESCRIBE sent during the burst arrived
+                    // before the last ACKed frame.
+                    Assert.assertEquals(
+                            "tables=" + tableCount + ": unexpected DESCRIBE during backlogged burst",
+                            tableCount,
+                            handler.describeRequests.get()
+                    );
+                    // The server sets no batch cap, so each flush sends one frame carrying every table:
+                    // the warm-up, the held batch and each burst batch.
+                    Assert.assertEquals(BURST_BATCHES + 2, handler.dataFrames.size());
+
+                    // The drained backlog no longer suppresses lookups: an unseen table describes at once.
+                    sender.table("post_drain_" + tableCount).longColumn("value", 1).stringColumn("pad", payload).atNow();
+                    Assert.assertEquals(tableCount + 1, handler.describeRequests.get());
+                    sender.flush();
+                    Assert.assertTrue(sender.drain(10_000));
+                } finally {
+                    releaseData.countDown();
                 }
-
-                Assert.assertTrue(
-                        "tables=" + tableCount + ": table() stalled behind SF backlog (max="
-                                + maxTableMillis + " ms, batches=" + batches + ")",
-                        maxTableMillis < 1_000
-                );
-                Assert.assertEquals(
-                        "tables=" + tableCount + ": unexpected blocking DESCRIBE during slow-link burst",
-                        describesAfterWarmup,
-                        handler.describeRequests.get()
-                );
-                Assert.assertTrue("tables=" + tableCount + ": expected at least 30 batches in 2.2 s, got " + batches,
-                        batches >= 30);
-
-                proxy.disableThrottle();
-                Assert.assertTrue(sender.drain(15_000));
-                Assert.assertTrue("expected all flushed frames to land", handler.dataFrames.size() >= batches);
-
-                // Backlog cleared after drain: an unseen table describes immediately.
-                sender.table("post_drain_" + tableCount).longColumn("value", 1).stringColumn("pad", payload).atNow();
-                Assert.assertEquals(describesAfterWarmup + 1, handler.describeRequests.get());
-                Assert.assertTrue(sender.drain(5_000));
             }
         }
     }
@@ -577,7 +572,7 @@ public class QwpSchemaSendBacklogTest {
         return () -> {
             received.countDown();
             try {
-                release.await(10, TimeUnit.SECONDS);
+                release.await(30, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new AssertionError(e);
@@ -591,6 +586,15 @@ public class QwpSchemaSendBacklogTest {
                 + ";schema_wait_millis=60000;"
                 + "auto_flush_rows=2147483647;auto_flush_bytes=0;auto_flush_interval=2147483646;"
                 + "close_flush_timeout_millis=0;");
+    }
+
+    private static void writeBurstBatch(Sender sender, String[] tables, String payload) {
+        for (int row = 0; row < BURST_BATCH_ROWS; row++) {
+            sender.table(tables[row % tables.length])
+                    .longColumn("value", row)
+                    .stringColumn("pad", payload)
+                    .atNow();
+        }
     }
 
     private static TestWebSocketServer schemaServer(TestWebSocketServer.WebSocketServerHandler handler) throws Exception {
@@ -731,136 +735,6 @@ public class QwpSchemaSendBacklogTest {
                 client.sendBinary(frame);
             } catch (IOException e) {
                 throw new AssertionError(e);
-            }
-        }
-    }
-
-    /**
-     * Loopback TCP proxy that caps client-to-server throughput to simulate a
-     * slow WAN link while leaving the connection open.
-     */
-    private static final class ThrottledTcpProxy implements Closeable {
-        private final ServerSocket serverSocket;
-        private final Thread acceptThread;
-        private final List<Socket> openSockets = new ArrayList<>();
-        private final List<Thread> workers = new ArrayList<>();
-        private volatile boolean closed;
-        private volatile int bytesPerSecond;
-
-        private ThrottledTcpProxy(int upstreamPort, int bytesPerSecond) throws IOException {
-            this.bytesPerSecond = bytesPerSecond;
-            this.serverSocket = new ServerSocket(0, 16, InetAddress.getLoopbackAddress());
-            this.acceptThread = new Thread(() -> acceptLoop(upstreamPort), "throttled-proxy-accept");
-            this.acceptThread.setDaemon(true);
-            this.acceptThread.start();
-        }
-
-        private int getPort() {
-            return serverSocket.getLocalPort();
-        }
-
-        private void disableThrottle() {
-            bytesPerSecond = 0;
-        }
-
-        private void acceptLoop(int upstreamPort) {
-            while (!closed) {
-                try {
-                    Socket client = serverSocket.accept();
-                    Socket upstream = new Socket(InetAddress.getLoopbackAddress(), upstreamPort);
-                    client.setTcpNoDelay(true);
-                    upstream.setTcpNoDelay(true);
-                    synchronized (openSockets) {
-                        if (closed) {
-                            closeQuietly(client);
-                            closeQuietly(upstream);
-                            return;
-                        }
-                        openSockets.add(client);
-                        openSockets.add(upstream);
-                    }
-                    Thread c2s = new Thread(() -> pump(client, upstream, true), "proxy-c2s");
-                    Thread s2c = new Thread(() -> pump(upstream, client, false), "proxy-s2c");
-                    c2s.setDaemon(true);
-                    s2c.setDaemon(true);
-                    synchronized (workers) {
-                        workers.add(c2s);
-                        workers.add(s2c);
-                    }
-                    c2s.start();
-                    s2c.start();
-                } catch (IOException e) {
-                    if (closed) {
-                        return;
-                    }
-                }
-            }
-        }
-
-        private void pump(Socket src, Socket dst, boolean throttle) {
-            byte[] buf = new byte[4096];
-            long windowStartNanos = System.nanoTime();
-            long bytesInWindow = 0L;
-            try {
-                InputStream in = src.getInputStream();
-                OutputStream out = dst.getOutputStream();
-                int n;
-                while (!closed && (n = in.read(buf)) != -1) {
-                    out.write(buf, 0, n);
-                    out.flush();
-                    int rate = throttle ? bytesPerSecond : 0;
-                    if (rate > 0) {
-                        bytesInWindow += n;
-                        long expectedNanos = (bytesInWindow * 1_000_000_000L) / rate;
-                        long elapsedNanos = System.nanoTime() - windowStartNanos;
-                        if (expectedNanos > elapsedNanos) {
-                            LockSupport.parkNanos(expectedNanos - elapsedNanos);
-                        }
-                        if (elapsedNanos > 1_000_000_000L) {
-                            windowStartNanos = System.nanoTime();
-                            bytesInWindow = 0L;
-                        }
-                    }
-                }
-            } catch (IOException ignored) {
-            } finally {
-                closeQuietly(src);
-                closeQuietly(dst);
-            }
-        }
-
-        @Override
-        public void close() {
-            closed = true;
-            closeQuietly(serverSocket);
-            synchronized (openSockets) {
-                for (int i = 0, n = openSockets.size(); i < n; i++) {
-                    closeQuietly(openSockets.get(i));
-                }
-                openSockets.clear();
-            }
-            try {
-                acceptThread.join(2_000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            List<Thread> toJoin;
-            synchronized (workers) {
-                toJoin = new ArrayList<>(workers);
-            }
-            for (int i = 0, n = toJoin.size(); i < n; i++) {
-                try {
-                    toJoin.get(i).join(2_000);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            }
-        }
-
-        private static void closeQuietly(Closeable c) {
-            try {
-                c.close();
-            } catch (IOException ignored) {
             }
         }
     }

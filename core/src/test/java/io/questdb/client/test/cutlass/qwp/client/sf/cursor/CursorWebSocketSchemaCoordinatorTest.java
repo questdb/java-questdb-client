@@ -192,8 +192,11 @@ public class CursorWebSocketSchemaCoordinatorTest {
                 loop.start();
                 Assert.assertEquals(1, loop.resolveSchema("cached", 5_000).getTableId());
                 handler.reply = false;
-                Future<QwpSchemaResponse> refresh = executor.submit(() -> loop.refreshSchema("CACHED", 500));
+                Future<QwpSchemaResponse> refresh = executor.submit(() -> loop.refreshSchema("CACHED", 60_000));
                 Assert.assertTrue(handler.awaitRequests(2));
+                // The refresh evicts the entry when it is admitted, before any reply arrives.
+                Assert.assertNull(loop.peekSchema("cached"));
+                handler.replyToLatest(QwpSchemaProtocol.RESULT_UNAVAILABLE);
                 assertFutureReason(LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE, refresh);
                 assertReason(LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE,
                         () -> loop.resolveSchema("cached", 0));
@@ -264,7 +267,7 @@ public class CursorWebSocketSchemaCoordinatorTest {
                 loop.start();
                 Assert.assertEquals(1, loop.resolveSchema("cached", 5_000).getTableId());
                 handler.reply = false;
-                Future<QwpSchemaResponse> revalidate = executor.submit(() -> loop.revalidateSchema("CACHED", 500));
+                Future<QwpSchemaResponse> revalidate = executor.submit(() -> loop.revalidateSchema("CACHED", 5_000));
                 Assert.assertTrue(handler.awaitRequests(2));
                 assertFutureReason(LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE, revalidate);
                 // Unlike a refresh, the failed revalidation leaves the entry in place.
@@ -312,7 +315,7 @@ public class CursorWebSocketSchemaCoordinatorTest {
             ExecutorService executor = Executors.newSingleThreadExecutor();
             try {
                 loop.start();
-                Future<QwpSchemaResponse> timedOut = executor.submit(() -> loop.resolveSchema("late", 500));
+                Future<QwpSchemaResponse> timedOut = executor.submit(() -> loop.resolveSchema("late", 5_000));
                 Assert.assertTrue(handler.awaitFirstRequest());
                 assertFutureReason(LineSenderSchemaException.Reason.SCHEMA_UNAVAILABLE, timedOut);
                 handler.replyToFirst();
@@ -506,7 +509,8 @@ public class CursorWebSocketSchemaCoordinatorTest {
             Future<QwpSchemaResponse> future
     ) throws Exception {
         try {
-            future.get(5, TimeUnit.SECONDS);
+            // Outlasts the 5 s budgets of the timeout tests, so a lookup's own deadline ends it.
+            future.get(30, TimeUnit.SECONDS);
             Assert.fail("expected schema failure");
         } catch (ExecutionException e) {
             Assert.assertTrue(e.getCause() instanceof LineSenderSchemaException);
@@ -528,6 +532,7 @@ public class CursorWebSocketSchemaCoordinatorTest {
         private volatile boolean malformedReply;
         private TestWebSocketServer.ClientHandler client;
         private long firstRequestId;
+        private long latestRequestId;
         private volatile int result;
 
         private DescribeHandler(boolean reply) {
@@ -546,6 +551,7 @@ public class CursorWebSocketSchemaCoordinatorTest {
             Assert.assertEquals(QwpSchemaProtocol.FLAG_CONTROL, data[5]);
             long requestId = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).getLong(QwpConstants.HEADER_SIZE + 1);
             this.client = client;
+            latestRequestId = requestId;
             int requestCount = requests.incrementAndGet();
             notifyAll();
             if (requestCount == 1) {
@@ -568,6 +574,10 @@ public class CursorWebSocketSchemaCoordinatorTest {
 
         synchronized void replyToFirst() throws IOException {
             send(client, firstRequestId, 1, result);
+        }
+
+        synchronized void replyToLatest(int replyResult) {
+            send(client, latestRequestId, requests.get(), replyResult);
         }
 
         boolean awaitFirstRequest() throws InterruptedException {

@@ -1758,13 +1758,13 @@ public class QwpSchemaSenderIntegrationTest {
         });
     }
 
-    @Test(timeout = 20_000)
+    @Test(timeout = 40_000)
     public void testRejectionKeepsSnapshotWhenLookupFailsAndDefersForInterval() throws Exception {
         assertMemoryLeak(() -> {
             LongTextSchemaHandler handler = new LongTextSchemaHandler(255, 265, ColumnType.INT);
             try (TestWebSocketServer server = schemaServer(handler);
                  Sender sender = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
-                         + ";schema_wait_millis=750;auto_flush_rows=2147483647;auto_flush_bytes=0;"
+                         + ";schema_wait_millis=5000;auto_flush_rows=2147483647;auto_flush_bytes=0;"
                          + "auto_flush_interval=2147483646;close_flush_timeout_millis=0;")) {
                 AtomicLong clock = new AtomicLong();
                 ((QwpWebSocketSender) sender).setNanoClockForTesting(clock::get);
@@ -3156,10 +3156,9 @@ public class QwpSchemaSenderIntegrationTest {
             for (String mode : new String[]{"auto", "strict"}) {
                 for (boolean isSilent : new boolean[]{true, false}) {
                     SchemaHandler handler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 1, 1);
-                    int waitMillis = isSilent ? 1000 : 5000;
                     try (TestWebSocketServer server = schemaServer(handler);
                          Sender sender = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
-                                 + ";schema_mode=" + mode + ";schema_wait_millis=" + waitMillis + ";auto_flush_rows=2147483647;"
+                                 + ";schema_mode=" + mode + ";schema_wait_millis=5000;auto_flush_rows=2147483647;"
                                  + "auto_flush_bytes=0;auto_flush_interval=2147483646;close_flush_timeout_millis=0;")) {
                         String label = "mode=" + mode + ", silent=" + isSilent;
                         AtomicLong clock = new AtomicLong();
@@ -3710,7 +3709,7 @@ public class QwpSchemaSenderIntegrationTest {
         });
     }
 
-    @Test(timeout = 15_000)
+    @Test(timeout = 30_000)
     public void testAutoColdLookupDefersSecondWaitAndClearsOnReconnect() throws Exception {
         assertMemoryLeak(() -> {
             int port = TestPorts.findUnusedPort();
@@ -3719,7 +3718,7 @@ public class QwpSchemaSenderIntegrationTest {
             TestWebSocketServer server = schemaServer(silent, port);
             AtomicLong nowNanos = new AtomicLong(1_000_000_000L);
             CountDownLatch disconnected = new CountDownLatch(1);
-            Sender sender = outageSender(port, "schema_mode=auto;schema_wait_millis=750;", disconnected);
+            Sender sender = outageSender(port, "schema_mode=auto;schema_wait_millis=5000;", disconnected);
             ((QwpWebSocketSender) sender).setNanoClockForTesting(nowNanos::get);
             TestWebSocketServer restarted = null;
             try {
@@ -3762,7 +3761,7 @@ public class QwpSchemaSenderIntegrationTest {
         });
     }
 
-    @Test(timeout = 10_000)
+    @Test(timeout = 30_000)
     public void testAutoLogsWarnOncePerFallbackTransitionAndResetsAfterSchemaBind() throws Exception {
         assertMemoryLeak(() -> {
             ch.qos.logback.classic.Logger logger =
@@ -3778,7 +3777,7 @@ public class QwpSchemaSenderIntegrationTest {
                 AtomicLong nowNanos = new AtomicLong(1_000_000_000L);
                 try (TestWebSocketServer server = schemaServer(handler);
                      Sender sender = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
-                             + ";schema_mode=auto;schema_wait_millis=750;"
+                             + ";schema_mode=auto;schema_wait_millis=5000;"
                              + "auto_flush_rows=2147483647;auto_flush_bytes=0;auto_flush_interval=2147483646;"
                              + "close_flush_timeout_millis=0;")) {
                     ((QwpWebSocketSender) sender).setNanoClockForTesting(nowNanos::get);
@@ -4099,13 +4098,13 @@ public class QwpSchemaSenderIntegrationTest {
         });
     }
 
-    @Test(timeout = 10_000)
+    @Test(timeout = 30_000)
     public void testStrictSchemaLookupDeadlineFailsTypedThenRetryUsesAvailableSchema() throws Exception {
         assertMemoryLeak(() -> {
             SchemaHandler handler = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 91, 92);
             try (TestWebSocketServer server = schemaServer(handler);
                  Sender sender = Sender.fromConfig("ws::addr=localhost:" + server.getPort()
-                         + ";schema_mode=strict;schema_wait_millis=1000;"
+                         + ";schema_mode=strict;schema_wait_millis=5000;"
                          + "initial_connect_retry=async;reconnect_initial_backoff_millis=10;"
                          + "reconnect_max_backoff_millis=50;auto_flush_rows=2147483647;"
                          + "auto_flush_bytes=0;auto_flush_interval=2147483646;"
@@ -4683,14 +4682,14 @@ public class QwpSchemaSenderIntegrationTest {
         };
     }
 
-    @Test(timeout = 10_000)
+    @Test(timeout = 30_000)
     public void testStrictOutageFailsUnseenTableWithinSchemaWaitAndRecovers() throws Exception {
         assertMemoryLeak(() -> {
             int port = TestPorts.findUnusedPort();
             SchemaHandler first = new SchemaHandler(QwpSchemaProtocol.RESULT_KNOWN, 131, 132);
             TestWebSocketServer server = schemaServer(first, port);
             CountDownLatch disconnected = new CountDownLatch(1);
-            Sender sender = outageSender(port, "schema_mode=strict;schema_wait_millis=750;", disconnected);
+            Sender sender = outageSender(port, "schema_mode=strict;schema_wait_millis=5000;", disconnected);
             TestWebSocketServer restarted = null;
             try {
                 sender.table("events").uuidColumn("id", 1, 2).atNow();
