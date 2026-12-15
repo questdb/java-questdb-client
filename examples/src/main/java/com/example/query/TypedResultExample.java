@@ -23,7 +23,7 @@ import io.questdb.client.std.Uuid;
  *       i INT, l LONG, f FLOAT, d DOUBLE,
  *       dt DATE, ts TIMESTAMP,
  *       s STRING, v VARCHAR, sy SYMBOL,
- *       u UUID, l256 LONG256,
+ *       u UUID, l128 LONG128, l256 LONG256,
  *       g GEOHASH(20b),
  *       d64 DECIMAL(18,2)
  *   );
@@ -121,6 +121,10 @@ public class TypedResultExample {
             case QwpConstants.TYPE_UUID:
                 batch.getUuid(col, row, uuidSink);
                 out.append(String.format("%016x-%016x", uuidSink.getHi(), uuidSink.getLo()));
+                break;
+            case QwpConstants.TYPE_LONG128:
+                // the high half first, as hex reads
+                out.append(String.format("0x%016x%016x", batch.getLong128Hi(col, row), batch.getLong128Lo(col, row)));
                 break;
             case QwpConstants.TYPE_LONG256:
             case QwpConstants.TYPE_DECIMAL256:

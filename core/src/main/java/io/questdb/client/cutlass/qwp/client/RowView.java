@@ -212,6 +212,20 @@ public class RowView {
     }
 
     /**
+     * @see QwpColumnBatch#getLong128Hi(int, int)
+     */
+    public long getLong128Hi(int col) {
+        return batch.getLong128Hi(col, row);
+    }
+
+    /**
+     * @see QwpColumnBatch#getLong128Lo(int, int)
+     */
+    public long getLong128Lo(int col) {
+        return batch.getLong128Lo(col, row);
+    }
+
+    /**
      * @see QwpColumnBatch#getLong256(int, int, Long256Sink)
      */
     public boolean getLong256(int col, Long256Sink sink) {

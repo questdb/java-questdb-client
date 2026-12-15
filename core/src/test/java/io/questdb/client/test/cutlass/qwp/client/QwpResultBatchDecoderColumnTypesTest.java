@@ -438,6 +438,62 @@ public class QwpResultBatchDecoderColumnTypesTest {
     }
 
     @Test
+    public void testLong128ColumnDecodesHalvesAndNulls() throws Exception {
+        TestUtils.assertMemoryLeak(() -> withDecoder(256, (decoder, buffer, staging) -> {
+            decoder.setNegotiatedVersion(QwpConstants.VERSION_3);
+            // 4 rows, rows 1 and 3 NULL: bitmap 0b1010, then the low and the
+            // high half of rows 0 and 2. A Long.MIN_VALUE half is a value: only
+            // the bitmap makes a row NULL.
+            long p = startSingleColumnFrame(staging, QwpConstants.VERSION_3, "l", QwpConstants.TYPE_LONG128, 4);
+            p = putByte(p, (byte) 1);
+            p = putByte(p, (byte) 0x0A);
+            p = putLong(p, 0x1122334455667788L);
+            p = putLong(p, Long.MIN_VALUE);
+            p = putLong(p, -1L);
+            p = putLong(p, 0L);
+            buffer.copyFromPayload(staging, (int) (p - staging));
+            decoder.decode(buffer);
+
+            QwpColumnBatch batch = batchOf(buffer);
+            Assert.assertEquals(QwpConstants.TYPE_LONG128, batch.getColumnWireType(0));
+            Assert.assertEquals(2, batch.nonNullCount(0));
+            Assert.assertFalse(batch.isNull(0, 0));
+            Assert.assertEquals(0x1122334455667788L, batch.getLong128Lo(0, 0));
+            Assert.assertEquals(Long.MIN_VALUE, batch.getLong128Hi(0, 0));
+            Assert.assertTrue(batch.isNull(0, 1));
+            Assert.assertEquals(0L, batch.getLong128Lo(0, 1));
+            Assert.assertEquals(0L, batch.getLong128Hi(0, 1));
+            Assert.assertFalse(batch.isNull(0, 2));
+            Assert.assertEquals(-1L, batch.getLong128Lo(0, 2));
+            Assert.assertEquals(0L, batch.getLong128Hi(0, 2));
+            Assert.assertTrue(batch.isNull(0, 3));
+
+            ColumnView column = batch.column(0);
+            Assert.assertEquals(16, column.bytesPerValue());
+            Assert.assertEquals(0x1122334455667788L, column.getLong128Lo(0));
+            Assert.assertEquals(Long.MIN_VALUE, column.getLong128Hi(0));
+            Assert.assertEquals(0L, column.getLong128Lo(1));
+            Assert.assertEquals(0L, column.getLong128Hi(1));
+            Assert.assertEquals(-1L, column.getLong128Lo(2));
+            Assert.assertEquals(0L, column.getLong128Hi(2));
+
+            RowView row = batch.row(2);
+            Assert.assertEquals(-1L, row.getLong128Lo(0));
+            Assert.assertEquals(0L, row.getLong128Hi(0));
+            row = batch.row(3);
+            Assert.assertEquals(0L, row.getLong128Lo(0));
+            Assert.assertEquals(0L, row.getLong128Hi(0));
+
+            // The frame ends inside the high half of the only value.
+            p = startSingleColumnFrame(staging, QwpConstants.VERSION_3, "l", QwpConstants.TYPE_LONG128, 1);
+            p = putByte(p, (byte) 0);
+            p = putLong(p, 1L);
+            p = putInt(p, 2);
+            assertDecodeFails(decoder, buffer, staging, p, "truncated fixed-width column");
+        }));
+    }
+
+    @Test
     public void testLongArrayColumnDecodes() throws Exception {
         TestUtils.assertMemoryLeak(() -> withDecoder(512, (decoder, buffer, staging) -> {
             // 2 rows, each a 1-D array of 3 longs.

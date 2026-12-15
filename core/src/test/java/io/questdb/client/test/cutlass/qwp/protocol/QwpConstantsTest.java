@@ -43,6 +43,7 @@ public class QwpConstantsTest {
         Assert.assertEquals(0x19, TYPE_INTERVAL);
         Assert.assertEquals(0x1A, TYPE_NULL);
         Assert.assertEquals(0x1B, TYPE_STRING);
+        Assert.assertEquals(0x1C, TYPE_LONG128);
         Assert.assertEquals(0, INTERVAL_UNIT_RAW);
         Assert.assertEquals(1, INTERVAL_UNIT_MICROS);
         Assert.assertEquals(2, INTERVAL_UNIT_NANOS);
@@ -74,6 +75,7 @@ public class QwpConstantsTest {
         Assert.assertEquals(16, QwpConstants.getFixedTypeSize(TYPE_DECIMAL128));
         Assert.assertEquals(32, QwpConstants.getFixedTypeSize(TYPE_DECIMAL256));
         Assert.assertEquals(16, QwpConstants.getFixedTypeSize(TYPE_INTERVAL));
+        Assert.assertEquals(16, QwpConstants.getFixedTypeSize(TYPE_LONG128));
 
         Assert.assertEquals(-1, QwpConstants.getFixedTypeSize(TYPE_SYMBOL));
         Assert.assertEquals(-1, QwpConstants.getFixedTypeSize(TYPE_STRING));
@@ -99,6 +101,7 @@ public class QwpConstantsTest {
         Assert.assertEquals("INTERVAL", QwpConstants.getTypeName(TYPE_INTERVAL));
         Assert.assertEquals("NULL", QwpConstants.getTypeName(TYPE_NULL));
         Assert.assertEquals("STRING", QwpConstants.getTypeName(TYPE_STRING));
+        Assert.assertEquals("LONG128", QwpConstants.getTypeName(TYPE_LONG128));
 
         // Type codes with high bit set are unknown — the high bit is not used
         byte badInt = (byte) (TYPE_INT | 0x80);
@@ -129,6 +132,7 @@ public class QwpConstantsTest {
         Assert.assertTrue(QwpConstants.isFixedWidthType(TYPE_DECIMAL128));
         Assert.assertTrue(QwpConstants.isFixedWidthType(TYPE_DECIMAL256));
         Assert.assertTrue(QwpConstants.isFixedWidthType(TYPE_INTERVAL));
+        Assert.assertTrue(QwpConstants.isFixedWidthType(TYPE_LONG128));
 
         Assert.assertFalse(QwpConstants.isFixedWidthType(TYPE_SYMBOL));
         Assert.assertFalse(QwpConstants.isFixedWidthType(TYPE_NULL));

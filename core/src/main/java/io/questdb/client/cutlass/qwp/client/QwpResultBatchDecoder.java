@@ -760,7 +760,9 @@ public class QwpResultBatchDecoder implements QuietCloseable {
             layout.info.scale = Unsafe.getUnsafe().getByte(p++) & 0xFF;
             return advanceFixed(layout, p, limit, 8);
         }
-        if (wt == QwpConstants.TYPE_UUID) return advanceFixed(layout, p, limit, 16);
+        if (wt == QwpConstants.TYPE_UUID || wt == QwpConstants.TYPE_LONG128) {
+            return advanceFixed(layout, p, limit, 16);
+        }
         if (wt == QwpConstants.TYPE_DECIMAL128) {
             if (p >= limit) throw new QwpDecodeException("truncated DECIMAL128 scale");
             layout.info.scale = Unsafe.getUnsafe().getByte(p++) & 0xFF;

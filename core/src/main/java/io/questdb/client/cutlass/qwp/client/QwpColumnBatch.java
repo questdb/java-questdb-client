@@ -481,6 +481,26 @@ public class QwpColumnBatch {
     }
 
     /**
+     * Returns the high 64 bits of a LONG128 value, the second argument of
+     * {@code to_long128(lo, hi)}. Caller must know the column is LONG128.
+     */
+    public long getLong128Hi(int col, int row) {
+        QwpColumnLayout l = columnLayouts.getQuick(col);
+        if (isLayoutNull(l, row)) return 0L;
+        return Unsafe.getUnsafe().getLong(l.valuesAddr + 16L * l.denseIndex(row) + 8L);
+    }
+
+    /**
+     * Returns the low 64 bits of a LONG128 value, the first argument of
+     * {@code to_long128(lo, hi)}. Caller must know the column is LONG128.
+     */
+    public long getLong128Lo(int col, int row) {
+        QwpColumnLayout l = columnLayouts.getQuick(col);
+        if (isLayoutNull(l, row)) return 0L;
+        return Unsafe.getUnsafe().getLong(l.valuesAddr + 16L * l.denseIndex(row));
+    }
+
+    /**
      * Zero-allocation read of a LONG256 or DECIMAL256 value. Copies all four
      * 64-bit words into {@code sink} in a single call. Returns {@code true}
      * on a hit, {@code false} for NULL rows (the sink is left untouched).
@@ -764,7 +784,7 @@ public class QwpColumnBatch {
      * Address of the column's packed non-null values in the payload buffer.
      * Layout depends on the wire type:
      * <ul>
-     *   <li>Fixed-width (LONG, INT, DOUBLE, UUID, LONG256, etc.): contiguous values, index by {@code nonNullIndex(col)[row] * sizeBytes}.</li>
+     *   <li>Fixed-width (LONG, INT, DOUBLE, UUID, LONG128, LONG256, etc.): contiguous values, index by {@code nonNullIndex(col)[row] * sizeBytes}.</li>
      *   <li>BOOLEAN: bit-packed, 8 values per byte, LSB-first; index by {@code nonNullIndex(col)[row]}.</li>
      *   <li>STRING / VARCHAR: points to the (N+1) x uint32 offsets array; use  for the bytes region.</li>
      *   <li>GEOHASH: {@code ceil(precisionBits / 8)} bytes per value; index by {@code nonNullIndex(col)[row] * bytesPerValue}.</li>

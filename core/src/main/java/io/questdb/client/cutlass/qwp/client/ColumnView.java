@@ -282,6 +282,22 @@ public class ColumnView {
     }
 
     /**
+     * @see QwpColumnBatch#getLong128Hi(int, int)
+     */
+    public long getLong128Hi(int row) {
+        if (QwpColumnBatch.isLayoutNull(layout, row)) return 0L;
+        return Unsafe.getUnsafe().getLong(layout.valuesAddr + 16L * layout.denseIndex(row) + 8L);
+    }
+
+    /**
+     * @see QwpColumnBatch#getLong128Lo(int, int)
+     */
+    public long getLong128Lo(int row) {
+        if (QwpColumnBatch.isLayoutNull(layout, row)) return 0L;
+        return Unsafe.getUnsafe().getLong(layout.valuesAddr + 16L * layout.denseIndex(row));
+    }
+
+    /**
      * @see QwpColumnBatch#getLong256(int, int, Long256Sink)
      */
     public boolean getLong256(int row, Long256Sink sink) {
