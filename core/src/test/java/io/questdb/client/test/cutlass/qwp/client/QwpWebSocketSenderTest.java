@@ -34,6 +34,7 @@ import io.questdb.client.cutlass.qwp.client.MicrobatchBuffer;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.MmapSegment;
+import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.cutlass.qwp.protocol.QwpTableBuffer;
 import io.questdb.client.std.Decimal128;
 import io.questdb.client.std.Decimal256;
@@ -826,6 +827,16 @@ public class QwpWebSocketSenderTest {
     }
 
     @Test
+    public void testRejectedFirstTimestampRowAllowsMicrosRetry() throws Exception {
+        assertTimestampRetryAfterRejection(ChronoUnit.MICROS, QwpConstants.TYPE_TIMESTAMP);
+    }
+
+    @Test
+    public void testRejectedFirstTimestampRowAllowsNanosRetry() throws Exception {
+        assertTimestampRetryAfterRejection(ChronoUnit.NANOS, QwpConstants.TYPE_TIMESTAMP_NANOS);
+    }
+
+    @Test
     public void testRowExceedingServerBatchCapThrows() throws Exception {
         // The per-row guard in sendRow rejects a single row whose encoded bytes
         // already exceed the server's advertised cap, before nextRow() commits it, so
@@ -1019,6 +1030,25 @@ public class QwpWebSocketSenderTest {
                     Assert.assertTrue("the raw control char must not reach the message",
                             message.indexOf(0x01) < 0);
                 }
+            }
+        });
+    }
+
+    private static void assertTimestampRetryAfterRejection(ChronoUnit unit, byte type) throws Exception {
+        assertMemoryLeak(() -> {
+            try (QwpWebSocketSender sender = QwpWebSocketSender.createForTesting(
+                    "localhost", 9000, Integer.MAX_VALUE, 0, 0L)) {
+                sender.setConnectedForTest(true);
+                sender.applyServerBatchSizeLimit(64);
+
+                sender.table("t").stringColumn("s", wideValue(256));
+                LineSenderException error = Assert.assertThrows(LineSenderException.class, () -> sender.at(1, unit));
+                Assert.assertTrue(error.getMessage().contains("row too large for server batch cap"));
+
+                sender.table("t").stringColumn("s", "ok").at(2, unit);
+                QwpTableBuffer table = sender.getTableBuffer("t");
+                Assert.assertEquals(1, table.getRowCount());
+                Assert.assertFalse(table.getExistingColumn("", type).isNull(0));
             }
         });
     }
