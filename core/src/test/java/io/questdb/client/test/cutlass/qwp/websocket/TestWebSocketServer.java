@@ -156,6 +156,8 @@ public class TestWebSocketServer implements Closeable {
     // builds. Lets a test force the delta-dictionary catch-up to split across
     // several frames. Live-updatable via setAdvertisedMaxBatchSize().
     private volatile int advertisedMaxBatchSize;
+    private volatile boolean advertiseSchema;
+    private final AtomicInteger schemaRequestCount = new AtomicInteger();
     // When true, 101 upgrade responses omit the X-QWP-Owned-By echo -- simulating a server that does not
     // know the header and ignores it.
     private volatile boolean isOwnedByEchoSuppressed;
@@ -249,6 +251,10 @@ public class TestWebSocketServer implements Closeable {
         return startLatch.await(timeout, unit);
     }
 
+    public void setAdvertiseSchema(boolean advertiseSchema) {
+        this.advertiseSchema = advertiseSchema;
+    }
+
     @Override
     public void close() {
         running.set(false);
@@ -285,9 +291,19 @@ public class TestWebSocketServer implements Closeable {
         return port;
     }
 
+    public int getSchemaRequestCount() {
+        return schemaRequestCount.get();
+    }
+
+    public boolean hasRequestedSchema() {
+        return schemaRequestCount.get() > 0;
+    }
+
     /**
      * Number of handshakes the server has completed over its lifetime
-     * (monotonic; never decreases when clients disconnect).
+     * (monotonic; never decreases when clients disconnect). A handshake counts
+     * before its 101 response goes out, so a client that has read the response
+     * sees it counted.
      */
     public int handshakeCount() {
         return totalHandshakes.get();
@@ -608,6 +624,12 @@ public class TestWebSocketServer implements Closeable {
         default void onBinaryMessage(ClientHandler client, byte[] data) {
         }
 
+        default void onOpen(ClientHandler client) {
+        }
+
+        default void onPong(ClientHandler client, byte[] data) {
+        }
+
         default void onPing(ClientHandler client) {
         }
     }
@@ -704,6 +726,10 @@ public class TestWebSocketServer implements Closeable {
 
         public synchronized void sendBinary(byte[] data) throws IOException {
             writeFrame(WebSocketOpcode.BINARY, data, data.length);
+        }
+
+        public synchronized void sendPing(byte[] data) throws IOException {
+            writeFrame(WebSocketOpcode.PING, data, data.length);
         }
 
         /**
@@ -821,6 +847,9 @@ public class TestWebSocketServer implements Closeable {
                             LOG.error("Failed to send pong", e);
                         }
                         break;
+                    case WebSocketOpcode.PONG:
+                        handler.onPong(this, payload);
+                        break;
                     case WebSocketOpcode.CLOSE: {
                         int code = WebSocketCloseCode.NORMAL_CLOSURE;
                         if (payload.length >= 2) {
@@ -919,6 +948,10 @@ public class TestWebSocketServer implements Closeable {
             upgradeRequestCount.incrementAndGet();
             capturedAuthHeaders.add(authorization);
             capturedDurableAckRequests.add(durableAckRequest);
+            if (request.toString().toLowerCase(java.util.Locale.ROOT)
+                    .contains("x-qwp-request-schema: true\r\n")) {
+                schemaRequestCount.incrementAndGet();
+            }
             capturedOwnedByRequests.add(ownedByRequest);
 
             // Read-path reject: drop the egress upgrade before the 101 so the
@@ -949,8 +982,8 @@ public class TestWebSocketServer implements Closeable {
             // classification (failover.md §6).
             int customStatus = rejectingStatusCode;
             if (customStatus > 0) {
-                writeStatusReject(customStatus, rejectingStatusReason != null ? rejectingStatusReason : "");
                 statusRejectCount.incrementAndGet();
+                writeStatusReject(customStatus, rejectingStatusReason != null ? rejectingStatusReason : "");
                 return false;
             }
             // Role-aware reject path: emit a 421 Misdirected Request +
@@ -966,9 +999,9 @@ public class TestWebSocketServer implements Closeable {
                         "Content-Length: 0\r\n" +
                         "X-QuestDB-Role: " + reject + "\r\n" +
                         "\r\n";
+                roleRejectCount.incrementAndGet();
                 out.write(sb.getBytes(StandardCharsets.US_ASCII));
                 out.flush();
-                roleRejectCount.incrementAndGet();
                 roleRejectLatch.countDown();
                 return false;
             }
@@ -994,6 +1027,9 @@ public class TestWebSocketServer implements Closeable {
                 }
                 sb.append("X-QWP-Durable-Ack: ").append(granted).append("\r\n");
             }
+            if (advertiseSchema && request.toString().toLowerCase(java.util.Locale.ROOT).contains("x-qwp-request-schema: true\r\n")) {
+                sb.append("X-QWP-Schema: enabled\r\n");
+            }
             String role = advertisedRole;
             if (role != null) {
                 sb.append("X-QuestDB-Role: ").append(role).append("\r\n");
@@ -1007,6 +1043,9 @@ public class TestWebSocketServer implements Closeable {
                 sb.append("X-QWP-Owned-By: ").append(echo != null ? echo : ownedByRequest).append("\r\n");
             }
             sb.append("\r\n");
+            // Count before the client can observe the upgrade, as for the rejects above: a test
+            // reads the counts as soon as its client has handled the response.
+            totalHandshakes.incrementAndGet();
             out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
             out.flush();
 
@@ -1088,10 +1127,10 @@ public class TestWebSocketServer implements Closeable {
                         LOG.error("Handshake failed");
                         return;
                     }
-                    totalHandshakes.incrementAndGet();
                     liveConnections.incrementAndGet();
 
                     try {
+                        handler.onOpen(this);
                         // SERVER_INFO is an egress-only frame: send it only on a
                         // read-path (query) connection. An ingest write-path
                         // connection parses every inbound frame as an ACK and

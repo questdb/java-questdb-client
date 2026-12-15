@@ -235,6 +235,7 @@ public class Decimal256 implements Sinkable, Decimal {
     private long hl;    // High 64 bits (bits 128-191)
     private long lh;    // Mid 64 bits (bits 64-127)
     private long ll;    // Low 64 bits (bits 0-63)
+    private int[] ryuE10;
     private int scale;  // Number of decimal places
     // @formatter:on
 
@@ -1372,6 +1373,20 @@ public class Decimal256 implements Sinkable, Decimal {
         this.scale = scale;
     }
 
+    @Override
+    public void ofDigitsAndPower(long digits, int power) {
+        this.hh = 0;
+        this.hl = 0;
+        this.lh = 0;
+        this.ll = digits;
+        if (power > 0) {
+            this.scale = 0;
+            multiplyByPowerOf10InPlace(power);
+        } else {
+            this.scale = -power;
+        }
+    }
+
     /**
      * Set this Decimal256 from a long value with the specified scale.
      *
@@ -1541,6 +1556,14 @@ public class Decimal256 implements Sinkable, Decimal {
             of(hh, hl, lh, ll, scale);
             throw e;
         }
+    }
+
+    @Override
+    public int[] ryuScratch() {
+        if (ryuE10 == null) {
+            ryuE10 = new int[1];
+        }
+        return ryuE10;
     }
 
     /**

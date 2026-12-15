@@ -206,6 +206,7 @@ public class Decimal128 implements Sinkable, Decimal {
     private final DecimalKnuthDivider divider = new DecimalKnuthDivider();
     private long high;  // High 64 bits
     private long low;   // Low 64 bits
+    private int[] ryuE10;
     private int scale;  // Number of decimal places
 
     /**
@@ -902,6 +903,18 @@ public class Decimal128 implements Sinkable, Decimal {
         this.scale = scale;
     }
 
+    @Override
+    public void ofDigitsAndPower(long digits, int power) {
+        this.high = 0;
+        this.low = digits;
+        if (power > 0) {
+            this.scale = 0;
+            multiplyByPowerOf10InPlace(power);
+        } else {
+            this.scale = -power;
+        }
+    }
+
     /**
      * Set this Decimal128 from a long value with the specified scale.
      *
@@ -1024,6 +1037,14 @@ public class Decimal128 implements Sinkable, Decimal {
         }
 
         divide(0, 1, 0, targetScale, roundingMode);
+    }
+
+    @Override
+    public int[] ryuScratch() {
+        if (ryuE10 == null) {
+            ryuE10 = new int[1];
+        }
+        return ryuE10;
     }
 
     /**
