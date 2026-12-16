@@ -115,10 +115,11 @@ import java.util.concurrent.locks.LockSupport;
  * <p>
  * Per-query options:
  * {@link #execute(CharSequence, QwpBindSetter, QwpColumnBatchHandler, QwpQueryOptions)}
- * pages through a result set with a row window, and asks the server for what
- * the {@code /exec} HTTP endpoint reports besides the rows: the row count of
- * the whole result set, execution statistics and the error position. See
- * {@link QwpQueryOptions}.
+ * pages through a result set with a row window, asks the server for what the
+ * {@code /exec} HTTP endpoint reports besides the rows: the row count of the
+ * whole result set, execution statistics, the designated timestamp column and
+ * the error position, and can ask it to leave the bytes of BINARY values out.
+ * See {@link QwpQueryOptions}.
  */
 public class QwpQueryClient implements QuietCloseable {
 
@@ -132,7 +133,15 @@ public class QwpQueryClient implements QuietCloseable {
      * sanity bound.
      */
     public static final int MAX_BATCH_ROWS_UPPER_BOUND = 1_048_576;
-    public static final int QWP_MAX_VERSION = QwpConstants.VERSION;
+    /**
+     * The highest QWP version the query client asks for. Version 3 adds INTERVAL
+     * and NULL result columns; a server that only speaks version 1 negotiates
+     * that, and fails a query whose result has a column of either type. A
+     * server that negotiates version 2, QuestDB 9.4.0 to 9.4.2, speaks an
+     * earlier wire format: the upgrade fails, see
+     * {@link QwpConstants#VERSION_2_RETIRED}.
+     */
+    public static final int QWP_MAX_VERSION = QwpConstants.EGRESS_MAX_VERSION;
     public static final String TARGET_ANY = "any";
     public static final String TARGET_PRIMARY = "primary";
     public static final String TARGET_REPLICA = "replica";
@@ -180,13 +189,21 @@ public class QwpQueryClient implements QuietCloseable {
             | QwpEgressMsgKind.QUERY_FLAG_STATS
             | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS
             | QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS
-            | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS;
+            | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS
+            | QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP
+            | QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES;
     // How often an interrupted execute() checks whether the I/O thread has
     // encoded its request (see retractRequest).
     private static final long REQUEST_ENCODED_POLL_NANOS = TimeUnit.MICROSECONDS.toNanos(100);
     // query_flags bits of the row window, which change what the server streams
     private static final int ROW_WINDOW_QUERY_FLAGS = QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS
             | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS;
+    // query_flags bits of the CAP_QUERY_DETAILS family that came with QWP version 3: a
+    // server honours them only on a connection that negotiated version 3. One that
+    // advertises CAP_QUERY_DETAILS but speaks only version 1 ignores them, and its
+    // RESULT_END lacks the trailer the client would wait for.
+    private static final int VERSION_3_QUERY_FLAGS = QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP
+            | QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES;
     // Reusable typed bind-value sink. Populated on the user thread by the
     // {@link QwpBindSetter} passed to execute(); the pre-encoded bytes are
     // handed to the I/O thread via QueryRequest. Allocated once per client to
@@ -333,6 +350,13 @@ public class QwpQueryClient implements QuietCloseable {
     // from any thread, observes the latest reconnect's value.
     private volatile QwpServerInfo serverInfo;
     private int serverInfoTimeoutMs = DEFAULT_SERVER_INFO_TIMEOUT_MS;
+    // The service account the client's queries run as; null runs them as the
+    // user the client authenticated as. Every query names it, and the server
+    // reports with the query's last frame what the connection runs as after it,
+    // which replaces it. Written on the executing thread and by
+    // setServiceAccount(); volatile so getServiceAccount() reads it from any
+    // thread.
+    private volatile String serviceAccount;
     // Maximum time close() will wait for the I/O thread to exit before giving up
     // and leaking the (daemon) thread + its native buffer pool + WebSocket socket.
     // 5 seconds is generous given the I/O thread polls on a 100 ms cadence; if
@@ -874,18 +898,20 @@ public class QwpQueryClient implements QuietCloseable {
             boolean resetSymbolDict,
             long timeoutMs
     ) {
-        executeExclusive(sql, binds, handler, resetSymbolDict ? QwpEgressMsgKind.QUERY_FLAG_RESET_DICT : 0, 0, Long.MAX_VALUE, timeoutMs);
+        executeExclusive(sql, binds, handler, resetSymbolDict ? QwpEgressMsgKind.QUERY_FLAG_RESET_DICT : 0, 0, Long.MAX_VALUE, null, timeoutMs);
     }
 
     /**
      * As {@link #execute(CharSequence, QwpBindSetter, QwpColumnBatchHandler)},
      * with per-query {@code options}: a row window that pages through the
-     * result set, and what the server reports besides the rows -- the row count
-     * of the whole result set and execution statistics, which reach
+     * result set, what the server reports besides the rows -- the row count of
+     * the whole result set, execution statistics and the designated timestamp
+     * column, which reach
      * {@link QwpColumnBatchHandler#onEnd(long, long, QwpQueryDetails)} and
      * {@link QwpColumnBatchHandler#onExecDone(long, short, long, QwpQueryDetails)},
      * and the error position, which reaches
-     * {@link QwpColumnBatchHandler#onError(long, byte, String, int)}. The client
+     * {@link QwpColumnBatchHandler#onError(long, byte, String, int)} -- and
+     * whether the server leaves the bytes of BINARY values out. The client
      * reads {@code options} when the call starts; null runs the query without
      * options.
      * <p>
@@ -895,8 +921,14 @@ public class QwpQueryClient implements QuietCloseable {
      * {@link QwpColumnBatchHandler#onError(long, byte, String, int)} with
      * {@link WebSocketResponse#STATUS_INTERNAL_ERROR} before it is sent, since
      * the server would stream every row; the other options are left out and the
-     * query runs without them. After a failover reconnect the client checks the
-     * new server again.
+     * query runs without them. The designated timestamp and leaving out BINARY
+     * values also need a connection that negotiated QWP version 3: on a version 1
+     * connection the client leaves them out too. The variables of
+     * {@link QwpQueryOptions#variables(CharSequence)} need a connection that
+     * negotiated QWP version 3 to a server that advertises
+     * {@link QwpEgressMsgKind#CAP_QUERY_FLAGS}: against any other, the query fails
+     * like a row window does, before it is sent. After a failover reconnect the
+     * client checks the new server again.
      */
     public void execute(CharSequence sql, QwpBindSetter binds, QwpColumnBatchHandler handler, QwpQueryOptions options) {
         execute(sql, binds, handler, options, queryTimeoutMs);
@@ -920,9 +952,10 @@ public class QwpQueryClient implements QuietCloseable {
             long timeoutMs
     ) {
         if (options == null) {
-            executeExclusive(sql, binds, handler, 0, 0, Long.MAX_VALUE, timeoutMs);
+            executeExclusive(sql, binds, handler, 0, 0, Long.MAX_VALUE, null, timeoutMs);
         } else {
-            executeExclusive(sql, binds, handler, options.toQueryFlags(), options.getSkipRows(), options.getMaxRows(), timeoutMs);
+            executeExclusive(sql, binds, handler, options.toQueryFlags(), options.getSkipRows(), options.getMaxRows(),
+                    options.getVariables(), timeoutMs);
         }
     }
 
@@ -1058,6 +1091,25 @@ public class QwpQueryClient implements QuietCloseable {
     }
 
     /**
+     * Returns the service account the client's queries run as, or {@code null}
+     * when they run as the user the client authenticated as.
+     * {@code ASSUME SERVICE ACCOUNT} and {@code EXIT SERVICE ACCOUNT} change it,
+     * as does {@link #setServiceAccount(String)}. So does the server, when the
+     * user can no longer assume the account: the query that finds out fails,
+     * and the client runs as the user again. The server reports the account
+     * with the last frame of every query, and the client sends it with every
+     * query, so it holds across failover reconnects.
+     * <p>
+     * This needs a server that speaks QWP version 3. On a connection to an older
+     * server, {@code ASSUME SERVICE ACCOUNT} lasts only as long as the
+     * connection, this method does not see it, and a query fails before it is
+     * sent while the client runs as a service account.
+     */
+    public String getServiceAccount() {
+        return serviceAccount;
+    }
+
+    /**
      * Returns {@code true} when the bound connection has latched a terminal
      * transport failure: the server closed it, a protocol fault occurred, or the
      * I/O thread stopped responding. The next {@link #execute} then
@@ -1143,6 +1195,20 @@ public class QwpQueryClient implements QuietCloseable {
     @TestOnly
     public void setBeforeCloseHookForTest(Runnable hook) {
         beforeCloseHook = hook;
+    }
+
+    /**
+     * Runs the client's next queries as the given service account, as
+     * {@code ASSUME SERVICE ACCOUNT} does, or, with {@code null} or an empty
+     * name, as the user the client authenticated as, as
+     * {@code EXIT SERVICE ACCOUNT} does. The server checks the account with the
+     * next query: when the user may not assume it, that query fails, and the
+     * client runs as the user again. See {@link #getServiceAccount()}.
+     *
+     * @param serviceAccount name of the service account, looked up verbatim
+     */
+    public void setServiceAccount(String serviceAccount) {
+        this.serviceAccount = serviceAccount == null || serviceAccount.isEmpty() ? null : serviceAccount;
     }
 
     /**
@@ -1537,14 +1603,15 @@ public class QwpQueryClient implements QuietCloseable {
      * Reports a failure that {@code execute()} detected itself, rather than one
      * the server sent: a failed reconnect, an exhausted failover, a stop
      * request, a bind error. Every such failure goes through this method, so it
-     * reaches the position-aware
-     * {@link QwpColumnBatchHandler#onError(long, byte, String, int)}, as the
-     * server's errors do, and a handler that overrides only that overload sees
-     * them all. The failure does not come from the SQL text, so its position is
-     * {@link QwpEgressMsgKind#NO_ERROR_POSITION}.
+     * reaches the source-aware
+     * {@link QwpColumnBatchHandler#onError(long, byte, String, int, byte)}, as
+     * the server's errors do, and a handler that overrides only that overload
+     * sees them all. The failure does not come from the SQL text or the
+     * variables, so its position is {@link QwpEgressMsgKind#NO_ERROR_POSITION}
+     * and its source {@link QwpEgressMsgKind#ERROR_SOURCE_SQL}.
      */
     private static void deliverClientError(QwpColumnBatchHandler handler, long requestId, byte status, String message) {
-        handler.onError(requestId, status, message, QwpEgressMsgKind.NO_ERROR_POSITION);
+        handler.onError(requestId, status, message, QwpEgressMsgKind.NO_ERROR_POSITION, QwpEgressMsgKind.ERROR_SOURCE_SQL);
     }
 
     /**
@@ -1581,22 +1648,36 @@ public class QwpQueryClient implements QuietCloseable {
 
     /**
      * Returns the bits of {@code queryFlags} a server with {@code capabilities}
-     * honours: {@link QwpEgressMsgKind#QUERY_FLAG_RESET_DICT} needs
+     * honours on a connection that negotiated QWP {@code version}:
+     * {@link QwpEgressMsgKind#QUERY_FLAG_RESET_DICT} needs
      * {@link QwpEgressMsgKind#CAP_QUERY_FLAGS},
      * {@link QwpEgressMsgKind#QUERY_FLAG_TIMEOUT} needs
-     * {@link QwpEgressMsgKind#CAP_QUERY_TIMEOUT}, and the query-details bits need
-     * {@link QwpEgressMsgKind#CAP_QUERY_DETAILS}.
+     * {@link QwpEgressMsgKind#CAP_QUERY_TIMEOUT}, the query-details bits need
+     * {@link QwpEgressMsgKind#CAP_QUERY_DETAILS}, and of those,
+     * {@link QwpEgressMsgKind#QUERY_FLAG_DESIGNATED_TIMESTAMP} and
+     * {@link QwpEgressMsgKind#QUERY_FLAG_OMIT_BINARY_VALUES} also need
+     * {@link QwpConstants#VERSION_3}, and
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT} and
+     * {@link QwpEgressMsgKind#QUERY_FLAG_VARIABLES} need
+     * {@link QwpEgressMsgKind#CAP_QUERY_FLAGS} and {@link QwpConstants#VERSION_3}.
      */
-    private static long resolveQueryFlags(long queryFlags, int capabilities) {
+    private static long resolveQueryFlags(long queryFlags, int capabilities, int version) {
         long resolved = queryFlags;
         if ((capabilities & QwpEgressMsgKind.CAP_QUERY_FLAGS) == 0) {
-            resolved &= ~QwpEgressMsgKind.QUERY_FLAG_RESET_DICT;
+            resolved &= ~(QwpEgressMsgKind.QUERY_FLAG_RESET_DICT
+                    | QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT
+                    | QwpEgressMsgKind.QUERY_FLAG_VARIABLES);
         }
         if ((capabilities & QwpEgressMsgKind.CAP_QUERY_TIMEOUT) == 0) {
             resolved &= ~QwpEgressMsgKind.QUERY_FLAG_TIMEOUT;
         }
         if ((capabilities & QwpEgressMsgKind.CAP_QUERY_DETAILS) == 0) {
             resolved &= ~QUERY_DETAILS_FLAGS;
+        }
+        if (version < QwpConstants.VERSION_3) {
+            resolved &= ~(VERSION_3_QUERY_FLAGS
+                    | QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT
+                    | QwpEgressMsgKind.QUERY_FLAG_VARIABLES);
         }
         return resolved;
     }
@@ -1646,6 +1727,22 @@ public class QwpQueryClient implements QuietCloseable {
         }
         if (interrupted) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Takes the service account the server reported with the last frame of a
+     * query: the account the connection runs as after it, empty for the user.
+     * Allocates only when the account changes.
+     */
+    private void adoptServiceAccount(CharSequence reported) {
+        if (reported.length() == 0) {
+            serviceAccount = null;
+            return;
+        }
+        final String current = serviceAccount;
+        if (current == null || !current.contentEquals(reported)) {
+            serviceAccount = reported.toString();
         }
     }
 
@@ -1986,6 +2083,9 @@ public class QwpQueryClient implements QuietCloseable {
      * Runs one {@link #execute} at a time on this client. {@code queryFlags} are
      * the {@code query_flags} bits the caller asks for, before
      * {@link #resolveQueryFlags} drops those the server does not advertise.
+     * {@code variables} goes on the wire with
+     * {@link QwpEgressMsgKind#QUERY_FLAG_VARIABLES}; null when the query declares
+     * none.
      */
     private void executeExclusive(
             CharSequence sql,
@@ -1994,6 +2094,7 @@ public class QwpQueryClient implements QuietCloseable {
             long queryFlags,
             long skipRows,
             long maxRows,
+            CharSequence variables,
             long timeoutMs
     ) {
         if (timeoutMs < 0) {
@@ -2010,7 +2111,7 @@ public class QwpQueryClient implements QuietCloseable {
         // is intentionally NOT cleared inside executeOnce().
         pendingCancel = false;
         try {
-            executeImpl(sql, binds, handler, queryFlags, skipRows, maxRows, timeoutMs);
+            executeImpl(sql, binds, handler, queryFlags, skipRows, maxRows, variables, timeoutMs);
         } finally {
             executing.set(false);
         }
@@ -2023,6 +2124,7 @@ public class QwpQueryClient implements QuietCloseable {
             long queryFlags,
             long skipRows,
             long maxRows,
+            CharSequence variables,
             long timeoutMs
     ) {
         if (closedFlag.get() || isShutdownRequested) {
@@ -2065,7 +2167,7 @@ public class QwpQueryClient implements QuietCloseable {
             }
             attempt++;
             FailoverProbeHandler probe = new FailoverProbeHandler(handler);
-            executeOnce(sql, binds, probe, queryFlags, skipRows, maxRows, timeoutMs);
+            executeOnce(sql, binds, probe, queryFlags, skipRows, maxRows, variables, timeoutMs);
             // An interrupted attempt can end without a failover after giving up on a stuck I/O thread.
             if (probe.transportFailureIntercepted || hasTerminalFailure()) {
                 healthTracker.connectionLost();
@@ -2218,6 +2320,7 @@ public class QwpQueryClient implements QuietCloseable {
             long queryFlags,
             long skipRows,
             long maxRows,
+            CharSequence variables,
             long timeoutMs
     ) {
         // Cache the I/O thread reference at entry: close() may null the field while
@@ -2242,12 +2345,17 @@ public class QwpQueryClient implements QuietCloseable {
         // could clear it, and then no flag goes out.
         final QwpServerInfo info = serverInfo;
         final int capabilities = info != null ? info.getCapabilities() : 0;
+        // Read after serverInfo, which the connect publishes after the version.
+        final int version = negotiatedQwpVersion;
         // A server without CAP_QUERY_TIMEOUT never sees the timeout and applies
-        // its own default (see resolveQueryFlags).
-        final long requestedQueryFlags = timeoutMs > 0
+        // its own default (see resolveQueryFlags). Every query names the service
+        // account it runs as, so the account holds whichever connection runs it,
+        // and asks for the account the connection runs as afterwards.
+        final long requestedQueryFlags = (timeoutMs > 0
                 ? queryFlags | QwpEgressMsgKind.QUERY_FLAG_TIMEOUT
-                : queryFlags & ~QwpEgressMsgKind.QUERY_FLAG_TIMEOUT;
-        final long wireQueryFlags = resolveQueryFlags(requestedQueryFlags, capabilities);
+                : queryFlags & ~QwpEgressMsgKind.QUERY_FLAG_TIMEOUT)
+                | QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT;
+        final long wireQueryFlags = resolveQueryFlags(requestedQueryFlags, capabilities, version);
         final long wireTimeoutMs = (wireQueryFlags & QwpEgressMsgKind.QUERY_FLAG_TIMEOUT) != 0 ? timeoutMs : 0L;
         if ((wireQueryFlags & ROW_WINDOW_QUERY_FLAGS) != (queryFlags & ROW_WINDOW_QUERY_FLAGS)) {
             // A server that does not know the row window would stream every
@@ -2255,6 +2363,24 @@ public class QwpQueryClient implements QuietCloseable {
             // on this server, not a transport failure.
             probe.deliverFinal(-1L, "server does not support skipRows and maxRows [capabilities=0x"
                     + Integer.toHexString(capabilities) + "]; they need a server that advertises CAP_QUERY_DETAILS");
+            return;
+        }
+        final String runAs = serviceAccount;
+        if (runAs != null && (wireQueryFlags & QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT) == 0) {
+            // A server that does not read the service account would run the
+            // query as the user. Deterministic on this server, as above.
+            probe.deliverFinal(-1L, "server cannot run the query as service account " + runAs
+                    + " [qwpVersion=" + version + ", capabilities=0x" + Integer.toHexString(capabilities)
+                    + "]; it needs a server that speaks QWP version 3 and advertises CAP_QUERY_FLAGS");
+            return;
+        }
+        if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_VARIABLES) != 0
+                && (wireQueryFlags & QwpEgressMsgKind.QUERY_FLAG_VARIABLES) == 0) {
+            // A server that does not read the variables would run the query
+            // without them. Deterministic on this server, as above.
+            probe.deliverFinal(-1L, "server cannot run the query with variables [qwpVersion=" + version
+                    + ", capabilities=0x" + Integer.toHexString(capabilities)
+                    + "]; they need a server that speaks QWP version 3 and advertises CAP_QUERY_FLAGS");
             return;
         }
         bindValues.reset();
@@ -2293,7 +2419,7 @@ public class QwpQueryClient implements QuietCloseable {
         boolean settled = false;
         try {
             io.submitQuery(sql, requestId, initialCreditBytes, bindValues.count(), bindValues.bufferPtr(), bindValues.bufferLen(),
-                    wireQueryFlags, wireTimeoutMs, skipRows, maxRows);
+                    wireQueryFlags, wireTimeoutMs, skipRows, maxRows, runAs, variables);
             submitted = true;
             boolean isBatchSkipped = false;
             while (true) {
@@ -2308,6 +2434,11 @@ public class QwpQueryClient implements QuietCloseable {
                     // Every other event ends the query on the connection, and the
                     // attempt returns once the switch below handles it.
                     settled = true;
+                }
+                if (ev.hasServiceAccount) {
+                    // Before the handler hears how the query ended, so that it
+                    // sees the account the next query runs as.
+                    adoptServiceAccount(ev.serviceAccount);
                 }
                 try {
                     switch (ev.kind) {
@@ -2338,7 +2469,7 @@ public class QwpQueryClient implements QuietCloseable {
                             return;
                         case QueryEvent.KIND_ERROR:
                             // Includes the server's own STATUS_QUERY_TIMEOUT report.
-                            probe.onError(requestId, ev.errorStatus, ev.errorMessage, ev.errorPosition);
+                            probe.onError(requestId, ev.errorStatus, ev.errorMessage, ev.errorPosition, ev.errorSource);
                             return;
                         case QueryEvent.KIND_TRANSPORT_ERROR:
                             probe.markTransportFailure(requestId, ev.errorStatus, ev.errorMessage);
@@ -2772,6 +2903,11 @@ public class QwpQueryClient implements QuietCloseable {
         @Override
         public void onError(long requestId, byte status, String message, int position) {
             delegate.onError(requestId, status, message, position);
+        }
+
+        @Override
+        public void onError(long requestId, byte status, String message, int position, byte errorSource) {
+            delegate.onError(requestId, status, message, position, errorSource);
         }
 
         @Override

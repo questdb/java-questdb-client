@@ -566,6 +566,12 @@ public final class QueryClientPool implements AutoCloseable {
             // same generation is also dropped and the in-flight handle can no
             // longer drive this worker.
             w.bumpGeneration();
+            // The next borrower's queries name no service account, so a server
+            // that speaks QWP version 3 runs them as the user the pool
+            // authenticates as, whatever this borrower assumed. An older server
+            // keeps an account that SQL assumed for the life of the connection,
+            // see QuestDB.borrowQuery().
+            w.client().setServiceAccount(null);
             w.markIdleAt(System.currentTimeMillis());
             assert !available.contains(w) : "worker already present in available deque on release";
             available.addLast(w);

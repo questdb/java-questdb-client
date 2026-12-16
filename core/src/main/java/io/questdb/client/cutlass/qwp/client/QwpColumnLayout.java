@@ -69,14 +69,24 @@ public class QwpColumnLayout implements QuietCloseable {
     int nonNullCount;
     /**
      * Per-row lookup: {@code nonNullIdx[row]} is the dense index of row {@code row} within
-     * the non-null values, or -1 if the row is NULL. Sized to {@code rowCount}.
-     * Pool-owned; re-used across batches.
+     * the non-null values, or -1 if the row is NULL. At least {@code rowCount} long. For a
+     * column with NULL rows it is {@link #ownedNonNullIdx}; for a NULL column, the table of
+     * -1s the decoder shares between NULL columns, which nothing writes into; for a column
+     * without NULL rows, null until {@link QwpColumnBatch#nonNullIndex(int)} fills in an
+     * identity mapping.
      */
     int[] nonNullIdx;
     /**
      * Absolute payload address of the null bitmap, or 0 if the column has no NULL rows.
      */
     long nullBitmapAddr;
+    /**
+     * The per-row lookup table this layout owns, and the only one it writes:
+     * the decoder fills it for a column with NULL rows. Grows to the largest
+     * batch and is reused across batches. Kept apart from {@link #nonNullIdx}
+     * so the layout never writes into a table that NULL columns share.
+     */
+    int[] ownedNonNullIdx;
     /**
      * STRING / VARCHAR: absolute address of the concatenated UTF-8 bytes (right after the offsets array).
      */

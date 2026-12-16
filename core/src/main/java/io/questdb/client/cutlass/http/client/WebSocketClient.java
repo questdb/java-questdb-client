@@ -29,6 +29,7 @@ import io.questdb.client.cutlass.auth.CredentialRedaction;
 import io.questdb.client.cutlass.qwp.client.DurableAckTiers;
 import io.questdb.client.cutlass.qwp.client.QwpOwnedByMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpVersionMismatchException;
+import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.cutlass.qwp.websocket.WebSocketCloseCode;
 import io.questdb.client.cutlass.qwp.websocket.WebSocketFrameParser;
 import io.questdb.client.cutlass.qwp.websocket.WebSocketOpcode;
@@ -1612,15 +1613,17 @@ public abstract class WebSocketClient implements QuietCloseable {
         }
 
         // Extract X-QWP-Version (optional, defaults to 1 if absent).
-        // Reject a server-advertised version outside [1, qwpMaxVersion]: this
-        // is per-endpoint, not cluster-wide (a rolling upgrade can leave one
+        // Reject a server-advertised version the client does not speak: one
+        // outside [1, qwpMaxVersion], or version 2, which QuestDB 9.4.0 to
+        // 9.4.2 negotiate for an earlier query wire format. This is
+        // per-endpoint, not cluster-wide (a rolling upgrade can leave one
         // node ahead of or behind its peers), so the connect loop classifies
         // it as a transport error and walks to the next host. The typed
         // QwpVersionMismatchException lets the cursor send loop's terminal
         // classifier match by instanceof rather than message sniffing; see
         // failover.md §6.
         serverQwpVersion = extractQwpVersion(response);
-        if (serverQwpVersion < 1 || serverQwpVersion > qwpMaxVersion) {
+        if (!QwpConstants.isSupportedVersion(serverQwpVersion, qwpMaxVersion)) {
             throw new QwpVersionMismatchException(serverQwpVersion, qwpMaxVersion);
         }
 

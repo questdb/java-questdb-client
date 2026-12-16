@@ -43,23 +43,54 @@ import java.util.List;
 
 /**
  * Decoding of the trailers the query-details flags add to the terminator
- * frames: {@code row_count} and the statistics block on {@code RESULT_END},
- * the statistics block on {@code EXEC_DONE}, and {@code position} on
- * {@code QUERY_ERROR}. The frames are built byte by byte in the layout of the
- * server's {@code QwpEgressFrameWriter}, and decoded through the same static
- * decoders the I/O thread runs, with the flags the request carried.
+ * frames: {@code row_count}, the statistics block and
+ * {@code designated_timestamp} on {@code RESULT_END}, the statistics block on
+ * {@code EXEC_DONE}, and {@code position} on {@code QUERY_ERROR}, and the
+ * {@code service_account} that {@code QUERY_FLAG_SERVICE_ACCOUNT} adds to all
+ * three. The frames are built byte by byte in the layout of the server's
+ * {@code QwpEgressFrameWriter}, and decoded through the same static decoders
+ * the I/O thread runs, with the flags the request carried.
  */
 public class QwpEgressTerminatorDecodeTest {
+    // an empty name, as for the user, an ASCII name, a name of 2-, 3- and 4-byte
+    // UTF-8 characters, and one of 200 bytes, whose length takes a 2-byte varint
+    private static final String[] SERVICE_ACCOUNTS = {"", "sa", "s\u00e9rvice_\u20ac_\uD834\uDD1E", repeat('n', 200)};
+    private static final int SERVICE_ACCOUNT = QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT;
+    private static final int VARIABLES = QwpEgressMsgKind.QUERY_FLAG_VARIABLES;
     private static final int ALL_FLAGS = QwpEgressMsgKind.QUERY_FLAG_RESET_DICT
             | QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION
             | QwpEgressMsgKind.QUERY_FLAG_STATS
             | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS
             | QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS
-            | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS;
+            | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS
+            | QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP;
+    private static final int DESIGNATED_TIMESTAMP = QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP;
+    // the flags of the trailers RESULT_END can carry
+    private static final int RESULT_END_TRAILER_FLAGS = QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS
+            | QwpEgressMsgKind.QUERY_FLAG_STATS
+            | DESIGNATED_TIMESTAMP;
     private static final int PRELUDE = QwpConstants.HEADER_SIZE + 1 + 8;
     private static final long[] VARINT_VALUES = {
             0, 1, 127, 128, 16_383, 16_384, 1_000_000_000L, Long.MAX_VALUE - 1, Long.MAX_VALUE
     };
+
+    @Test
+    public void testExecDoneCarriesNoDesignatedTimestamp() throws Exception {
+        // a statement produces no rows: the statistics follow rows_affected,
+        // and a frame without trailers is whole, whatever the flags
+        TestUtils.assertMemoryLeak(() -> {
+            byte[] withStats = QwpEgressFrames.execDone(3, 2, 30).stats(11, 22, 0, 44, 1).toFrame();
+            QueryEvent ev = decodeExecDone(withStats, DESIGNATED_TIMESTAMP | QwpEgressMsgKind.QUERY_FLAG_STATS);
+            Assert.assertEquals(30, ev.rowsAffected);
+            assertStats(ev.details, 11, 22, 0, 44, true);
+            Assert.assertFalse(ev.details.hasDesignatedTimestampIndex());
+            Assert.assertEquals(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, ev.details.getDesignatedTimestampIndex());
+
+            ev = decodeExecDone(QwpEgressFrames.execDone(3, 2, 30).toFrame(), DESIGNATED_TIMESTAMP);
+            Assert.assertEquals(30, ev.rowsAffected);
+            RecordingQueryHandler.assertNoDetails(ev.details);
+        });
+    }
 
     @Test
     public void testExecDoneCarriesNoRowCount() throws Exception {
@@ -225,6 +256,99 @@ public class QwpEgressTerminatorDecodeTest {
     }
 
     @Test
+    public void testQueryErrorSource() throws Exception {
+        // the last trailer, after the position and the service account
+        TestUtils.assertMemoryLeak(() -> {
+            final int position = QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION;
+            for (byte source : new byte[]{QwpEgressMsgKind.ERROR_SOURCE_SQL, QwpEgressMsgKind.ERROR_SOURCE_VARIABLES}) {
+                for (long flags : new long[]{VARIABLES, VARIABLES | position, VARIABLES | SERVICE_ACCOUNT,
+                        VARIABLES | position | SERVICE_ACCOUNT}) {
+                    QwpEgressFrames.Body body = QwpEgressFrames.queryError(7, WebSocketResponse.STATUS_PARSE_ERROR, "unexpected token [)]");
+                    if ((flags & position) != 0) {
+                        body.i32(9);
+                    }
+                    if ((flags & SERVICE_ACCOUNT) != 0) {
+                        body.serviceAccount("sa");
+                    }
+                    QueryEvent ev = decodeError(body.u8(source).toFrame(), flags);
+                    String what = "flags=0x" + Long.toHexString(flags) + ", source=" + source;
+                    Assert.assertEquals(what, QueryEvent.KIND_ERROR, ev.kind);
+                    Assert.assertEquals(what, WebSocketResponse.STATUS_PARSE_ERROR, ev.errorStatus);
+                    Assert.assertEquals(what, "unexpected token [)]", ev.errorMessage);
+                    Assert.assertEquals(what, (flags & position) != 0 ? 9 : QwpEgressMsgKind.NO_ERROR_POSITION, ev.errorPosition);
+                    Assert.assertEquals(what, (flags & SERVICE_ACCOUNT) != 0, ev.hasServiceAccount);
+                    Assert.assertEquals(what, source, ev.errorSource);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testQueryErrorSourceIgnoredWhenNotRequested() throws Exception {
+        // a request without variables gets no trailer to read, and bytes after
+        // the known fields are ignored
+        TestUtils.assertMemoryLeak(() -> {
+            QueryEvent ev = decodeError(QwpEgressFrames.queryError(7, WebSocketResponse.STATUS_PARSE_ERROR, "boom")
+                    .i32(3).u8(QwpEgressMsgKind.ERROR_SOURCE_VARIABLES).toFrame(), QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION);
+            Assert.assertEquals(3, ev.errorPosition);
+            Assert.assertEquals(QwpEgressMsgKind.ERROR_SOURCE_SQL, ev.errorSource);
+            ev = decodeError(QwpEgressFrames.queryError(7, WebSocketResponse.STATUS_PARSE_ERROR, "boom")
+                    .serviceAccount("sa").u8(QwpEgressMsgKind.ERROR_SOURCE_VARIABLES).toFrame(), SERVICE_ACCOUNT);
+            Assert.assertTrue(ev.hasServiceAccount);
+            Assert.assertEquals(QwpEgressMsgKind.ERROR_SOURCE_SQL, ev.errorSource);
+        });
+    }
+
+    @Test
+    public void testQueryErrorSourceMalformed() throws Exception {
+        // a QUERY_ERROR that leaves the trailer out, or names a source the
+        // request cannot have, reports the defect as the error, keeping what the
+        // server said
+        TestUtils.assertMemoryLeak(() -> {
+            // {trailer bytes after the service account, the defect}
+            Object[][] cases = {
+                    {new byte[]{}, "QUERY_ERROR frame truncated before error_source"},
+                    {new byte[]{2}, "QUERY_ERROR error_source out of range: 2"},
+                    {new byte[]{0x7F}, "QUERY_ERROR error_source out of range: 127"},
+                    {new byte[]{(byte) 0x80}, "QUERY_ERROR error_source out of range: -128"},
+                    {new byte[]{(byte) 0xFF}, "QUERY_ERROR error_source out of range: -1"},
+            };
+            for (Object[] c : cases) {
+                byte[] frame = QwpEgressFrames.queryError(7, WebSocketResponse.STATUS_PARSE_ERROR, "boom")
+                        .i32(4).serviceAccount("sa").bytes((byte[]) c[0]).toFrame();
+                QueryEvent ev = decodeError(frame, VARIABLES | SERVICE_ACCOUNT | QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION);
+                Assert.assertEquals(WebSocketResponse.STATUS_INTERNAL_ERROR, ev.errorStatus);
+                Assert.assertEquals(c[1] + " [status=5, message=boom]", ev.errorMessage);
+                Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION, ev.errorPosition);
+                Assert.assertEquals(QwpEgressMsgKind.ERROR_SOURCE_SQL, ev.errorSource);
+                Assert.assertFalse(ev.hasServiceAccount);
+            }
+            // with no other trailer ahead of it
+            QueryEvent ev = decodeError(QwpEgressFrames.queryError(7, WebSocketResponse.STATUS_PARSE_ERROR, "boom")
+                    .u8(3).toFrame(), VARIABLES);
+            Assert.assertEquals(WebSocketResponse.STATUS_INTERNAL_ERROR, ev.errorStatus);
+            Assert.assertEquals("QUERY_ERROR error_source out of range: 3 [status=5, message=boom]", ev.errorMessage);
+        });
+    }
+
+    @Test
+    public void testQueryErrorSourceMissingFromBaselineError() throws Exception {
+        // the server answers a request whose flags it could not read with the
+        // baseline frame, which ends with its message
+        TestUtils.assertMemoryLeak(() -> {
+            String message = "Phase 1 egress supports a single in-flight query per connection";
+            byte[] frame = QwpEgressFrames.queryError(5, WebSocketResponse.STATUS_PARSE_ERROR, message).toFrame();
+            for (long flags : new long[]{VARIABLES, VARIABLES | SERVICE_ACCOUNT | QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION}) {
+                QueryEvent ev = decodeError(frame, flags);
+                Assert.assertEquals(WebSocketResponse.STATUS_PARSE_ERROR, ev.errorStatus);
+                Assert.assertEquals(message, ev.errorMessage);
+                Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION, ev.errorPosition);
+                Assert.assertEquals(QwpEgressMsgKind.ERROR_SOURCE_SQL, ev.errorSource);
+            }
+        });
+    }
+
+    @Test
     public void testQueryErrorTrailerIgnoredWhenNotRequested() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             byte[] frame = QwpEgressFrames.queryError(5, WebSocketResponse.STATUS_PARSE_ERROR, "[14] table does not exist")
@@ -258,6 +382,36 @@ public class QwpEgressTerminatorDecodeTest {
     }
 
     @Test
+    public void testResultEndDesignatedTimestamp() throws Exception {
+        // a column index, or NO_DESIGNATED_TIMESTAMP for a result without one
+        TestUtils.assertMemoryLeak(() -> {
+            for (int index : new int[]{QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, 0, 1, 255, 256, QwpConstants.MAX_COLUMNS_PER_TABLE - 1}) {
+                byte[] frame = QwpEgressFrames.resultEnd(7, 0, 5).i32(index).toFrame();
+                QueryEvent ev = decodeResultEnd(frame, DESIGNATED_TIMESTAMP);
+                Assert.assertEquals(QueryEvent.KIND_END, ev.kind);
+                Assert.assertEquals(5, ev.totalRows);
+                Assert.assertTrue(ev.details.hasDesignatedTimestampIndex());
+                Assert.assertEquals(index, ev.details.getDesignatedTimestampIndex());
+                Assert.assertFalse(ev.details.hasRowCount());
+                Assert.assertFalse(ev.details.hasStats());
+                Assert.assertEquals("QwpQueryDetails{designatedTimestampIndex=" + index + '}', ev.details.toString());
+            }
+        });
+    }
+
+    @Test
+    public void testResultEndDesignatedTimestampOutOfRange() throws Exception {
+        // a result has at most MAX_COLUMNS_PER_TABLE columns, and -1 is the only
+        // index that names none
+        TestUtils.assertMemoryLeak(() -> {
+            for (int index : new int[]{-2, QwpConstants.MAX_COLUMNS_PER_TABLE, Integer.MIN_VALUE, Integer.MAX_VALUE}) {
+                byte[] frame = QwpEgressFrames.resultEnd(7, 0, 5).i32(index).toFrame();
+                assertDecodeFails("RESULT_END designated_timestamp out of range: " + index, frame, DESIGNATED_TIMESTAMP, false);
+            }
+        });
+    }
+
+    @Test
     public void testResultEndRowCount() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             for (long rowCount : VARINT_VALUES) {
@@ -276,7 +430,8 @@ public class QwpEgressTerminatorDecodeTest {
     public void testResultEndRowCountThenStats() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             byte[] frame = QwpEgressFrames.resultEnd(7, 2, 50).varint(100).stats(1_500, 900_000, 300, 0, 0).toFrame();
-            for (long flags : new long[]{QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | QwpEgressMsgKind.QUERY_FLAG_STATS, ALL_FLAGS}) {
+            // the flags that add no RESULT_END trailer leave the decode alone
+            for (long flags : new long[]{QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | QwpEgressMsgKind.QUERY_FLAG_STATS, ALL_FLAGS & ~DESIGNATED_TIMESTAMP}) {
                 QueryEvent ev = decodeResultEnd(frame, flags);
                 Assert.assertEquals(50, ev.totalRows);
                 Assert.assertTrue(ev.details.hasRowCount());
@@ -285,6 +440,41 @@ public class QwpEgressTerminatorDecodeTest {
                 Assert.assertEquals("QwpQueryDetails{rowCount=100, compileNanos=1500, executeNanos=900000, "
                         + "countNanos=300, clientWaitNanos=0, jitCompiled=false}", ev.details.toString());
             }
+        });
+    }
+
+    @Test
+    public void testResultEndRowCountThenStatsThenDesignatedTimestamp() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            byte[] frame = QwpEgressFrames.resultEnd(7, 2, 50).varint(100).stats(1_500, 900_000, 300, 0, 0).i32(2).toFrame();
+            for (long flags : new long[]{RESULT_END_TRAILER_FLAGS, ALL_FLAGS}) {
+                QueryEvent ev = decodeResultEnd(frame, flags);
+                Assert.assertEquals(50, ev.totalRows);
+                Assert.assertTrue(ev.details.hasRowCount());
+                Assert.assertEquals(100, ev.details.getRowCount());
+                assertStats(ev.details, 1_500, 900_000, 300, 0, false);
+                Assert.assertTrue(ev.details.hasDesignatedTimestampIndex());
+                Assert.assertEquals(2, ev.details.getDesignatedTimestampIndex());
+                Assert.assertEquals("QwpQueryDetails{rowCount=100, compileNanos=1500, executeNanos=900000, "
+                        + "countNanos=300, clientWaitNanos=0, jitCompiled=false, designatedTimestampIndex=2}", ev.details.toString());
+            }
+
+            // the statistics, then the designated timestamp, without a row count
+            frame = QwpEgressFrames.resultEnd(7, 0, 5).stats(1, 2, 3, 4, 1).i32(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP).toFrame();
+            QueryEvent ev = decodeResultEnd(frame, QwpEgressMsgKind.QUERY_FLAG_STATS | DESIGNATED_TIMESTAMP);
+            Assert.assertFalse(ev.details.hasRowCount());
+            assertStats(ev.details, 1, 2, 3, 4, true);
+            Assert.assertEquals(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, ev.details.getDesignatedTimestampIndex());
+            Assert.assertEquals("QwpQueryDetails{compileNanos=1, executeNanos=2, countNanos=3, clientWaitNanos=4, "
+                    + "jitCompiled=true, designatedTimestampIndex=-1}", ev.details.toString());
+
+            // the row count, then the designated timestamp, without statistics
+            frame = QwpEgressFrames.resultEnd(7, 0, 5).varint(9).i32(0).toFrame();
+            ev = decodeResultEnd(frame, QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | DESIGNATED_TIMESTAMP);
+            Assert.assertEquals(9, ev.details.getRowCount());
+            Assert.assertFalse(ev.details.hasStats());
+            Assert.assertEquals(0, ev.details.getDesignatedTimestampIndex());
+            Assert.assertEquals("QwpQueryDetails{rowCount=9, designatedTimestampIndex=0}", ev.details.toString());
         });
     }
 
@@ -325,8 +515,8 @@ public class QwpEgressTerminatorDecodeTest {
             appendField(body, fields, "total_rows", b -> b.varint(16_384));
             appendField(body, fields, "row_count", b -> b.varint(1_000_000));
             appendStatsFields(body, fields);
-            assertTruncatedAtEveryByte(body.toFrame(), fields, "RESULT_END",
-                    QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | QwpEgressMsgKind.QUERY_FLAG_STATS, false);
+            appendField(body, fields, "designated_timestamp", b -> b.i32(1));
+            assertTruncatedAtEveryByte(body.toFrame(), fields, "RESULT_END", RESULT_END_TRAILER_FLAGS, false);
         });
     }
 
@@ -367,9 +557,9 @@ public class QwpEgressTerminatorDecodeTest {
     public void testResultEndWithoutFlagsIgnoresTrailers() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             byte[] baseline = QwpEgressFrames.resultEnd(7, 2, 30).toFrame();
-            byte[] withTrailers = QwpEgressFrames.resultEnd(7, 2, 30).varint(100).stats(1, 2, 3, 4, 1).toFrame();
+            byte[] withTrailers = QwpEgressFrames.resultEnd(7, 2, 30).varint(100).stats(1, 2, 3, 4, 1).i32(1).toFrame();
             for (byte[] frame : new byte[][]{baseline, withTrailers}) {
-                for (long flags : new long[]{0, ALL_FLAGS & ~(QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS | QwpEgressMsgKind.QUERY_FLAG_STATS)}) {
+                for (long flags : new long[]{0, ALL_FLAGS & ~RESULT_END_TRAILER_FLAGS}) {
                     QueryEvent ev = decodeResultEnd(frame, flags);
                     Assert.assertEquals(QueryEvent.KIND_END, ev.kind);
                     Assert.assertEquals(30, ev.totalRows);
@@ -380,6 +570,114 @@ public class QwpEgressTerminatorDecodeTest {
             QueryEvent ev = decodeResultEnd(withTrailers, QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS);
             Assert.assertEquals(100, ev.details.getRowCount());
             Assert.assertFalse(ev.details.hasStats());
+        });
+    }
+
+    @Test
+    public void testServiceAccountEndsEveryTerminator() throws Exception {
+        // the last trailer of each, after those of the other flags
+        TestUtils.assertMemoryLeak(() -> {
+            for (String account : SERVICE_ACCOUNTS) {
+                byte[] end = QwpEgressFrames.resultEnd(7, 0, 5).varint(10).stats(1, 2, 3, 4, 0).i32(1)
+                        .serviceAccount(account).toFrame();
+                QueryEvent ev = decodeResultEnd(end, RESULT_END_TRAILER_FLAGS | SERVICE_ACCOUNT);
+                Assert.assertEquals(10, ev.details.getRowCount());
+                Assert.assertEquals(1, ev.details.getDesignatedTimestampIndex());
+                Assert.assertTrue(ev.hasServiceAccount);
+                TestUtils.assertEquals(account, ev.serviceAccount);
+
+                byte[] done = QwpEgressFrames.execDone(7, 2, 30).stats(1, 2, 3, 4, 0).serviceAccount(account).toFrame();
+                ev = decodeExecDone(done, QwpEgressMsgKind.QUERY_FLAG_STATS | SERVICE_ACCOUNT);
+                Assert.assertEquals(30, ev.rowsAffected);
+                Assert.assertTrue(ev.details.hasStats());
+                Assert.assertTrue(ev.hasServiceAccount);
+                TestUtils.assertEquals(account, ev.serviceAccount);
+
+                // with and without the position ahead of it
+                byte[] error = QwpEgressFrames.queryError(7, WebSocketResponse.STATUS_PARSE_ERROR, "Invalid column: nope")
+                        .i32(7).serviceAccount(account).toFrame();
+                ev = decodeError(error, QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION | SERVICE_ACCOUNT);
+                Assert.assertEquals(WebSocketResponse.STATUS_PARSE_ERROR, ev.errorStatus);
+                Assert.assertEquals("Invalid column: nope", ev.errorMessage);
+                Assert.assertEquals(7, ev.errorPosition);
+                Assert.assertTrue(ev.hasServiceAccount);
+                TestUtils.assertEquals(account, ev.serviceAccount);
+
+                error = QwpEgressFrames.queryError(7, WebSocketResponse.STATUS_SECURITY_ERROR, "Access denied")
+                        .serviceAccount(account).toFrame();
+                ev = decodeError(error, SERVICE_ACCOUNT);
+                Assert.assertEquals(WebSocketResponse.STATUS_SECURITY_ERROR, ev.errorStatus);
+                Assert.assertEquals("Access denied", ev.errorMessage);
+                Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION, ev.errorPosition);
+                Assert.assertTrue(ev.hasServiceAccount);
+                TestUtils.assertEquals(account, ev.serviceAccount);
+            }
+        });
+    }
+
+    @Test
+    public void testServiceAccountIgnoredWhenNotRequested() throws Exception {
+        // a request without the flag gets no trailer to read, and bytes after
+        // the known fields are ignored
+        TestUtils.assertMemoryLeak(() -> {
+            QueryEvent ev = decodeResultEnd(QwpEgressFrames.resultEnd(7, 0, 5).serviceAccount("sa").toFrame(), 0);
+            Assert.assertFalse(ev.hasServiceAccount);
+            Assert.assertEquals(0, ev.serviceAccount.length());
+            ev = decodeExecDone(QwpEgressFrames.execDone(7, 2, 30).serviceAccount("sa").toFrame(), 0);
+            Assert.assertFalse(ev.hasServiceAccount);
+            ev = decodeError(QwpEgressFrames.queryError(7, WebSocketResponse.STATUS_PARSE_ERROR, "boom")
+                    .i32(3).serviceAccount("sa").toFrame(), QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION);
+            Assert.assertEquals(3, ev.errorPosition);
+            Assert.assertFalse(ev.hasServiceAccount);
+        });
+    }
+
+    @Test
+    public void testServiceAccountMalformed() throws Exception {
+        // a service_account cut short, or that is not UTF-8, breaks the stream:
+        // the client cannot tell which account its next query runs as
+        TestUtils.assertMemoryLeak(() -> {
+            // {trailer bytes, the field the error names}
+            Object[][] cases = {
+                    {new byte[]{}, "truncated mid service_account length varint"},
+                    {new byte[]{(byte) 0x80}, "truncated mid service_account length varint"},
+                    {new byte[]{3, 's', 'a'}, "truncated mid service_account"},
+                    {new byte[]{2, 's', (byte) 0x80}, "service_account is not valid UTF-8"},
+            };
+            for (Object[] c : cases) {
+                byte[] trailer = (byte[]) c[0];
+                String suffix = (String) c[1];
+                String frameSuffix = suffix.startsWith("truncated") ? " frame " + suffix : " " + suffix;
+                assertDecodeFails("RESULT_END" + frameSuffix,
+                        QwpEgressFrames.resultEnd(7, 0, 5).bytes(trailer).toFrame(), SERVICE_ACCOUNT, false);
+                assertDecodeFails("EXEC_DONE" + frameSuffix,
+                        QwpEgressFrames.execDone(7, 2, 30).bytes(trailer).toFrame(), SERVICE_ACCOUNT, true);
+                if (trailer.length > 0) {
+                    // QUERY_ERROR reports the defect as the error, keeping what the server said
+                    QueryEvent ev = decodeError(QwpEgressFrames.queryError(7, WebSocketResponse.STATUS_PARSE_ERROR, "boom")
+                            .bytes(trailer).toFrame(), SERVICE_ACCOUNT);
+                    Assert.assertEquals(WebSocketResponse.STATUS_INTERNAL_ERROR, ev.errorStatus);
+                    Assert.assertEquals("QUERY_ERROR" + frameSuffix + " [status=5, message=boom]", ev.errorMessage);
+                    Assert.assertFalse(ev.hasServiceAccount);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testServiceAccountMissingFromBaselineError() throws Exception {
+        // the server answers a request whose flags it could not read with the
+        // baseline frame: it reports no account, as the request changed nothing
+        TestUtils.assertMemoryLeak(() -> {
+            String message = "Phase 1 egress supports a single in-flight query per connection";
+            byte[] frame = QwpEgressFrames.queryError(5, WebSocketResponse.STATUS_PARSE_ERROR, message).toFrame();
+            for (long flags : new long[]{SERVICE_ACCOUNT, SERVICE_ACCOUNT | QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION}) {
+                QueryEvent ev = decodeError(frame, flags);
+                Assert.assertEquals(WebSocketResponse.STATUS_PARSE_ERROR, ev.errorStatus);
+                Assert.assertEquals(message, ev.errorMessage);
+                Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION, ev.errorPosition);
+                Assert.assertFalse(ev.hasServiceAccount);
+            }
         });
     }
 
@@ -457,8 +755,16 @@ public class QwpEgressTerminatorDecodeTest {
         Assert.assertEquals(PRELUDE + fields.size(), frame.length);
         for (int len = PRELUDE; len < frame.length; len++) {
             String field = fields.get(len - PRELUDE);
-            boolean isByteField = "op_type".equals(field) || "stats_flags".equals(field);
-            String expected = frameName + " frame truncated " + (isByteField ? "before " + field : "mid " + field + " varint");
+            String expected;
+            if ("op_type".equals(field) || "stats_flags".equals(field)) {
+                expected = frameName + " frame truncated before " + field;
+            } else if ("designated_timestamp".equals(field)) {
+                // a fixed-width i32: cut before its first byte, or inside it
+                boolean isFirstByte = !field.equals(fields.get(len - PRELUDE - 1));
+                expected = frameName + " frame truncated " + (isFirstByte ? "before " : "mid ") + field;
+            } else {
+                expected = frameName + " frame truncated mid " + field + " varint";
+            }
             assertDecodeFails(expected, Arrays.copyOf(frame, len), flags, isExecDone);
         }
         // the whole frame decodes
@@ -538,6 +844,12 @@ public class QwpEgressTerminatorDecodeTest {
             }
         }
         return body.u8(0);
+    }
+
+    private static String repeat(char c, int count) {
+        char[] chars = new char[count];
+        Arrays.fill(chars, c);
+        return new String(chars);
     }
 
     private static long toNative(byte[] frame) {
