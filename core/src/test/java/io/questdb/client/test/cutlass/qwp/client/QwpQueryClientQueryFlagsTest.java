@@ -307,6 +307,40 @@ public class QwpQueryClientQueryFlagsTest {
         Assert.assertEquals(10, r.maxRows);
     }
 
+    @Test
+    public void testTimeoutGoesAheadOfTheRowWindow() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (QwpEgressMockServer server = new QwpEgressMockServer(
+                    ALL_CAPABILITIES | QwpEgressMsgKind.CAP_QUERY_TIMEOUT, QwpQueryClientQueryFlagsTest::execDone);
+                 QwpQueryClient client = newClient(server)) {
+                client.connect();
+                // The server gets the timeout as given, up to the largest one: a
+                // time left that the client counted down would never come back as
+                // Long.MAX_VALUE.
+                final long[] timeouts = {30_000, Long.MAX_VALUE - 1, Long.MAX_VALUE};
+                RecordingQueryHandler handler = new RecordingQueryHandler();
+                for (long timeoutMs : timeouts) {
+                    client.execute(SQL, null, handler, new QwpQueryOptions().skipRows(300).maxRows(16_384), timeoutMs);
+                }
+                Assert.assertEquals("the queries must complete", timeouts.length, handler.execDoneCount);
+                server.assertNoFailure();
+                List<QwpEgressFrames.QueryRequest> requests = server.getRequests();
+                Assert.assertEquals(timeouts.length, requests.size());
+                for (int i = 0; i < timeouts.length; i++) {
+                    QwpEgressFrames.QueryRequest r = requests.get(i);
+                    Assert.assertEquals(QwpEgressMsgKind.QUERY_FLAG_TIMEOUT | QwpEgressMsgKind.QUERY_FLAG_SKIP_ROWS
+                            | QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS, r.queryFlags);
+                    // fields follow the flags in ascending order of their bits:
+                    // timeout_ms, skip_rows, max_rows
+                    Assert.assertEquals(timeouts[i], r.timeoutMs);
+                    Assert.assertEquals(300, r.skipRows);
+                    Assert.assertEquals(16_384, r.maxRows);
+                    Assert.assertEquals(0, r.trailingBytes);
+                }
+            }
+        });
+    }
+
     /**
      * Each capability and each query flag is a bit of its own, and the query
      * details leave alone the per-query timeout bits that released clients

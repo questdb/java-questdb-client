@@ -84,10 +84,26 @@ final class QueryImpl {
     private final QueryWorker worker;
     private final QwpBindSetter wireBinds = this::applyBinds;
     private final WrappingHandler wrappingHandler = new WrappingHandler();
+    // Set when this lease cancels its current submission; cleared by submit().
+    // applyBinds() re-applies it from inside execute(), so a cancel issued while
+    // the submission still waits for the worker is not lost. See requestCancel().
+    private volatile boolean cancelRequested;
     private volatile boolean done = true;
     private volatile String resultMessage;
     private volatile int resultPosition = QwpEgressMsgKind.NO_ERROR_POSITION;
     private volatile byte resultStatus;
+    // Counts submit() calls. Written under doneLock; volatile so runOn() can read
+    // it without the lock. Lets runOn() tell its own submission from a later one,
+    // see signalUnexpected(long, Throwable).
+    private volatile long submissionSeq;
+    // Stamped by submit() for the worker thread: the timeout the query sends to
+    // the server (0 = none, the server's default applies). Published by
+    // worker.dispatch().
+    private long submitTimeoutMillis;
+    // Query timeout set on this handle, in milliseconds: -1 = the pooled client's
+    // default (query_timeout_ms), 0 = none. Kept across submits like the other
+    // builder state; abandon() and resetForBorrow() restore -1.
+    private long timeoutMillis = -1;
     private volatile Throwable unexpectedError;
     private QwpBindSetter userBinds;
     private QwpColumnBatchHandler userHandler;
@@ -106,6 +122,7 @@ final class QueryImpl {
         userHandler = null;
         options.clear();
         sqlBuffer.clear();
+        timeoutMillis = -1;
     }
 
     void await(long gen) throws InterruptedException {
@@ -189,6 +206,12 @@ final class QueryImpl {
                 return;
             }
         }
+        // A connection that failed -- the server closed it, or the client gave
+        // up on a stuck I/O thread -- must not go back to the pool.
+        if (worker.client().hasTerminalFailure()) {
+            worker.discardFromPool(gen);
+            return;
+        }
         worker.releaseToPool(gen);
     }
 
@@ -232,6 +255,29 @@ final class QueryImpl {
         sqlBuffer.put(sql);
     }
 
+    /**
+     * Records that the current submission was cancelled. Called by
+     * {@link QueryWorker#cancelInFlight()} under the pool lock, after the lease
+     * generation was validated, so a stale handle cannot mark a later borrower's
+     * query. Needed because {@code execute()} starts by clearing the client's
+     * cancel latch: a cancel that lands while the submission still waits for the
+     * worker -- for instance while the worker thread is still returning from the
+     * previous query's {@code runOn()} -- would otherwise be dropped.
+     */
+    void requestCancel() {
+        cancelRequested = true;
+    }
+
+    void setTimeout(long gen, long timeout, TimeUnit unit) {
+        checkLive(gen);
+        if (timeout < 0) {
+            throw new IllegalArgumentException("timeout must be >= 0");
+        }
+        long millis = unit.toMillis(timeout);
+        // A positive timeout below one millisecond must not round down to "none".
+        this.timeoutMillis = millis == 0 && timeout > 0 ? 1 : millis;
+    }
+
     void submit(long gen) {
         checkLive(gen);
         if (sqlBuffer.length() == 0) {
@@ -243,11 +289,14 @@ final class QueryImpl {
         if (!done) {
             throw new IllegalStateException("a previous submit() is still in flight; await the Completion first");
         }
+        submitTimeoutMillis = timeoutMillis >= 0 ? timeoutMillis : worker.client().getQueryTimeoutMs();
+        cancelRequested = false;
         // Reset terminal state under the lock so a stale signal from a prior
         // run can't be observed by the upcoming await().
         doneLock.lock();
         try {
             done = false;
+            submissionSeq++;
             resultStatus = 0;
             resultMessage = null;
             resultPosition = QwpEgressMsgKind.NO_ERROR_POSITION;
@@ -259,7 +308,19 @@ final class QueryImpl {
         worker.dispatch(this);
     }
 
+    private static String describe(Throwable t) {
+        String message = t.getMessage();
+        return message != null ? message : t.getClass().getSimpleName();
+    }
+
     private void applyBinds(QwpBindValues binds) {
+        // Runs inside execute() after it cleared the client's cancel latch for
+        // this query, and before the request is sent: set the latch again if the
+        // lease cancelled the submission meanwhile, so the query goes out with
+        // its CANCEL right behind it.
+        if (cancelRequested) {
+            worker.client().cancel();
+        }
         QwpBindSetter setter = userBinds;
         if (setter != null) {
             setter.apply(binds);
@@ -337,6 +398,29 @@ final class QueryImpl {
         }
     }
 
+    /**
+     * Signals an error that escaped the run of {@code submission}, unless a later
+     * {@link #submit} has taken that submission's place. A run can end with an
+     * exception after it signalled its outcome: when a terminal handler callback
+     * throws, {@link WrappingHandler} signals the outcome before the exception
+     * leaves {@code execute()}, and the caller, already released, may have
+     * submitted again meanwhile. That exception must not become the newer submission's outcome.
+     * The check and the signal share {@code doneLock}, which {@code submit()}
+     * takes to start a submission.
+     */
+    private void signalUnexpected(long submission, Throwable t) {
+        // getMessage() may be user code: run it before taking the lock submit() needs.
+        final String message = describe(t);
+        doneLock.lock();
+        try {
+            if (submission == submissionSeq) {
+                signalDone((byte) 0, message, t);
+            }
+        } finally {
+            doneLock.unlock();
+        }
+    }
+
     private void throwIfFailed() {
         Throwable unexpected = unexpectedError;
         if (unexpected != null) {
@@ -352,14 +436,18 @@ final class QueryImpl {
      * {@link QueryWorker#lease()} when {@link QuestDBImpl#borrowQuery()} hands a
      * freshly stamped {@link QueryLease} out, so each borrow starts from the
      * documented "reset to empty" contract on {@link io.questdb.client.Query}.
-     * The leased worker is idle at this point (just acquired from the pool), so
-     * the reset is unconditional.
+     * The reset is unconditional: the worker was just acquired from the pool, so
+     * its previous job, if any, is past its terminal callback and can no longer
+     * change this state -- even while the worker thread is still returning from
+     * that job's {@code runOn()}.
      */
     void resetForBorrow() {
         userBinds = null;
         userHandler = null;
         options.clear();
         sqlBuffer.clear();
+        timeoutMillis = -1;
+        cancelRequested = false;
         resultStatus = 0;
         resultMessage = null;
         resultPosition = QwpEgressMsgKind.NO_ERROR_POSITION;
@@ -368,15 +456,22 @@ final class QueryImpl {
     }
 
     void runOn(QwpQueryClient client) {
+        // The submission this run executes. No later submit() can happen before
+        // the run signals this one's outcome, so the value is stable until then.
+        final long submission = submissionSeq;
         // Pass the StringSink directly as a CharSequence -- the wire encoder
         // reads chars and writes UTF-8 bytes straight into the send buffer.
         // The query reads sqlBuffer, the binds and the handler while it runs;
         // the Query contract tells the caller not to change them before
-        // await() returns, but nothing enforces it. The options come from
-        // submittedOptions instead, which submit() filled: execute() reads them
-        // once, when it starts, and options() may change the handle's options
-        // for the next query meanwhile.
-        client.execute(sqlBuffer, wireBinds, wrappingHandler, submittedOptions);
+        // await() returns, but nothing enforces it. The options come from submittedOptions
+        // instead, which submit() filled: execute() reads them once, when it
+        // starts, and options() may change the handle's options for the next
+        // query meanwhile.
+        try {
+            client.execute(sqlBuffer, wireBinds, wrappingHandler, submittedOptions, submitTimeoutMillis);
+        } catch (Throwable t) {
+            signalUnexpected(submission, t);
+        }
     }
 
     /**
@@ -384,7 +479,7 @@ final class QueryImpl {
      * exception escaping {@code execute()} before any handler callback).
      */
     void signalUnexpected(Throwable t) {
-        signalDone((byte) 0, t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName(), t);
+        signalDone((byte) 0, describe(t), t);
     }
 
     private final class WrappingHandler implements QwpColumnBatchHandler {
