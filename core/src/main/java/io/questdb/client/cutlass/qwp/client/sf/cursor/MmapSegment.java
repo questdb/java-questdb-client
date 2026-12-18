@@ -50,7 +50,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>
  * On-disk layout — header and frame format:
  * <pre>
- *   [u32 magic 'SF01'] [u8 ver=1] [u8 flags]   [u16 reserved=0]
+ *   [u32 magic 'SF01'] [u8 ver=1|2] [u8 flags] [u16 reserved=0]
  *   [u64 baseSeq]      [u64 createdMicros]                        24-byte header
  *   frame, frame, ...                                              each frame:
  *                                                                  [u32 crc32c]
@@ -73,6 +73,14 @@ public final class MmapSegment implements QuietCloseable {
     public static final int HEADER_SIZE = 24;
     public static final byte MANIFEST_REQUIRED_FLAG = 1;
     public static final byte VERSION = 1;
+    /**
+     * Segment format version stamped when a segment carries a QWP rollback
+     * control frame. The on-disk byte layout is identical to {@link #VERSION};
+     * bumping the version byte makes older builds that predate rollback frame
+     * handling refuse the slot intact instead of replaying the rollback frame
+     * as an empty deferred frame to a server without rollback support.
+     */
+    public static final byte VERSION_ROLLBACK = 2;
     private static final Logger LOG = LoggerFactory.getLogger(MmapSegment.class);
     // Deduplicates the process-wide "mlock refused" warning: the refusal is a
     // soft downgrade (see syncPublished) and must not spam the log once per
@@ -533,6 +541,46 @@ public final class MmapSegment implements QuietCloseable {
         syncHeader();
     }
 
+    /**
+     * On-disk segment format version from header byte 4 ({@link #VERSION} or
+     * {@link #VERSION_ROLLBACK}).
+     */
+    public byte version() {
+        return Unsafe.getUnsafe().getByte(mmapAddress + 4);
+    }
+
+    /**
+     * Stamps {@link #VERSION_ROLLBACK} into header byte 4 without syncing yet.
+     * Used on the rotation path so {@link #syncHeader()} covers both the
+     * rebased sequence and the version bump in a single barrier.
+     */
+    void setRollbackVersion() {
+        if (memoryBacked) {
+            Unsafe.getUnsafe().putByte(mmapAddress + 4, VERSION_ROLLBACK);
+            return;
+        }
+        if (Unsafe.getUnsafe().getByte(mmapAddress + 4) == VERSION_ROLLBACK && headerDurable) {
+            return;
+        }
+        headerDurable = false;
+        Unsafe.getUnsafe().putByte(mmapAddress + 4, VERSION_ROLLBACK);
+    }
+
+    /**
+     * Marks this segment as carrying a QWP rollback control frame by stamping
+     * {@link #VERSION_ROLLBACK} into header byte 4 and durably syncing the
+     * header before the frame is written. Keyed on both the version byte and
+     * {@link #headerDurable}: after a failed barrier, a retry re-stamps byte 4
+     * (re-dirtying page 0) and re-runs {@link #syncHeader()}. Producer thread
+     * only.
+     */
+    void markRollbackVersion() {
+        setRollbackVersion();
+        if (!memoryBacked && !headerDurable) {
+            syncHeader();
+        }
+    }
+
     void syncHeader() {
         if (memoryBacked) {
             return;
@@ -916,7 +964,7 @@ public final class MmapSegment implements QuietCloseable {
                         "bad magic in " + path + ": 0x" + Integer.toHexString(magic));
             }
             byte version = reader.getByte(4L);
-            if (version != VERSION) {
+            if (version != VERSION && version != VERSION_ROLLBACK) {
                 // Deliberately NOT the corruption subtype: an unsupported
                 // version is a well-formed segment written by a different
                 // client build (e.g. after a downgrade). Quarantine-renaming

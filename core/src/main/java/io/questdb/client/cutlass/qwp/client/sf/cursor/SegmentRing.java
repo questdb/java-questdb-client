@@ -1032,6 +1032,13 @@ public final class SegmentRing implements QuietCloseable {
         checkDurability();
         MmapSegment target = active;
         boolean rotated = false;
+        boolean isRollback = CursorWebSocketSendLoop.isRollbackFrame(payloadAddr, payloadLen);
+        if (isRollback && target.capacityRemaining() >= payloadLen) {
+            // Bump and durably sync header version to VERSION_ROLLBACK before writing the
+            // rollback frame so a crash or failed barrier can never leave a rollback frame
+            // inside a v1 segment that an older client build would accept and replay.
+            target.markRollbackVersion();
+        }
         if (target.tryWrite(payloadAddr, payloadLen) == -1L) {
             // Active is full. Reject an oversized payload before rotating: a
             // fresh segment would make exactly this check, and rotating first
@@ -1076,7 +1083,10 @@ public final class SegmentRing implements QuietCloseable {
                 if (spare.baseSeq() != actualBase) {
                     spare.rebaseSeq(actualBase);
                 }
-                if (manifest != null && !spare.isHeaderDurable()) {
+                if (isRollback) {
+                    spare.setRollbackVersion();
+                }
+                if ((manifest != null || isRollback) && !spare.isHeaderDurable()) {
                     spare.syncHeader();
                 }
             } catch (Throwable t) {

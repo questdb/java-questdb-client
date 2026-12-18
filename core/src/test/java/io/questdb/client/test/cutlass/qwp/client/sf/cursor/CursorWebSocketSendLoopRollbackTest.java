@@ -34,12 +34,17 @@ import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainer;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorWebSocketSendLoop;
+import io.questdb.client.cutlass.qwp.client.sf.cursor.MmapSegment;
+import io.questdb.client.cutlass.qwp.client.sf.cursor.MmapSegmentException;
+import io.questdb.client.cutlass.qwp.client.sf.cursor.SegmentRing;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.cutlass.qwp.websocket.WebSocketCloseCode;
 import io.questdb.client.network.PlainSocketFactory;
+import io.questdb.client.std.FilesFacade;
 import io.questdb.client.std.MemoryTag;
 import io.questdb.client.std.Rnd;
 import io.questdb.client.std.Unsafe;
+import io.questdb.client.test.tools.DelegatingFilesFacade;
 import io.questdb.client.test.tools.TestUtils;
 import io.questdb.client.test.tools.TestWebSocketClient;
 import org.junit.Assert;
@@ -47,13 +52,19 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.io.File;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
@@ -197,6 +208,159 @@ public class CursorWebSocketSendLoopRollbackTest {
                 Assert.assertEquals(2, clientCount(clients));
             }
         });
+    }
+
+    @Test
+    public void testRollbackAfterSegmentRotationMarksOnlyReceivingSegment() throws Exception {
+        // Two deferred frames fill segment 0 completely; the rollback frame rotates into
+        // segment 1. Segment 0 holds no rollback frame and stays v1; segment 1 receives the
+        // rollback frame and is marked v2 so older builds refuse the slot intact.
+        int dataFrameBytes = MmapSegment.FRAME_HEADER_SIZE + QwpConstants.HEADER_SIZE + 4;
+        long segmentSize = MmapSegment.HEADER_SIZE + 2L * dataFrameBytes;
+        String dir = temporaryFolder.newFolder("rollback-rotate").getAbsolutePath();
+        TestUtils.assertMemoryLeak(() -> {
+            try (CursorSendEngine engine = new CursorSendEngine(dir, segmentSize)) {
+                appendDeferred(engine, 1);
+                appendDeferred(engine, 2);
+                appendRollback(engine);
+                appendCommit(engine, 3);
+            }
+            List<File> segments = sortedSegmentFiles(dir);
+            Assert.assertEquals(2, segments.size());
+            Assert.assertEquals("predecessor without rollback stays v1",
+                    MmapSegment.VERSION, readSegmentVersion(segments.get(0)));
+            Assert.assertEquals("segment receiving rollback must be bumped past v1",
+                    MmapSegment.VERSION_ROLLBACK, readSegmentVersion(segments.get(1)));
+
+            try (CursorSendEngine engine = new CursorSendEngine(dir, segmentSize)) {
+                Assert.assertTrue(engine.wasRecoveredFromDisk());
+                ServerModel server = new ServerModel();
+                List<ModelClient> clients = new ArrayList<>();
+                runToAck(engine, newLoop(engine, server, clients, false), 3L);
+                Assert.assertEquals(Arrays.asList("0:D1", "0:D2", "1:C3"), server.received());
+                Assert.assertEquals(Collections.singletonList("C3"), server.committed());
+            }
+        });
+    }
+
+    @Test
+    public void testRollbackFrameBumpsSegmentVersionToRejectV1Readers() throws Exception {
+        String rollbackDir = temporaryFolder.newFolder("rollback-v2").getAbsolutePath();
+        String normalDir = temporaryFolder.newFolder("normal-v1").getAbsolutePath();
+        TestUtils.assertMemoryLeak(() -> {
+            try (CursorSendEngine engine = new CursorSendEngine(normalDir, SEGMENT_SIZE_BYTES)) {
+                appendDeferred(engine, 1);
+                appendCommit(engine, 2);
+            }
+            List<File> normalSegments = sortedSegmentFiles(normalDir);
+            Assert.assertEquals(1, normalSegments.size());
+            Assert.assertEquals("segment without rollback stays v1",
+                    MmapSegment.VERSION, readSegmentVersion(normalSegments.get(0)));
+
+            try (CursorSendEngine engine = new CursorSendEngine(rollbackDir, SEGMENT_SIZE_BYTES)) {
+                appendDeferred(engine, 1);
+                appendRollback(engine);
+                appendCommit(engine, 2);
+            }
+            List<File> rollbackSegments = sortedSegmentFiles(rollbackDir);
+            Assert.assertEquals(1, rollbackSegments.size());
+            Assert.assertEquals("segment with rollback frame must bump version so v1 readers refuse it",
+                    MmapSegment.VERSION_ROLLBACK, readSegmentVersion(rollbackSegments.get(0)));
+
+            try (CursorSendEngine engine = new CursorSendEngine(rollbackDir, SEGMENT_SIZE_BYTES)) {
+                Assert.assertTrue(engine.wasRecoveredFromDisk());
+                ServerModel server = new ServerModel();
+                List<ModelClient> clients = new ArrayList<>();
+                runToAck(engine, newLoop(engine, server, clients, false), 2L);
+                Assert.assertEquals(Arrays.asList("0:D1", "1:C2"), server.received());
+                Assert.assertEquals(Collections.singletonList("C2"), server.committed());
+            }
+        });
+    }
+
+    @Test
+    public void testRollbackHeaderSyncFailurePreventsWritingFrameAndRetriesCleanly() throws Exception {
+        String path = temporaryFolder.newFolder("rollback-sync-fail").getAbsolutePath() + "/sf-initial.sfa";
+        TestUtils.assertMemoryLeak(() -> {
+            AtomicBoolean failFsync = new AtomicBoolean(false);
+            AtomicInteger fsyncCalls = new AtomicInteger();
+            AtomicInteger msyncCalls = new AtomicInteger();
+            FilesFacade ff = new DelegatingFilesFacade() {
+                @Override
+                public int fsync(int fd) {
+                    fsyncCalls.incrementAndGet();
+                    return failFsync.get() ? -1 : super.fsync(fd);
+                }
+
+                @Override
+                public int msync(long addr, long len, boolean async) {
+                    msyncCalls.incrementAndGet();
+                    return super.msync(addr, len, async);
+                }
+            };
+            long rollbackBuf = Unsafe.malloc(QwpConstants.HEADER_SIZE, MemoryTag.NATIVE_DEFAULT);
+            try {
+                Unsafe.getUnsafe().setMemory(rollbackBuf, QwpConstants.HEADER_SIZE, (byte) 0);
+                Unsafe.getUnsafe().putInt(rollbackBuf, QwpConstants.MAGIC_MESSAGE);
+                Unsafe.getUnsafe().putByte(rollbackBuf + 4, QwpConstants.VERSION);
+                Unsafe.getUnsafe().putByte(rollbackBuf + QwpConstants.HEADER_OFFSET_FLAGS,
+                        QwpConstants.ROLLBACK_FRAME_FLAGS);
+
+                try (MmapSegment seg = MmapSegment.create(ff, path, 0L, 4096L);
+                     SegmentRing ring = new SegmentRing(seg, 4096L)) {
+                    failFsync.set(true);
+                    try {
+                        ring.appendOrFsn(rollbackBuf, QwpConstants.HEADER_SIZE);
+                        Assert.fail("expected header sync failure to abort rollback frame append");
+                    } catch (MmapSegmentException expected) {
+                        TestUtils.assertContains(expected.getMessage(), "could not sync segment header");
+                    }
+                    Assert.assertEquals("rollback frame must not be written when header sync fails",
+                            0L, seg.frameCount());
+                    Assert.assertEquals(-1L, ring.publishedFsn());
+                    Assert.assertEquals(1, msyncCalls.get());
+                    Assert.assertEquals(1, fsyncCalls.get());
+
+                    failFsync.set(false);
+                    long fsn = ring.appendOrFsn(rollbackBuf, QwpConstants.HEADER_SIZE);
+                    Assert.assertEquals(0L, fsn);
+                    Assert.assertEquals(1L, seg.frameCount());
+                    Assert.assertEquals("retry must re-run header barrier", 2, msyncCalls.get());
+                    Assert.assertEquals("retry must re-run fsync", 2, fsyncCalls.get());
+
+                    // A second rollback frame into the same already-synced v2 segment needs no extra sync.
+                    long fsn2 = ring.appendOrFsn(rollbackBuf, QwpConstants.HEADER_SIZE);
+                    Assert.assertEquals(1L, fsn2);
+                    Assert.assertEquals(2, fsyncCalls.get());
+                }
+                Assert.assertEquals(MmapSegment.VERSION_ROLLBACK, readSegmentVersion(new File(path)));
+            } finally {
+                Unsafe.free(rollbackBuf, QwpConstants.HEADER_SIZE, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    private static List<File> sortedSegmentFiles(String dir) throws IOException {
+        File[] files = new File(dir).listFiles((d, name) -> name.endsWith(".sfa"));
+        Assert.assertNotNull(files);
+        List<File> segments = new ArrayList<>(Arrays.asList(files));
+        segments.sort((a, b) -> {
+            try {
+                return Long.compare(readSegmentBaseSeq(a), readSegmentBaseSeq(b));
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+        });
+        return segments;
+    }
+
+    private static long readSegmentBaseSeq(File segment) throws IOException {
+        byte[] bytes = Files.readAllBytes(segment.toPath());
+        return ByteBuffer.wrap(bytes, 0, MmapSegment.HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN).getLong(8);
+    }
+
+    private static byte readSegmentVersion(File segment) throws IOException {
+        return Files.readAllBytes(segment.toPath())[4];
     }
 
     @Test

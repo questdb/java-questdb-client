@@ -3323,7 +3323,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     // True only for the rollback control frame (QwpWebSocketEncoder.encodeRollbackMessage):
     // a bare QWP header whose flags byte equals ROLLBACK_FRAME_FLAGS, compared whole as the
     // server matches it.
-    private static boolean isRollbackFrame(long payloadAddr, int payloadLen) {
+    static boolean isRollbackFrame(long payloadAddr, int payloadLen) {
         return payloadLen == QwpConstants.HEADER_SIZE
                 && Unsafe.getUnsafe().getInt(payloadAddr) == QwpConstants.MAGIC_MESSAGE
                 && Unsafe.getUnsafe().getByte(payloadAddr + QwpConstants.HEADER_OFFSET_FLAGS)

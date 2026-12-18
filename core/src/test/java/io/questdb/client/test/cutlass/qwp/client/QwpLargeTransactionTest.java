@@ -52,11 +52,13 @@ import org.junit.Assume;
 import org.junit.Test;
 import org.slf4j.LoggerFactory;
 
+import java.io.File;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -1677,6 +1679,78 @@ public class QwpLargeTransactionTest {
                 assertRolledBackThenCommitted(h);
             }
         });
+    }
+
+    @Test
+    public void testRollbackMarksSfSegmentVersionIncompatibleWithOlderClients() throws Exception {
+        // Older client builds accept v1 SF segments and replay rollback frames verbatim as
+        // empty deferred frames; against a server without rollback support, a later commit
+        // then silently commits the rolled-back rows. Marking rollback-bearing segments with
+        // a version > 1 makes older builds refuse the slot intact.
+        assertMemoryLeak(() -> {
+            String dir = TestUtils.createTmpDir("qwp-rollback-sf-ver-");
+            try {
+                int deadPort = TestPorts.findUnusedPort();
+                String common = "ws::addr=127.0.0.1:" + deadPort
+                        + ";auto_flush_rows=2;initial_connect_retry=async;close_flush_timeout_millis=50;";
+
+                // 1) transaction=on with rollback() -> commit
+                String rollbackSfDir = dir + "/rollback";
+                try (Sender s = Sender.fromConfig(common + "transaction=on;sf_dir=" + rollbackSfDir
+                        + ";sender_id=slot_a;")) {
+                    writeRows(s, "t", 0, 4);
+                    s.rollback();
+                    writeRows(s, "t", 100, 2);
+                    s.flush();
+                } catch (LineSenderException expectedCloseTimeout) {
+                    // Server is down; frames stay unacknowledged on disk.
+                }
+                Assert.assertEquals("rollback() segment must bump version past v1",
+                        MmapSegment.VERSION_ROLLBACK, readOnlySegmentVersion(new File(rollbackSfDir, "slot_a")));
+
+                // 2) Pooled transaction=strict lease close (discardTransactionForReuse) -> commit
+                String strictSfDir = dir + "/strict";
+                try (QuestDB qdb = QuestDB.connect(
+                        "ws::addr=127.0.0.1:" + deadPort
+                                + ";transaction=strict;auto_flush_rows=2;sf_dir=" + strictSfDir
+                                + ";sender_id=slot_b;sender_pool_max=1;lazy_connect=true"
+                                + ";close_flush_timeout_millis=50;")) {
+                    try (Sender lease1 = qdb.borrowSender()) {
+                        writeRows(lease1, "t", 0, 4);
+                        // Closing without flush() discards the open strict transaction.
+                    }
+                    try (Sender lease2 = qdb.borrowSender()) {
+                        writeRows(lease2, "t", 100, 2);
+                        lease2.flush();
+                    }
+                } catch (LineSenderException expectedCloseTimeout) {
+                    // Server is down; frames stay unacknowledged on disk.
+                }
+                Assert.assertEquals("strict discard segment must bump version past v1",
+                        MmapSegment.VERSION_ROLLBACK, readOnlySegmentVersion(new File(strictSfDir, "slot_b-0")));
+
+                // 3) Control: transaction=on without rollback stays v1
+                String normalSfDir = dir + "/normal";
+                try (Sender s = Sender.fromConfig(common + "transaction=on;sf_dir=" + normalSfDir
+                        + ";sender_id=slot_c;")) {
+                    writeRows(s, "t", 0, 4);
+                    s.flush();
+                } catch (LineSenderException expectedCloseTimeout) {
+                    // Server is down; frames stay unacknowledged on disk.
+                }
+                Assert.assertEquals("segment without rollback must stay v1",
+                        MmapSegment.VERSION, readOnlySegmentVersion(new File(normalSfDir, "slot_c")));
+            } finally {
+                TestUtils.removeTmpDirRec(dir);
+            }
+        });
+    }
+
+    private static byte readOnlySegmentVersion(File slotDir) throws IOException {
+        File[] segments = slotDir.listFiles((d, name) -> name.endsWith(".sfa"));
+        Assert.assertNotNull("expected segment files in " + slotDir, segments);
+        Assert.assertEquals("expected single segment in " + slotDir, 1, segments.length);
+        return Files.readAllBytes(segments[0].toPath())[4];
     }
 
     @Test
