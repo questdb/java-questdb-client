@@ -3991,6 +3991,7 @@ public class QwpLargeTransactionTest {
                     Assert.assertEquals(0L, rawBytesRemaining(s));
 
                     revived = start(after, OUTAGE_SPLIT_CAP, port, true);
+                    Assert.assertTrue(after.awaitFrames(fillers));
                     writeRows(s, "t_next", 20_000, 3);
                     s.flush();
                     Assert.assertTrue(s.drain(10_000));
