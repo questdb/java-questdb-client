@@ -57,10 +57,15 @@ import java.util.function.ToIntFunction;
  * Uses plain Java heap buffers - no native memory.
  */
 public class TestWebSocketServer implements Closeable {
+    private static final int DEFAULT_MAX_RECV_BUFFER_SIZE = 64 * 1024 * 1024;
     // Upper bound on how long a connection a handler dropped keeps draining the client, waiting for it to hang
     // up, before its read thread closes the socket anyway. See ClientHandler.lingerThenClose().
     private static final long HANDLER_DROP_LINGER_MILLIS = 5_000;
+    private static final int INITIAL_RECV_BUFFER_SIZE = 65_536;
     private static final Logger LOG = LoggerFactory.getLogger(TestWebSocketServer.class);
+    // Keep socket reads bounded to 8 KiB so tests that rely on trailing pipelined bytes remaining
+    // unread in the kernel receive queue during a handler-initiated drop still exercise that path.
+    private static final int READ_CHUNK_SIZE = 8_192;
     private static final String WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     // Number of upgrades the authorization validator rejected, over the server's lifetime.
     private final AtomicInteger authRejectCount = new AtomicInteger();
@@ -178,6 +183,8 @@ public class TestWebSocketServer implements Closeable {
     // the body's byte length and text/plain. Lets a test send headers that do not describe the body.
     private volatile String rejectBodyContentLength;
     private volatile String rejectBodyContentType;
+    // Per-connection receive buffer cap; recvBuffer starts at INITIAL_RECV_BUFFER_SIZE and grows up to this limit.
+    private volatile int maxRecvBufferSize = DEFAULT_MAX_RECV_BUFFER_SIZE;
 
     public TestWebSocketServer(WebSocketServerHandler handler) throws IOException {
         this(handler, false);
@@ -379,6 +386,18 @@ public class TestWebSocketServer implements Closeable {
      */
     public void setAdvertisedMaxBatchSize(int maxBatchSize) {
         this.advertisedMaxBatchSize = maxBatchSize;
+    }
+
+    /**
+     * Caps the per-connection receive buffer size for subsequent connections.
+     * Defaults to 64 MiB; tests may lower it to exercise frame-too-large and
+     * overflow handling without allocating large payloads.
+     */
+    public void setMaxRecvBufferSize(int maxRecvBufferSize) {
+        if (maxRecvBufferSize < 1024) {
+            throw new IllegalArgumentException("maxRecvBufferSize must be >= 1024");
+        }
+        this.maxRecvBufferSize = maxRecvBufferSize;
     }
 
     /**
@@ -651,7 +670,7 @@ public class TestWebSocketServer implements Closeable {
      * Handles a single WebSocket client connection.
      */
     public class ClientHandler implements Closeable {
-        private final ByteBuffer recvBuffer = ByteBuffer.allocate(65_536).order(ByteOrder.BIG_ENDIAN);
+        private final int maxRecvBufferSize;
         private final AtomicBoolean running = new AtomicBoolean(false);
         private final Socket socket;
         // Set by close() when a handler drops this connection from inside one of its own callbacks, i.e. on the
@@ -663,6 +682,8 @@ public class TestWebSocketServer implements Closeable {
         private volatile boolean isRollbackConfirmed;
         private OutputStream out;
         private Thread readThread;
+        // Always kept in read mode: [position, limit) holds unread wire bytes.
+        private ByteBuffer recvBuffer;
         // Request path from the WebSocket upgrade GET line (e.g. /write/v4,
         // /read/v1). Captured during the handshake so the post-upgrade logic can
         // distinguish ingest from egress connections.
@@ -670,7 +691,10 @@ public class TestWebSocketServer implements Closeable {
 
         ClientHandler(Socket socket) {
             this.socket = socket;
-            recvBuffer.flip(); // start with nothing readable
+            this.maxRecvBufferSize = TestWebSocketServer.this.maxRecvBufferSize;
+            this.recvBuffer = ByteBuffer.allocate(Math.min(INITIAL_RECV_BUFFER_SIZE, this.maxRecvBufferSize))
+                    .order(ByteOrder.BIG_ENDIAN);
+            this.recvBuffer.flip(); // start with nothing readable
         }
 
         /**
@@ -805,8 +829,16 @@ public class TestWebSocketServer implements Closeable {
             }
         }
 
-        private void handleRead() {
-            while (recvBuffer.remaining() >= 2) {
+        private void closeSocketQuietly() {
+            try {
+                socket.close();
+            } catch (IOException e) {
+                // ignore
+            }
+        }
+
+        private boolean handleRead() {
+            while (running.get() && !isClosed && recvBuffer.remaining() >= 2) {
                 recvBuffer.mark();
 
                 int byte0 = recvBuffer.get() & 0xFF;
@@ -816,27 +848,34 @@ public class TestWebSocketServer implements Closeable {
                 boolean isMasked = (byte1 & 0x80) != 0;
                 int lengthField = byte1 & 0x7F;
 
+                int headerSize = 2;
                 long payloadLength;
                 if (lengthField <= 125) {
                     payloadLength = lengthField;
                 } else if (lengthField == 126) {
                     if (recvBuffer.remaining() < 2) {
                         recvBuffer.reset();
-                        return;
+                        return true;
                     }
+                    headerSize = 4;
                     payloadLength = (recvBuffer.get() & 0xFF) << 8 | (recvBuffer.get() & 0xFF);
                 } else {
                     if (recvBuffer.remaining() < 8) {
                         recvBuffer.reset();
-                        return;
+                        return true;
                     }
+                    headerSize = 10;
                     payloadLength = recvBuffer.getLong();
                 }
 
                 int maskKeySize = isMasked ? 4 : 0;
+                if (payloadLength < 0 || payloadLength > maxRecvBufferSize - headerSize - maskKeySize) {
+                    LOG.error("WebSocket frame too large [payloadLength={}, max={}]", payloadLength, maxRecvBufferSize);
+                    return false;
+                }
                 if (recvBuffer.remaining() < maskKeySize + payloadLength) {
                     recvBuffer.reset();
-                    return;
+                    return true;
                 }
 
                 byte[] maskKey = null;
@@ -883,8 +922,42 @@ public class TestWebSocketServer implements Closeable {
                 }
             }
 
-            recvBuffer.compact();
-            recvBuffer.flip();
+            return true;
+        }
+
+        // Ensures recvBuffer has unread bytes shifted to offset 0 (read mode: [0, unread)) and free tail space
+        // for the next socket read, growing up to maxRecvBufferSize when an incomplete frame leaves too little
+        // headroom. Returns false if the buffer is already full at maxRecvBufferSize.
+        private boolean prepareRecvSpace() {
+            int unread = recvBuffer.remaining();
+            if (unread == 0) {
+                recvBuffer.clear();
+                recvBuffer.flip();
+            } else if (recvBuffer.position() > 0) {
+                recvBuffer.compact();
+                recvBuffer.flip();
+            }
+            int free = recvBuffer.capacity() - unread;
+            if (free >= READ_CHUNK_SIZE) {
+                return true;
+            }
+            if (unread >= maxRecvBufferSize) {
+                LOG.error("Receive buffer overflow [buffered={}, max={}]", unread, maxRecvBufferSize);
+                return false;
+            }
+            long target = (long) unread + READ_CHUNK_SIZE;
+            int newCapacity = recvBuffer.capacity();
+            while (newCapacity < target && newCapacity < maxRecvBufferSize) {
+                newCapacity = (int) Math.min((long) newCapacity * 2, maxRecvBufferSize);
+            }
+            if (newCapacity == recvBuffer.capacity()) {
+                return true;
+            }
+            ByteBuffer grown = ByteBuffer.allocate(newCapacity).order(ByteOrder.BIG_ENDIAN);
+            grown.put(recvBuffer);
+            grown.flip();
+            recvBuffer = grown;
+            return true;
         }
 
         // Runs on the read thread once a handler has dropped the connection (see close()). The FIN is already
@@ -1161,12 +1234,15 @@ public class TestWebSocketServer implements Closeable {
                             sendBinary(buildServerInfoFrame(roleByte(advertisedRole), capabilities));
                         }
 
-                        byte[] readBuf = new byte[8192];
-
                         while (running.get() && !isClosed) {
+                            if (!prepareRecvSpace()) {
+                                break;
+                            }
+                            int writePos = recvBuffer.limit();
+                            int toRead = Math.min(READ_CHUNK_SIZE, recvBuffer.capacity() - writePos);
                             int read;
                             try {
-                                read = in.read(readBuf);
+                                read = in.read(recvBuffer.array(), recvBuffer.arrayOffset() + writePos, toRead);
                             } catch (SocketTimeoutException e) {
                                 continue;
                             }
@@ -1174,17 +1250,11 @@ public class TestWebSocketServer implements Closeable {
                                 break;
                             }
 
-                            // append to recvBuffer
-                            recvBuffer.compact();
-                            if (recvBuffer.remaining() < read) {
-                                // should not happen with 64k buffer in tests
-                                LOG.error("Receive buffer overflow");
+                            recvBuffer.limit(writePos + read);
+
+                            if (!handleRead()) {
                                 break;
                             }
-                            recvBuffer.put(readBuf, 0, read);
-                            recvBuffer.flip();
-
-                            handleRead();
                         }
                     } finally {
                         liveConnections.decrementAndGet();
@@ -1193,9 +1263,17 @@ public class TestWebSocketServer implements Closeable {
                     if (running.get()) {
                         LOG.error("Client error", e);
                     }
+                } catch (Throwable t) {
+                    if (running.get()) {
+                        LOG.error("Client handler error", t);
+                    }
+                    throw t;
                 } finally {
+                    recvBuffer = null;
                     if (droppedByHandler) {
                         lingerThenClose();
+                    } else {
+                        closeSocketQuietly();
                     }
                 }
             }, "WebSocket-Client-" + socket.getPort());
