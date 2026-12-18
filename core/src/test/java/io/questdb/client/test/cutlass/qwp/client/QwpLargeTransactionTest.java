@@ -29,10 +29,16 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import io.questdb.client.ConnectionHealth;
+import io.questdb.client.DefaultHttpClientConfiguration;
 import io.questdb.client.LineSenderServerException;
 import io.questdb.client.QuestDB;
 import io.questdb.client.Sender;
+import io.questdb.client.SenderConnectionEvent;
 import io.questdb.client.SenderError;
+import io.questdb.client.cutlass.http.client.WebSocketClient;
+import io.questdb.client.cutlass.http.client.WebSocketClientLinux;
+import io.questdb.client.cutlass.http.client.WebSocketClientOsx;
+import io.questdb.client.cutlass.http.client.WebSocketClientWindows;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.qwp.client.BatchTooLargeForCapException;
 import io.questdb.client.cutlass.qwp.client.QwpConnectionHealthTracker;
@@ -46,6 +52,8 @@ import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.cutlass.qwp.protocol.QwpTableBuffer;
 import io.questdb.client.impl.PooledSender;
 import io.questdb.client.impl.SenderPool;
+import io.questdb.client.network.PlainSocketFactory;
+import io.questdb.client.std.Os;
 import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
@@ -70,6 +78,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -2447,6 +2456,233 @@ public class QwpLargeTransactionTest {
     }
 
     @Test
+    public void testLateSetStrictDuringReconnectWalkNeverRunsStrictOnOldServer() throws Exception {
+        // A late setStrictTransactional(true) racing a foreground reconnect walk to an
+        // older server (no X-QWP-Max-Uncommitted-Rows) must linearize on strictModeLock:
+        // either the walk published the older server's limits first (including before
+        // RECONNECTED fires) and setStrictTransactional(true) throws, or the setter won
+        // first without blocking on connectWalkLock and the walk rejects the older server.
+        assertMemoryLeak(() -> {
+            // 1. Walk wins strictModeLock first: paused at getServerMaxBatchSize() (after
+            // RECONNECTED dispatched). Limits are already updated, so the setter throws.
+            int port = TestPorts.findUnusedPort();
+            TxnServer initial = new TxnServer();
+            TxnServer oldHandler = new TxnServer();
+            TestWebSocketServer oldServer = null;
+            CountDownLatch pausedAfterLock = new CountDownLatch(1);
+            CountDownLatch releaseAfterLock = new CountDownLatch(1);
+            CountDownLatch reconnectedEvent = new CountDownLatch(1);
+            AtomicBoolean armed = new AtomicBoolean(false);
+            try (TestWebSocketServer first = start(initial, CAP, port, true)) {
+                try (QwpWebSocketSender ws = (QwpWebSocketSender) Sender.builder(outageConf(port))
+                        .connectionListener(ev -> {
+                            if (ev.getKind() == SenderConnectionEvent.Kind.RECONNECTED) {
+                                reconnectedEvent.countDown();
+                            }
+                        })
+                        .build()) {
+                    Assert.assertEquals(QwpConstants.DEFAULT_SERVER_MAX_UNCOMMITTED_ROWS,
+                            ws.getServerMaxUncommittedRows());
+                    armed.set(true);
+                    ws.setClientFactoryOverride(() -> newPausingPlainClient(
+                            false, armed, pausedAfterLock, releaseAfterLock));
+
+                    first.close();
+                    oldServer = new TestWebSocketServer(oldHandler, false, null, port);
+                    oldServer.setAdvertisedMaxBatchSize(CAP);
+                    oldServer.start();
+                    Assert.assertTrue(oldServer.awaitStart(5, TimeUnit.SECONDS));
+
+                    Assert.assertTrue("walk must pause at getServerMaxBatchSize()",
+                            pausedAfterLock.await(10, TimeUnit.SECONDS));
+                    Assert.assertTrue("RECONNECTED event must observe updated limits",
+                            reconnectedEvent.await(5, TimeUnit.SECONDS));
+                    Assert.assertEquals(0, ws.getServerMaxUncommittedRows());
+
+                    try {
+                        ws.setStrictTransactional(true);
+                        Assert.fail("late setStrictTransactional(true) must reject the older server");
+                    } catch (QwpStrictTransactionMismatchException e) {
+                        Assert.assertEquals("localhost", e.getHost());
+                        Assert.assertEquals(port, e.getPort());
+                    }
+                    Assert.assertFalse(ws.isStrictTransactional());
+
+                    releaseAfterLock.countDown();
+                    writeRows(ws, "t", 0, 5);
+                    ws.flush();
+                    Assert.assertTrue(ws.drain(5_000));
+                    Assert.assertEquals(1, oldHandler.frames.size());
+                    Assert.assertFalse("frame must remain non-strict", oldHandler.frames.get(0).isStrict());
+                }
+            } finally {
+                releaseAfterLock.countDown();
+                if (oldServer != null) {
+                    oldServer.close();
+                }
+            }
+
+            // 2. Setter wins strictModeLock first: walk is paused inside connectWalk at
+            // getServerMaxUncommittedRows() (holding connectWalkLock, before strictModeLock).
+            // setStrictTransactional(true) must return without blocking on connectWalkLock,
+            // and the walk must then reject the older server and send zero frames to it.
+            int port2 = TestPorts.findUnusedPort();
+            TxnServer initial2 = new TxnServer();
+            TxnServer oldHandler2 = new TxnServer();
+            TxnServer revived2 = new TxnServer();
+            TestWebSocketServer oldServer2 = null;
+            TestWebSocketServer revivedServer2 = null;
+            CountDownLatch pausedBeforeLock = new CountDownLatch(1);
+            CountDownLatch releaseBeforeLock = new CountDownLatch(1);
+            AtomicBoolean armed2 = new AtomicBoolean(false);
+            try (TestWebSocketServer first2 = start(initial2, CAP, port2, true)) {
+                try (QwpWebSocketSender ws = (QwpWebSocketSender) Sender.fromConfig(
+                        outageConf(port2) + "auto_flush_rows=10;")) {
+                    armed2.set(true);
+                    ws.setClientFactoryOverride(() -> newPausingPlainClient(
+                            true, armed2, pausedBeforeLock, releaseBeforeLock));
+
+                    first2.close();
+                    oldServer2 = new TestWebSocketServer(oldHandler2, false, null, port2);
+                    oldServer2.setAdvertisedMaxBatchSize(CAP);
+                    oldServer2.start();
+                    Assert.assertTrue(oldServer2.awaitStart(5, TimeUnit.SECONDS));
+
+                    Assert.assertTrue("walk must pause before strictModeLock",
+                            pausedBeforeLock.await(10, TimeUnit.SECONDS));
+
+                    // Must not deadlock/block on connectWalkLock held by the paused walk.
+                    ws.setStrictTransactional(true);
+                    Assert.assertTrue(ws.isStrictTransactional());
+
+                    releaseBeforeLock.countDown();
+
+                    writeRows(ws, "t", 0, 25);
+                    ws.flush();
+                    long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                    while (oldServer2.upgradeRequestCount() < 2 && System.nanoTime() < deadlineNanos) {
+                        java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+                    }
+                    Assert.assertTrue("walk must reject and keep probing older server",
+                            oldServer2.upgradeRequestCount() >= 2);
+                    Assert.assertEquals("older server must receive zero strict frames",
+                            0, oldHandler2.frames.size());
+
+                    ws.setClientFactoryOverride(null);
+                    oldServer2.close();
+                    oldServer2 = null;
+                    revivedServer2 = start(revived2, CAP, port2, true);
+                    Assert.assertTrue(ws.drain(10_000));
+                }
+            } finally {
+                releaseBeforeLock.countDown();
+                if (oldServer2 != null) {
+                    oldServer2.close();
+                }
+                if (revivedServer2 != null) {
+                    revivedServer2.close();
+                }
+            }
+            Assert.assertEquals("old server must never receive a frame", 0, oldHandler2.frames.size());
+            Assert.assertEquals("DDC", frameKinds(revived2));
+            assertOneTransaction(revived2);
+        });
+    }
+
+    @Test
+    public void testLateSetStrictDuringAsyncInitialConnectNeverRunsStrictOnOldServer() throws Exception {
+        // Same linearization on initial_connect_retry=async before the first handshake
+        // completes: either the walk publishes limits first and the setter throws, or
+        // the setter wins first and the walk latches a startup terminal without sending
+        // any frame to the older server.
+        assertMemoryLeak(() -> {
+            // 1. Walk wins strictModeLock first.
+            int port = TestPorts.findUnusedPort();
+            TxnServer oldHandler = new TxnServer();
+            TestWebSocketServer oldServer = null;
+            CountDownLatch paused = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            AtomicBoolean armed = new AtomicBoolean(true);
+            try {
+                try (QwpWebSocketSender ws = (QwpWebSocketSender) Sender.fromConfig(
+                        outageConf(port) + "initial_connect_retry=async;")) {
+                    ws.setClientFactoryOverride(() -> newPausingPlainClient(false, armed, paused, release));
+                    long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (ws.health().getFailedRounds() < 1 && System.nanoTime() < waitDeadline) {
+                        java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+                    }
+                    oldServer = new TestWebSocketServer(oldHandler, false, null, port);
+                    oldServer.setAdvertisedMaxBatchSize(CAP);
+                    oldServer.start();
+                    Assert.assertTrue(oldServer.awaitStart(5, TimeUnit.SECONDS));
+
+                    Assert.assertTrue(paused.await(10, TimeUnit.SECONDS));
+                    try {
+                        ws.setStrictTransactional(true);
+                        Assert.fail("late setStrictTransactional(true) must reject older server");
+                    } catch (QwpStrictTransactionMismatchException e) {
+                        Assert.assertEquals("localhost", e.getHost());
+                        Assert.assertEquals(port, e.getPort());
+                    }
+                    Assert.assertFalse(ws.isStrictTransactional());
+                    release.countDown();
+                }
+            } finally {
+                release.countDown();
+                if (oldServer != null) {
+                    oldServer.close();
+                }
+            }
+
+            // 2. Setter wins strictModeLock first -> startup terminal, zero frames sent.
+            int port2 = TestPorts.findUnusedPort();
+            TxnServer oldHandler2 = new TxnServer();
+            TestWebSocketServer oldServer2 = null;
+            CountDownLatch paused2 = new CountDownLatch(1);
+            CountDownLatch release2 = new CountDownLatch(1);
+            CountDownLatch errorLatch = new CountDownLatch(1);
+            AtomicBoolean armed2 = new AtomicBoolean(true);
+            AtomicReference<SenderError> receivedError = new AtomicReference<>();
+            try {
+                try (QwpWebSocketSender ws = (QwpWebSocketSender) Sender.builder(
+                                outageConf(port2) + "initial_connect_retry=async;")
+                        .errorHandler(err -> {
+                            receivedError.compareAndSet(null, err);
+                            errorLatch.countDown();
+                        })
+                        .build()) {
+                    ws.setClientFactoryOverride(() -> newPausingPlainClient(true, armed2, paused2, release2));
+                    long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (ws.health().getFailedRounds() < 1 && System.nanoTime() < waitDeadline) {
+                        java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+                    }
+                    oldServer2 = new TestWebSocketServer(oldHandler2, false, null, port2);
+                    oldServer2.setAdvertisedMaxBatchSize(CAP);
+                    oldServer2.start();
+                    Assert.assertTrue(oldServer2.awaitStart(5, TimeUnit.SECONDS));
+
+                    Assert.assertTrue(paused2.await(10, TimeUnit.SECONDS));
+                    ws.setStrictTransactional(true);
+                    release2.countDown();
+
+                    Assert.assertTrue("startup terminal must reach errorHandler",
+                            errorLatch.await(10, TimeUnit.SECONDS));
+                    SenderError err = receivedError.get();
+                    Assert.assertEquals(SenderError.Category.PROTOCOL_VIOLATION, err.getCategory());
+                    Assert.assertEquals(SenderError.Policy.TERMINAL, err.getAppliedPolicy());
+                    TestUtils.assertContains(err.getServerMessage(), "strict-transaction-mismatch");
+                }
+            } finally {
+                release2.countDown();
+                if (oldServer2 != null) {
+                    oldServer2.close();
+                }
+            }
+            Assert.assertEquals("old server must never receive a strict frame", 0, oldHandler2.frames.size());
+        });
+    }
+
+    @Test
     public void testStrictRowLimitDefaultsBeforeFirstConnect() throws Exception {
         assertMemoryLeak(() -> {
             int port = TestPorts.findUnusedPort();
@@ -4227,6 +4463,88 @@ public class QwpLargeTransactionTest {
     private static String outageConf(int port) {
         return "ws::addr=localhost:" + port
                 + ";reconnect_initial_backoff_millis=10;reconnect_max_backoff_millis=50;close_flush_timeout_millis=1000;";
+    }
+
+    // A real platform WebSocketClient that pauses once inside connectWalk(), either just
+    // before strictModeLock (getServerMaxUncommittedRows) or just after strictModeLock
+    // and RECONNECTED dispatch (getServerMaxBatchSize).
+    private static WebSocketClient newPausingPlainClient(
+            boolean pauseBeforeStrictLock,
+            AtomicBoolean armed,
+            CountDownLatch paused,
+            CountDownLatch release
+    ) {
+        Runnable hook = () -> {
+            if (armed.compareAndSet(true, false)) {
+                paused.countDown();
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS)) {
+                        throw new AssertionError("timed out waiting for release");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        switch (Os.type) {
+            case Os.DARWIN:
+            case Os.FREEBSD:
+                return new WebSocketClientOsx(DefaultHttpClientConfiguration.INSTANCE, PlainSocketFactory.INSTANCE) {
+                    @Override
+                    public int getServerMaxBatchSize() {
+                        if (!pauseBeforeStrictLock) {
+                            hook.run();
+                        }
+                        return super.getServerMaxBatchSize();
+                    }
+
+                    @Override
+                    public long getServerMaxUncommittedRows() {
+                        if (pauseBeforeStrictLock) {
+                            hook.run();
+                        }
+                        return super.getServerMaxUncommittedRows();
+                    }
+                };
+            case Os.LINUX:
+                return new WebSocketClientLinux(DefaultHttpClientConfiguration.INSTANCE, PlainSocketFactory.INSTANCE) {
+                    @Override
+                    public int getServerMaxBatchSize() {
+                        if (!pauseBeforeStrictLock) {
+                            hook.run();
+                        }
+                        return super.getServerMaxBatchSize();
+                    }
+
+                    @Override
+                    public long getServerMaxUncommittedRows() {
+                        if (pauseBeforeStrictLock) {
+                            hook.run();
+                        }
+                        return super.getServerMaxUncommittedRows();
+                    }
+                };
+            case Os.WINDOWS:
+                return new WebSocketClientWindows(DefaultHttpClientConfiguration.INSTANCE, PlainSocketFactory.INSTANCE) {
+                    @Override
+                    public int getServerMaxBatchSize() {
+                        if (!pauseBeforeStrictLock) {
+                            hook.run();
+                        }
+                        return super.getServerMaxBatchSize();
+                    }
+
+                    @Override
+                    public long getServerMaxUncommittedRows() {
+                        if (pauseBeforeStrictLock) {
+                            hook.run();
+                        }
+                        return super.getServerMaxUncommittedRows();
+                    }
+                };
+            default:
+                throw new UnsupportedOperationException("Unsupported OS: " + Os.type);
+        }
     }
 
     private static TestWebSocketServer start(TxnServer h, int cap) throws Exception {

@@ -255,6 +255,10 @@ public class QwpWebSocketSender implements Sender {
     // work, and neither the foreground's reconnect nor close() can queue
     // behind a drainer's endpoint walk.
     private final ReentrantLock connectWalkLock = new ReentrantLock();
+    // Serializes foreground post-upgrade strict-server validation + transaction-limit
+    // publication in connectWalk() with setStrictTransactional()/setTransactional(false),
+    // without ever being held across network I/O.
+    private final Object strictModeLock = new Object();
     // Connection health of the FOREGROUND connection (design/qwp-token-provider-spec.md, section 8.4): rounds and
     // upgrades from buildAndConnect, connection loss and terminal failure from the I/O loop, close from close().
     // Background drainer walks never report here.
@@ -733,6 +737,7 @@ public class QwpWebSocketSender implements Sender {
     // X-QWP-Max-Uncommitted-Rows (and therefore predates FLAG_STRICT); false
     // before the first handshake, while the sender cannot know. Guards late
     // calls to setStrictTransactional(true) on an already-connected sender.
+    // Updated under strictModeLock alongside the foreground strict check.
     private volatile boolean isServerStrictUnsupported;
     // True when the server of the last FOREGROUND handshake did not confirm
     // X-QWP-Rollback; false before the first handshake, while the sender cannot know.
@@ -756,6 +761,7 @@ public class QwpWebSocketSender implements Sender {
     // X-QWP-Max-Uncommitted-Rows with QwpStrictTransactionMismatchException.
     // False when strict mode was inferred from having no auto-flush triggers, so
     // older servers connect with a one-time warning and client-side limits.
+    // Updated under strictModeLock; volatile for lock-free reads on background walks.
     private volatile boolean requireStrictServer;
     // Guarded by connectWalkLock (foreground connectWalk only): ensures the
     // older-server strict-mode warning is logged at most once per sender.
@@ -4106,18 +4112,20 @@ public class QwpWebSocketSender implements Sender {
     }
 
     private void setStrictTransactional(boolean strict, boolean requireStrictServer) {
-        if (strict && requireStrictServer && isServerStrictUnsupported) {
-            int idx = currentEndpointIdx;
-            Endpoint ep = idx >= 0 && idx < endpoints.size() ? endpoints.get(idx) : endpoints.get(0);
-            throw new QwpStrictTransactionMismatchException(ep.host, ep.port);
-        }
-        this.strictTransactional = strict;
-        this.requireStrictServer = strict && requireStrictServer;
-        // The server refuses a strict frame that would reach its limit, rather than
-        // commit the transaction in parts.
-        encoder.setStrict(strict);
-        if (strict) {
-            this.transactional = true;
+        synchronized (strictModeLock) {
+            if (strict && requireStrictServer && isServerStrictUnsupported) {
+                int idx = currentEndpointIdx;
+                Endpoint ep = idx >= 0 && idx < endpoints.size() ? endpoints.get(idx) : endpoints.get(0);
+                throw new QwpStrictTransactionMismatchException(ep.host, ep.port);
+            }
+            this.strictTransactional = strict;
+            this.requireStrictServer = strict && requireStrictServer;
+            // The server refuses a strict frame that would reach its limit, rather than
+            // commit the transaction in parts.
+            encoder.setStrict(strict);
+            if (strict) {
+                this.transactional = true;
+            }
         }
     }
 
@@ -4130,11 +4138,15 @@ public class QwpWebSocketSender implements Sender {
      * mode, which refuses rows instead.
      */
     public void setTransactional(boolean transactional) {
-        this.transactional = transactional;
         if (!transactional) {
-            this.strictTransactional = false;
-            this.requireStrictServer = false;
-            encoder.setStrict(false);
+            synchronized (strictModeLock) {
+                this.transactional = false;
+                this.strictTransactional = false;
+                this.requireStrictServer = false;
+                encoder.setStrict(false);
+            }
+        } else {
+            this.transactional = true;
         }
     }
 
@@ -4495,10 +4507,12 @@ public class QwpWebSocketSender implements Sender {
      */
     @TestOnly
     public void applyServerTransactionLimits(long maxUncommittedRows, boolean rollbackEnabled) {
-        serverMaxUncommittedRows = maxUncommittedRows;
-        isServerStrictUnsupported = maxUncommittedRows <= 0;
-        serverRollbackEnabled = rollbackEnabled;
-        isServerRollbackDeclined = !rollbackEnabled;
+        synchronized (strictModeLock) {
+            serverMaxUncommittedRows = maxUncommittedRows;
+            isServerStrictUnsupported = maxUncommittedRows <= 0;
+            serverRollbackEnabled = rollbackEnabled;
+            isServerRollbackDeclined = !rollbackEnabled;
+        }
     }
 
     private void atMicros(long timestampMicros) {
@@ -5004,7 +5018,32 @@ public class QwpWebSocketSender implements Sender {
                     }
                     continue;
                 }
-                if (requireStrictServer && newClient.getServerMaxUncommittedRows() <= 0) {
+                final boolean strictRejected;
+                boolean shouldWarnOldServer = false;
+                int previousLiveIdx = -1;
+                if (background) {
+                    strictRejected = requireStrictServer && newClient.getServerMaxUncommittedRows() <= 0;
+                } else {
+                    final long advertisedMaxUncommittedRows = newClient.getServerMaxUncommittedRows();
+                    final boolean rollbackEnabled = newClient.isServerRollbackEnabled();
+                    synchronized (strictModeLock) {
+                        if (requireStrictServer && advertisedMaxUncommittedRows <= 0) {
+                            strictRejected = true;
+                        } else {
+                            strictRejected = false;
+                            previousLiveIdx = currentEndpointIdx;
+                            currentEndpointIdx = idx;
+                            applyServerTransactionLimits(advertisedMaxUncommittedRows, rollbackEnabled);
+                            if (strictTransactional && !requireStrictServer
+                                    && advertisedMaxUncommittedRows <= 0
+                                    && !isOldServerStrictWarned) {
+                                isOldServerStrictWarned = true;
+                                shouldWarnOldServer = true;
+                            }
+                        }
+                    }
+                }
+                if (strictRejected) {
                     newClient.close();
                     hostTracker.recordRoleReject(idx, false, !background);
                     QwpStrictTransactionMismatchException strictErr =
@@ -5037,8 +5076,6 @@ public class QwpWebSocketSender implements Sender {
                     // the foreground connection-event stream.
                     return newClient;
                 }
-                int previousLiveIdx = currentEndpointIdx;
-                currentEndpointIdx = idx;
                 // Classify the success. CONNECTED only fires once per sender
                 // lifetime; subsequent successes are RECONNECTED (same endpoint
                 // as before) or FAILED_OVER (different endpoint). hasEverConnected
@@ -5070,12 +5107,7 @@ public class QwpWebSocketSender implements Sender {
                 // endpoint's cap; an oversize row then escapes the producer-side
                 // guard and trips a wire-level ws-close[1009] downstream.
                 applyServerBatchSizeLimit(newClient.getServerMaxBatchSize());
-                applyServerTransactionLimits(
-                        newClient.getServerMaxUncommittedRows(), newClient.isServerRollbackEnabled());
-                if (strictTransactional && !requireStrictServer
-                        && newClient.getServerMaxUncommittedRows() <= 0
-                        && !isOldServerStrictWarned) {
-                    isOldServerStrictWarned = true;
+                if (shouldWarnOldServer) {
                     LOG.warn("server does not advertise X-QWP-Max-Uncommitted-Rows [host={}, port={}]; "
                                     + "continuing with client-side strict limits (assuming {} uncommitted rows per table), "
                                     + "but older servers ignore FLAG_STRICT and commit a table in parts if their "
