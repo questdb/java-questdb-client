@@ -841,12 +841,46 @@ public class LineSenderBuilderWebSocketTest extends AbstractTest {
                         .autoFlushBytes(0)
                         .transactional(false),
                 expected);
-        // strictTransactional(false) keeps transactional mode as set: off here.
+        // strictTransactional(false) without transactional(true) leaves
+        // transactional mode off and suppresses the implicit-strict default;
+        // the error names strictTransactional(false) rather than transaction=off.
+        String expectedStrictOff = "auto-flush is off (auto_flush=off, or auto_flush_rows=off and auto_flush_interval=off), "
+                + "which on WebSocket selects strict transactional mode and cannot be combined with "
+                + "strictTransactional(false) without transactional(true); call transactional(true) or turn on an "
+                + "auto-flush trigger";
         assertThrowsAny(
                 Sender.builder(Sender.Transport.WEBSOCKET)
                         .address(LOCALHOST)
                         .disableAutoFlush()
                         .strictTransactional(false),
+                expectedStrictOff);
+        assertThrowsAny(
+                Sender.builder(Sender.Transport.WEBSOCKET)
+                        .address(LOCALHOST)
+                        .strictTransactional(false)
+                        .disableAutoFlush(),
+                expectedStrictOff);
+        assertThrowsAny(
+                Sender.builder(Sender.Transport.WEBSOCKET)
+                        .address(LOCALHOST)
+                        .autoFlushRows(0)
+                        .autoFlushIntervalMillis(Integer.MAX_VALUE)
+                        .strictTransactional(false),
+                expectedStrictOff);
+        // If transactional(false) was also set explicitly, blaming transaction=off stays accurate.
+        assertThrowsAny(
+                Sender.builder(Sender.Transport.WEBSOCKET)
+                        .address(LOCALHOST)
+                        .disableAutoFlush()
+                        .transactional(false)
+                        .strictTransactional(false),
+                expected);
+        assertThrowsAny(
+                Sender.builder(Sender.Transport.WEBSOCKET)
+                        .address(LOCALHOST)
+                        .disableAutoFlush()
+                        .strictTransactional(false)
+                        .transactional(false),
                 expected);
     }
 

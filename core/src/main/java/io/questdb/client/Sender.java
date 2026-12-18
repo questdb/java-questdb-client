@@ -1285,9 +1285,13 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         private int retryTimeoutMillis = PARAMETER_NOT_SET_EXPLICITLY;
         private boolean strictTransactional;
         private boolean transactional;
+        // True once transactional(boolean) or transaction=on/off set
+        // transactional mode explicitly, to distinguish it from
+        // strictTransactional(false) with transactional left at its default.
+        private boolean transactionalSet;
         // True once transaction=... (or transactional()/strictTransactional())
-        // set the mode explicitly, so auto_flush=off can refuse to override an
-        // explicit transaction=off.
+        // set the mode explicitly, so a sender with no auto-flush trigger does
+        // not override it with implicit strict mode.
         private boolean transactionModeSet;
         private String senderId = DEFAULT_SENDER_ID;
         // Per-append deadline for SF appendBlocking spin-then-throw. Used to
@@ -1937,11 +1941,13 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * {@code auto_flush_interval=off}) has the same effect.
          * <p>
          * On WebSocket, a sender with no auto-flush trigger is in strict transactional mode (see
-         * {@link #strictTransactional(boolean)}) unless {@link #transactional(boolean)} selects the mode: rows still go
+         * {@link #strictTransactional(boolean)}) unless {@link #transactional(boolean)} or
+         * {@code strictTransactional(false)} selects the mode: rows still go
          * to the server in frames sized for the connection, so a batch can be any size, but only {@code flush()}
          * commits them, and closing the sender or returning a pooled sender without a flush discards them.
-         * {@code transactional(true)} keeps such a sender non-strict, so closing it commits, and
-         * {@code transactional(false)} cannot be combined with it. Nor can a positive {@link #autoFlushBytes(int)},
+         * {@code transactional(true)} keeps such a sender non-strict, so closing it commits;
+         * {@code transactional(false)} (or {@code strictTransactional(false)} without {@code transactional(true)})
+         * cannot be combined with it. Nor can a positive {@link #autoFlushBytes(int)},
          * which is an auto-flush trigger.
          *
          * @return this instance for method chaining
@@ -2893,11 +2899,12 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * one segment counts only on its sender's share: {@code sf_max_total_bytes}
          * divided by {@code sender_pool_max}, less one segment with {@code sf_dir}.
          * A sender with no auto-flush trigger (see {@link #disableAutoFlush()}) is
-         * in this mode unless {@link #transactional(boolean)} selects the mode.
-         * Explicit {@code transaction=strict} (or calling this method) requires a
-         * server that advertises {@code X-QWP-Max-Uncommitted-Rows} (and honours
-         * {@code FLAG_STRICT}); against an older server the sender fails at connect
-         * with {@link io.questdb.client.cutlass.qwp.client.QwpStrictTransactionMismatchException}
+         * in this mode unless {@link #transactional(boolean)} or
+         * {@code strictTransactional(false)} selects the mode.
+         * Explicit {@code transaction=strict} (or {@code strictTransactional(true)})
+         * requires a server that advertises {@code X-QWP-Max-Uncommitted-Rows} (and
+         * honours {@code FLAG_STRICT}); against an older server the sender fails at
+         * connect with {@link io.questdb.client.cutlass.qwp.client.QwpStrictTransactionMismatchException}
          * rather than risk a silent partial commit (use {@link #transactional(boolean)
          * transaction=on} against older servers). A sender that is strict only
          * because it has no auto-flush trigger connects to older servers with a
@@ -2905,8 +2912,13 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * table).
          * WebSocket transport only.
          *
-         * @param enabled true to enable strict transactional mode; false leaves
+         * @param enabled true to enable strict transactional mode; false disables
+         *                strict mode and suppresses the no-auto-flush-trigger
+         *                default to strict mode while leaving
          *                {@link #transactional(boolean) transactional} mode as set
+         *                (default {@code false}, which cannot be combined with no
+         *                auto-flush trigger unless {@code transactional(true)} is
+         *                also set)
          * @return this instance for method chaining
          */
         public LineSenderBuilder strictTransactional(boolean enabled) {
@@ -2935,9 +2947,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * {@link #strictTransactional(boolean)} to fail instead.
          * <p>
          * A sender with no auto-flush trigger (see {@link #disableAutoFlush()}) is
-         * in strict transactional mode unless this method selects the mode:
-         * {@code true} keeps it in this non-strict mode, and {@code false} cannot
-         * be combined with it.
+         * in strict transactional mode unless this method (or
+         * {@code strictTransactional(false)}) selects the mode: {@code true} keeps
+         * it in this non-strict mode, and {@code false} cannot be combined with it.
          *
          * @param enabled true to enable transactional mode
          * @return this instance for method chaining
@@ -2950,6 +2962,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             if (!enabled) {
                 this.strictTransactional = false;
             }
+            this.transactionalSet = true;
             this.transactionModeSet = true;
             return this;
         }
@@ -5292,10 +5305,16 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 if (transactionModeSet && !transactional && !hasAutoFlushTrigger()) {
                     // Only flush() can commit this sender's rows, and a non-transactional
                     // flush has to fit one frame per table.
+                    if (transactionalSet) {
+                        throw new LineSenderException("auto-flush is off (auto_flush=off, or auto_flush_rows=off and "
+                                + "auto_flush_interval=off), which on WebSocket selects strict transactional mode and "
+                                + "cannot be combined with transaction=off; set transaction=on or turn on an auto-flush "
+                                + "trigger");
+                    }
                     throw new LineSenderException("auto-flush is off (auto_flush=off, or auto_flush_rows=off and "
                             + "auto_flush_interval=off), which on WebSocket selects strict transactional mode and "
-                            + "cannot be combined with transaction=off; set transaction=on or turn on an auto-flush "
-                            + "trigger");
+                            + "cannot be combined with strictTransactional(false) without transactional(true); call "
+                            + "transactional(true) or turn on an auto-flush trigger");
                 }
                 if ((sfDurability == SfDurability.FLUSH || sfDurability == SfDurability.APPEND)) {
                     throw new LineSenderException(
