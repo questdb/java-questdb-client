@@ -274,9 +274,10 @@ public class QwpWebSocketSender implements Sender {
     private final ObjList<CharSequence> flushTableNames = new ObjList<>();
     // The tables that received a row since the last successful flush, in first-row
     // order, each listed once (QwpTableBuffer.isListedPending() guards the add).
-    // collectNonEmptyTables() walks this instead of every table the sender has seen.
-    // Cleared, together with the flags, only when a flush succeeds or finds nothing
-    // to ship, so a flush that throws before publishing leaves it for the retry.
+    // collectNonEmptyTables() and discardPendingRows() walk this instead of every
+    // table the sender has seen. Cleared, together with the flags, when a flush
+    // succeeds or finds nothing to ship, or when discardPendingRows() discards the
+    // batch, so a flush that throws before publishing leaves it for the retry.
     private final ObjList<QwpTableBuffer> pendingTables = new ObjList<>();
     private final IntList splitFrameBodyBytes = new IntList();
     private final CharSequenceObjHashMap<QwpTableBuffer> tableBuffers;
@@ -3711,13 +3712,16 @@ public class QwpWebSocketSender implements Sender {
     }
 
     private void discardPendingRows() {
-        // Reset ALL table buffers, not just the current one
-        ObjList<CharSequence> keys = tableBuffers.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            QwpTableBuffer buf = tableBuffers.get(keys.getQuick(i));
-            if (buf != null) {
-                buf.reset();
-            }
+        // Reset only tables with pending rows and any table with an in-progress row,
+        // rather than walking every table the sender has ever written.
+        for (int i = 0, n = pendingTables.size(); i < n; i++) {
+            QwpTableBuffer buf = pendingTables.getQuick(i);
+            buf.reset();
+            buf.setListedPending(false);
+        }
+        pendingTables.setPos(0);
+        if (currentTableBuffer != null && currentTableBuffer.hasInProgressRow()) {
+            currentTableBuffer.reset();
         }
         // Drop the batch's symbol watermark along with the rows that raised it. A
         // later flush encodes the delta section as

@@ -43,6 +43,7 @@ import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.MmapSegment;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.SegmentBudget;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
+import io.questdb.client.cutlass.qwp.protocol.QwpTableBuffer;
 import io.questdb.client.impl.PooledSender;
 import io.questdb.client.impl.SenderPool;
 import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
@@ -717,6 +718,133 @@ public class QwpLargeTransactionTest {
                 Assert.assertEquals(1, h.frames.size());
                 Assert.assertTrue(h.frames.get(0).isCommit());
                 Assert.assertEquals(1, server.upgradeRequestCount());
+            }
+        });
+    }
+
+    @Test
+    public void testPooledStrictLeaseCloseResetsOnlyDirtyTables() throws Exception {
+        // Returning a strict pooled lease must not walk and reset every historical
+        // table in tableBuffers, while still resetting pending tables, any in-progress
+        // row on the current table, and clearing the selected table for the next borrower.
+        assertMemoryLeak(() -> {
+            TxnServer h = new TxnServer();
+            try (TestWebSocketServer server = start(h, CAP)) {
+                String config = conf(server)
+                        + "auto_flush_rows=off;auto_flush_interval=off;"
+                        + "sender_pool_min=1;sender_pool_max=1;query_pool_min=0;";
+                try (QuestDB db = QuestDB.connect(config)) {
+                    Sender setup = db.borrowSender();
+                    QwpWebSocketSender ws = (QwpWebSocketSender) ((PooledSender) setup).getDelegateForTesting();
+                    Assert.assertTrue(ws.isStrictTransactional());
+                    setup.table("t_untouched").longColumn("v", 1).atNow();
+                    setup.table("t_dirty").longColumn("v", 2).atNow();
+                    setup.flush();
+                    Assert.assertTrue(setup.drain(5_000));
+                    QwpTableBuffer untouched = ws.getTableBuffer("t_untouched");
+                    QwpTableBuffer dirty = ws.getTableBuffer("t_dirty");
+                    setup.close();
+
+                    // Plant a sentinel directly into t_untouched's column without listing
+                    // it in pendingTables or marking an in-progress row: a full tableBuffers
+                    // walk would reset it back to 0, whereas resetting only dirty tables
+                    // leaves it intact.
+                    untouched.getColumn(0).addLong(42L);
+                    Assert.assertEquals(1, untouched.getColumn(0).getSize());
+                    try {
+                        // 1) Empty return after selecting a table: untouched buffer is not reset,
+                        // and the selected table is cleared so the next borrower must call table().
+                        Sender lease = db.borrowSender();
+                        lease.table("t_dirty");
+                        lease.close();
+                        Assert.assertEquals(1, untouched.getColumn(0).getSize());
+
+                        Sender next = db.borrowSender();
+                        try {
+                            next.longColumn("v", 10);
+                            Assert.fail("expected table() to be required for the next borrower");
+                        } catch (LineSenderException expected) {
+                            Assert.assertTrue(expected.getMessage().contains("table()"));
+                        }
+
+                        // 2) Dirty return with pending rows on one table: resets t_dirty and clears
+                        // its listedPending flag, without touching t_untouched.
+                        next.table("t_dirty").longColumn("v", 11).atNow();
+                        next.table("t_dirty").longColumn("v", 12).atNow();
+                        Assert.assertTrue(dirty.isListedPending());
+                        next.close();
+                        Assert.assertEquals(1, untouched.getColumn(0).getSize());
+                        Assert.assertEquals(0, dirty.getRowCount());
+                        Assert.assertFalse(dirty.isListedPending());
+
+                        // 3) Return with only an in-progress row on a table not in pendingTables:
+                        // discards the partial row without touching t_untouched.
+                        Sender partial = db.borrowSender();
+                        partial.table("t_partial").longColumn("v", 99);
+                        partial.close();
+                        Assert.assertEquals(1, untouched.getColumn(0).getSize());
+                        QwpTableBuffer partialBuf = ws.getTableBuffer("t_partial");
+                        Assert.assertEquals(0, partialBuf.getRowCount());
+                        Assert.assertFalse(partialBuf.hasInProgressRow());
+                        Assert.assertEquals(0, partialBuf.getColumn(0).getSize());
+                    } finally {
+                        untouched.reset();
+                    }
+
+                    // 4) Subsequent write to the previously discarded table re-lists and flushes.
+                    Sender after = db.borrowSender();
+                    after.table("t_dirty").longColumn("v", 13).atNow();
+                    after.flush();
+                    Assert.assertTrue(after.drain(5_000));
+                    after.close();
+                }
+                Assert.assertEquals(2, h.commitFrames());
+                Assert.assertEquals(0, h.rollbackFrames());
+            }
+        });
+    }
+
+    @Test
+    public void testPooledStrictLeaseCloseReclaimsCancelledSymbolsAndRollsBackDeferred() throws Exception {
+        // When pendingRowCount == 0 and no row is in progress, returning a strict
+        // pooled lease must still reclaim unsent symbols left by cancelRow() and
+        // roll back any deferred frames already published to the server.
+        assertMemoryLeak(() -> {
+            TxnServer h = new TxnServer();
+            try (TestWebSocketServer server = start(h, CAP)) {
+                server.setRollbackSupported(true);
+                String config = conf(server)
+                        + "transaction=strict;auto_flush_rows=10;auto_flush_bytes=off;auto_flush_interval=off;"
+                        + "sender_pool_min=1;sender_pool_max=1;query_pool_min=0;";
+                try (QuestDB db = QuestDB.connect(config)) {
+                    Sender lease = db.borrowSender();
+                    QwpWebSocketSender ws = (QwpWebSocketSender) ((PooledSender) lease).getDelegateForTesting();
+                    lease.table("t_sym").symbol("s", "committed_sym").atNow();
+                    lease.flush();
+                    Assert.assertTrue(lease.drain(5_000));
+                    int committedDictSize = ws.getGlobalSymbolDictionaryForTest().size();
+                    Assert.assertEquals(1, committedDictSize);
+
+                    // Register a new symbol on a row, then cancelRow() before closing the lease:
+                    // pendingRowCount is 0 and no row is in progress, yet the unsent symbol must
+                    // be reclaimed on return.
+                    lease.table("t_sym").symbol("s", "abandoned_sym");
+                    lease.cancelRow();
+                    Assert.assertEquals(2, ws.getGlobalSymbolDictionaryForTest().size());
+                    lease.close();
+                    Assert.assertEquals(committedDictSize, ws.getGlobalSymbolDictionaryForTest().size());
+
+                    // Auto-flush exactly 10 rows into a deferred frame so pendingRowCount returns
+                    // to 0 with no in-progress row, then return the lease without flush(): the open
+                    // server-side transaction must still be rolled back.
+                    Sender deferred = db.borrowSender();
+                    writeRows(deferred, "t_def", 0, 10);
+                    Assert.assertTrue(h.awaitFrames(2));
+                    deferred.close();
+                    Assert.assertTrue(h.awaitRollbackFrames(1));
+                }
+                Assert.assertEquals(1, h.commitFrames());
+                Assert.assertEquals(1, h.rollbackFrames());
             }
         });
     }
