@@ -38,6 +38,8 @@ import io.questdb.client.cutlass.qwp.client.QwpAuthFailedException;
 import io.questdb.client.cutlass.qwp.client.QwpCredentialUnavailableException;
 import io.questdb.client.cutlass.qwp.client.QwpDurableAckMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpIngressRoleRejectedException;
+import io.questdb.client.cutlass.qwp.client.QwpManagedDiscoveryUnavailableException;
+import io.questdb.client.cutlass.qwp.client.QwpManagedHandshakeRefusedException;
 import io.questdb.client.cutlass.qwp.client.QwpOwnedByMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpRoleMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpVersionMismatchException;
@@ -1157,16 +1159,35 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 }
             } catch (QwpAuthFailedException | QwpDurableAckMismatchException
                      | WebSocketUpgradeException e) {
-                // Terminal across all configured endpoints per sf-client.md sections
-                // 8.1 (durable-ack mismatch) and 13.3 (auth). Version mismatch is
-                // NOT terminal here -- it falls through to the Throwable branch and
-                // consumes the per-outage budget so the loop walks the cluster
-                // across rolling-upgrade windows. See the parallel catch in the
-                // cursor reconnect loop above for why WebSocketUpgradeException
-                // reaching here is always non-421.
                 LOG.error("{} hit terminal upgrade error, won't retry: {}",
                         contextLabel, e.getMessage());
                 throw e;
+            } catch (QwpManagedHandshakeRefusedException e) {
+                if (!e.isRetriable()) {
+                    LOG.error("{} hit non-retriable managed handshake refusal [status={}, code={}]: {}",
+                            contextLabel, e.getStatusCode(), e.getErrorCode(), e.getMessage());
+                    throw e;
+                }
+                lastError = e;
+                long now = System.nanoTime();
+                if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                    LOG.warn("{} attempt {}: managed handshake refused [status={}, code={}]; retrying with fresh discovery",
+                            contextLabel, attempts, e.getStatusCode(), e.getErrorCode());
+                    lastLogNanos = now;
+                }
+            } catch (QwpManagedDiscoveryUnavailableException e) {
+                if (e.isRefused()) {
+                    LOG.error("{} managed discovery refused [code={}]: {}",
+                            contextLabel, e.getCode(), e.getMessage());
+                    throw e;
+                }
+                lastError = e;
+                long now = System.nanoTime();
+                if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                    LOG.warn("{} attempt {}: managed discovery unavailable [reason={}, code={}]; retrying within connect budget",
+                            contextLabel, attempts, e.getReason(), e.getCode());
+                    lastLogNanos = now;
+                }
             } catch (QwpCredentialUnavailableException e) {
                 // A credential the client cannot ACQUIRE (the configured token provider threw) is classified by
                 // the provider (design/qwp-token-provider-spec.md, section 8.3 and decisions D6/D8):
@@ -2336,6 +2357,66 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                     lastLogNanos = now;
                 }
                 // fall through to the shared capped-backoff block
+            } catch (QwpManagedHandshakeRefusedException e) {
+                if (!e.isRetriable() && endpointPolicyFailureIsTerminal()) {
+                    LOG.error("non-retriable managed handshake refusal during {} [status={}, code={}]: {}",
+                            phase, e.getStatusCode(), e.getErrorCode(), e.getMessage());
+                    long fromFsn = externalFsnBase + engine.ackedFsn() + 1L;
+                    long toFsn = Math.max(fromFsn, externalFsnBase + engine.publishedFsn());
+                    SenderError err = new SenderError(
+                            SenderError.Category.PROTOCOL_VIOLATION,
+                            SenderError.Policy.TERMINAL,
+                            SenderError.NO_STATUS_BYTE,
+                            "managed-handshake-refused: " + e.getMessage(),
+                            SenderError.NO_MESSAGE_SEQUENCE,
+                            fromFsn,
+                            toFsn,
+                            null,
+                            System.nanoTime()
+                    );
+                    counters.serverErrors.incrementAndGet();
+                    recordFatal(new LineSenderServerException(err));
+                    dispatchError(err);
+                    return;
+                }
+                resetCatchUpCapGapEpisode();
+                lastReconnectError = e;
+                long now = System.nanoTime();
+                if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                    LOG.warn("{} attempt {}: managed handshake refused [status={}, code={}]; retrying with fresh discovery",
+                            phase, attempts, e.getStatusCode(), e.getErrorCode());
+                    lastLogNanos = now;
+                }
+            } catch (QwpManagedDiscoveryUnavailableException e) {
+                if (e.isRefused() && endpointPolicyFailureIsTerminal()) {
+                    LOG.error("managed discovery refused during {} [code={}]: {}",
+                            phase, e.getCode(), e.getMessage());
+                    long fromFsn = externalFsnBase + engine.ackedFsn() + 1L;
+                    long toFsn = Math.max(fromFsn, externalFsnBase + engine.publishedFsn());
+                    SenderError err = new SenderError(
+                            SenderError.Category.SECURITY_ERROR,
+                            SenderError.Policy.TERMINAL,
+                            SenderError.NO_STATUS_BYTE,
+                            "managed-discovery-refused: " + e.getMessage(),
+                            SenderError.NO_MESSAGE_SEQUENCE,
+                            fromFsn,
+                            toFsn,
+                            null,
+                            System.nanoTime()
+                    );
+                    counters.serverErrors.incrementAndGet();
+                    recordFatal(new LineSenderServerException(err));
+                    dispatchError(err);
+                    return;
+                }
+                resetCatchUpCapGapEpisode();
+                lastReconnectError = e;
+                long now = System.nanoTime();
+                if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                    LOG.warn("{} attempt {}: managed discovery unavailable [reason={}, code={}]; retaining SF backlog and retrying without cached route",
+                            phase, attempts, e.getReason(), e.getCode());
+                    lastLogNanos = now;
+                }
             } catch (QwpRoleMismatchException | QwpIngressRoleRejectedException e) {
                 // Role mismatch: every reachable endpoint role-rejected the
                 // upgrade -- right now they are all replicas / primary-catchup.

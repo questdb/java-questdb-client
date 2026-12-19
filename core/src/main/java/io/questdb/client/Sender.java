@@ -39,6 +39,7 @@ import io.questdb.client.cutlass.line.tcp.PlainTcpLineChannel;
 import io.questdb.client.cutlass.qwp.client.DurableAckTiers;
 import io.questdb.client.cutlass.qwp.client.QwpUdpSender;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorWebSocketSendLoop;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.OrphanScanner;
@@ -1158,7 +1159,10 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         private String orphanDrainBase;
         private int orphanDrainSlotCount;
         private long durableAckKeepaliveIntervalMillis = DURABLE_ACK_KEEPALIVE_NOT_SET;
+        private boolean durableAckTiersExplicitlySet;
         private long keepaliveIntervalMillis = CursorWebSocketSendLoop.DEFAULT_KEEPALIVE_INTERVAL_MILLIS;
+        private ManagedDiscoveryClient managedDiscoveryClient;
+        private long managedLookupTimeoutMillis = 5_000L;
         // Optional user-supplied async error handler. When null, the sender
         // uses DefaultSenderErrorHandler.INSTANCE (loud-not-silent log).
         private io.questdb.client.SenderErrorHandler errorHandler;
@@ -2375,6 +2379,36 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * one socket, so users running many senders per JVM should set
          * this low.
          */
+        /**
+         * Configures Seam 2 managed failover discovery for WebSocket QWP transport.
+         *
+         * <p>Every new connection and reconnect performs a fresh quorum-linearizable lookup via
+         * {@link ManagedDiscoveryClient#lookupFresh(long)} (never falling back to cached routes),
+         * enforces direct TLS ({@code wss://}), validates canonical {@code X-QWP-Managed-Format}
+         * and {@code X-QWP-Managed-Binding} headers before sending application bytes, and requires
+         * replicated {@code STATUS_DURABLE_ACK} ({@code request_durable_ack=on}).
+         */
+        public LineSenderBuilder managedDiscovery(ManagedDiscoveryClient discoveryClient) {
+            return managedDiscovery(discoveryClient, 5_000L);
+        }
+
+        public LineSenderBuilder managedDiscovery(ManagedDiscoveryClient discoveryClient, long lookupTimeoutMillis) {
+            if (protocol != PARAMETER_NOT_SET_EXPLICITLY && protocol != PROTOCOL_WEBSOCKET) {
+                throw new LineSenderException("managedDiscovery is only supported for WebSocket transport");
+            }
+            if (discoveryClient == null) {
+                throw new LineSenderException("managedDiscovery client cannot be null");
+            }
+            if (lookupTimeoutMillis <= 0L) {
+                throw new LineSenderException("managedLookupTimeoutMillis must be > 0: ").put(lookupTimeoutMillis);
+            }
+            this.protocol = PROTOCOL_WEBSOCKET;
+            this.managedDiscoveryClient = discoveryClient;
+            this.managedLookupTimeoutMillis = lookupTimeoutMillis;
+            this.tlsEnabled = true;
+            return this;
+        }
+
         public LineSenderBuilder maxBackgroundDrainers(int n) {
             if (protocol != PARAMETER_NOT_SET_EXPLICITLY && protocol != PROTOCOL_WEBSOCKET) {
                 throw new LineSenderException("max_background_drainers is only supported for WebSocket transport");
@@ -2789,6 +2823,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 throw new LineSenderException("request_durable_ack is only supported for WebSocket transport");
             }
             this.durableAckTiers = tiers;
+            this.durableAckTiersExplicitlySet = true;
             return this;
         }
 
@@ -3590,7 +3625,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         }
 
         private QwpWebSocketSender buildWebSocket(HttpTokenProvider tokenProvider) {
-            if (hosts.size() < 1) {
+            if (managedDiscoveryClient == null && hosts.size() < 1) {
                 throw new LineSenderException("WebSocket transport requires at least one host:port pair");
             }
             if (tokenProvider != null && !tlsEnabled && CLEARTEXT_PROVIDER_WARNED.compareAndSet(false, true)) {
@@ -3805,7 +3840,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                                 actualSymbolDictResetThreshold,
                                 actualSymbolDictResetMaxWaitMillis,
                                 keepaliveIntervalMillis,
-                                ownedBy
+                                ownedBy,
+                                managedDiscoveryClient,
+                                managedLookupTimeoutMillis
                         );
                     } catch (UnreplayableSlotException e) {
                         // The one failure build() recovers from. The slot's frames reference ids
@@ -3966,7 +4003,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             } else {
                 defaultPort = DEFAULT_TCP_PORT;
             }
-            int hostsCount = Math.max(hosts.size(), 1);
+            int hostsCount = managedDiscoveryClient != null ? hosts.size() : Math.max(hosts.size(), 1);
             for (int i = 0, n = ports.size(); i < n; i++) {
                 if (ports.getQuick(i) == PORT_NOT_SET) {
                     ports.set(i, defaultPort);
@@ -4954,7 +4991,26 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         }
 
         private void validateParameters() {
-            if (hosts.size() == 0) {
+            if (managedDiscoveryClient != null) {
+                if (protocol != PROTOCOL_WEBSOCKET) {
+                    throw new LineSenderException("managedDiscovery is only supported for WebSocket transport");
+                }
+                if (hosts.size() > 0 || ports.size() > 0) {
+                    throw new LineSenderException("managedDiscovery cannot be combined with static server addresses/ports");
+                }
+                if (!tlsEnabled) {
+                    throw new LineSenderException("managedDiscovery requires TLS");
+                }
+                if (tlsValidationMode == TlsValidationMode.INSECURE) {
+                    throw new LineSenderException(
+                            "managedDiscovery requires verified TLS certificates (disableCertificateValidation / tls_verify=unsafe_off is forbidden)");
+                }
+                if ((durableAckTiersExplicitlySet || durableAckTiers != DurableAckTiers.NONE)
+                        && durableAckTiers != (DurableAckTiers.REPLICATED | DurableAckTiers.LEGACY_TRUE)) {
+                    throw new LineSenderException(
+                            "managed QWP requires replicated STATUS_DURABLE_ACK (request_durable_ack=on); local-only or disabled mode is forbidden");
+                }
+            } else if (hosts.size() == 0) {
                 throw new LineSenderException("questdb server address not set");
             }
             if (hosts.size() != ports.size()) {

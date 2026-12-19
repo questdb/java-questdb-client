@@ -1,0 +1,324 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.client.cutlass.qwp.client.managed;
+
+import io.questdb.client.cutlass.qwp.client.QwpManagedDiscoveryUnavailableException;
+
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Coordinates fresh discovery gating and immediate cancellation of stale in-flight QWP connect
+ * attempts across concurrent lookups and watch updates ({@code D-35}, {@code D-36},
+ * {@code delayed_lookup}, {@code quorum_lost_reconnect}).
+ *
+ * <p>Invariants:
+ * <ul>
+ *   <li>Only {@link #beginConnect(ManagedDiscoveryClient.LookupResult)} consuming a fresh
+ *       {@link ManagedDiscoveryClient.LookupResult.Outcome#ACTIVE} result can authorize dialing.</li>
+ *   <li>Observing a watch projection NEVER authorizes dialing — it only advances the high-water
+ *       cursor and cancels any older in-flight connect whose binding was withdrawn or superseded.</li>
+ *   <li>{@code UNAVAILABLE} NEVER falls back to a cached route.</li>
+ *   <li>An already-established healthy socket is NOT closed solely by discovery unavailability
+ *       ({@code quorum_lost_live}).</li>
+ * </ul>
+ */
+public final class ManagedConnectFencer {
+
+    private final List<ConnectAttempt> inFlight = new ArrayList<ConnectAttempt>();
+    private final Object lock = new Object();
+    private ManagedCursor highWater;
+    private long nextAttemptId = 1L;
+
+    /**
+     * Authorizes a new QWP connect/reconnect attempt ONLY from a fresh lookup result.
+     *
+     * @throws QwpManagedDiscoveryUnavailableException if the lookup is unavailable, no-active,
+     *                                                 refused, or superseded by a newer observation
+     */
+    public ConnectAttempt beginConnect(ManagedDiscoveryClient.LookupResult lookup) {
+        if (lookup == null) {
+            throw new QwpManagedDiscoveryUnavailableException(
+                    QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
+                    "authority_unavailable",
+                    "managed discovery lookup returned null"
+            );
+        }
+        List<ConnectAttempt> toCancel = null;
+        ConnectAttempt attempt = null;
+        RuntimeException toThrow = null;
+
+        synchronized (lock) {
+            switch (lookup.outcome()) {
+                case UNAVAILABLE:
+                    toThrow = new QwpManagedDiscoveryUnavailableException(
+                            QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
+                            lookup.reason(),
+                            "managed discovery quorum unavailable (" + lookup.reason() + "); refusing cached fallback"
+                    );
+                    break;
+                case REFUSED:
+                    toThrow = new QwpManagedDiscoveryUnavailableException(
+                            QwpManagedDiscoveryUnavailableException.Reason.REFUSED,
+                            lookup.errorCode(),
+                            "managed discovery refused (" + lookup.errorCode() + ')'
+                    );
+                    break;
+                case NO_ACTIVE: {
+                    ManagedCursor cursor = lookup.cursor();
+                    if (highWater == null) {
+                        highWater = cursor;
+                        toCancel = collectSupersededLocked(cursor, ManagedDiscoveryClient.WatchProjection.noActive(lookup.reason()));
+                    } else {
+                        try {
+                            ManagedCursor.Relation rel = highWater.validateProgressionTo(cursor);
+                            if (rel == ManagedCursor.Relation.NEWER) {
+                                highWater = cursor;
+                                toCancel = collectSupersededLocked(cursor, ManagedDiscoveryClient.WatchProjection.noActive(lookup.reason()));
+                            }
+                        } catch (ManagedProtocolException e) {
+                            if (e.getKind() != ManagedProtocolException.Kind.INDEX_REGRESSION
+                                    && e.getKind() != ManagedProtocolException.Kind.TERM_REGRESSION) {
+                                toThrow = e;
+                                break;
+                            }
+                        }
+                    }
+                    toThrow = new QwpManagedDiscoveryUnavailableException(
+                            QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY,
+                            lookup.reason(),
+                            "no active primary published (" + lookup.reason() + ')'
+                    );
+                    break;
+                }
+                case ACTIVE: {
+                    ManagedCursor cursor = lookup.cursor();
+                    ManagedBinding binding = lookup.binding();
+                    if (highWater == null) {
+                        highWater = cursor;
+                    } else {
+                        try {
+                            ManagedCursor.Relation rel = highWater.validateProgressionTo(cursor);
+                            if (rel == ManagedCursor.Relation.NEWER) {
+                                highWater = cursor;
+                                toCancel = collectSupersededLocked(cursor, ManagedDiscoveryClient.WatchProjection.active(binding));
+                            }
+                        } catch (ManagedProtocolException e) {
+                            if (e.getKind() == ManagedProtocolException.Kind.INDEX_REGRESSION
+                                    || e.getKind() == ManagedProtocolException.Kind.TERM_REGRESSION) {
+                                toThrow = new QwpManagedDiscoveryUnavailableException(
+                                        QwpManagedDiscoveryUnavailableException.Reason.SUPERSEDED_BY_NEWER_OBSERVATION,
+                                        "superseded",
+                                        "delayed active lookup at index " + Long.toUnsignedString(cursor.index())
+                                                + " superseded by high-water index " + Long.toUnsignedString(highWater.index())
+                                );
+                                break;
+                            }
+                            toThrow = e;
+                            break;
+                        }
+                    }
+                    long id = nextAttemptId++;
+                    attempt = new ConnectAttempt(id, cursor, binding);
+                    inFlight.add(attempt);
+                    break;
+                }
+                default:
+                    throw new IllegalStateException("unexpected lookup outcome: " + lookup.outcome());
+            }
+        }
+
+        // Invoke cancel callbacks outside the lock to prevent lock-order inversions.
+        cancelAll(toCancel);
+
+        if (toThrow != null) {
+            throw toThrow;
+        }
+        return attempt;
+    }
+
+    /**
+     * Releases tracking state for a completed or aborted connect attempt.
+     */
+    public void finishAttempt(ConnectAttempt attempt) {
+        if (attempt == null) {
+            return;
+        }
+        synchronized (lock) {
+            inFlight.remove(attempt);
+        }
+    }
+
+    public ManagedCursor highWaterCursor() {
+        synchronized (lock) {
+            return highWater;
+        }
+    }
+
+    /**
+     * Observes a committed watch/snapshot projection, advancing {@code highWater} and cancelling
+     * any older in-flight connect attempts whose binding was withdrawn or superseded.
+     *
+     * @return {@code true} if {@code cursor} advanced {@code highWater}; {@code false} if duplicate or older
+     */
+    public boolean observeProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
+        if (cursor == null || projection == null) {
+            throw new IllegalArgumentException("cursor and projection cannot be null");
+        }
+        List<ConnectAttempt> toCancel;
+        synchronized (lock) {
+            if (highWater != null) {
+                try {
+                    ManagedCursor.Relation rel = highWater.validateProgressionTo(cursor);
+                    if (rel == ManagedCursor.Relation.DUPLICATE) {
+                        return false;
+                    }
+                } catch (ManagedProtocolException e) {
+                    if (e.getKind() == ManagedProtocolException.Kind.INDEX_REGRESSION
+                            || e.getKind() == ManagedProtocolException.Kind.TERM_REGRESSION) {
+                        return false;
+                    }
+                    throw e;
+                }
+            }
+            highWater = cursor;
+            toCancel = collectSupersededLocked(cursor, projection);
+        }
+        cancelAll(toCancel);
+        return true;
+    }
+
+    private static void cancelAll(List<ConnectAttempt> attempts) {
+        if (attempts == null) {
+            return;
+        }
+        for (int i = 0, n = attempts.size(); i < n; i++) {
+            attempts.get(i).cancel();
+        }
+    }
+
+    private List<ConnectAttempt> collectSupersededLocked(
+            ManagedCursor newCursor,
+            ManagedDiscoveryClient.WatchProjection projection
+    ) {
+        if (inFlight.isEmpty()) {
+            return null;
+        }
+        List<ConnectAttempt> toCancel = null;
+        Iterator<ConnectAttempt> it = inFlight.iterator();
+        while (it.hasNext()) {
+            ConnectAttempt entry = it.next();
+            boolean older = entry.cursor.isStrictlyOlderThan(newCursor);
+            if (!older) {
+                continue;
+            }
+            boolean invalidated;
+            if (projection.kind() == ManagedDiscoveryClient.WatchProjection.Kind.ACTIVE) {
+                invalidated = !entry.binding.equals(projection.binding());
+            } else {
+                invalidated = true;
+            }
+            if (invalidated) {
+                it.remove();
+                if (toCancel == null) {
+                    toCancel = new ArrayList<ConnectAttempt>(2);
+                }
+                toCancel.add(entry);
+            }
+        }
+        return toCancel;
+    }
+
+    /**
+     * One in-flight managed QWP connect attempt authorized by a fresh discovery lookup.
+     */
+    public static final class ConnectAttempt {
+        private final long attemptId;
+        private final ManagedBinding binding;
+        private final AtomicReference<Runnable> cancelCallback = new AtomicReference<Runnable>();
+        private final AtomicBoolean cancelled = new AtomicBoolean(false);
+        private final ManagedCursor cursor;
+
+        private ConnectAttempt(long attemptId, ManagedCursor cursor, ManagedBinding binding) {
+            this.attemptId = attemptId;
+            this.cursor = cursor;
+            this.binding = binding;
+        }
+
+        public long attemptId() {
+            return attemptId;
+        }
+
+        public ManagedBinding binding() {
+            return binding;
+        }
+
+        public void cancel() {
+            if (cancelled.compareAndSet(false, true)) {
+                Runnable cb = cancelCallback.getAndSet(null);
+                if (cb != null) {
+                    try {
+                        cb.run();
+                    } catch (Throwable ignored) {
+                        // Best-effort abort of in-flight socket traffic.
+                    }
+                }
+            }
+        }
+
+        public void clearCancelCallback() {
+            cancelCallback.set(null);
+        }
+
+        public ManagedCursor cursor() {
+            return cursor;
+        }
+
+        public boolean isCancelled() {
+            return cancelled.get();
+        }
+
+        /**
+         * Registers a cancellation callback (e.g., {@code WebSocketClient::closeTraffic}).
+         * If this attempt was already cancelled, invokes {@code callback} immediately.
+         */
+        public void registerCancelCallback(Runnable callback) {
+            cancelCallback.set(callback);
+            if (cancelled.get()) {
+                Runnable cb = cancelCallback.getAndSet(null);
+                if (cb != null) {
+                    try {
+                        cb.run();
+                    } catch (Throwable ignored) {
+                        // Best-effort abort.
+                    }
+                }
+            }
+        }
+    }
+}

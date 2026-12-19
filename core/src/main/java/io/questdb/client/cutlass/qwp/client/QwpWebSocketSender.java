@@ -41,6 +41,10 @@ import io.questdb.client.cutlass.http.client.WebSocketUpgradeException;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.line.array.DoubleArray;
 import io.questdb.client.cutlass.line.array.LongArray;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedBinding;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedConnectFencer;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedCursor;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.AckWaiters;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainer;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainerListener;
@@ -235,6 +239,7 @@ public class QwpWebSocketSender implements Sender {
     // Background drainer walks never report here.
     private final QwpConnectionHealthTracker healthTracker = new QwpConnectionHealthTracker();
     private final QwpHostHealthTracker hostTracker;
+    private final ManagedConnectFencer managedConnectFencer = new ManagedConnectFencer();
     // Per-table encoded body byte counts captured during flushPendingRows' combined
     // encode. flushPendingRowsSplit uses them both for preflight sizing and to walk
     // the staged body slices without encoding the batch a second time. Cleared and
@@ -302,6 +307,10 @@ public class QwpWebSocketSender implements Sender {
     // Track max global symbol ID used in current batch (for delta calculation)
     private int currentBatchMaxSymbolId = -1;
     private volatile int currentEndpointIdx = -1;
+    private volatile ManagedBinding currentManagedBinding;
+    private ManagedDiscoveryClient managedDiscoveryClient;
+    private long managedLookupTimeoutMs = 5_000L;
+    private volatile ManagedDiscoveryClient.WatchHandle managedWatchHandle;
     private QwpTableBuffer currentTableBuffer;
     // Tracks currentTableBuffer.getBufferedBytes() at the last point pendingBytes
     // was made consistent (end of sendRow(), or right after a table switch).
@@ -691,11 +700,25 @@ public class QwpWebSocketSender implements Sender {
             long autoFlushIntervalNanos,
             Supplier<String> authorizationHeaderSupplier
     ) {
-        if (endpoints == null || endpoints.isEmpty()) {
+        this(endpoints, tlsConfig, autoFlushRows, autoFlushBytes, autoFlushIntervalNanos, authorizationHeaderSupplier, false);
+    }
+
+    private QwpWebSocketSender(
+            List<Endpoint> endpoints,
+            ClientTlsConfiguration tlsConfig,
+            int autoFlushRows,
+            int autoFlushBytes,
+            long autoFlushIntervalNanos,
+            Supplier<String> authorizationHeaderSupplier,
+            boolean allowEmptyEndpoints
+    ) {
+        if (!allowEmptyEndpoints && (endpoints == null || endpoints.isEmpty())) {
             throw new IllegalArgumentException("endpoints must be non-empty");
         }
-        this.endpoints = Collections.unmodifiableList(new ArrayList<>(endpoints));
-        this.hostTracker = new QwpHostHealthTracker(this.endpoints.size());
+        this.endpoints = endpoints == null || endpoints.isEmpty()
+                ? Collections.<Endpoint>emptyList()
+                : Collections.unmodifiableList(new ArrayList<>(endpoints));
+        this.hostTracker = this.endpoints.isEmpty() ? null : new QwpHostHealthTracker(this.endpoints.size());
         this.authorizationHeaderSupplier = authorizationHeaderSupplier;
         this.tlsConfig = tlsConfig;
         this.encoder = new QwpWebSocketEncoder(DEFAULT_BUFFER_SIZE);
@@ -1300,6 +1323,72 @@ public class QwpWebSocketSender implements Sender {
             long keepaliveIntervalMillis,
             @Nullable String ownedBy
     ) {
+        return connectWithCredentialSupplier(
+                endpoints,
+                tlsConfig,
+                autoFlushRows,
+                autoFlushBytes,
+                autoFlushIntervalNanos,
+                authorizationHeaderSupplier,
+                durableAckTiers,
+                cursorEngine,
+                closeFlushTimeoutMillis,
+                reconnectMaxDurationMillis,
+                reconnectInitialBackoffMillis,
+                reconnectMaxBackoffMillis,
+                initialConnectMode,
+                errorHandler,
+                errorInboxCapacity,
+                durableAckKeepaliveIntervalMillis,
+                authTimeoutMs,
+                connectTimeoutMs,
+                connectionListener,
+                connectionListenerInboxCapacity,
+                maxFrameRejections,
+                poisonMinEscalationWindowMillis,
+                catchUpCapGapMinEscalationWindowMillis,
+                symbolDictResetEnabled,
+                symbolDictResetThresholdSymbols,
+                symbolDictResetMaxWaitMillis,
+                keepaliveIntervalMillis,
+                ownedBy,
+                null,
+                5_000L
+        );
+    }
+
+    public static QwpWebSocketSender connectWithCredentialSupplier(
+            List<Endpoint> endpoints,
+            ClientTlsConfiguration tlsConfig,
+            int autoFlushRows,
+            int autoFlushBytes,
+            long autoFlushIntervalNanos,
+            Supplier<String> authorizationHeaderSupplier,
+            int durableAckTiers,
+            CursorSendEngine cursorEngine,
+            long closeFlushTimeoutMillis,
+            long reconnectMaxDurationMillis,
+            long reconnectInitialBackoffMillis,
+            long reconnectMaxBackoffMillis,
+            Sender.InitialConnectMode initialConnectMode,
+            SenderErrorHandler errorHandler,
+            int errorInboxCapacity,
+            long durableAckKeepaliveIntervalMillis,
+            long authTimeoutMs,
+            int connectTimeoutMs,
+            SenderConnectionListener connectionListener,
+            int connectionListenerInboxCapacity,
+            int maxFrameRejections,
+            long poisonMinEscalationWindowMillis,
+            long catchUpCapGapMinEscalationWindowMillis,
+            boolean symbolDictResetEnabled,
+            int symbolDictResetThresholdSymbols,
+            long symbolDictResetMaxWaitMillis,
+            long keepaliveIntervalMillis,
+            @Nullable String ownedBy,
+            @Nullable ManagedDiscoveryClient managedDiscoveryClient,
+            long managedLookupTimeoutMs
+    ) {
         if (symbolDictResetThresholdSymbols <= 0
                 || symbolDictResetThresholdSymbols > QwpConstants.MAX_SYMBOL_DICTIONARY_SIZE / 2) {
             throw new LineSenderException("symbol_dict_reset_threshold must be > 0 and <= ")
@@ -1313,13 +1402,21 @@ public class QwpWebSocketSender implements Sender {
             throw new LineSenderException("symbol_dict_reset_max_wait_millis is out of range: ")
                     .put(symbolDictResetMaxWaitMillis);
         }
+        if (managedDiscoveryClient != null && managedLookupTimeoutMs <= 0L) {
+            throw new LineSenderException("managedLookupTimeoutMs must be > 0: ").put(managedLookupTimeoutMs);
+        }
         QwpWebSocketSender sender = new QwpWebSocketSender(
                 endpoints, tlsConfig,
                 autoFlushRows, autoFlushBytes, autoFlushIntervalNanos,
-                authorizationHeaderSupplier
+                authorizationHeaderSupplier,
+                managedDiscoveryClient != null
         );
         try {
-            sender.durableAckTiers = durableAckTiers;
+            sender.managedDiscoveryClient = managedDiscoveryClient;
+            sender.managedLookupTimeoutMs = managedLookupTimeoutMs;
+            sender.durableAckTiers = managedDiscoveryClient != null
+                    ? (DurableAckTiers.REPLICATED | DurableAckTiers.LEGACY_TRUE)
+                    : durableAckTiers;
             sender.ownedBy = ownedBy;
             sender.authTimeoutMs = authTimeoutMs;
             sender.connectTimeoutMs = connectTimeoutMs;
@@ -4163,7 +4260,307 @@ public class QwpWebSocketSender implements Sender {
         }
     }
 
+    public ManagedBinding getCurrentManagedBinding() {
+        return currentManagedBinding;
+    }
+
+    public ManagedConnectFencer getManagedConnectFencer() {
+        return managedConnectFencer;
+    }
+
+    private WebSocketClient connectWalkManaged(ReconnectSupplier ctx, CursorWebSocketSendLoop.ConnectCancellation cancellation) {
+        final boolean background = ctx.isBackground();
+        if (ctx.hadConnectedManaged) {
+            ManagedBinding prior = currentManagedBinding;
+            if (!background && prior != null) {
+                dispatchConnectionEvent(
+                        SenderConnectionEvent.Kind.DISCONNECTED,
+                        prior.parsedHost(), prior.parsedPort(),
+                        null, SenderConnectionEvent.NO_PORT,
+                        SenderConnectionEvent.NO_ATTEMPT_NUMBER,
+                        roundSeq,
+                        null);
+            }
+            ctx.hadConnectedManaged = false;
+        }
+        if (!background) {
+            roundSeq++;
+        }
+        if (ctx.isAborted()) {
+            throw new LineSenderException(ctx.abortMessage());
+        }
+        if (tlsConfig == null && clientFactoryOverride == null) {
+            throw new QwpManagedHandshakeRefusedException(
+                    0,
+                    "unsupported_configuration",
+                    null,
+                    false,
+                    "managed QWP requires direct TLS (wss://)"
+            );
+        }
+
+        // Resolve Authorization header once for this connect attempt (same cancellation hook as unmanaged).
+        if (cancellation != null) {
+            cancellation.publishCredentialPull(Thread.currentThread());
+            if (cancellation.isCancelled()) {
+                cancellation.clearCredentialPull();
+                throw new LineSenderException(ctx.abortMessage());
+            }
+        }
+        String authHeader;
+        try {
+            authHeader = authorizationHeaderSupplier == null ? null : authorizationHeaderSupplier.get();
+        } catch (RuntimeException e) {
+            throw new QwpCredentialUnavailableException(e);
+        } finally {
+            if (cancellation != null) {
+                cancellation.clearCredentialPull();
+            }
+        }
+
+        // Mandatory fresh quorum-linearizable discovery lookup on EVERY new connect/reconnect (D-36).
+        // NEVER fall back to a cached primary binding when discovery is unavailable.
+        if (cancellation != null) {
+            cancellation.publishCredentialPull(Thread.currentThread());
+            if (cancellation.isCancelled()) {
+                cancellation.clearCredentialPull();
+                throw new LineSenderException(ctx.abortMessage());
+            }
+        }
+        ManagedDiscoveryClient.LookupResult lookup;
+        try {
+            lookup = managedDiscoveryClient.lookupFresh(managedLookupTimeoutMs);
+        } finally {
+            if (cancellation != null) {
+                cancellation.clearCredentialPull();
+            }
+        }
+
+        ManagedConnectFencer.ConnectAttempt attempt = managedConnectFencer.beginConnect(lookup);
+        ManagedBinding binding = attempt.binding();
+        String host = binding.parsedHost();
+        int port = binding.parsedPort();
+        String path = binding.parsedPath();
+        long attemptNumber = background
+                ? SenderConnectionEvent.NO_ATTEMPT_NUMBER
+                : ++roundConnectAttemptSeq;
+        boolean isAuthRetryAvailable = hasDynamicCredential();
+
+        try {
+            while (true) {
+                if (ctx.isAborted()) {
+                    throw new LineSenderException(ctx.abortMessage());
+                }
+                if (attempt.isCancelled()) {
+                    throw new QwpManagedDiscoveryUnavailableException(
+                            QwpManagedDiscoveryUnavailableException.Reason.CANCELLED,
+                            "superseded",
+                            "in-flight managed connect cancelled by newer withdrawal or binding"
+                    );
+                }
+
+                WebSocketClient newClient = newWebSocketClient();
+                try {
+                    newClient.setQwpMaxVersion(QwpConstants.VERSION);
+                    newClient.setQwpClientId(QwpConstants.CLIENT_ID);
+                    newClient.setQwpDurableAckTiers(DurableAckTiers.REPLICATED | DurableAckTiers.LEGACY_TRUE);
+                    newClient.setQwpOwnedBy(ownedBy);
+                    newClient.setQwpManagedBinding(binding);
+                    newClient.setTlsPeerName(binding.tlsIdentity());
+                    newClient.setConnectTimeout(effectiveConnectTimeoutMs(background, connectTimeoutMs));
+
+                    if (cancellation != null) {
+                        cancellation.publish(newClient);
+                        if (cancellation.isCancelled()) {
+                            throw new LineSenderException(ctx.abortMessage());
+                        }
+                    }
+                    attempt.registerCancelCallback(newClient::closeTraffic);
+                    if (attempt.isCancelled()) {
+                        throw new QwpManagedDiscoveryUnavailableException(
+                                QwpManagedDiscoveryUnavailableException.Reason.CANCELLED,
+                                "superseded",
+                                "in-flight managed connect cancelled before dial"
+                        );
+                    }
+
+                    newClient.connect(host, port);
+                    if (attempt.isCancelled()) {
+                        throw new QwpManagedDiscoveryUnavailableException(
+                                QwpManagedDiscoveryUnavailableException.Reason.CANCELLED,
+                                "superseded",
+                                "in-flight managed connect cancelled before HTTP upgrade"
+                        );
+                    }
+                    int upgradeTimeoutMs = (int) Math.min(authTimeoutMs, Integer.MAX_VALUE);
+                    newClient.upgrade(path, upgradeTimeoutMs, authHeader);
+                    if (attempt.isCancelled()) {
+                        throw new QwpManagedDiscoveryUnavailableException(
+                                QwpManagedDiscoveryUnavailableException.Reason.CANCELLED,
+                                "superseded",
+                                "in-flight managed connect cancelled before application bytes"
+                        );
+                    }
+                    attempt.clearCancelCallback();
+                    clearInFlight(cancellation);
+                } catch (QwpManagedDiscoveryUnavailableException e) {
+                    attempt.clearCancelCallback();
+                    newClient.close();
+                    clearInFlight(cancellation);
+                    throw e;
+                } catch (QwpManagedHandshakeRefusedException e) {
+                    attempt.clearCancelCallback();
+                    newClient.close();
+                    clearInFlight(cancellation);
+                    if (!background) {
+                        dispatchConnectionEvent(
+                                SenderConnectionEvent.Kind.ENDPOINT_ATTEMPT_FAILED,
+                                host, port, null, SenderConnectionEvent.NO_PORT,
+                                attemptNumber, roundSeq, e);
+                    }
+                    throw e;
+                } catch (HttpClientException e) {
+                    attempt.clearCancelCallback();
+                    newClient.close();
+                    clearInFlight(cancellation);
+                    if (attempt.isCancelled()) {
+                        throw new QwpManagedDiscoveryUnavailableException(
+                                QwpManagedDiscoveryUnavailableException.Reason.CANCELLED,
+                                "superseded",
+                                "in-flight managed connect aborted after newer withdrawal"
+                        );
+                    }
+                    HttpClientException classified = QwpUpgradeFailures.classify(newClient, host, port, e);
+                    if (classified instanceof QwpAuthFailedException) {
+                        QwpAuthFailedException rejection = (QwpAuthFailedException) classified;
+                        if (isAuthRetryAvailable && rejection.isTokenRefreshable() && !attempt.isCancelled()) {
+                            isAuthRetryAvailable = false;
+                            String refreshed = refreshCredentialAfterRejection(authHeader, rejection, ctx, cancellation);
+                            if (refreshed != null && !refreshed.equals(authHeader)) {
+                                authHeader = refreshed;
+                                continue;
+                            }
+                        }
+                        if (!background) {
+                            dispatchConnectionEvent(
+                                    SenderConnectionEvent.Kind.AUTH_FAILED,
+                                    host, port, null, SenderConnectionEvent.NO_PORT,
+                                    attemptNumber, roundSeq, classified);
+                        }
+                        throw classified;
+                    }
+                    if (!background) {
+                        dispatchConnectionEvent(
+                                SenderConnectionEvent.Kind.ENDPOINT_ATTEMPT_FAILED,
+                                host, port, null, SenderConnectionEvent.NO_PORT,
+                                attemptNumber, roundSeq, classified);
+                    }
+                    throw classified;
+                } catch (Exception e) {
+                    attempt.clearCancelCallback();
+                    newClient.close();
+                    clearInFlight(cancellation);
+                    if (attempt.isCancelled()) {
+                        throw new QwpManagedDiscoveryUnavailableException(
+                                QwpManagedDiscoveryUnavailableException.Reason.CANCELLED,
+                                "superseded",
+                                "in-flight managed connect aborted after newer withdrawal"
+                        );
+                    }
+                    if (!background) {
+                        dispatchConnectionEvent(
+                                SenderConnectionEvent.Kind.ENDPOINT_ATTEMPT_FAILED,
+                                host, port, null, SenderConnectionEvent.NO_PORT,
+                                attemptNumber, roundSeq, e);
+                    }
+                    throw e;
+                } catch (Error e) {
+                    attempt.clearCancelCallback();
+                    closeQuietlyOnError(newClient);
+                    clearInFlight(cancellation);
+                    throw e;
+                }
+
+                try {
+                    if (!newClient.isServerDurableAckEnabled()) {
+                        newClient.close();
+                        throw new QwpManagedHandshakeRefusedException(
+                                101,
+                                "unsupported_configuration",
+                                "durable_ack",
+                                true,
+                                "managed QWP server did not confirm X-QWP-Durable-Ack"
+                        );
+                    }
+                    ctx.hadConnectedManaged = true;
+                    if (background) {
+                        return newClient;
+                    }
+                    ManagedBinding prevBinding = currentManagedBinding;
+                    currentManagedBinding = binding;
+                    SenderConnectionEvent.Kind successKind;
+                    String prevHost = null;
+                    int prevPort = SenderConnectionEvent.NO_PORT;
+                    if (!hasEverConnected) {
+                        successKind = SenderConnectionEvent.Kind.CONNECTED;
+                        hasEverConnected = true;
+                    } else if (prevBinding != null && prevBinding.qwpOrigin().equals(binding.qwpOrigin())
+                            && prevBinding.grant().owner().equals(binding.grant().owner())) {
+                        successKind = SenderConnectionEvent.Kind.RECONNECTED;
+                    } else {
+                        successKind = SenderConnectionEvent.Kind.FAILED_OVER;
+                        if (prevBinding != null) {
+                            prevHost = prevBinding.parsedHost();
+                            prevPort = prevBinding.parsedPort();
+                        }
+                    }
+                    dispatchConnectionEvent(
+                            successKind, host, port, prevHost, prevPort,
+                            attemptNumber, roundSeq, null);
+                    applyServerBatchSizeLimit(newClient.getServerMaxBatchSize());
+                    return newClient;
+                } catch (Error e) {
+                    closeQuietlyOnError(newClient);
+                    throw e;
+                }
+            }
+        } finally {
+            managedConnectFencer.finishAttempt(attempt);
+        }
+    }
+
+    private void startManagedWatchIfConfigured() {
+        if (managedDiscoveryClient == null || managedWatchHandle != null) {
+            return;
+        }
+        ManagedCursor after = managedConnectFencer.highWaterCursor();
+        managedWatchHandle = managedDiscoveryClient.watch(after, new ManagedDiscoveryClient.WatchListener() {
+            @Override
+            public void onProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
+                try {
+                    managedConnectFencer.observeProjection(cursor, projection);
+                } catch (RuntimeException e) {
+                    LOG.warn("managed discovery watch rejected projection at {}: {}", cursor, e.getMessage());
+                }
+            }
+
+            @Override
+            public void onResnapshotRequired(String reason) {
+                // Existing working QWP socket stays open; future connects still call lookupFresh().
+                LOG.info("managed discovery watch requires resnapshot [reason={}]", reason);
+            }
+
+            @Override
+            public void onViewStale(long silenceMillis) {
+                LOG.warn("managed discovery watch diagnostic view stale [silenceMs={}]", Long.valueOf(silenceMillis));
+            }
+        });
+    }
+
     private WebSocketClient connectWalk(ReconnectSupplier ctx, CursorWebSocketSendLoop.ConnectCancellation cancellation) {
+        if (managedDiscoveryClient != null) {
+            return connectWalkManaged(ctx, cancellation);
+        }
         // Background (drainer) factories share this connect walk -- endpoint
         // list and hostTracker HEALTH state (never the shared round: a
         // background sweep walks its own RoundCursor and records with
@@ -4801,6 +5198,16 @@ public class QwpWebSocketSender implements Sender {
                     terminalError = captureCloseError(terminalError, t);
                 }
             }
+            ManagedDiscoveryClient.WatchHandle watch = managedWatchHandle;
+            if (watch != null) {
+                managedWatchHandle = null;
+                try {
+                    watch.close();
+                } catch (Throwable t) {
+                    LOG.error("Error closing managed discovery watch: {}", String.valueOf(t));
+                    terminalError = captureCloseError(terminalError, t);
+                }
+            }
             LOG.info("QwpWebSocketSender closed");
             return terminalError;
         } finally {
@@ -4865,8 +5272,12 @@ public class QwpWebSocketSender implements Sender {
     }
 
     private Endpoint currentEndpoint() {
+        ManagedBinding mb = currentManagedBinding;
+        if (mb != null) {
+            return new Endpoint(mb.parsedHost(), mb.parsedPort());
+        }
         int idx = currentEndpointIdx;
-        return idx < 0 ? null : endpoints.get(idx);
+        return idx < 0 || idx >= endpoints.size() ? null : endpoints.get(idx);
     }
 
     /**
@@ -5075,6 +5486,7 @@ public class QwpWebSocketSender implements Sender {
             connectionDispatcher = new SenderConnectionDispatcher(
                     connectionListener, connectionListenerInboxCapacity);
         }
+        startManagedWatchIfConfigured();
         CursorWebSocketSendLoop.ReconnectFactory reconnectFactory = newReconnectFactory();
         // initialConnectMode is an *initialization* policy. After the first
         // successful connect the SF contract forbids foreground connects on
@@ -5223,21 +5635,17 @@ public class QwpWebSocketSender implements Sender {
                     host, port, client.getServerQwpVersion(), serverMaxBatchSize, effectiveAutoFlushBytes);
             hasLoopEverConnected = true;
         } else {
-            // Deferred connect: the I/O thread will drive it, on the sender's
-            // true initial connect (hasInitialConnectRun still false here) or
-            // on a post-initial re-entry such as the recycle's step 7. Either
-            // way the encoder keeps whatever version was already negotiated
-            // (V1 -- the only supported wire version today); a re-entry never
-            // resets it. The per-batch symbol-dict watermark still gets reset
-            // for consistency with the sync path; the post-connect replay
-            // path needs no producer-side reset signal (see below).
-            Endpoint ep = endpoints.get(0);
-            if (hasInitialConnectRun) {
-                LOG.info("Reconnect deferred to I/O thread [firstHost={}, firstPort={}, endpointCount={}]",
-                        ep.host, ep.port, endpoints.size());
+            if (managedDiscoveryClient != null) {
+                LOG.info("Managed QWP connect deferred to I/O thread (will resolve primary via fresh discovery lookup)");
             } else {
-                LOG.info("Initial connect deferred to I/O thread [firstHost={}, firstPort={}, endpointCount={}]",
-                        ep.host, ep.port, endpoints.size());
+                Endpoint ep = endpoints.get(0);
+                if (hasInitialConnectRun) {
+                    LOG.info("Reconnect deferred to I/O thread [firstHost={}, firstPort={}, endpointCount={}]",
+                            ep.host, ep.port, endpoints.size());
+                } else {
+                    LOG.info("Initial connect deferred to I/O thread [firstHost={}, firstPort={}, endpointCount={}]",
+                            ep.host, ep.port, endpoints.size());
+                }
             }
         }
         // Server starts fresh on each connection, so reset the per-batch
@@ -7467,6 +7875,7 @@ public class QwpWebSocketSender implements Sender {
          */
         private final java.util.function.BooleanSupplier abortCheck;
         private final String abortMessage;
+        private boolean hadConnectedManaged;
         private int previousIdx = -1;
 
         private ReconnectSupplier() {

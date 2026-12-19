@@ -27,8 +27,12 @@ package io.questdb.client.cutlass.http.client;
 import io.questdb.client.HttpClientConfiguration;
 import io.questdb.client.cutlass.auth.CredentialRedaction;
 import io.questdb.client.cutlass.qwp.client.DurableAckTiers;
+import io.questdb.client.cutlass.qwp.client.QwpManagedHandshakeRefusedException;
 import io.questdb.client.cutlass.qwp.client.QwpOwnedByMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpVersionMismatchException;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedBinding;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedProtocolException;
+import io.questdb.client.cutlass.qwp.client.managed.StrictMc1Json;
 import io.questdb.client.cutlass.qwp.websocket.WebSocketCloseCode;
 import io.questdb.client.cutlass.qwp.websocket.WebSocketFrameParser;
 import io.questdb.client.cutlass.qwp.websocket.WebSocketOpcode;
@@ -85,10 +89,13 @@ public abstract class WebSocketClient implements QuietCloseable {
     private static final int PARSE_OK = 1;
     // Upper-case, as RFC 3986 section 2.1 recommends for percent-encoding, and as the server echoes it.
     private static final char[] PERCENT_ENCODING_HEX_DIGITS = "0123456789ABCDEF".toCharArray();
+    private static final String QUESTDB_ERROR_CODE_HEADER_NAME = "X-QuestDB-Error-Code:";
     private static final String QUESTDB_ROLE_HEADER_NAME = "X-QuestDB-Role:";
     private static final String QUESTDB_ZONE_HEADER_NAME = "X-QuestDB-Zone:";
     private static final String QWP_CONTENT_ENCODING_HEADER_NAME = "X-QWP-Content-Encoding:";
     private static final String QWP_DURABLE_ACK_HEADER_NAME = "X-QWP-Durable-Ack:";
+    private static final String QWP_MANAGED_BINDING_HEADER_NAME = "X-QWP-Managed-Binding:";
+    private static final String QWP_MANAGED_FORMAT_HEADER_NAME = "X-QWP-Managed-Format:";
     private static final String QWP_MAX_BATCH_SIZE_HEADER_NAME = "X-QWP-Max-Batch-Size:";
     private static final String QWP_OWNED_BY_HEADER_NAME = "X-QWP-Owned-By:";
     private static final String QWP_VERSION_HEADER_NAME = "X-QWP-Version:";
@@ -102,6 +109,7 @@ public abstract class WebSocketClient implements QuietCloseable {
     private static final byte[] WEBSOCKET_GUID_BYTES = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11".getBytes(StandardCharsets.US_ASCII);
     protected final NetworkFacade nf;
     protected final Socket socket;
+    private final int configuredHttpHeaderCapacity;
     private final WebSocketSendBuffer controlFrameBuffer;
     private final int defaultTimeout;
     private final WebSocketFrameParser frameParser;
@@ -159,6 +167,10 @@ public abstract class WebSocketClient implements QuietCloseable {
     // Requested durable-ack tier set (DurableAckTiers bitmask), sent as
     // X-QWP-Request-Durable-Ack: <DurableAckTiers.requestHeaderValue>
     private int qwpDurableAckTiers = DurableAckTiers.NONE;
+    // Optional Seam 2 managed binding sent on upgrade and verified verbatim on HTTP 101.
+    private ManagedBinding qwpManagedBinding;
+    // Optional TLS SNI / peer SAN identity override (used in managed mode for binding.tlsIdentity()).
+    private String tlsPeerName;
     // Receive buffer (native memory)
     private long recvBufPtr;
     private int recvBufSize;
@@ -192,6 +204,7 @@ public abstract class WebSocketClient implements QuietCloseable {
     // Plain-text body of the most recent rejected upgrade, sanitized for display, or null when the response
     // carried none or it had not fully arrived with the headers. QuestDB explains some refusals there, such
     // as a refused owned_by. Reset to null on every upgrade() invocation.
+    private String upgradeRejectErrorCode;
     private String upgradeRejectReason;
     private String upgradeRejectRole;
     // WWW-Authenticate value(s) from the most recent rejected upgrade, joined with ", " when the server sent
@@ -213,6 +226,10 @@ public abstract class WebSocketClient implements QuietCloseable {
         this.socket = socketFactory.newInstance(nf, LOG);
         this.defaultTimeout = configuration.getTimeout();
         this.connectTimeoutMillis = configuration.getConnectTimeout();
+        this.configuredHttpHeaderCapacity = Math.min(
+                configuration.getInitialRequestBufferSize(),
+                configuration.getResponseBufferSize()
+        );
 
         int sendBufSize = Math.max(configuration.getInitialRequestBufferSize(), DEFAULT_SEND_BUFFER_SIZE);
         int maxSendBufSize = Math.max(configuration.getMaximumRequestBufferSize(), sendBufSize);
@@ -444,6 +461,10 @@ public abstract class WebSocketClient implements QuietCloseable {
      * {@code 0} when the server did not advertise the header, in which case
      * the caller must fall back to its own configured budget.
      */
+    public String getUpgradeRejectErrorCode() {
+        return upgradeRejectErrorCode;
+    }
+
     public int getServerMaxBatchSize() {
         return serverMaxBatchSize;
     }
@@ -738,6 +759,48 @@ public abstract class WebSocketClient implements QuietCloseable {
     }
 
     /**
+     * Enables Seam 2 managed QWP upgrade binding headers ({@code X-QWP-Managed-Format: mc/1} and
+     * {@code X-QWP-Managed-Binding}) and strict HTTP 101 echo verification before any application
+     * bytes are transmitted. Rejects misconfigured HTTP header capacity (&lt; 16 KiB) rather than
+     * silently truncating or stripping the binding.
+     */
+    public void setQwpManagedBinding(ManagedBinding binding) {
+        if (binding != null) {
+            if (configuredHttpHeaderCapacity < ManagedBinding.MIN_HTTP_HEADER_CAPACITY_BYTES
+                    || recvBufSize < ManagedBinding.MIN_HTTP_HEADER_CAPACITY_BYTES) {
+                throw new QwpManagedHandshakeRefusedException(
+                        0,
+                        "unsupported_configuration",
+                        null,
+                        false,
+                        "managed QWP requires HTTP header buffer capacity >= "
+                                + ManagedBinding.MIN_HTTP_HEADER_CAPACITY_BYTES
+                                + " bytes [configured=" + configuredHttpHeaderCapacity + ']'
+                );
+            }
+            if (binding.base64UrlBinding().length() > ManagedBinding.MAX_BINDING_HEADER_BYTES) {
+                throw new QwpManagedHandshakeRefusedException(
+                        0,
+                        "message_too_large",
+                        null,
+                        false,
+                        "X-QWP-Managed-Binding exceeds " + ManagedBinding.MAX_BINDING_HEADER_BYTES + " bytes"
+                );
+            }
+        }
+        this.qwpManagedBinding = binding;
+    }
+
+    /**
+     * Overrides the TLS peer hostname used for SNI and certificate hostname verification
+     * (e.g., {@code binding.tlsIdentity()} when connecting by IP or reused endpoint).
+     * Pass {@code null} to verify against the dial {@code host}.
+     */
+    public void setTlsPeerName(String tlsPeerName) {
+        this.tlsPeerName = tlsPeerName;
+    }
+
+    /**
      * Non-blocking attempt to receive a WebSocket frame.
      * Returns immediately if no complete frame is available.
      *
@@ -798,11 +861,33 @@ public abstract class WebSocketClient implements QuietCloseable {
         if (upgraded) {
             return; // Already upgraded
         }
+        upgradeRejectErrorCode = null;
         upgradeRejectReason = null;
         upgradeRejectRole = null;
         upgradeRejectWwwAuthenticate = null;
         upgradeRejectZone = null;
         upgradeStatusCode = 0;
+
+        if (qwpManagedBinding != null) {
+            if (configuredHttpHeaderCapacity < ManagedBinding.MIN_HTTP_HEADER_CAPACITY_BYTES) {
+                throw new QwpManagedHandshakeRefusedException(
+                        0,
+                        "unsupported_configuration",
+                        null,
+                        false,
+                        "managed QWP requires HTTP header capacity >= " + ManagedBinding.MIN_HTTP_HEADER_CAPACITY_BYTES
+                );
+            }
+            if (qwpDurableAckTiers != (DurableAckTiers.REPLICATED | DurableAckTiers.LEGACY_TRUE)) {
+                throw new QwpManagedHandshakeRefusedException(
+                        0,
+                        "unsupported_configuration",
+                        "durable_ack",
+                        false,
+                        "managed QWP requires X-QWP-Request-Durable-Ack: true"
+                );
+            }
+        }
 
         // Generate random key
         byte[] keyBytes = new byte[16];
@@ -855,6 +940,14 @@ public abstract class WebSocketClient implements QuietCloseable {
         if (qwpOwnedByHeaderValue != null) {
             sendBuffer.putAscii("X-QWP-Owned-By: ");
             sendBuffer.putAscii(qwpOwnedByHeaderValue);
+            sendBuffer.putAscii("\r\n");
+        }
+        if (qwpManagedBinding != null) {
+            sendBuffer.putAscii("X-QWP-Managed-Format: ");
+            sendBuffer.putAscii(StrictMc1Json.FORMAT_MC1);
+            sendBuffer.putAscii("\r\n");
+            sendBuffer.putAscii("X-QWP-Managed-Binding: ");
+            sendBuffer.putAscii(qwpManagedBinding.base64UrlBinding());
             sendBuffer.putAscii("\r\n");
         }
         if (authorizationHeader != null) {
@@ -1226,7 +1319,8 @@ public abstract class WebSocketClient implements QuietCloseable {
             final long tlsHandshakeStartNanos = System.nanoTime();
             final int tlsHandshakeBudgetMillis = connectTimeoutMillis > 0 ? connectTimeoutMillis : defaultTimeout;
             try {
-                socket.startTlsSession(host, op -> ioWait(getRemainingTimeOrThrow(tlsHandshakeBudgetMillis, tlsHandshakeStartNanos), op));
+                CharSequence peerIdentity = tlsPeerName != null ? tlsPeerName : host;
+                socket.startTlsSession(peerIdentity, op -> ioWait(getRemainingTimeOrThrow(tlsHandshakeBudgetMillis, tlsHandshakeStartNanos), op));
             } catch (TlsSessionInitFailedException e) {
                 int errno = nf.errno();
                 disconnect();
@@ -1567,6 +1661,35 @@ public abstract class WebSocketClient implements QuietCloseable {
         return PARSE_INCOMPLETE;
     }
 
+    private static String extractSingleHeaderStrict(String response, String headerName, String displayName) {
+        int headerLen = headerName.length();
+        int responseLen = response.length();
+        String found = null;
+        int lineStart = response.indexOf("\r\n");
+        while (lineStart >= 0 && lineStart + 2 + headerLen <= responseLen) {
+            int hStart = lineStart + 2;
+            if (response.regionMatches(true, hStart, headerName, 0, headerLen)) {
+                int valueStart = hStart + headerLen;
+                int lineEnd = response.indexOf('\r', valueStart);
+                if (lineEnd < 0) {
+                    lineEnd = responseLen;
+                }
+                if (found != null) {
+                    throw new QwpManagedHandshakeRefusedException(
+                            101,
+                            "invalid_message",
+                            displayName,
+                            true,
+                            "duplicate managed response header: " + displayName
+                    );
+                }
+                found = response.substring(valueStart, lineEnd).trim();
+            }
+            lineStart = response.indexOf("\r\n", hStart);
+        }
+        return found;
+    }
+
     private void validateUpgradeResponse(int headerEnd) {
         // Extract response as string for parsing
         byte[] responseBytes = new byte[headerEnd];
@@ -1578,6 +1701,7 @@ public abstract class WebSocketClient implements QuietCloseable {
         if (!response.startsWith("HTTP/1.1 101")) {
             String statusLine = response.split("\r\n")[0];
             upgradeStatusCode = parseStatusCode(statusLine);
+            upgradeRejectErrorCode = extractHeaderValues(response, QUESTDB_ERROR_CODE_HEADER_NAME);
             if (upgradeStatusCode == 401) {
                 upgradeRejectWwwAuthenticate = extractHeaderValues(response, "WWW-Authenticate:");
             }
@@ -1586,6 +1710,30 @@ public abstract class WebSocketClient implements QuietCloseable {
                 upgradeRejectZone = extractZoneHeader(response);
             }
             upgradeRejectReason = extractRejectReason(response, headerEnd);
+            if (qwpManagedBinding != null) {
+                if (upgradeStatusCode >= 300 && upgradeStatusCode <= 399) {
+                    throw new QwpManagedHandshakeRefusedException(
+                            upgradeStatusCode,
+                            "not_authorized",
+                            null,
+                            false,
+                            "HTTP redirect refused on managed QWP upgrade: " + statusLine
+                    );
+                }
+                if (upgradeStatusCode != 401 && upgradeStatusCode != 403) {
+                    boolean retriable = upgradeStatusCode == 409
+                            || upgradeStatusCode == 421
+                            || upgradeStatusCode == 503
+                            || (upgradeStatusCode >= 500 && !"unsupported_configuration".equals(upgradeRejectErrorCode));
+                    String errCode = upgradeRejectErrorCode != null ? upgradeRejectErrorCode
+                            : (upgradeStatusCode == 409 ? "superseded"
+                            : (upgradeStatusCode == 503 ? "authority_unavailable" : "invalid_message"));
+                    String msg = "managed QWP upgrade refused: " + statusLine
+                            + " [code=" + errCode + ']'
+                            + (upgradeRejectReason != null ? " [reason=" + upgradeRejectReason + ']' : "");
+                    throw new QwpManagedHandshakeRefusedException(upgradeStatusCode, errCode, null, retriable, msg);
+                }
+            }
             WebSocketUpgradeException ex = new WebSocketUpgradeException(
                     upgradeStatusCode, upgradeRejectRole, "WebSocket upgrade failed: ");
             ex.put(statusLine);
@@ -1663,6 +1811,70 @@ public abstract class WebSocketClient implements QuietCloseable {
             String echo = extractHeaderValues(response, QWP_OWNED_BY_HEADER_NAME);
             if (!qwpOwnedByHeaderValue.equals(echo)) {
                 throw new QwpOwnedByMismatchException(String.valueOf(host), port, qwpOwnedBy, echo);
+            }
+        }
+
+        // Seam 2 managed handshake echo verification BEFORE returning from upgrade() so ZERO
+        // application bytes are ever sent on a silent legacy downgrade or endpoint_reuse mismatch.
+        if (qwpManagedBinding != null) {
+            String echoedFormat = extractSingleHeaderStrict(
+                    response, QWP_MANAGED_FORMAT_HEADER_NAME, ManagedBinding.HEADER_FORMAT);
+            if (!StrictMc1Json.FORMAT_MC1.equals(echoedFormat)) {
+                throw new QwpManagedHandshakeRefusedException(
+                        101,
+                        "unsupported_format",
+                        "format",
+                        true,
+                        "server 101 response missing or invalid X-QWP-Managed-Format (got '" + echoedFormat + "')"
+                );
+            }
+            String echoedDurable = extractSingleHeaderStrict(
+                    response, QWP_DURABLE_ACK_HEADER_NAME, "X-QWP-Durable-Ack");
+            if (!serverDurableAckEnabled || echoedDurable == null) {
+                throw new QwpManagedHandshakeRefusedException(
+                        101,
+                        "unsupported_configuration",
+                        "durable_ack",
+                        true,
+                        "server 101 response did not confirm X-QWP-Durable-Ack (no silent legacy downgrade)"
+                );
+            }
+            String echoedBinding = extractSingleHeaderStrict(
+                    response, QWP_MANAGED_BINDING_HEADER_NAME, ManagedBinding.HEADER_BINDING);
+            if (echoedBinding == null || echoedBinding.isEmpty()) {
+                throw new QwpManagedHandshakeRefusedException(
+                        101,
+                        "stale_incarnation",
+                        "binding",
+                        true,
+                        "server 101 response missing X-QWP-Managed-Binding echo"
+                );
+            }
+            if (echoedBinding.length() > ManagedBinding.MAX_BINDING_HEADER_BYTES) {
+                throw new QwpManagedHandshakeRefusedException(
+                        101,
+                        "message_too_large",
+                        "binding",
+                        true,
+                        "server 101 echoed X-QWP-Managed-Binding exceeds " + ManagedBinding.MAX_BINDING_HEADER_BYTES + " bytes"
+                );
+            }
+            if (!qwpManagedBinding.base64UrlBinding().equals(echoedBinding)) {
+                String mismatchField = null;
+                try {
+                    ManagedBinding actual = ManagedBinding.parseCanonicalHeader(echoedBinding);
+                    mismatchField = qwpManagedBinding.firstMismatchField(actual);
+                } catch (ManagedProtocolException ignored) {
+                    // malformed echo
+                }
+                throw new QwpManagedHandshakeRefusedException(
+                        101,
+                        "stale_incarnation",
+                        mismatchField,
+                        true,
+                        "server 101 echoed X-QWP-Managed-Binding mismatch"
+                                + (mismatchField != null ? " [field=" + mismatchField + ']' : "")
+                );
             }
         }
     }
