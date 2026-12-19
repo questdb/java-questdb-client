@@ -25,7 +25,9 @@
 package io.questdb.client.test.cutlass.qwp.client.sf;
 
 import io.questdb.client.Sender;
+import io.questdb.client.SenderError;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
+import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.qwp.client.DurableAckTiers;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainer;
@@ -44,9 +46,12 @@ import org.junit.Test;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -365,6 +370,94 @@ public class BackgroundDrainerEndToEndTest {
         });
     }
 
+    @Test
+    public void testStrictOrphanDrainerRejectsServerWithoutMaxUncommittedRows() throws Exception {
+        // An orphan-slot drainer started by a transaction=strict sender walks endpoints on the
+        // background connectWalk path. Servers that omit X-QWP-Max-Uncommitted-Rows ignore
+        // FLAG_STRICT, so the drainer must reject them, send zero frames, quarantine the slot
+        // with .failed once its settle budget expires, and report DATA_LOSS.
+        TestUtils.assertMemoryLeak(() -> {
+            // Phase 1: ghost transaction=strict sender leaves an unacked slot on disk.
+            SilentHandler silentHandler = new SilentHandler();
+            try (TestWebSocketServer silent = new TestWebSocketServer(silentHandler)) {
+                silent.setAdvertisedMaxUncommittedRows(10_000);
+                silent.start();
+                Assert.assertTrue(silent.awaitStart(5, TimeUnit.SECONDS));
+
+                String ghostCfg = "ws::addr=localhost:" + silent.getPort()
+                        + ";transaction=strict"
+                        + ";sf_dir=" + sfDir
+                        + ";sender_id=ghost"
+                        + ";close_flush_timeout_millis=0;";
+                try (Sender g = Sender.fromConfig(ghostCfg)) {
+                    g.table("foo").longColumn("v", 1L).atNow();
+                    g.flush();
+                    Assert.assertTrue("ghost frame must reach the wire before close",
+                            silentHandler.awaitFrame(5, TimeUnit.SECONDS));
+                }
+            }
+            Assert.assertEquals("ghost slot must be a candidate orphan",
+                    1, OrphanScanner.scan(sfDir, "primary").size());
+
+            // Phase 2: adopting transaction=strict sender with drain_orphans=true against an
+            // older server that does not advertise X-QWP-Max-Uncommitted-Rows.
+            AckHandler oldServerAck = new AckHandler();
+            String failedSentinel = sfDir + "/ghost/" + OrphanScanner.FAILED_SENTINEL_NAME;
+            List<SenderError> errors = new CopyOnWriteArrayList<>();
+            try (TestWebSocketServer oldServer = new TestWebSocketServer(oldServerAck)) {
+                // Default advertisedMaxUncommittedRows is 0 -> header omitted on 101 upgrade.
+                oldServer.start();
+                Assert.assertTrue(oldServer.awaitStart(5, TimeUnit.SECONDS));
+
+                try (Sender ignored = Sender.builder(Sender.Transport.WEBSOCKET)
+                        .address("localhost:" + oldServer.getPort())
+                        .strictTransactional(true)
+                        .storeAndForwardDir(sfDir)
+                        .senderId("primary")
+                        .drainOrphans(true)
+                        .initialConnectMode(Sender.InitialConnectMode.ASYNC)
+                        .reconnectInitialBackoffMillis(1)
+                        .reconnectMaxBackoffMillis(4)
+                        .reconnectMaxDurationMillis(200)
+                        .closeFlushTimeoutMillis(50)
+                        .errorHandler(errors::add)
+                        .build()) {
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                    while (System.nanoTime() < deadline
+                            && !Files.exists(failedSentinel)
+                            && oldServerAck.distinctPayloadHashes.isEmpty()) {
+                        Thread.sleep(10);
+                    }
+                } catch (LineSenderException expectedForegroundStrictMismatch) {
+                    // Foreground async connect also rejects the older server; if close() runs
+                    // before the error dispatcher delivers that terminal, close() may rethrow it.
+                }
+            }
+
+            Assert.assertEquals(
+                    "strict orphan drainer must never send frames to a server omitting X-QWP-Max-Uncommitted-Rows",
+                    0, oldServerAck.distinctPayloadHashes.size());
+            Assert.assertTrue("expected .failed sentinel at " + failedSentinel,
+                    Files.exists(failedSentinel));
+            String sentinelText = new String(
+                    java.nio.file.Files.readAllBytes(Paths.get(failedSentinel)),
+                    StandardCharsets.UTF_8);
+            TestUtils.assertContains(sentinelText, "strict-transaction persistently unavailable");
+            TestUtils.assertContains(sentinelText, "X-QWP-Max-Uncommitted-Rows");
+
+            boolean sawDataLoss = false;
+            for (SenderError err : errors) {
+                if (err.getCategory() == SenderError.Category.DATA_LOSS
+                        && (sfDir + "/ghost").equals(err.getQuarantinedPath())) {
+                    sawDataLoss = true;
+                    break;
+                }
+            }
+            Assert.assertTrue("expected DATA_LOSS report for quarantined orphan slot, got: " + errors,
+                    sawDataLoss);
+        });
+    }
+
     private static void rmDirRec(String dir) {
         if (!Files.exists(dir)) return;
         long find = Files.findFirst(dir);
@@ -387,9 +480,16 @@ public class BackgroundDrainerEndToEndTest {
     }
 
     private static class SilentHandler implements TestWebSocketServer.WebSocketServerHandler {
+        private final CountDownLatch frameReceived = new CountDownLatch(1);
+
+        boolean awaitFrame(long timeout, TimeUnit unit) throws InterruptedException {
+            return frameReceived.await(timeout, unit);
+        }
+
         @Override
         public void onBinaryMessage(TestWebSocketServer.ClientHandler client, byte[] data) {
             // intentionally no ack
+            frameReceived.countDown();
         }
     }
 

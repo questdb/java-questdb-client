@@ -68,6 +68,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -1918,11 +1919,93 @@ public class QwpLargeTransactionTest {
         });
     }
 
-    private static byte readOnlySegmentVersion(File slotDir) throws IOException {
+    @Test
+    public void testRollbackFillingActiveSegmentExactlyMarksSegmentVersion() throws Exception {
+        // Boundary for SegmentRing.appendOrFsn: when a rollback frame fits the active
+        // segment with zero bytes to spare (capacityRemaining() == QwpConstants.HEADER_SIZE,
+        // i.e. 20 raw bytes left), the active segment itself receives the rollback frame
+        // without rotating and must still be marked VERSION_ROLLBACK so older client builds
+        // refuse the slot instead of replaying the rollback as an empty deferred frame.
+        assertMemoryLeak(() -> {
+            String dir = TestUtils.createTmpDir("qwp-rollback-exact-fit-");
+            try {
+                final int segmentBytes = 4096;
+                final int rollbackFrameBytes = MmapSegment.FRAME_HEADER_SIZE + QwpConstants.HEADER_SIZE;
+                final int targetDataPayloadLen =
+                        segmentBytes - MmapSegment.HEADER_SIZE - rollbackFrameBytes - MmapSegment.FRAME_HEADER_SIZE;
+                final int probePadLen = 3900;
+                final long fixedTimestampMicros = 1_000_000L;
+
+                int deadPort = TestPorts.findUnusedPort();
+                String common = "ws::addr=127.0.0.1:" + deadPort
+                        + ";transaction=on;auto_flush_rows=1;auto_flush_bytes=off"
+                        + ";initial_connect_retry=async;close_flush_timeout_millis=50"
+                        + ";sf_max_segment_bytes=" + segmentBytes + ";";
+
+                // 1) Calibrate the exact payload length of a single deferred data frame so
+                //    this test does not hardcode QWP wire framing sizes.
+                String probeSfDir = dir + "/probe";
+                try (Sender s = Sender.fromConfig(common + "sf_dir=" + probeSfDir + ";sender_id=slot;")) {
+                    s.table("t").stringColumn("s", asciiRepeat('a', probePadLen))
+                            .at(fixedTimestampMicros, ChronoUnit.MICROS);
+                } catch (LineSenderException expectedCloseTimeout) {
+                    // Server is down; frame stays unacknowledged on disk.
+                }
+                byte[] probeBytes = readOnlySegmentBytes(new File(probeSfDir, "slot"));
+                int probePayloadLen = readLittleEndianInt(probeBytes, MmapSegment.HEADER_SIZE + 4);
+                int exactPadLen = probePadLen + (targetDataPayloadLen - probePayloadLen);
+                Assert.assertTrue("calibrated padding must be positive", exactPadLen > 0);
+
+                // 2) Write one deferred frame leaving exactly 20 bytes (8-byte frame header +
+                //    12-byte rollback payload), then rollback() into those final 20 bytes.
+                String exactSfDir = dir + "/exact";
+                try (Sender s = Sender.fromConfig(common + "sf_dir=" + exactSfDir + ";sender_id=slot;")) {
+                    s.table("t").stringColumn("s", asciiRepeat('a', exactPadLen))
+                            .at(fixedTimestampMicros, ChronoUnit.MICROS);
+                    s.rollback();
+                } catch (LineSenderException expectedCloseTimeout) {
+                    // Server is down; frames stay unacknowledged on disk.
+                }
+
+                // Single segment proves rollback() landed in the active segment (no rotation).
+                byte[] exactBytes = readOnlySegmentBytes(new File(exactSfDir, "slot"));
+                Assert.assertEquals(segmentBytes, exactBytes.length);
+                int dataPayloadLen = readLittleEndianInt(exactBytes, MmapSegment.HEADER_SIZE + 4);
+                Assert.assertEquals("data frame must leave exact room for rollback frame",
+                        targetDataPayloadLen, dataPayloadLen);
+                int rollbackOffset = MmapSegment.HEADER_SIZE + MmapSegment.FRAME_HEADER_SIZE + dataPayloadLen;
+                int rollbackPayloadLen = readLittleEndianInt(exactBytes, rollbackOffset + 4);
+                Assert.assertEquals(QwpConstants.HEADER_SIZE, rollbackPayloadLen);
+                Assert.assertEquals("rollback frame must fill the active segment to EOF",
+                        segmentBytes, rollbackOffset + MmapSegment.FRAME_HEADER_SIZE + rollbackPayloadLen);
+                Assert.assertEquals(
+                        "rollback frame exactly filling the active segment must bump version past v1",
+                        MmapSegment.VERSION_ROLLBACK, exactBytes[4]);
+            } finally {
+                TestUtils.removeTmpDirRec(dir);
+            }
+        });
+    }
+
+    private static String asciiRepeat(char c, int count) {
+        char[] chars = new char[count];
+        Arrays.fill(chars, c);
+        return new String(chars);
+    }
+
+    private static int readLittleEndianInt(byte[] bytes, int offset) {
+        return ByteBuffer.wrap(bytes, offset, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+    }
+
+    private static byte[] readOnlySegmentBytes(File slotDir) throws IOException {
         File[] segments = slotDir.listFiles((d, name) -> name.endsWith(".sfa"));
         Assert.assertNotNull("expected segment files in " + slotDir, segments);
         Assert.assertEquals("expected single segment in " + slotDir, 1, segments.length);
-        return Files.readAllBytes(segments[0].toPath())[4];
+        return Files.readAllBytes(segments[0].toPath());
+    }
+
+    private static byte readOnlySegmentVersion(File slotDir) throws IOException {
+        return readOnlySegmentBytes(slotDir)[4];
     }
 
     @Test
