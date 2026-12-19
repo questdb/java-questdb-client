@@ -96,6 +96,39 @@ public class QwpWebSocketSenderTest {
     }
 
     @Test
+    public void testApplyServerBatchSizeLimit_autoUsesFallbackCapWhenUnadvertised() throws Exception {
+        assertMemoryLeak(() -> {
+            int fallbackCap = 2 * 1024 * 1024 - 14;
+            int expectedBudget = (int) ((long) fallbackCap * 9 / 10);
+            try (QwpWebSocketSender sender = QwpWebSocketSender.createForTesting(
+                    "localhost", 9000,
+                    /*autoFlushRows*/ 1000,
+                    /*autoFlushBytes*/ QwpWebSocketSender.AUTO_FLUSH_BYTES_AUTO,
+                    /*autoFlushIntervalNanos*/ 0L)) {
+                // Before the first handshake, nothing has been advertised: AUTO must
+                // size the byte trigger from the 2 MiB - 14 fallback cap (QuestDB 9.4.0's
+                // default receive buffer minus the worst-case WebSocket frame header).
+                Assert.assertEquals(0, sender.getServerMaxBatchSize());
+                Assert.assertEquals(expectedBudget, sender.getEffectiveAutoFlushBytes());
+
+                // Explicit 0 advertisement (older server omitting X-QWP-Max-Batch-Size)
+                // keeps the fallback budget.
+                sender.applyServerBatchSizeLimit(0);
+                Assert.assertEquals(0, sender.getServerMaxBatchSize());
+                Assert.assertEquals(expectedBudget, sender.getEffectiveAutoFlushBytes());
+
+                // Advertising a cap tightens the budget; failing over to an endpoint
+                // that advertises no cap (0) restores the fallback budget.
+                sender.applyServerBatchSizeLimit(64 * 1024);
+                Assert.assertEquals(64 * 1024 * 9 / 10, sender.getEffectiveAutoFlushBytes());
+                sender.applyServerBatchSizeLimit(0);
+                Assert.assertEquals(0, sender.getServerMaxBatchSize());
+                Assert.assertEquals(expectedBudget, sender.getEffectiveAutoFlushBytes());
+            }
+        });
+    }
+
+    @Test
     public void testApplyServerBatchSizeLimit_configuredSmallerThanAdvertisedWins() throws Exception {
         assertMemoryLeak(() -> {
             try (QwpWebSocketSender sender = QwpWebSocketSender.createForTesting(

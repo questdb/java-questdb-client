@@ -223,6 +223,41 @@ public class QwpLargeTransactionTest {
     }
 
     @Test
+    public void testDefaultSenderSplitsWideRowsWithinFallbackCapWhenUnadvertised() throws Exception {
+        // Older servers (QuestDB 9.4.0) do not advertise X-QWP-Max-Batch-Size and close
+        // frames larger than their default 2 MiB receive buffer with status 1009. A default
+        // sender must size its byte trigger from the 2 MiB - 14 fallback cap and keep every
+        // frame within it.
+        assertMemoryLeak(() -> {
+            int fallbackCap = 2 * 1024 * 1024 - 14;
+            String wide = TestUtils.repeat("x", 16 * 1024);
+            TxnServer h = new TxnServer();
+            try (TestWebSocketServer server = start(h, 0)) {
+                int serverMaxBatchSize;
+                int effectiveAutoFlushBytes;
+                try (Sender s = Sender.fromConfig(conf(server))) {
+                    // 300 rows * ~16 KiB = ~4.8 MiB: stays below the 1000-row trigger, so
+                    // only the byte trigger splits the batch into multiple frames.
+                    for (int i = 0; i < 300; i++) {
+                        s.table("t").longColumn("v", i).stringColumn("s", wide).atNow();
+                    }
+                    s.flush();
+                    Assert.assertTrue(s.drain(10_000));
+                    QwpWebSocketSender ws = (QwpWebSocketSender) s;
+                    serverMaxBatchSize = ws.getServerMaxBatchSize();
+                    effectiveAutoFlushBytes = ws.getEffectiveAutoFlushBytes();
+                }
+                assertFramesWithinCap(h, fallbackCap);
+                Assert.assertEquals(0, serverMaxBatchSize);
+                Assert.assertEquals((long) fallbackCap * 9 / 10, effectiveAutoFlushBytes);
+                Assert.assertTrue("wide rows must span frames: " + h.frames, h.frames.size() >= 3);
+                // Not transactional: every frame commits on its own.
+                Assert.assertEquals(h.frames.size(), h.commitFrames());
+            }
+        });
+    }
+
+    @Test
     public void testExplicitAutoFlushBytesOffKeepsNoByteTrigger() throws Exception {
         // auto_flush_bytes=off still opts out of the byte trigger, as documented.
         assertMemoryLeak(() -> {
