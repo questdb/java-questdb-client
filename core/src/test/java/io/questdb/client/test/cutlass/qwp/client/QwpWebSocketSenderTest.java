@@ -96,6 +96,39 @@ public class QwpWebSocketSenderTest {
     }
 
     @Test
+    public void testApplyServerBatchSizeLimit_autoUsesFallbackCapWhenUnadvertised() throws Exception {
+        assertMemoryLeak(() -> {
+            int fallbackCap = 2 * 1024 * 1024 - 14;
+            int expectedBudget = (int) ((long) fallbackCap * 9 / 10);
+            try (QwpWebSocketSender sender = QwpWebSocketSender.createForTesting(
+                    "localhost", 9000,
+                    /*autoFlushRows*/ 1000,
+                    /*autoFlushBytes*/ QwpWebSocketSender.AUTO_FLUSH_BYTES_AUTO,
+                    /*autoFlushIntervalNanos*/ 0L)) {
+                // Before the first handshake, nothing has been advertised: AUTO must
+                // size the byte trigger from the 2 MiB - 14 fallback cap (QuestDB 9.4.0's
+                // default receive buffer minus the worst-case WebSocket frame header).
+                Assert.assertEquals(0, sender.getServerMaxBatchSize());
+                Assert.assertEquals(expectedBudget, sender.getEffectiveAutoFlushBytes());
+
+                // Explicit 0 advertisement (older server omitting X-QWP-Max-Batch-Size)
+                // keeps the fallback budget.
+                sender.applyServerBatchSizeLimit(0);
+                Assert.assertEquals(0, sender.getServerMaxBatchSize());
+                Assert.assertEquals(expectedBudget, sender.getEffectiveAutoFlushBytes());
+
+                // Advertising a cap tightens the budget; failing over to an endpoint
+                // that advertises no cap (0) restores the fallback budget.
+                sender.applyServerBatchSizeLimit(64 * 1024);
+                Assert.assertEquals(64 * 1024 * 9 / 10, sender.getEffectiveAutoFlushBytes());
+                sender.applyServerBatchSizeLimit(0);
+                Assert.assertEquals(0, sender.getServerMaxBatchSize());
+                Assert.assertEquals(expectedBudget, sender.getEffectiveAutoFlushBytes());
+            }
+        });
+    }
+
+    @Test
     public void testApplyServerBatchSizeLimit_configuredSmallerThanAdvertisedWins() throws Exception {
         assertMemoryLeak(() -> {
             try (QwpWebSocketSender sender = QwpWebSocketSender.createForTesting(
@@ -669,6 +702,49 @@ public class QwpWebSocketSenderTest {
     }
 
     @Test
+    public void testNamesDifferingOnlyInLetterCaseAreSpellingsOfOneTable() throws Exception {
+        // The server counts the rows of such names as one table. Each keeps its own
+        // buffer, so its rows go out under the name they were written under, and the
+        // buffers form the spellings of that table. Names differ only in letter case
+        // when each char folds to the same one with Character.toLowerCase(), as the
+        // engine compares table names.
+        assertMemoryLeak(() -> {
+            try (QwpWebSocketSender sender = createUnconnectedSender()) {
+                QwpTableBuffer first = sender.getTableBuffer("Trades");
+                sender.table("TRADES");
+                QwpTableBuffer upper = sender.getTableBuffer("TRADES");
+                QwpTableBuffer lower = sender.getTableBuffer("trades");
+                QwpTableBuffer other = sender.getTableBuffer("trades2");
+                QwpTableBuffer umlaut = sender.getTableBuffer("tr\u00c4des");
+                QwpTableBuffer umlautUpper = sender.getTableBuffer("TR\u00c4DES");
+                QwpTableBuffer umlautLower = sender.getTableBuffer("TR\u00e4DES");
+                // The dotted capital I folds to an ASCII i, and the Kelvin sign to an ASCII k.
+                QwpTableBuffer dotless = sender.getTableBuffer("ti");
+                QwpTableBuffer dotted = sender.getTableBuffer("t\u0130");
+                QwpTableBuffer kelvinSign = sender.getTableBuffer("\u212Aelvin");
+                QwpTableBuffer kelvin = sender.getTableBuffer("KELVIN");
+                // Chars fold one by one: the surrogates of a supplementary letter keep its
+                // case, and a sharp s is no double s.
+                QwpTableBuffer deseretUpper = sender.getTableBuffer("t\uD801\uDC00");
+                QwpTableBuffer deseretLower = sender.getTableBuffer("t\uD801\uDC28");
+                QwpTableBuffer sharpS = sender.getTableBuffer("stra\u00dfe");
+                QwpTableBuffer doubleS = sender.getTableBuffer("STRASSE");
+
+                Assert.assertEquals("TRADES", upper.getTableName());
+                assertSpellings(first, first, upper, lower);
+                assertSpellings(other, other);
+                assertSpellings(umlaut, umlaut, umlautUpper, umlautLower);
+                assertSpellings(dotless, dotless, dotted);
+                assertSpellings(kelvinSign, kelvinSign, kelvin);
+                assertSpellings(deseretUpper, deseretUpper);
+                assertSpellings(deseretLower, deseretLower);
+                assertSpellings(sharpS, sharpS);
+                assertSpellings(doubleS, doubleS);
+            }
+        });
+    }
+
+    @Test
     public void testNullArgsAfterCloseAllThrowSenderClosed() throws Exception {
         // Several column setters short-circuit (return this or throw "cannot
         // be null") before delegating to an overload that calls
@@ -1055,6 +1131,20 @@ public class QwpWebSocketSenderTest {
      */
     private QwpWebSocketSender createUnconnectedSender() {
         return QwpWebSocketSender.createForTesting("localhost", 9000);
+    }
+
+    // Checks that the chain from firstSpelling lists exactly the expected buffers, in
+    // any order, each naming firstSpelling as its table's first spelling.
+    private static void assertSpellings(QwpTableBuffer firstSpelling, QwpTableBuffer... expected) {
+        List<QwpTableBuffer> spellings = new ArrayList<>();
+        for (QwpTableBuffer spelling = firstSpelling; spelling != null; spelling = spelling.getNextSpelling()) {
+            Assert.assertSame(firstSpelling, spelling.getFirstSpelling());
+            spellings.add(spelling);
+        }
+        Assert.assertEquals(expected.length, spellings.size());
+        for (QwpTableBuffer spelling : expected) {
+            Assert.assertTrue(spelling.getTableName(), spellings.contains(spelling));
+        }
     }
 
     /**

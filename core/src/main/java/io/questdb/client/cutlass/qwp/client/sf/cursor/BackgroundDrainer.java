@@ -30,6 +30,7 @@ import io.questdb.client.cutlass.http.client.WebSocketClient;
 import io.questdb.client.cutlass.http.client.WebSocketUpgradeException;
 import io.questdb.client.cutlass.qwp.client.DurableAckTiers;
 import io.questdb.client.cutlass.qwp.client.QwpAuthFailedException;
+import io.questdb.client.cutlass.qwp.client.QwpCapabilityMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpCredentialUnavailableException;
 import io.questdb.client.cutlass.qwp.client.QwpDurableAckMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpIngressRoleRejectedException;
@@ -65,9 +66,9 @@ import java.util.function.Consumer;
  * </ol>
  * <p>
  * On terminal failure (auth-rejection on reconnect, a cluster-wide capability
- * gap -- no durable ack, or an {@code owned_by} no endpoint confirms -- that
- * exhausts its settle budget, corrupt or incomplete durable recovery state), the
- * drainer drops a
+ * gap -- no durable ack or strict transactions, or an {@code owned_by} no
+ * endpoint confirms -- that exhausts its settle budget, corrupt or incomplete
+ * durable recovery state), the drainer drops a
  * {@link OrphanScanner#FAILED_SENTINEL_NAME} sentinel into the slot before
  * exiting. Future scans skip the slot until an operator clears the sentinel —
  * bounded automatic retry, then human-in-the-loop. Operational setup failures
@@ -81,10 +82,11 @@ public final class BackgroundDrainer implements Runnable {
     /**
      * Cap on consecutive capability-gap attempts at initial connect before the
      * drainer escalates to a {@code .failed} sentinel. Applies ONLY to a genuine
-     * cluster-wide capability gap: a server that upgrades but does not advertise
-     * durable ack ({@link QwpDurableAckMismatchException}), or does not confirm
-     * the owner named in {@code owned_by} ({@link QwpOwnedByMismatchException}),
-     * both counted in one episode; a
+     * cluster-wide capability gap: a server that upgrades but does not confirm a
+     * capability the sender requires, such as durable ack
+     * ({@link QwpCapabilityMismatchException}), or does not confirm the owner
+     * named in {@code owned_by} ({@link QwpOwnedByMismatchException}), all
+     * counted in one episode; a
      * transient all-replica failover window (role reject) is retried
      * indefinitely and is never subject to this cap (Invariant B). The
      * wall-clock budget {@code reconnectMaxDurationMillis} also caps this
@@ -386,9 +388,10 @@ public final class BackgroundDrainer implements Runnable {
      * {@link QwpDurableAckMismatchException} when none of them advertise
      * durable ack -- i.e. the symptom of a misconfigured cluster or a
      * rolling-upgrade transient. A writable endpoint that answers 101 without
-     * confirming the requested {@code owned_by}
-     * ({@link QwpOwnedByMismatchException}) is the same kind of gap and shares
-     * the budget below.
+     * confirming another capability the sender requires
+     * ({@link QwpCapabilityMismatchException}, such as strict transactions) or
+     * the requested {@code owned_by} ({@link QwpOwnedByMismatchException}) is
+     * the same kind of gap and shares the budget below.
      * <p>
      * Blocking foreground startup keeps its fail-fast policy, while asynchronous
      * foreground startup and reconnect keep buffering and retrying through a
@@ -402,7 +405,7 @@ public final class BackgroundDrainer implements Runnable {
      * exactly as the original single-shot path did.
      * <p>
      * The budget measures a capability-gap <i>episode</i>: consecutive
-     * {@link QwpDurableAckMismatchException} or {@link QwpOwnedByMismatchException}
+     * {@link QwpCapabilityMismatchException} or {@link QwpOwnedByMismatchException}
      * sweeps only. Transient
      * conditions -- an all-replica failover window (role reject) or a
      * transport error -- are retried indefinitely (Invariant B) and never
@@ -487,20 +490,27 @@ public final class BackgroundDrainer implements Runnable {
             boolean boundedByBudget = false;
             try {
                 return clientFactory.reconnect();
-            } catch (QwpDurableAckMismatchException | QwpOwnedByMismatchException e) {
+            } catch (QwpCapabilityMismatchException | QwpOwnedByMismatchException e) {
                 // Genuine cluster-wide CAPABILITY gap: a server upgraded but does
-                // not advertise durable ack, or it completed the upgrade without
-                // confirming the owner named in owned_by, as a server without
-                // that feature does. Unlike a role reject this will not clear by
-                // waiting for a promotion, so it stays terminal for the drainer --
-                // give the cluster a bounded settle budget (rolling upgrade, or a
-                // failover back to an upgraded node), then quarantine the slot.
-                // Both gaps count toward one episode: each is a sweep that found
+                // not confirm a capability the sender requires -- durable ack or
+                // strict transactions (QwpCapabilityMismatchException) -- or it
+                // completed the upgrade without confirming the owner named in
+                // owned_by, as a server without that feature does. Unlike a role
+                // reject this will not clear by waiting for a promotion, so it
+                // stays terminal for the drainer -- give the cluster a bounded
+                // settle budget (rolling upgrade, or a failover back to an
+                // upgraded node), then quarantine the slot.
+                // All gaps count toward one episode: each is a sweep that found
                 // the cluster still short of a capability this slot's replay needs.
                 // Caught ahead of the auth/upgrade arm, which would otherwise take
                 // QwpOwnedByMismatchException, a WebSocketUpgradeException, for a
                 // rejected upgrade and quarantine the slot on its first sweep.
                 final boolean isDurableAckGap = e instanceof QwpDurableAckMismatchException;
+                // Null for owned_by: QwpOwnedByMismatchException is a
+                // WebSocketUpgradeException, not a QwpCapabilityMismatchException.
+                final String capabilityName = e instanceof QwpCapabilityMismatchException
+                        ? ((QwpCapabilityMismatchException) e).getCapabilityName()
+                        : null;
                 capabilityGapAttempts++;
                 // Symmetry with the arm below, which restarts the capability-gap episode because an auth
                 // rejection says nothing about a node's capabilities: a capability gap says nothing about the
@@ -536,8 +546,8 @@ public final class BackgroundDrainer implements Runnable {
                         }
                     }
                     lastErrorMessage = e.getMessage();
-                    String reason = (isDurableAckGap
-                            ? "durable-ack persistently unavailable after "
+                    String reason = (capabilityName != null
+                            ? capabilityName + " persistently unavailable after "
                             : "owned_by persistently unconfirmed after ")
                             + capabilityGapAttempts + " attempts: " + e.getMessage();
                     OrphanScanner.markFailed(slotPath, reason);
@@ -556,7 +566,7 @@ public final class BackgroundDrainer implements Runnable {
                 }
                 LOG.warn("drainer slot {} attempt {}: {}, retrying after backoff",
                         slotPath, capabilityGapAttempts,
-                        isDurableAckGap ? "durable-ack unavailable" : "owned_by not confirmed");
+                        capabilityName != null ? capabilityName + " unavailable" : "owned_by not confirmed");
             } catch (QwpAuthFailedException | WebSocketUpgradeException e) {
                 // A non-421 upgrade reject, and a 401/403 against a CONSTANT credential, are genuinely
                 // non-retriable across the cluster: waiting will not fix them, so quarantine immediately
@@ -1227,9 +1237,9 @@ public final class BackgroundDrainer implements Runnable {
                             // first sweep. The loop's own failed sweep is not counted
                             // toward the fresh budget -- an off-by-one immaterial at
                             // either budget. Two classes route here:
-                            //   - capability gap (no durable ack, or an owned_by the
-                            //     endpoint did not confirm): the 16 consecutive-sweep /
-                            //     wall-clock settle budget.
+                            //   - capability gap (no durable ack or strict transactions,
+                            //     or an owned_by the endpoint did not confirm): the 16
+                            //     consecutive-sweep / wall-clock settle budget.
                             //   - rotating-credential 401/403 (authTerminal): the
                             //     DEFAULT_MAX_DYNAMIC_CREDENTIAL_AUTH_ATTEMPTS ride-out.
                             //     Only an ORPHAN loop with a dynamic credential sets it;
