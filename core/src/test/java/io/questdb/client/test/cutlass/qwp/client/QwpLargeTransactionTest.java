@@ -115,6 +115,9 @@ public class QwpLargeTransactionTest {
             + "sf_max_segment_bytes=64k;";
     // Rows sendPartOfSplit writes.
     private static final int SPLIT_ROWS = 1_400;
+    // The settings a refusal at a memory-mode client buffer names.
+    private static final String CLIENT_BUFFER_REMEDY = "Raise sf_max_total_bytes, or set sf_dir to keep the "
+            + "transaction on disk";
     // What closing a sender or returning a pooled lease logs when it discards an open
     // strict transaction of 1000 rows, behind the action that discarded it.
     private static final String DISCARD_WARNING = " discarded an uncommitted transaction of 1000 rows: a strict "
@@ -132,10 +135,13 @@ public class QwpLargeTransactionTest {
             + "server does not support QWP rollback, so the open transaction's rows already sent stay on the "
             + "server and the next flush() or close() commits them. Call rollback() to discard them; on such a "
             + "server it closes the connection that holds them";
-    // What a refusal at a memory-mode client buffer, or at a sender's share of one, adds
-    // to the settings that make room.
-    private static final String SF_DIR_REMEDY = ", or set sf_dir to keep the transaction on disk, where the default "
-            + "sf_max_total_bytes is larger";
+    // What a refusal at the client buffer, or at a sender's share of it, says before the
+    // smallest sf_max_total_bytes that holds the transaction.
+    private static final String MIN_TOTAL_BYTES = "The transaction and the room for its commit need an "
+            + "sf_max_total_bytes of at least ";
+    // The settings a refusal at a sender's share of a shared memory-mode client buffer names.
+    private static final String SHARE_REMEDY = "Raise sf_max_total_bytes, lower sender_pool_max, or set sf_dir to "
+            + "keep the transaction on disk";
     // Before its first connection the sender sizes frames for the server's default frame
     // cap, not for this mock's CAP: 200 rows (~20 KB) keep each such frame within CAP.
     private static final String SMALL_FRAMES = "auto_flush_rows=200;";
@@ -4552,12 +4558,11 @@ public class QwpLargeTransactionTest {
         Assert.assertTrue(message, commitSegments >= 0 && commitSegments < neededSegments);
         Assert.assertEquals(prefix + transactionBytes + ", neededSegments=" + neededSegments
                 + ", commitSegments=" + commitSegments + ", bufferSegments=" + bufferSegments
-                + ", segmentBytes=65536]; the client holds a strict transaction, and room for its commit, until the "
-                + "server commits it, and sf_max_total_bytes cannot hold this one, " + outcome
-                + ". Raise sf_max_total_bytes to at least " + minTotalBytes
+                + ", segmentBytes=65536]; the client holds a strict transaction until the server commits it, "
+                + "and sf_max_total_bytes cannot hold this one, " + outcome + ". "
+                + (isDiskMode ? "Raise sf_max_total_bytes" : CLIENT_BUFFER_REMEDY) + ". " + MIN_TOTAL_BYTES + minTotalBytes
                 + (senders > 1 ? ", which gives each of the " + senders + " senders that share it a share that "
-                + "holds this transaction" : "")
-                + (isDiskMode ? "" : SF_DIR_REMEDY), message);
+                + "holds them" : ""), message);
         return transactionBytes;
     }
 
@@ -4598,12 +4603,12 @@ public class QwpLargeTransactionTest {
         Assert.assertTrue(message, commitSegments >= 0 && commitSegments < neededSegments);
         Assert.assertEquals(prefix + transactionBytes + ", neededSegments=" + neededSegments
                 + ", commitSegments=" + commitSegments + ", shareSegments=" + shareSegments
-                + ", senders=" + senders + ", segmentBytes=65536]; the client holds a strict transaction, and room "
-                + "for its commit, until the server commits it, and the " + senders + " senders that share "
-                + "sf_max_total_bytes may each hold one at the same time, so a transaction that spans segments can "
-                + "count only on this sender's share, which cannot hold this one, " + outcome
-                + ". Raise sf_max_total_bytes to at least " + minTotalBytes + ", or lower sender_pool_max"
-                + (isDiskMode ? "" : SF_DIR_REMEDY), message);
+                + ", senders=" + senders + ", segmentBytes=65536]; the client holds a strict transaction until the "
+                + "server commits it, and the " + senders + " senders that share sf_max_total_bytes may each hold "
+                + "one at the same time, so a transaction that spans segments can count only on this sender's "
+                + "share, which cannot hold this one, " + outcome + ". "
+                + (isDiskMode ? "Raise sf_max_total_bytes, or lower sender_pool_max" : SHARE_REMEDY) + ". "
+                + MIN_TOTAL_BYTES + minTotalBytes, message);
         return transactionBytes;
     }
 
@@ -4645,7 +4650,7 @@ public class QwpLargeTransactionTest {
     // The sf_max_total_bytes a client-buffer refusal names as the smallest that holds
     // the transaction.
     private static long namedMinTotalBytes(TransactionTooLargeException e) {
-        return numberAfter(e.getMessage(), "Raise sf_max_total_bytes to at least ");
+        return numberAfter(e.getMessage(), MIN_TOTAL_BYTES);
     }
 
     // The number that follows key in message.

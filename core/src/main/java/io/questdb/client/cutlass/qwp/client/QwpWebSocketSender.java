@@ -8418,6 +8418,8 @@ public class QwpWebSocketSender implements Sender {
      */
     private LineSenderException transactionTooLargeForClientBuffer(String outcome) {
         CursorSendEngine engine = cursorEngine;
+        // With sf_dir already set, setting it makes no room.
+        boolean isMemoryMode = engine.sfDir() == null;
         LineSenderException e;
         if (isTxnRefusedAtShare) {
             int senders = txnRefusedSharers;
@@ -8428,13 +8430,16 @@ public class QwpWebSocketSender implements Sender {
                     .put(", shareSegments=").put(txnRefusedLimitSegments)
                     .put(", senders=").put(senders)
                     .put(", segmentBytes=").put(engine.segmentSizeBytes())
-                    .put("]; the client holds a strict transaction, and room for its commit, until the server commits "
-                            + "it, and the ").put(senders)
+                    .put("]; the client holds a strict transaction until the server commits it, and the ").put(senders)
                     .put(" senders that share sf_max_total_bytes may each hold one at the same time, so a transaction "
                             + "that spans segments can count only on this sender's share, which cannot hold this one, ")
                     .put(outcome)
-                    .put(". Raise sf_max_total_bytes to at least ").put(txnRefusedMinTotalBytes)
-                    .put(", or lower sender_pool_max");
+                    .put(isMemoryMode
+                            ? ". Raise sf_max_total_bytes, lower sender_pool_max, or set sf_dir to keep the transaction "
+                            + "on disk"
+                            : ". Raise sf_max_total_bytes, or lower sender_pool_max")
+                    .put(". The transaction and the room for its commit need an sf_max_total_bytes of at least ")
+                    .put(txnRefusedMinTotalBytes);
         } else {
             e = new TransactionTooLargeException("transaction too large for the client buffer")
                     .put(" [transactionBytes=").put(txnRefusedBytes)
@@ -8442,17 +8447,17 @@ public class QwpWebSocketSender implements Sender {
                     .put(", commitSegments=").put(txnRefusedCommitSegments)
                     .put(", bufferSegments=").put(txnRefusedLimitSegments)
                     .put(", segmentBytes=").put(engine.segmentSizeBytes())
-                    .put("]; the client holds a strict transaction, and room for its commit, until the server commits "
-                            + "it, and sf_max_total_bytes cannot hold this one, ").put(outcome)
-                    .put(". Raise sf_max_total_bytes to at least ").put(txnRefusedMinTotalBytes);
+                    .put("]; the client holds a strict transaction until the server commits it, and "
+                            + "sf_max_total_bytes cannot hold this one, ").put(outcome)
+                    .put(isMemoryMode
+                            ? ". Raise sf_max_total_bytes, or set sf_dir to keep the transaction on disk"
+                            : ". Raise sf_max_total_bytes")
+                    .put(". The transaction and the room for its commit need an sf_max_total_bytes of at least ")
+                    .put(txnRefusedMinTotalBytes);
             if (txnRefusedSharers > 1) {
                 e.put(", which gives each of the ").put(txnRefusedSharers)
-                        .put(" senders that share it a share that holds this transaction");
+                        .put(" senders that share it a share that holds them");
             }
-        }
-        if (engine.sfDir() == null) {
-            // With sf_dir already set, only the settings above make room.
-            e.put(", or set sf_dir to keep the transaction on disk, where the default sf_max_total_bytes is larger");
         }
         return e;
     }
