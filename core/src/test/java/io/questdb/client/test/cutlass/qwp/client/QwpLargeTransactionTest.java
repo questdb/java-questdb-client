@@ -3522,24 +3522,33 @@ public class QwpLargeTransactionTest {
                 Assert.assertEquals(1_120, refusal.row);
                 Assert.assertTrue(sideFileBytes[0] > 0);
                 assertNamedBufferHoldsTransaction("lease on disk", refusal, 786_432 + sideFileBytes[0], diskLease);
+
+                // Seventeen tables flushed at once span nine segments, more than the whole
+                // 512 KiB buffer, and each of the two senders needs a share of nine: on disk a
+                // share of ten, for the segment created ahead, with the dictionary files on top.
+                for (boolean isDiskMode : new boolean[]{false, true}) {
+                    String context = isDiskMode ? "tables on disk" : "tables";
+                    TxnServer tablesServer = new TxnServer();
+                    try (TestWebSocketServer tablesTarget = start(tablesServer, CAP)) {
+                        String tablesConfig = conf(tablesTarget) + "auto_flush=off;auto_flush_bytes=off;"
+                                + "sf_max_segment_bytes=64k;";
+                        LongFunction<TransactionTooLargeException> tables = total -> tablesRefusal(tablesConfig
+                                + "sf_max_total_bytes=" + total + ";"
+                                + (isDiskMode ? "sf_dir=" + dir + File.separator + "tables" + total + ";" : ""),
+                                sideFileBytes);
+                        TransactionTooLargeException error = tables.apply(524_288);
+                        Assert.assertNotNull(context, error);
+                        long minTotalBytes = (isDiskMode ? 1_310_720 : 1_179_648) + sideFileBytes[0];
+                        assertClientBufferRefusal(error, 9, 0, isDiskMode ? 7 : 8, 2, minTotalBytes, isDiskMode,
+                                "so the flush was not sent");
+                        Assert.assertNull(context, tables.apply(minTotalBytes));
+                        Assert.assertNotNull(context, tables.apply(minTotalBytes - 1));
+                        Assert.assertEquals(context + ": only the transaction under the named size committed",
+                                TestUtils.repeat("D", 16) + "C", frameKinds(tablesServer));
+                    }
+                }
             } finally {
                 TestUtils.removeTmpDirRec(dir);
-            }
-
-            // Seventeen tables flushed at once span nine segments, more than all 512 KiB of
-            // the buffer, and each of the two senders needs a share of nine.
-            h = new TxnServer();
-            try (TestWebSocketServer server = start(h, CAP)) {
-                String config = conf(server) + "auto_flush=off;auto_flush_bytes=off;sf_max_segment_bytes=64k;"
-                        + "sender_pool_max=2;query_pool_min=0;sf_max_total_bytes=";
-                TransactionTooLargeException error = tablesRefusal(config + "512k;");
-                Assert.assertNotNull(error);
-                long minTotalBytes = namedMinTotalBytes(error);
-                Assert.assertEquals(1_179_648, minTotalBytes);
-                Assert.assertNull(tablesRefusal(config + minTotalBytes + ";"));
-                Assert.assertNotNull(tablesRefusal(config + (minTotalBytes - 1) + ";"));
-                Assert.assertEquals("only the transaction under the named size committed",
-                        TestUtils.repeat("D", 16) + "C", frameKinds(h));
             }
         });
     }
@@ -4696,17 +4705,19 @@ public class QwpLargeTransactionTest {
         }
     }
 
-    // Writes seventeen tables on a lease and flushes them as one transaction. Returns
-    // the client buffer's refusal, after discarding the transaction, or null when the
-    // transaction committed.
-    private static TransactionTooLargeException tablesRefusal(String config) {
-        try (QuestDB db = QuestDB.connect(config)) {
-            Sender lease = db.borrowSender();
+    // Writes seventeen tables on a lease of a pool of up to two senders and flushes them
+    // as one transaction. Returns the client buffer's refusal, after discarding the
+    // transaction, or null when the transaction committed; sideFileBytes receives the
+    // side-file bytes the pool's budget charged at the refusal.
+    private static TransactionTooLargeException tablesRefusal(String config, long[] sideFileBytes) {
+        try (SenderPool pool = new SenderPool(config, 1, 2, 5_000, Long.MAX_VALUE, Long.MAX_VALUE)) {
+            Sender lease = pool.borrow();
             try {
                 writeTables(lease, 0, 17);
                 try {
                     lease.flush();
                 } catch (TransactionTooLargeException e) {
+                    sideFileBytes[0] = pool.getSegmentBudgetForTesting().getSideFileBytes();
                     lease.rollback();
                     return e;
                 }
