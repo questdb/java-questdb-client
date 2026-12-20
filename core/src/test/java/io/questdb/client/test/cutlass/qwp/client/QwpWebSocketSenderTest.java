@@ -737,8 +737,9 @@ public class QwpWebSocketSenderTest {
         // engine compares table names.
         assertMemoryLeak(() -> {
             try (QwpWebSocketSender sender = createUnconnectedSender()) {
+                // getTableBuffer() creates buffers as table() does, which on this unconnected
+                // sender would first resolve the schema contract and need a connection.
                 QwpTableBuffer first = sender.getTableBuffer("Trades");
-                sender.table("TRADES");
                 QwpTableBuffer upper = sender.getTableBuffer("TRADES");
                 QwpTableBuffer lower = sender.getTableBuffer("trades");
                 QwpTableBuffer other = sender.getTableBuffer("trades2");
