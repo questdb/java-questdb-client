@@ -774,7 +774,8 @@ share: `sf_max_total_bytes / sender_pool_max` in whole segments, and with `sf_di
 symbol-dictionary files that also count against `sf_max_total_bytes`. For rows of up to a few kilobytes, the defaults
 leave a pooled sender's strict transaction about 16 to 22 MiB of its 32 MiB share, and a sender of its own about 80
 to 118 MiB of 128 MiB. A larger one fails with `TransactionTooLargeException`, whose message names the
-`sf_max_total_bytes` that would hold it. The same exception ends one that holds more rows of a table than the server's
+least `sf_max_total_bytes` it needs, not counting, with `sf_dir`, what its new symbols add to the symbol-dictionary
+files. The same exception ends one that holds more rows of a table than the server's
 `qwp.max.uncommitted.rows` when the sender learns that limit only after accepting them, as before its first connection:
 the server refuses such a transaction rather than commit it in parts, and `rollback()` discards it. Explicit
 `transaction=strict` requires a server that advertises `X-QWP-Max-Uncommitted-Rows`; against older servers the sender

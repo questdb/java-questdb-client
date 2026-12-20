@@ -118,6 +118,10 @@ public class QwpLargeTransactionTest {
     // The settings a refusal at a memory-mode client buffer names.
     private static final String CLIENT_BUFFER_REMEDY = "Raise sf_max_total_bytes, or set sf_dir to keep the "
             + "transaction on disk";
+    // What a refusal adds on disk, where the symbol dictionary files count against
+    // sf_max_total_bytes too.
+    private static final String DICTIONARY_FILES_NOTE = ". The transaction's new symbols also grow the "
+            + "symbol-dictionary files, which count against sf_max_total_bytes too";
     // What closing a sender or returning a pooled lease logs when it discards an open
     // strict transaction of 1000 rows, behind the action that discarded it.
     private static final String DISCARD_WARNING = " discarded an uncommitted transaction of 1000 rows: a strict "
@@ -921,7 +925,7 @@ public class QwpLargeTransactionTest {
                         Assert.fail("the sender's share cannot hold the commit");
                     } catch (TransactionTooLargeException e) {
                         // Two senders of five segments each: 640 KiB.
-                        refusedBytes = assertShareRefusal(e, 4, 2, 655_360, "so the flush was not sent");
+                        refusedBytes = assertShareRefusal(e, 5, 0, 4, 2, 655_360, "so the flush was not sent");
                     }
                     writeTables(lease, 9, 8);
                     try {
@@ -929,7 +933,7 @@ public class QwpLargeTransactionTest {
                         Assert.fail("the client buffer cannot hold the commit");
                     } catch (TransactionTooLargeException e) {
                         // Two senders of nine segments each: 1152 KiB.
-                        assertClientBufferRefusal(e, 8, 2, 1_179_648, false, "so the flush was not sent");
+                        assertClientBufferRefusal(e, 9, 0, 8, 2, 1_179_648, false, "so the flush was not sent");
                     }
                     Assert.assertEquals("nothing was sent", 0, h.frames.size());
                     lease.rollback();
@@ -983,7 +987,7 @@ public class QwpLargeTransactionTest {
                             // Twelve frames need nine segments with the room for their commit,
                             // 576 KiB, and on disk the symbol dictionary files on top.
                             SegmentBudget budget = pool.getSegmentBudgetForTesting();
-                            assertClientBufferRefusal(refusal.error, 8, 1, 589_824 + budget.getSideFileBytes(),
+                            assertClientBufferRefusal(refusal.error, 9, 3, 8, 1, 589_824 + budget.getSideFileBytes(),
                                     isDiskMode, "so the row was not added");
                             lease.flush();
                             Assert.assertTrue(context, lease.drain(5_000));
@@ -992,7 +996,7 @@ public class QwpLargeTransactionTest {
                         if (!isDiskMode) {
                             // A sender built on its own refuses the same row.
                             try (Sender s = Sender.fromConfig(config)) {
-                                Assert.assertEquals(3_360, writeUntilRefused(s, 8, 589_824));
+                                Assert.assertEquals(3_360, writeUntilRefused(s, 9, 3, 8, 589_824));
                                 s.flush();
                                 Assert.assertTrue(s.drain(5_000));
                             }
@@ -1020,12 +1024,13 @@ public class QwpLargeTransactionTest {
                     Sender lease = db.borrowSender();
                     Refusal first = writeUntilTooLarge(lease, "t");
                     Assert.assertEquals(840, first.row);
-                    assertShareRefusal(first.error, 2, 4, 1_048_576, "so the row was not added");
+                    assertShareRefusal(first.error, 4, 2, 2, 4, 1_048_576, "so the row was not added");
                     lease.close();
                     Sender next = db.borrowSender();
                     Refusal second = writeUntilTooLarge(next, "t");
                     Assert.assertEquals(840, second.row);
-                    long refusedBytes = assertShareRefusal(second.error, 2, 4, 1_048_576, "so the row was not added");
+                    long refusedBytes = assertShareRefusal(second.error, 4, 2, 2, 4, 1_048_576,
+                            "so the row was not added");
                     next.flush();
                     Assert.assertTrue(next.drain(5_000));
                     next.close();
@@ -1066,7 +1071,7 @@ public class QwpLargeTransactionTest {
                             Assert.assertEquals(context, 840, refusal.row);
                             // Three frames need four segments with the room for their commit:
                             // 256 KiB a sender.
-                            refusedBytes[i] = assertShareRefusal(refusal.error, 2, senders, senders * 262_144L,
+                            refusedBytes[i] = assertShareRefusal(refusal.error, 4, 2, 2, senders, senders * 262_144L,
                                     "so the row was not added");
                         }
                         for (Sender lease : leases) {
@@ -1102,6 +1107,8 @@ public class QwpLargeTransactionTest {
         // frame is refused.
         assertMemoryLeak(() -> {
             String[] configs = {"sf_max_total_bytes=512k;", "sf_max_total_bytes=1m;sender_pool_max=2;"};
+            long[] neededSegments = {4, 9};
+            long[] commitSegments = {2, 3};
             long[] shareSegments = {2, 8};
             int[] senders = {4, 2};
             // Four segments a sender for the three frames refused at row 840, nine for the
@@ -1161,8 +1168,8 @@ public class QwpLargeTransactionTest {
                     long[] committedBytes = new long[2];
                     for (int i = 0; i < 2; i++) {
                         Assert.assertEquals(context, refusedRows[c], refusals[i].row);
-                        refusedBytes[i] = assertShareRefusal(refusals[i].error, shareSegments[c], senders[c],
-                                minTotalBytes[c], "so the row was not added");
+                        refusedBytes[i] = assertShareRefusal(refusals[i].error, neededSegments[c], commitSegments[c],
+                                shareSegments[c], senders[c], minTotalBytes[c], "so the row was not added");
                         Assert.assertEquals(context, kinds[c], frameKinds(byConnection.get(i)));
                         committedBytes[i] = frameBytes(byConnection.get(i));
                     }
@@ -1237,7 +1244,7 @@ public class QwpLargeTransactionTest {
                             // Every mode refuses the frame that takes the transaction to five
                             // segments with the room for its commit: 640 KiB for two senders.
                             for (int i = 0; i < 2; i++) {
-                                assertShareRefusal(refusals[i].error, 4, 2, 655_360, "so the row was not added");
+                                assertShareRefusal(refusals[i].error, 5, 3, 4, 2, 655_360, "so the row was not added");
                             }
                             Assert.assertTrue(mode, s1.drain(5_000));
                             Assert.assertTrue(mode, s2.drain(5_000));
@@ -1251,7 +1258,7 @@ public class QwpLargeTransactionTest {
                         Assert.assertTrue(mode + ": solo sender must fit more rows than a 2-sender share",
                                 solo.row > refusals[0].row);
                         // Nine segments with the room for its commit: 576 KiB.
-                        assertClientBufferRefusal(solo.error, 8, 589_824, "so the row was not added");
+                        assertClientBufferRefusal(solo.error, 9, 3, 8, 589_824, "so the row was not added");
                         s1.flush();
                         Assert.assertTrue(mode, s1.drain(5_000));
                     }
@@ -1313,7 +1320,7 @@ public class QwpLargeTransactionTest {
                         Assert.assertEquals(1_120, refusals[i].row);
                         // Five segments a sender for four frames and the room for their
                         // commit: 1280 KiB for four senders.
-                        assertShareRefusal(refusals[i].error, 4, 4, 1_310_720, "so the row was not added");
+                        assertShareRefusal(refusals[i].error, 5, 3, 4, 4, 1_310_720, "so the row was not added");
                         Assert.assertTrue(senders[i].drain(5_000));
                     }
                 } finally {
@@ -1354,7 +1361,7 @@ public class QwpLargeTransactionTest {
                         Assert.fail("the next row after txnBufferFull must be refused");
                     } catch (TransactionTooLargeException e) {
                         // The size it names is for the two senders of the refusal too.
-                        assertShareRefusal(e, 4, 2, 655_360, "so the row was not added");
+                        assertShareRefusal(e, 5, 3, 4, 2, 655_360, "so the row was not added");
                     }
                     s1.flush();
                     Assert.assertTrue(s1.drain(5_000));
@@ -1391,7 +1398,7 @@ public class QwpLargeTransactionTest {
                             // sender in memory, and on disk five and the pre-created one, with
                             // the symbol dictionary files the budget also charges on top.
                             SegmentBudget budget = pool.getSegmentBudgetForTesting();
-                            refusedBytes = assertShareRefusal(refusal.error, isDiskMode ? 4 : 5, 2,
+                            refusedBytes = assertShareRefusal(refusal.error, isDiskMode ? 5 : 6, 3, isDiskMode ? 4 : 5, 2,
                                     786_432 + budget.getSideFileBytes(), isDiskMode, "so the row was not added");
                             lease.flush();
                             Assert.assertTrue(context, lease.drain(5_000));
@@ -1428,7 +1435,8 @@ public class QwpLargeTransactionTest {
                     // The third frame spans a second segment: the share refuses it.
                     Refusal refusal = writeUntilTooLarge(lease, "t");
                     Assert.assertEquals(840, refusal.row);
-                    long refusedBytes = assertShareRefusal(refusal.error, 2, 4, 1_048_576, "so the row was not added");
+                    long refusedBytes = assertShareRefusal(refusal.error, 4, 2, 2, 4, 1_048_576,
+                            "so the row was not added");
                     lease.flush();
                     Assert.assertTrue(lease.drain(5_000));
                     lease.close();
@@ -1454,7 +1462,7 @@ public class QwpLargeTransactionTest {
                         + "sf_max_total_bytes=128k;sender_pool_max=2;query_pool_min=0;")) {
                     Sender lease = db.borrowSender();
                     // Its frames fit one segment, so no share bounds it: three segments hold it.
-                    Assert.assertEquals(280, writeUntilRefused(lease, 2, 196_608));
+                    Assert.assertEquals(280, writeUntilRefused(lease, 3, 2, 2, 196_608));
                     lease.flush();
                     Assert.assertTrue(lease.drain(5_000));
                     lease.close();
@@ -1473,7 +1481,7 @@ public class QwpLargeTransactionTest {
                     } catch (TransactionTooLargeException e) {
                         // Its frames span five segments, so each of the two senders needs a
                         // share of five: 640 KiB.
-                        assertClientBufferRefusal(e, 4, 2, 655_360, false, "so the flush was not sent");
+                        assertClientBufferRefusal(e, 5, 0, 4, 2, 655_360, false, "so the flush was not sent");
                     }
                     lease.rollback();
                     lease.close();
@@ -3288,7 +3296,7 @@ public class QwpLargeTransactionTest {
                         s.flush();
                         Assert.fail("the client buffer cannot hold the commit");
                     } catch (TransactionTooLargeException e) {
-                        refusedBytes = assertClientBufferRefusal(e, 4, 327_680, "so the flush was not sent");
+                        refusedBytes = assertClientBufferRefusal(e, 5, 0, 4, 327_680, "so the flush was not sent");
                     }
                     Assert.assertEquals("nothing was sent", 0, h.frames.size());
                     s.rollback();
@@ -3325,7 +3333,7 @@ public class QwpLargeTransactionTest {
                         s.flush();
                         Assert.fail("the client buffer cannot hold a deferred frame and the commit");
                     } catch (TransactionTooLargeException e) {
-                        refusedBytes = assertClientBufferRefusal(e, 3, 262_144, "so the flush was not sent");
+                        refusedBytes = assertClientBufferRefusal(e, 4, 3, 3, 262_144, "so the flush was not sent");
                     }
                     Assert.assertEquals("nothing was sent", 0, h.frames.size());
                     try {
@@ -3333,7 +3341,7 @@ public class QwpLargeTransactionTest {
                         Assert.fail("the transaction must take no further rows");
                     } catch (TransactionTooLargeException e) {
                         Assert.assertEquals(refusedBytes,
-                                assertClientBufferRefusal(e, 3, 262_144, "so the row was not added"));
+                                assertClientBufferRefusal(e, 4, 3, 3, 262_144, "so the row was not added"));
                     }
                     s.setDeferCommit(false);
                     s.flush();
@@ -3366,7 +3374,7 @@ public class QwpLargeTransactionTest {
                         server.setRollbackSupported(isRollbackSupported);
                         try (Sender s = Sender.fromConfig(conf(server) + "transaction=strict;auto_flush_interval=off;"
                                 + "sf_max_segment_bytes=64k;sf_max_total_bytes=128k;")) {
-                            int refused = writeUntilRefused(s, 2, 196_608);
+                            int refused = writeUntilRefused(s, 3, 2, 2, 196_608);
                             Assert.assertTrue(context, refused > 0);
                             Assert.assertEquals(context + ": nothing was sent", 0, h.frames.size());
                             if ("reset()".equals(action)) {
@@ -3386,7 +3394,7 @@ public class QwpLargeTransactionTest {
                             Assert.assertEquals(context, expectedFrameSize, h.frames.get(0).size);
                             // The next transaction has the whole client buffer again: the same
                             // rows meet the same refusal.
-                            Assert.assertEquals(context, refused, writeUntilRefused(s, 2, 196_608));
+                            Assert.assertEquals(context, refused, writeUntilRefused(s, 3, 2, 2, 196_608));
                             s.rollback();
                         }
                         Assert.assertEquals(context + ": " + h.frames, 1, h.frames.size());
@@ -3413,7 +3421,7 @@ public class QwpLargeTransactionTest {
                     server.setRollbackSupported(isRollbackSupported);
                     try (Sender s = Sender.fromConfig(conf(server) + "transaction=strict;auto_flush_interval=off;"
                             + "sf_max_segment_bytes=64k;sf_max_total_bytes=256k;")) {
-                        writeUntilRefused(s, 4, 327_680);
+                        writeUntilRefused(s, 5, 3, 4, 327_680);
                         Assert.assertTrue(context + ": frames were sent before the refusal", h.awaitFrames(2));
                         s.reset();
                         s.reset();
@@ -3452,7 +3460,7 @@ public class QwpLargeTransactionTest {
                     } catch (TransactionTooLargeException e) {
                         // As at the server's row limit, the row that hit the limit is not
                         // in the transaction.
-                        refusedBytes = assertClientBufferRefusal(e, 4, 327_680, "so the row was not added");
+                        refusedBytes = assertClientBufferRefusal(e, 5, 3, 4, 327_680, "so the row was not added");
                     }
                     Assert.assertTrue("must fail fast, not wait for the append deadline",
                             System.nanoTime() - start < TimeUnit.SECONDS.toNanos(10));
@@ -3462,7 +3470,7 @@ public class QwpLargeTransactionTest {
                         Assert.fail("a full transaction must refuse rows");
                     } catch (TransactionTooLargeException e) {
                         Assert.assertEquals(refusedBytes,
-                                assertClientBufferRefusal(e, 4, 327_680, "so the row was not added"));
+                                assertClientBufferRefusal(e, 5, 3, 4, 327_680, "so the row was not added"));
                     }
                     // The reserved room lets the transaction commit.
                     s.flush();
@@ -4527,42 +4535,45 @@ public class QwpLargeTransactionTest {
     // transaction size it reports.
     private static long assertClientBufferRefusal(
             TransactionTooLargeException e,
+            long neededSegments,
+            long commitSegments,
             long bufferSegments,
             long minTotalBytes,
             String outcome
     ) {
-        return assertClientBufferRefusal(e, bufferSegments, 1, minTotalBytes, false, outcome);
+        return assertClientBufferRefusal(e, neededSegments, commitSegments, bufferSegments, 1, minTotalBytes, false,
+                outcome);
     }
 
     // Asserts the error of a strict transaction a client buffer of bufferSegments
-    // 64 KiB segments cannot hold: the segments it reports it needs, the room for its
-    // commit included, exceed bufferSegments, and it names minTotalBytes as the
-    // smallest sf_max_total_bytes that holds it, enough for each of the senders whose
-    // shares bound it. Returns the transaction size it reports.
+    // 64 KiB segments cannot hold: it needs neededSegments, commitSegments of them only
+    // for the room for its commit, and names minTotalBytes as the smallest
+    // sf_max_total_bytes that holds it, enough for each of the senders whose shares
+    // bound it. Returns the transaction size it reports.
     private static long assertClientBufferRefusal(
             TransactionTooLargeException e,
+            long neededSegments,
+            long commitSegments,
             long bufferSegments,
             int senders,
             long minTotalBytes,
             boolean isDiskMode,
             String outcome
     ) {
+        Assert.assertTrue("the numbers must add up", neededSegments > bufferSegments && commitSegments < neededSegments);
         String message = e.getMessage();
         String prefix = "transaction too large for the client buffer [transactionBytes=";
         Assert.assertTrue(message, message.startsWith(prefix));
         long transactionBytes = refusalField(message, "transactionBytes");
-        long neededSegments = refusalField(message, "neededSegments");
-        long commitSegments = refusalField(message, "commitSegments");
         Assert.assertTrue(message, transactionBytes > 0);
-        Assert.assertTrue("the numbers must add up: " + message, neededSegments > bufferSegments);
-        Assert.assertTrue(message, commitSegments >= 0 && commitSegments < neededSegments);
         Assert.assertEquals(prefix + transactionBytes + ", neededSegments=" + neededSegments
                 + ", commitSegments=" + commitSegments + ", bufferSegments=" + bufferSegments
                 + ", segmentBytes=65536]; the client holds a strict transaction until the server commits it, "
                 + "and sf_max_total_bytes cannot hold this one, " + outcome + ". "
                 + (isDiskMode ? "Raise sf_max_total_bytes" : CLIENT_BUFFER_REMEDY) + ". " + MIN_TOTAL_BYTES + minTotalBytes
                 + (senders > 1 ? ", which gives each of the " + senders + " senders that share it a share that "
-                + "holds them" : ""), message);
+                + "holds them" : "")
+                + (isDiskMode ? DICTIONARY_FILES_NOTE : ""), message);
         return transactionBytes;
     }
 
@@ -4571,36 +4582,38 @@ public class QwpLargeTransactionTest {
     // hold, and returns the transaction size it reports.
     private static long assertShareRefusal(
             TransactionTooLargeException e,
+            long neededSegments,
+            long commitSegments,
             long shareSegments,
             int senders,
             long minTotalBytes,
             String outcome
     ) {
-        return assertShareRefusal(e, shareSegments, senders, minTotalBytes, false, outcome);
+        return assertShareRefusal(e, neededSegments, commitSegments, shareSegments, senders, minTotalBytes, false,
+                outcome);
     }
 
     // Asserts the error of a strict transaction that its sender's share of shareSegments
-    // 64 KiB segments, of a client buffer shared by several senders, cannot hold: the
-    // segments it reports it needs, the room for its commit included, exceed
-    // shareSegments, and it names minTotalBytes as the smallest sf_max_total_bytes that
-    // holds it. Returns the transaction size it reports.
+    // 64 KiB segments, of a client buffer shared by several senders, cannot hold: it
+    // needs neededSegments, commitSegments of them only for the room for its commit,
+    // and names minTotalBytes as the smallest sf_max_total_bytes that holds it. Returns
+    // the transaction size it reports.
     private static long assertShareRefusal(
             TransactionTooLargeException e,
+            long neededSegments,
+            long commitSegments,
             long shareSegments,
             int senders,
             long minTotalBytes,
             boolean isDiskMode,
             String outcome
     ) {
+        Assert.assertTrue("the numbers must add up", neededSegments > shareSegments && commitSegments < neededSegments);
         String message = e.getMessage();
         String prefix = "transaction too large for this sender's share of the client buffer [transactionBytes=";
         Assert.assertTrue(message, message.startsWith(prefix));
         long transactionBytes = refusalField(message, "transactionBytes");
-        long neededSegments = refusalField(message, "neededSegments");
-        long commitSegments = refusalField(message, "commitSegments");
         Assert.assertTrue(message, transactionBytes > 0);
-        Assert.assertTrue("the numbers must add up: " + message, neededSegments > shareSegments);
-        Assert.assertTrue(message, commitSegments >= 0 && commitSegments < neededSegments);
         Assert.assertEquals(prefix + transactionBytes + ", neededSegments=" + neededSegments
                 + ", commitSegments=" + commitSegments + ", shareSegments=" + shareSegments
                 + ", senders=" + senders + ", segmentBytes=65536]; the client holds a strict transaction until the "
@@ -4608,7 +4621,8 @@ public class QwpLargeTransactionTest {
                 + "one at the same time, so a transaction that spans segments can count only on this sender's "
                 + "share, which cannot hold this one, " + outcome + ". "
                 + (isDiskMode ? "Raise sf_max_total_bytes, or lower sender_pool_max" : SHARE_REMEDY) + ". "
-                + MIN_TOTAL_BYTES + minTotalBytes, message);
+                + MIN_TOTAL_BYTES + minTotalBytes
+                + (isDiskMode ? DICTIONARY_FILES_NOTE : ""), message);
         return transactionBytes;
     }
 
@@ -5221,14 +5235,21 @@ public class QwpLargeTransactionTest {
     }
 
     // Writes rows 0, 1, ... of table t until a memory-mode client buffer of bufferSegments
-    // 64 KiB segments, not shared, refuses one, naming minTotalBytes as the smallest
-    // sf_max_total_bytes that holds the transaction, and returns the refused row.
-    private static int writeUntilRefused(Sender s, long bufferSegments, long minTotalBytes) {
+    // 64 KiB segments, not shared, refuses one as assertClientBufferRefusal describes,
+    // and returns the refused row.
+    private static int writeUntilRefused(
+            Sender s,
+            long neededSegments,
+            long commitSegments,
+            long bufferSegments,
+            long minTotalBytes
+    ) {
         for (int row = 0; row < 100_000; row++) {
             try {
                 s.table("t").longColumn("v", row).stringColumn("s", PAD).atNow();
             } catch (TransactionTooLargeException e) {
-                assertClientBufferRefusal(e, bufferSegments, minTotalBytes, "so the row was not added");
+                assertClientBufferRefusal(e, neededSegments, commitSegments, bufferSegments, minTotalBytes,
+                        "so the row was not added");
                 return row;
             }
         }

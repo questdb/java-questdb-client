@@ -2877,7 +2877,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * Enables strict transactional mode, the builder form of
          * {@code transaction=strict}. Like {@link #transactional(boolean)}, auto-flush
          * sends rows to the server without committing them and {@code flush()}
-         * commits, so a transaction can be any size. In addition the transaction
+         * commits, so a transaction can outgrow a frame. In addition the transaction
          * never commits in parts: a row that would take a table past the server's
          * {@code qwp.max.uncommitted.rows}, which counts the rows sent under every name
          * that differs from the table's only in letter case, or the transaction past
@@ -2897,15 +2897,16 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * keeps the transaction in its store-and-forward buffer.
          * The client buffer holds the transaction until the server commits it,
          * together with room for the commit that ends it: up to three frames of the
-         * server's batch size limit. It keeps whole frames in whole segments, so a
-         * transaction gets less than {@code sf_max_total_bytes}, by how much depending
-         * on its frame size. The senders of a pool share {@code sf_max_total_bytes}
+         * server's batch size limit. It keeps whole frames in whole segments, so how
+         * much of {@code sf_max_total_bytes} a transaction can use depends on its frame
+         * size. The senders of a pool share {@code sf_max_total_bytes}
          * and may all hold strict transactions at once, so there a transaction that
          * spans more than one segment counts only on its sender's share:
          * {@code sf_max_total_bytes} divided by {@code sender_pool_max} in whole
          * segments, and with {@code sf_dir} one segment less, after the
-         * symbol-dictionary files. The exception names the {@code sf_max_total_bytes}
-         * that would hold the transaction.
+         * symbol-dictionary files. The exception names the least
+         * {@code sf_max_total_bytes} the transaction needs, not counting, with
+         * {@code sf_dir}, what its new symbols add to the symbol-dictionary files.
          * A sender with no auto-flush trigger (see {@link #disableAutoFlush()}) is
          * in this mode unless {@link #transactional(boolean)} or
          * {@code strictTransactional(false)} selects the mode.
@@ -3941,8 +3942,8 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 for (int i = 0, n = hosts.size(); i < n; i++) {
                     wsEndpoints.add(new QwpWebSocketSender.Endpoint(hosts.getQuick(i), ports.getQuick(i)));
                 }
-                // With no auto-flush trigger only flush() commits: a strict transaction of
-                // any size, unless transaction= chose the mode. Only an explicit
+                // With no auto-flush trigger only flush() commits: a strict transaction that
+                // can outgrow a frame, unless transaction= chose the mode. Only an explicit
                 // transaction=strict (or strictTransactional(true)) refuses servers that
                 // omit X-QWP-Max-Uncommitted-Rows; an implicit no-trigger sender connects
                 // to older servers with a warning and client-side limits.
