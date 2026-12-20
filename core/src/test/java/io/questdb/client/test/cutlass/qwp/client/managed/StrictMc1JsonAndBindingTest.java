@@ -203,7 +203,7 @@ public class StrictMc1JsonAndBindingTest {
             long order = (rnd.nextLong() & Long.MAX_VALUE) | 1L;
             long gen = (rnd.nextLong() & Long.MAX_VALUE) | 1L;
             long epRev = (rnd.nextLong() & Long.MAX_VALUE) | 1L;
-            int port = 1024 + rnd.nextInt(60000);
+            int port = 1024 + rnd.nextInt(60_000);
             ManagedBinding b = new ManagedBinding(
                     new ManagedScope(auth, "cluster-" + i, "sha256:" + DIGEST_AA),
                     db,
@@ -253,6 +253,13 @@ public class StrictMc1JsonAndBindingTest {
         nonAscii.put("k", "héllo");
         assertProtocolKind(ManagedProtocolException.Kind.INVALID_JSON, () ->
                 StrictMc1Json.encodeCanonical(nonAscii));
+        // requireExactKeys rejects missing required fields and unexpected extra fields
+        Map<String, Object> validObj = StrictMc1Json.parseObject("{\"a\":\"1\",\"b\":\"2\"}".getBytes(StandardCharsets.UTF_8), 1024);
+        StrictMc1Json.requireExactKeys(validObj, "ctx", "a", "b");
+        assertProtocolKind(ManagedProtocolException.Kind.MISSING_REQUIRED_FIELD, () ->
+                StrictMc1Json.requireExactKeys(validObj, "ctx", "a", "b", "c"));
+        assertProtocolKind(ManagedProtocolException.Kind.UNEXPECTED_FIELD, () ->
+                StrictMc1Json.requireExactKeys(validObj, "ctx", "a"));
     }
 
     private static void assertProtocolKind(ManagedProtocolException.Kind expected, Runnable fn) {

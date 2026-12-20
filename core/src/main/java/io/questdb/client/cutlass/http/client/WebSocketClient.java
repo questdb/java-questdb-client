@@ -201,10 +201,11 @@ public abstract class WebSocketClient implements QuietCloseable {
     // the wire said without re-clamping so a misconfigured server is observable.
     private int serverNegotiatedZstdLevel;
     private int serverQwpVersion = 1;
+    // Structured X-QuestDB-Error-Code from the most recent rejected upgrade, or null when absent.
+    private String upgradeRejectErrorCode;
     // Plain-text body of the most recent rejected upgrade, sanitized for display, or null when the response
     // carried none or it had not fully arrived with the headers. QuestDB explains some refusals there, such
     // as a refused owned_by. Reset to null on every upgrade() invocation.
-    private String upgradeRejectErrorCode;
     private String upgradeRejectReason;
     private String upgradeRejectRole;
     // WWW-Authenticate value(s) from the most recent rejected upgrade, joined with ", " when the server sent
@@ -461,10 +462,6 @@ public abstract class WebSocketClient implements QuietCloseable {
      * {@code 0} when the server did not advertise the header, in which case
      * the caller must fall back to its own configured budget.
      */
-    public String getUpgradeRejectErrorCode() {
-        return upgradeRejectErrorCode;
-    }
-
     public int getServerMaxBatchSize() {
         return serverMaxBatchSize;
     }
@@ -494,6 +491,14 @@ public abstract class WebSocketClient implements QuietCloseable {
      */
     public int getServerQwpVersion() {
         return serverQwpVersion;
+    }
+
+    /**
+     * Structured error code from {@code X-QuestDB-Error-Code} on the most recent rejected upgrade,
+     * or null when no such header was present.
+     */
+    public String getUpgradeRejectErrorCode() {
+        return upgradeRejectErrorCode;
     }
 
     /**
@@ -1721,13 +1726,15 @@ public abstract class WebSocketClient implements QuietCloseable {
                     );
                 }
                 if (upgradeStatusCode != 401 && upgradeStatusCode != 403) {
-                    boolean retriable = upgradeStatusCode == 409
+                    boolean retriable = !"unsupported_configuration".equals(upgradeRejectErrorCode)
+                            && (upgradeStatusCode == 409
                             || upgradeStatusCode == 421
-                            || upgradeStatusCode == 503
-                            || (upgradeStatusCode >= 500 && !"unsupported_configuration".equals(upgradeRejectErrorCode));
+                            || upgradeStatusCode == 429
+                            || upgradeStatusCode >= 500);
                     String errCode = upgradeRejectErrorCode != null ? upgradeRejectErrorCode
                             : (upgradeStatusCode == 409 ? "superseded"
-                            : (upgradeStatusCode == 503 ? "authority_unavailable" : "invalid_message"));
+                            : (upgradeStatusCode == 429 ? "capacity_exhausted"
+                            : (upgradeStatusCode == 503 ? "authority_unavailable" : "invalid_message")));
                     String msg = "managed QWP upgrade refused: " + statusLine
                             + " [code=" + errCode + ']'
                             + (upgradeRejectReason != null ? " [reason=" + upgradeRejectReason + ']' : "");
@@ -1797,25 +1804,10 @@ public abstract class WebSocketClient implements QuietCloseable {
         // servers); non-zero is the applied level.
         serverNegotiatedZstdLevel = extractContentEncodingZstdLevel(response);
 
-        // A server that accepts the owner echoes it in X-QWP-Owned-By; one that
-        // refuses it rejects the upgrade instead. No echo means a server that
-        // does not know the header and ignored it, so the tables this client
-        // auto-creates would not get the owner. The failure fails the initial
-        // connect, also when another endpoint of the round answered 421, while a
-        // sender that has connected before keeps retrying it, as it retries every
-        // upgrade policy failure, and an orphan drainer retries it within its
-        // capability-gap settle budget, as it does a missing durable-ack echo. It
-        // carries no status, as the server answered 101 and so did not reject the
-        // upgrade itself. See QwpOwnedByMismatchException.
-        if (qwpOwnedByHeaderValue != null) {
-            String echo = extractHeaderValues(response, QWP_OWNED_BY_HEADER_NAME);
-            if (!qwpOwnedByHeaderValue.equals(echo)) {
-                throw new QwpOwnedByMismatchException(String.valueOf(host), port, qwpOwnedBy, echo);
-            }
-        }
-
-        // Seam 2 managed handshake echo verification BEFORE returning from upgrade() so ZERO
-        // application bytes are ever sent on a silent legacy downgrade or endpoint_reuse mismatch.
+        // Seam 2 managed handshake echo verification BEFORE returning from upgrade() (and BEFORE
+        // X-QWP-Owned-By verification so a legacy unmanaged server triggers retriable managed
+        // downgrade recovery rather than terminal owned_by mismatch) so ZERO application bytes
+        // are ever sent on a silent legacy downgrade or endpoint_reuse mismatch.
         if (qwpManagedBinding != null) {
             String echoedFormat = extractSingleHeaderStrict(
                     response, QWP_MANAGED_FORMAT_HEADER_NAME, ManagedBinding.HEADER_FORMAT);
@@ -1830,7 +1822,9 @@ public abstract class WebSocketClient implements QuietCloseable {
             }
             String echoedDurable = extractSingleHeaderStrict(
                     response, QWP_DURABLE_ACK_HEADER_NAME, "X-QWP-Durable-Ack");
-            if (!serverDurableAckEnabled || echoedDurable == null) {
+            if (expectedDurableAckToken == null
+                    || echoedDurable == null
+                    || !expectedDurableAckToken.equalsIgnoreCase(echoedDurable)) {
                 throw new QwpManagedHandshakeRefusedException(
                         101,
                         "unsupported_configuration",
@@ -1839,6 +1833,8 @@ public abstract class WebSocketClient implements QuietCloseable {
                         "server 101 response did not confirm X-QWP-Durable-Ack (no silent legacy downgrade)"
                 );
             }
+            serverDurableAckEcho = echoedDurable;
+            serverDurableAckEnabled = true;
             String echoedBinding = extractSingleHeaderStrict(
                     response, QWP_MANAGED_BINDING_HEADER_NAME, ManagedBinding.HEADER_BINDING);
             if (echoedBinding == null || echoedBinding.isEmpty()) {
@@ -1875,6 +1871,23 @@ public abstract class WebSocketClient implements QuietCloseable {
                         "server 101 echoed X-QWP-Managed-Binding mismatch"
                                 + (mismatchField != null ? " [field=" + mismatchField + ']' : "")
                 );
+            }
+        }
+
+        // A server that accepts the owner echoes it in X-QWP-Owned-By; one that
+        // refuses it rejects the upgrade instead. No echo means a server that
+        // does not know the header and ignored it, so the tables this client
+        // auto-creates would not get the owner. The failure fails the initial
+        // connect, also when another endpoint of the round answered 421, while a
+        // sender that has connected before keeps retrying it, as it retries every
+        // upgrade policy failure, and an orphan drainer retries it within its
+        // capability-gap settle budget, as it does a missing durable-ack echo. It
+        // carries no status, as the server answered 101 and so did not reject the
+        // upgrade itself. See QwpOwnedByMismatchException.
+        if (qwpOwnedByHeaderValue != null) {
+            String echo = extractHeaderValues(response, QWP_OWNED_BY_HEADER_NAME);
+            if (!qwpOwnedByHeaderValue.equals(echo)) {
+                throw new QwpOwnedByMismatchException(String.valueOf(host), port, qwpOwnedBy, echo);
             }
         }
     }

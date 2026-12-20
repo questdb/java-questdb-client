@@ -41,6 +41,7 @@ import io.questdb.client.cutlass.http.client.WebSocketUpgradeException;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.line.array.DoubleArray;
 import io.questdb.client.cutlass.line.array.LongArray;
+import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryClient;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedBinding;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedConnectFencer;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedCursor;
@@ -1533,6 +1534,23 @@ public class QwpWebSocketSender implements Sender {
         return sender;
     }
 
+    @TestOnly
+    public static QwpWebSocketSender createManagedForTesting(
+            ManagedDiscoveryClient discoveryClient,
+            long lookupTimeoutMs
+    ) {
+        QwpWebSocketSender sender = new QwpWebSocketSender(
+                Collections.emptyList(), null,
+                DEFAULT_AUTO_FLUSH_ROWS, DEFAULT_AUTO_FLUSH_BYTES, DEFAULT_AUTO_FLUSH_INTERVAL_NANOS,
+                null,
+                true
+        );
+        sender.managedDiscoveryClient = discoveryClient;
+        sender.managedLookupTimeoutMs = lookupTimeoutMs;
+        sender.durableAckTiers = DurableAckTiers.REPLICATED | DurableAckTiers.LEGACY_TRUE;
+        return sender;
+    }
+
     /**
      * Creates a sender without connecting. For testing only.
      * <p>
@@ -2720,6 +2738,18 @@ public class QwpWebSocketSender implements Sender {
     @TestOnly
     public CursorSendEngine getCursorEngineForTesting() {
         return cursorEngine;
+    }
+
+    public ManagedBinding getCurrentManagedBinding() {
+        return currentManagedBinding;
+    }
+
+    public ManagedConnectFencer getManagedConnectFencer() {
+        return managedConnectFencer;
+    }
+
+    public ManagedDiscoveryClient getManagedDiscoveryClient() {
+        return managedDiscoveryClient;
     }
 
     @TestOnly
@@ -4330,18 +4360,6 @@ public class QwpWebSocketSender implements Sender {
         }
     }
 
-    public ManagedBinding getCurrentManagedBinding() {
-        return currentManagedBinding;
-    }
-
-    public ManagedConnectFencer getManagedConnectFencer() {
-        return managedConnectFencer;
-    }
-
-    public ManagedDiscoveryClient getManagedDiscoveryClient() {
-        return managedDiscoveryClient;
-    }
-
     private WebSocketClient connectWalkManaged(ReconnectSupplier ctx, CursorWebSocketSendLoop.ConnectCancellation cancellation) {
         final boolean background = ctx.isBackground();
         if (ctx.hadConnectedManaged) {
@@ -4395,8 +4413,14 @@ public class QwpWebSocketSender implements Sender {
         // Mandatory fresh quorum-linearizable discovery lookup on EVERY new connect/reconnect (D-36).
         // NEVER fall back to a cached primary binding when discovery is unavailable.
         if (cancellation != null) {
-            cancellation.publishCredentialPull(Thread.currentThread());
+            final Thread lookupThread = Thread.currentThread();
+            cancellation.publishCredentialPull(lookupThread);
+            if (managedDiscoveryClient instanceof CoordinatorDiscoveryClient) {
+                final CoordinatorDiscoveryClient discovery = (CoordinatorDiscoveryClient) managedDiscoveryClient;
+                cancellation.publishCancelAction(() -> discovery.abortInFlightLookup(lookupThread));
+            }
             if (cancellation.isCancelled()) {
+                cancellation.clearCancelAction();
                 cancellation.clearCredentialPull();
                 throw new LineSenderException(ctx.abortMessage());
             }
@@ -4406,6 +4430,7 @@ public class QwpWebSocketSender implements Sender {
             lookup = managedDiscoveryClient.lookupFresh(managedLookupTimeoutMs);
         } finally {
             if (cancellation != null) {
+                cancellation.clearCancelAction();
                 cancellation.clearCredentialPull();
             }
         }
@@ -4468,6 +4493,10 @@ public class QwpWebSocketSender implements Sender {
                     }
                     int upgradeTimeoutMs = (int) Math.min(authTimeoutMs, Integer.MAX_VALUE);
                     newClient.upgrade(path, upgradeTimeoutMs, authHeader);
+                    // Clear callback BEFORE checking isCancelled() to establish strict Dekker pairing
+                    // with ManagedConnectFencer.ConnectAttempt.cancel() (cancelled.CAS -> cancelCallback.getAndSet(null)),
+                    // so a racing cancellation cannot closeTraffic() on a socket that this thread returns as connected.
+                    attempt.clearCancelCallback();
                     if (attempt.isCancelled()) {
                         throw new QwpManagedDiscoveryUnavailableException(
                                 QwpManagedDiscoveryUnavailableException.Reason.CANCELLED,
@@ -4475,7 +4504,6 @@ public class QwpWebSocketSender implements Sender {
                                 "in-flight managed connect cancelled before application bytes"
                         );
                     }
-                    attempt.clearCancelCallback();
                     clearInFlight(cancellation);
                 } catch (QwpManagedDiscoveryUnavailableException e) {
                     attempt.clearCancelCallback();

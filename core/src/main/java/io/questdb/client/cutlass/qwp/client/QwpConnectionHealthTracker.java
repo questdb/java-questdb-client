@@ -29,6 +29,7 @@ import io.questdb.client.cutlass.auth.CredentialRedaction;
 import io.questdb.client.cutlass.http.client.HttpClientException;
 import io.questdb.client.cutlass.http.client.WebSocketUpgradeException;
 import io.questdb.client.cutlass.line.LineSenderException;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedProtocolException;
 
 /**
  * Tracks one QWP client's connection health (design/qwp-token-provider-spec.md, section 8.4) and publishes it as
@@ -68,6 +69,38 @@ public final class QwpConnectionHealthTracker {
             }
             if (t instanceof QwpRoleMismatchException || t instanceof QwpIngressRoleRejectedException) {
                 return failure(ConnectionHealth.FailureClass.ROLE_REJECTED, 0, t, nowMillis);
+            }
+            if (t instanceof QwpManagedHandshakeRefusedException) {
+                QwpManagedHandshakeRefusedException e = (QwpManagedHandshakeRefusedException) t;
+                int status = Math.max(0, e.getStatusCode());
+                if (status == 401 || status == 403) {
+                    return failure(ConnectionHealth.FailureClass.AUTH_REJECTED, status, t, nowMillis);
+                }
+                if (status == 409 || status == 421) {
+                    return failure(ConnectionHealth.FailureClass.ROLE_REJECTED, status, t, nowMillis);
+                }
+                return failure(ConnectionHealth.FailureClass.OTHER, status, t, nowMillis);
+            }
+            if (t instanceof QwpManagedDiscoveryUnavailableException) {
+                QwpManagedDiscoveryUnavailableException e = (QwpManagedDiscoveryUnavailableException) t;
+                if (e.isRefused()) {
+                    String code = e.getCode();
+                    if ("unauthenticated".equals(code) || "not_authorized".equals(code)) {
+                        return failure(ConnectionHealth.FailureClass.AUTH_REJECTED, 0, t, nowMillis);
+                    }
+                    if ("authority_mismatch".equals(code)) {
+                        return failure(ConnectionHealth.FailureClass.ROLE_REJECTED, 0, t, nowMillis);
+                    }
+                    return failure(ConnectionHealth.FailureClass.OTHER, 0, t, nowMillis);
+                }
+                if (e.getReason() == QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY
+                        || e.getReason() == QwpManagedDiscoveryUnavailableException.Reason.SUPERSEDED_BY_NEWER_OBSERVATION) {
+                    return failure(ConnectionHealth.FailureClass.ROLE_REJECTED, 0, t, nowMillis);
+                }
+                return failure(ConnectionHealth.FailureClass.TRANSPORT, 0, t, nowMillis);
+            }
+            if (t instanceof ManagedProtocolException) {
+                return failure(ConnectionHealth.FailureClass.OTHER, 0, t, nowMillis);
             }
             if (t instanceof WebSocketUpgradeException) {
                 WebSocketUpgradeException e = (WebSocketUpgradeException) t;

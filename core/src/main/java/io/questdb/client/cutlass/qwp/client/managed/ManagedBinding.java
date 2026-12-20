@@ -56,7 +56,7 @@ public final class ManagedBinding {
     public static final int MAX_BINDING_JSON_BYTES = 4096;
     public static final int MAX_QWP_ORIGIN_BYTES = 2048;
     public static final int MAX_TLS_IDENTITY_BYTES = 256;
-    public static final int MIN_HTTP_HEADER_CAPACITY_BYTES = 16384;
+    public static final int MIN_HTTP_HEADER_CAPACITY_BYTES = 16_384;
 
     private final ManagedIntentRef activeIntent;
     private final String base64UrlBinding;
@@ -151,7 +151,7 @@ public final class ManagedBinding {
         if (port < 0) {
             port = 443;
         }
-        if (port < 1 || port > 65535) {
+        if (port < 1 || port > 65_535) {
             throw new ManagedProtocolException(
                     ManagedProtocolException.Kind.BINDING_INVALID,
                     "qwp_origin port out of range: " + port

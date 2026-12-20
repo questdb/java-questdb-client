@@ -53,6 +53,7 @@ public final class ManagedConnectFencer {
     private final List<ConnectAttempt> inFlight = new ArrayList<ConnectAttempt>();
     private final Object lock = new Object();
     private ManagedCursor highWater;
+    private ManagedDiscoveryClient.WatchProjection highWaterProjection;
     private long nextAttemptId = 1L;
 
     /**
@@ -91,19 +92,44 @@ public final class ManagedConnectFencer {
                     break;
                 case NO_ACTIVE: {
                     ManagedCursor cursor = lookup.cursor();
+                    ManagedDiscoveryClient.WatchProjection incoming =
+                            ManagedDiscoveryClient.WatchProjection.noActive(lookup.reason());
                     if (highWater == null) {
                         highWater = cursor;
-                        toCancel = collectSupersededLocked(cursor, ManagedDiscoveryClient.WatchProjection.noActive(lookup.reason()));
+                        highWaterProjection = incoming;
+                        toCancel = collectSupersededLocked(cursor, incoming);
                     } else {
                         try {
                             ManagedCursor.Relation rel = highWater.validateProgressionTo(cursor);
                             if (rel == ManagedCursor.Relation.NEWER) {
                                 highWater = cursor;
-                                toCancel = collectSupersededLocked(cursor, ManagedDiscoveryClient.WatchProjection.noActive(lookup.reason()));
+                                highWaterProjection = incoming;
+                                toCancel = collectSupersededLocked(cursor, incoming);
+                            } else if (highWaterProjection != null && !highWaterProjection.equals(incoming)) {
+                                toCancel = collectAllLocked();
+                                toThrow = new ManagedProtocolException(
+                                        ManagedProtocolException.Kind.CONFLICTING_HISTORY,
+                                        "conflicting projection at duplicate cursor index "
+                                                + Long.toUnsignedString(cursor.index())
+                                );
+                                break;
                             }
                         } catch (ManagedProtocolException e) {
-                            if (e.getKind() != ManagedProtocolException.Kind.INDEX_REGRESSION
-                                    && e.getKind() != ManagedProtocolException.Kind.TERM_REGRESSION) {
+                            if (e.getKind() == ManagedProtocolException.Kind.INDEX_REGRESSION
+                                    || (e.getKind() == ManagedProtocolException.Kind.DATABASE_REGRESSION
+                                    && cursor.databaseId() == null
+                                    && Long.compareUnsigned(cursor.index(), highWater.index()) < 0)) {
+                                try {
+                                    // Verify the older observation is a consistent historical prefix of highWater
+                                    // (catches lower-index Raft forks with higher term or conflicting leader_id).
+                                    verifyHistoricalPrefix(cursor, highWater);
+                                } catch (ManagedProtocolException fork) {
+                                    toCancel = collectAllLocked();
+                                    toThrow = fork;
+                                    break;
+                                }
+                            } else {
+                                toCancel = collectAllLocked();
                                 toThrow = e;
                                 break;
                             }
@@ -119,18 +145,36 @@ public final class ManagedConnectFencer {
                 case ACTIVE: {
                     ManagedCursor cursor = lookup.cursor();
                     ManagedBinding binding = lookup.binding();
+                    ManagedDiscoveryClient.WatchProjection incoming =
+                            ManagedDiscoveryClient.WatchProjection.active(binding);
                     if (highWater == null) {
                         highWater = cursor;
+                        highWaterProjection = incoming;
                     } else {
                         try {
                             ManagedCursor.Relation rel = highWater.validateProgressionTo(cursor);
                             if (rel == ManagedCursor.Relation.NEWER) {
                                 highWater = cursor;
-                                toCancel = collectSupersededLocked(cursor, ManagedDiscoveryClient.WatchProjection.active(binding));
+                                highWaterProjection = incoming;
+                                toCancel = collectSupersededLocked(cursor, incoming);
+                            } else if (highWaterProjection != null && !highWaterProjection.equals(incoming)) {
+                                toCancel = collectAllLocked();
+                                toThrow = new ManagedProtocolException(
+                                        ManagedProtocolException.Kind.CONFLICTING_HISTORY,
+                                        "conflicting projection at duplicate cursor index "
+                                                + Long.toUnsignedString(cursor.index())
+                                );
+                                break;
                             }
                         } catch (ManagedProtocolException e) {
-                            if (e.getKind() == ManagedProtocolException.Kind.INDEX_REGRESSION
-                                    || e.getKind() == ManagedProtocolException.Kind.TERM_REGRESSION) {
+                            if (e.getKind() == ManagedProtocolException.Kind.INDEX_REGRESSION) {
+                                try {
+                                    verifyHistoricalPrefix(cursor, highWater);
+                                } catch (ManagedProtocolException fork) {
+                                    toCancel = collectAllLocked();
+                                    toThrow = fork;
+                                    break;
+                                }
                                 toThrow = new QwpManagedDiscoveryUnavailableException(
                                         QwpManagedDiscoveryUnavailableException.Reason.SUPERSEDED_BY_NEWER_OBSERVATION,
                                         "superseded",
@@ -139,6 +183,7 @@ public final class ManagedConnectFencer {
                                 );
                                 break;
                             }
+                            toCancel = collectAllLocked();
                             toThrow = e;
                             break;
                         }
@@ -190,27 +235,57 @@ public final class ManagedConnectFencer {
         if (cursor == null || projection == null) {
             throw new IllegalArgumentException("cursor and projection cannot be null");
         }
-        List<ConnectAttempt> toCancel;
+        List<ConnectAttempt> toCancel = null;
+        ManagedProtocolException toThrow = null;
+        boolean advanced = false;
         synchronized (lock) {
             if (highWater != null) {
                 try {
                     ManagedCursor.Relation rel = highWater.validateProgressionTo(cursor);
                     if (rel == ManagedCursor.Relation.DUPLICATE) {
-                        return false;
+                        if (highWaterProjection != null && !highWaterProjection.equals(projection)) {
+                            toCancel = collectAllLocked();
+                            toThrow = new ManagedProtocolException(
+                                    ManagedProtocolException.Kind.CONFLICTING_HISTORY,
+                                    "conflicting watch projection at duplicate cursor index "
+                                            + Long.toUnsignedString(cursor.index())
+                            );
+                        }
+                    } else {
+                        highWater = cursor;
+                        highWaterProjection = projection;
+                        toCancel = collectSupersededLocked(cursor, projection);
+                        advanced = true;
                     }
                 } catch (ManagedProtocolException e) {
                     if (e.getKind() == ManagedProtocolException.Kind.INDEX_REGRESSION
-                            || e.getKind() == ManagedProtocolException.Kind.TERM_REGRESSION) {
-                        return false;
+                            || (e.getKind() == ManagedProtocolException.Kind.DATABASE_REGRESSION
+                            && cursor.databaseId() == null
+                            && projection.kind() != ManagedDiscoveryClient.WatchProjection.Kind.ACTIVE
+                            && Long.compareUnsigned(cursor.index(), highWater.index()) < 0)) {
+                        try {
+                            verifyHistoricalPrefix(cursor, highWater);
+                        } catch (ManagedProtocolException fork) {
+                            toCancel = collectAllLocked();
+                            toThrow = fork;
+                        }
+                    } else {
+                        toCancel = collectAllLocked();
+                        toThrow = e;
                     }
-                    throw e;
                 }
+            } else {
+                highWater = cursor;
+                highWaterProjection = projection;
+                toCancel = collectSupersededLocked(cursor, projection);
+                advanced = true;
             }
-            highWater = cursor;
-            toCancel = collectSupersededLocked(cursor, projection);
         }
         cancelAll(toCancel);
-        return true;
+        if (toThrow != null) {
+            throw toThrow;
+        }
+        return advanced;
     }
 
     private static void cancelAll(List<ConnectAttempt> attempts) {
@@ -220,6 +295,25 @@ public final class ManagedConnectFencer {
         for (int i = 0, n = attempts.size(); i < n; i++) {
             attempts.get(i).cancel();
         }
+    }
+
+    private static void verifyHistoricalPrefix(ManagedCursor older, ManagedCursor newer) {
+        ManagedCursor.Relation reverse = older.validateProgressionTo(newer);
+        if (reverse != ManagedCursor.Relation.NEWER) {
+            throw new ManagedProtocolException(
+                    ManagedProtocolException.Kind.CONFLICTING_HISTORY,
+                    "lower-index cursor is not a strict historical prefix of high-water cursor"
+            );
+        }
+    }
+
+    private List<ConnectAttempt> collectAllLocked() {
+        if (inFlight.isEmpty()) {
+            return null;
+        }
+        List<ConnectAttempt> all = new ArrayList<ConnectAttempt>(inFlight);
+        inFlight.clear();
+        return all;
     }
 
     private List<ConnectAttempt> collectSupersededLocked(

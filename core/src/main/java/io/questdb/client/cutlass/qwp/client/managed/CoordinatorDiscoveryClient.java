@@ -27,6 +27,7 @@ package io.questdb.client.cutlass.qwp.client.managed;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSession;
 import javax.net.ssl.SSLSocket;
@@ -46,15 +47,21 @@ import java.security.SecureRandom;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateParsingException;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Production mTLS RFC 6455 WebSocket discovery client speaking the {@code mc/1}
@@ -77,6 +84,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient {
 
     private static final Logger LOG = LoggerFactory.getLogger(CoordinatorDiscoveryClient.class);
+    private static final int MAX_FRAGMENTS_PER_MESSAGE = 1_024;
     private static final int OPCODE_BINARY = 0x2;
     private static final int OPCODE_CLOSE = 0x8;
     private static final int OPCODE_CONTINUATION = 0x0;
@@ -85,10 +93,17 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     private static final int OPCODE_TEXT = 0x1;
     private static final String WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+    private final Set<SSLSocket> activeLookupSockets =
+            Collections.newSetFromMap(new ConcurrentHashMap<SSLSocket, Boolean>());
+    private final ConcurrentHashMap<Thread, SSLSocket> activeLookupSocketsByThread =
+            new ConcurrentHashMap<Thread, SSLSocket>();
+    private final Set<LiveWatchHandle> activeWatches =
+            Collections.newSetFromMap(new ConcurrentHashMap<LiveWatchHandle, Boolean>());
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final CoordinatorDiscoveryConfig config;
     private final SecureRandom rng = new SecureRandom();
     private final SSLSocketFactory socketFactory;
+    private final Object watchLifecycleLock = new Object();
 
     public CoordinatorDiscoveryClient(CoordinatorDiscoveryConfig config) {
         if (config == null) {
@@ -122,17 +137,55 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         );
     }
 
+    /**
+     * Aborts any in-flight {@link #lookupFresh(long)} socket currently dialed by {@code thread}
+     * without closing this shared client or affecting other threads' lookups or watches.
+     */
+    public void abortInFlightLookup(Thread thread) {
+        if (thread == null) {
+            return;
+        }
+        SSLSocket s = activeLookupSocketsByThread.get(thread);
+        if (s != null) {
+            try {
+                s.close();
+            } catch (IOException ignored) {
+                // ignore
+            }
+        }
+    }
+
     public CoordinatorDiscoveryConfig config() {
         return config;
     }
 
+    @Override
     public String resolvedIdentity() {
         return config.clientIdentity();
     }
 
     @Override
     public void close() {
-        closed.set(true);
+        List<LiveWatchHandle> watchesToClose;
+        synchronized (watchLifecycleLock) {
+            if (!closed.compareAndSet(false, true)) {
+                return;
+            }
+            watchesToClose = new ArrayList<LiveWatchHandle>(activeWatches);
+            activeWatches.clear();
+        }
+        for (SSLSocket s : activeLookupSockets) {
+            try {
+                s.close();
+            } catch (IOException ignored) {
+                // ignore
+            }
+        }
+        activeLookupSockets.clear();
+        activeLookupSocketsByThread.clear();
+        for (int i = 0, n = watchesToClose.size(); i < n; i++) {
+            watchesToClose.get(i).close();
+        }
     }
 
     @Override
@@ -146,6 +199,9 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         String lastUnavailableReason = "authority_unavailable";
 
         for (int i = 0, n = endpoints.size(); i < n; i++) {
+            if (closed.get() || Thread.currentThread().isInterrupted()) {
+                return LookupResult.unavailable(closed.get() ? "client_closed" : "request_cancelled");
+            }
             long remainingMs = remainingMillis(deadlineNanos);
             if (remainingMs <= 0L) {
                 return LookupResult.unavailable("request_timeout");
@@ -159,18 +215,30 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             CoordinatorDiscoveryConfig.CoordinatorEndpoint endpoint = endpoints.get(i);
             DiscoveryWsConnection conn = null;
             try {
-                conn = connectAndUpgrade(endpoint, attemptDeadlineNanos);
+                conn = connectAndUpgrade(endpoint, attemptDeadlineNanos, null, null, activeLookupSockets);
                 String requestId = UUID.randomUUID().toString().toLowerCase(Locale.ROOT);
                 String requestJson = encodeLookupRequest(requestId);
                 conn.sendText(requestJson);
 
                 while (true) {
+                    if (closed.get() || Thread.currentThread().isInterrupted()) {
+                        return LookupResult.unavailable(closed.get() ? "client_closed" : "request_cancelled");
+                    }
                     long readLeftMs = remainingMillis(attemptDeadlineNanos);
                     if (readLeftMs <= 0L) {
                         lastUnavailableReason = "request_timeout";
                         break;
                     }
-                    WsFrame frame = conn.readFrame((int) Math.min(readLeftMs, Integer.MAX_VALUE));
+                    WsFrame frame;
+                    try {
+                        frame = conn.readFrame((int) Math.min(250L, Math.min(readLeftMs, Integer.MAX_VALUE)));
+                    } catch (SocketTimeoutException timeout) {
+                        if (remainingMillis(attemptDeadlineNanos) <= 0L) {
+                            lastUnavailableReason = "request_timeout";
+                            break;
+                        }
+                        continue;
+                    }
                     if (frame.kind == WsFrame.Kind.PING) {
                         conn.sendPong(frame.bytes);
                         continue;
@@ -190,13 +258,17 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     return result;
                 }
             } catch (UpgradeRefusedException e) {
-                if (e.status == 401 || e.status == 403) {
+                if (isDefinitiveUpgradeRefusalStatus(e.status)) {
                     return LookupResult.refused(
-                            e.errorCode != null ? e.errorCode : (e.status == 401 ? "unauthenticated" : "not_authorized"),
+                            e.errorCode != null ? e.errorCode : defaultUpgradeRefusalCode(e.status),
                             e.getMessage()
                     );
                 }
-                lastUnavailableReason = e.errorCode != null ? e.errorCode : "authority_unavailable";
+                if (e.status == 429) {
+                    lastUnavailableReason = e.errorCode != null ? e.errorCode : "capacity_exhausted";
+                } else {
+                    lastUnavailableReason = e.errorCode != null ? e.errorCode : "authority_unavailable";
+                }
             } catch (ManagedProtocolException e) {
                 if (e.getKind() == ManagedProtocolException.Kind.REDIRECT_REFUSED) {
                     return LookupResult.refused("not_authorized", e.getMessage());
@@ -206,10 +278,18 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             } catch (SocketTimeoutException e) {
                 lastUnavailableReason = "request_timeout";
             } catch (IOException e) {
+                if (closed.get()) {
+                    return LookupResult.unavailable("client_closed");
+                }
+                if (Thread.currentThread().isInterrupted()) {
+                    return LookupResult.unavailable("request_cancelled");
+                }
                 LOG.debug("managed discovery transport error from {}: {}", endpoint, e.getMessage());
                 lastUnavailableReason = "authority_unavailable";
             } finally {
                 if (conn != null) {
+                    activeLookupSockets.remove(conn.socket);
+                    activeLookupSocketsByThread.remove(Thread.currentThread(), conn.socket);
                     conn.closeQuietly();
                 }
             }
@@ -222,14 +302,17 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         if (listener == null) {
             throw new IllegalArgumentException("listener cannot be null");
         }
-        if (closed.get()) {
-            throw new IllegalStateException("CoordinatorDiscoveryClient is closed");
-        }
         if (afterCursor != null) {
             afterCursor.validateScope(config.scope(), config.expectedDatabaseId());
         }
         LiveWatchHandle handle = new LiveWatchHandle(afterCursor, listener);
-        handle.start();
+        synchronized (watchLifecycleLock) {
+            if (closed.get()) {
+                throw new IllegalStateException("CoordinatorDiscoveryClient is closed");
+            }
+            activeWatches.add(handle);
+            handle.start();
+        }
         return handle;
     }
 
@@ -250,7 +333,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             throw new IOException("server did not present an X.509 certificate");
         }
         X509Certificate leaf = (X509Certificate) peerCerts[0];
-        String target = expectedSan.toLowerCase(Locale.ROOT);
+        String target = stripIpBrackets(expectedSan).toLowerCase(Locale.ROOT);
+        byte[] targetIp = parseIpLiteralBytes(target);
         try {
             Collection<List<?>> sans = leaf.getSubjectAlternativeNames();
             if (sans != null) {
@@ -266,10 +350,10 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     int type = ((Integer) typeObj).intValue();
                     String val = ((String) valObj).toLowerCase(Locale.ROOT);
                     // 2 = dNSName, 7 = iPAddress
-                    if (type == 2 && matchesSan(target, val, true)) {
+                    if (type == 2 && targetIp == null && matchesSan(target, val, true)) {
                         return;
                     }
-                    if (type == 7 && matchesIpSan(target, val)) {
+                    if (type == 7 && matchesIpSan(target, targetIp, val)) {
                         return;
                     }
                 }
@@ -280,39 +364,69 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         throw new IOException("server certificate SAN did not match expected identity '" + expectedSan + '\'');
     }
 
+    private static String defaultUpgradeRefusalCode(int status) {
+        switch (status) {
+            case 401:
+                return "unauthenticated";
+            case 403:
+                return "not_authorized";
+            case 409:
+                return "authority_mismatch";
+            default:
+                return "invalid_message";
+        }
+    }
+
+    private static boolean isDefinitiveUpgradeRefusalStatus(int status) {
+        return status == 400
+                || status == 401
+                || status == 403
+                || status == 409
+                || status == 413
+                || status == 415
+                || status == 422;
+    }
+
     private static boolean isIpLiteral(String host) {
-        if (host == null || host.isEmpty()) {
+        return parseIpLiteralBytes(stripIpBrackets(host)) != null;
+    }
+
+    private static boolean isValidSniHostName(String host) {
+        if (host == null || host.isEmpty() || host.length() > 253 || isIpLiteral(host)) {
             return false;
         }
-        if (host.indexOf(':') >= 0) {
-            return true; // IPv6 literal
-        }
+        int labelLen = 0;
         for (int i = 0, n = host.length(); i < n; i++) {
             char c = host.charAt(i);
-            if ((c < '0' || c > '9') && c != '.') {
+            if (c == '.') {
+                if (labelLen == 0 || host.charAt(i - 1) == '-') {
+                    return false;
+                }
+                labelLen = 0;
+            } else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+                if (labelLen == 0 && c == '-') {
+                    return false;
+                }
+                if (++labelLen > 63) {
+                    return false;
+                }
+            } else {
                 return false;
             }
         }
-        return true;
+        return labelLen > 0 && host.charAt(host.length() - 1) != '-';
     }
 
-    private static boolean matchesIpSan(String target, String san) {
-        String cleanTarget = (target.startsWith("[") && target.endsWith("]") && target.length() > 2)
-                ? target.substring(1, target.length() - 1)
-                : target;
-        if (cleanTarget.equals(san)) {
+    private static boolean matchesIpSan(String target, byte[] targetIp, String san) {
+        String unwrappedSan = stripIpBrackets(san);
+        if (target.equals(unwrappedSan)) {
             return true;
         }
-        if (!isIpLiteral(cleanTarget)) {
-            return false;
+        if (targetIp != null) {
+            byte[] sanIp = parseIpLiteralBytes(unwrappedSan);
+            return sanIp != null && Arrays.equals(targetIp, sanIp);
         }
-        try {
-            byte[] a = java.net.InetAddress.getByName(cleanTarget).getAddress();
-            byte[] b = java.net.InetAddress.getByName(san).getAddress();
-            return java.util.Arrays.equals(a, b);
-        } catch (IOException e) {
-            return false;
-        }
+        return false;
     }
 
     private static boolean matchesSan(String target, String san, boolean allowWildcard) {
@@ -321,10 +435,171 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         }
         if (allowWildcard && san.startsWith("*.")) {
             String suffix = san.substring(1); // ".example.com"
+            // RFC 6125: wildcard suffix must contain at least two non-empty labels (reject "*.", "*.com", "*..com", "*.com.").
+            if (suffix.length() < 4
+                    || suffix.charAt(1) == '.'
+                    || suffix.charAt(suffix.length() - 1) == '.'
+                    || suffix.indexOf('.', 1) < 0
+                    || suffix.contains("..")) {
+                return false;
+            }
             int firstDot = target.indexOf('.');
             return firstDot > 0 && target.substring(firstDot).equals(suffix);
         }
         return false;
+    }
+
+    private static byte[] parseIpLiteralBytes(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return null;
+        }
+        if (raw.indexOf(':') >= 0) {
+            return parseIpv6Bytes(raw);
+        }
+        return parseIpv4Bytes(raw);
+    }
+
+    private static byte[] parseIpv4Bytes(String raw) {
+        byte[] out = new byte[4];
+        int octet = 0;
+        int digits = 0;
+        int parts = 0;
+        for (int i = 0, n = raw.length(); i < n; i++) {
+            char c = raw.charAt(i);
+            if (c == '.') {
+                if (digits == 0 || parts >= 3) {
+                    return null;
+                }
+                out[parts++] = (byte) octet;
+                octet = 0;
+                digits = 0;
+            } else if (c >= '0' && c <= '9') {
+                if (digits > 0 && octet == 0) {
+                    return null;
+                }
+                octet = octet * 10 + (c - '0');
+                if (octet > 255) {
+                    return null;
+                }
+                digits++;
+            } else {
+                return null;
+            }
+        }
+        if (digits == 0 || parts != 3) {
+            return null;
+        }
+        out[3] = (byte) octet;
+        return out;
+    }
+
+    private static byte[] parseIpv6Bytes(String raw) {
+        int doubleColon = raw.indexOf("::");
+        if (doubleColon >= 0 && raw.indexOf("::", doubleColon + 2) >= 0) {
+            return null;
+        }
+        int[] head = new int[8];
+        int headLen = 0;
+        int[] tail = new int[8];
+        int tailLen = 0;
+
+        String left = doubleColon >= 0 ? raw.substring(0, doubleColon) : raw;
+        String right = doubleColon >= 0 ? raw.substring(doubleColon + 2) : null;
+
+        if (!left.isEmpty()) {
+            headLen = parseIpv6Groups(left, head, doubleColon < 0);
+            if (headLen < 0) {
+                return null;
+            }
+        }
+        if (right != null && !right.isEmpty()) {
+            tailLen = parseIpv6Groups(right, tail, true);
+            if (tailLen < 0) {
+                return null;
+            }
+        }
+
+        if (doubleColon < 0) {
+            if (headLen != 8) {
+                return null;
+            }
+        } else if (headLen + tailLen >= 8) {
+            return null;
+        }
+
+        byte[] out = new byte[16];
+        int idx = 0;
+        for (int i = 0; i < headLen; i++) {
+            out[idx++] = (byte) ((head[i] >> 8) & 0xFF);
+            out[idx++] = (byte) (head[i] & 0xFF);
+        }
+        int zeroGroups = 8 - headLen - tailLen;
+        idx += zeroGroups * 2;
+        for (int i = 0; i < tailLen; i++) {
+            out[idx++] = (byte) ((tail[i] >> 8) & 0xFF);
+            out[idx++] = (byte) (tail[i] & 0xFF);
+        }
+        return out;
+    }
+
+    private static int parseIpv6Groups(String part, int[] dst, boolean allowIpv4Tail) {
+        int count = 0;
+        int start = 0;
+        int len = part.length();
+        while (start <= len) {
+            int colon = part.indexOf(':', start);
+            int end = colon < 0 ? len : colon;
+            if (end == start) {
+                return -1;
+            }
+            String token = part.substring(start, end);
+            if (token.indexOf('.') >= 0) {
+                if (!allowIpv4Tail || colon >= 0 || count > 6) {
+                    return -1;
+                }
+                byte[] v4 = parseIpv4Bytes(token);
+                if (v4 == null) {
+                    return -1;
+                }
+                dst[count++] = ((v4[0] & 0xFF) << 8) | (v4[1] & 0xFF);
+                dst[count++] = ((v4[2] & 0xFF) << 8) | (v4[3] & 0xFF);
+                return count;
+            }
+            if (token.length() > 4 || count >= 8) {
+                return -1;
+            }
+            int val = 0;
+            for (int i = 0; i < token.length(); i++) {
+                char c = token.charAt(i);
+                int digit;
+                if (c >= '0' && c <= '9') {
+                    digit = c - '0';
+                } else if (c >= 'a' && c <= 'f') {
+                    digit = 10 + (c - 'a');
+                } else if (c >= 'A' && c <= 'F') {
+                    digit = 10 + (c - 'A');
+                } else {
+                    return -1;
+                }
+                val = (val << 4) | digit;
+            }
+            dst[count++] = val;
+            if (colon < 0) {
+                break;
+            }
+            start = colon + 1;
+            if (start == len) {
+                return -1;
+            }
+        }
+        return count;
+    }
+
+    private static String stripIpBrackets(String host) {
+        if (host != null && host.length() >= 2 && host.charAt(0) == '[' && host.charAt(host.length() - 1) == ']') {
+            return host.substring(1, host.length() - 1);
+        }
+        return host;
     }
 
     private static long remainingMillis(long deadlineNanos) {
@@ -337,27 +612,46 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
 
     private DiscoveryWsConnection connectAndUpgrade(
             CoordinatorDiscoveryConfig.CoordinatorEndpoint endpoint,
-            long deadlineNanos
+            long deadlineNanos,
+            AtomicReference<SSLSocket> inFlightSocketRef,
+            AtomicBoolean watchRunning,
+            Set<SSLSocket> trackedSockets
     ) throws IOException {
         long remainingMs = remainingMillis(deadlineNanos);
         if (remainingMs <= 0L) {
             throw new SocketTimeoutException("discovery connect timed out before dial");
         }
         SSLSocket socket = (SSLSocket) socketFactory.createSocket();
+        final Thread currentThread = Thread.currentThread();
+        final boolean isLookup = watchRunning == null;
         try {
+            if (inFlightSocketRef != null) {
+                inFlightSocketRef.set(socket);
+            }
+            if (trackedSockets != null) {
+                trackedSockets.add(socket);
+            }
+            if (isLookup) {
+                activeLookupSocketsByThread.put(currentThread, socket);
+            }
+            if (closed.get()
+                    || (watchRunning != null && !watchRunning.get())
+                    || (isLookup && currentThread.isInterrupted())) {
+                throw new IOException("CoordinatorDiscoveryClient operation cancelled or closed");
+            }
             socket.setTcpNoDelay(true);
-            socket.connect(new InetSocketAddress(endpoint.host(), endpoint.port()), (int) Math.min(remainingMs, Integer.MAX_VALUE));
+            socket.connect(new InetSocketAddress(stripIpBrackets(endpoint.host()), endpoint.port()), (int) Math.min(remainingMs, Integer.MAX_VALUE));
             long hsLeftMs = remainingMillis(deadlineNanos);
             if (hsLeftMs <= 0L) {
                 throw new SocketTimeoutException("discovery TLS handshake budget exhausted");
             }
             socket.setSoTimeout((int) Math.min(hsLeftMs, Integer.MAX_VALUE));
             SSLParameters params = socket.getSSLParameters();
-            if (endpoint.expectedTlsSan().equalsIgnoreCase(endpoint.host())) {
+            if (stripIpBrackets(endpoint.expectedTlsSan()).equalsIgnoreCase(stripIpBrackets(endpoint.host()))) {
                 params.setEndpointIdentificationAlgorithm("HTTPS");
             }
-            if (!isIpLiteral(endpoint.expectedTlsSan())) {
-                params.setServerNames(java.util.Collections.singletonList(new javax.net.ssl.SNIHostName(endpoint.expectedTlsSan())));
+            if (isValidSniHostName(endpoint.expectedTlsSan())) {
+                params.setServerNames(Collections.singletonList(new SNIHostName(endpoint.expectedTlsSan())));
             }
             socket.setSSLParameters(params);
             socket.startHandshake();
@@ -388,12 +682,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             out.flush();
 
             BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), 8192);
-            long upgradeLeftMs = remainingMillis(deadlineNanos);
-            if (upgradeLeftMs <= 0L) {
-                throw new SocketTimeoutException("discovery HTTP upgrade timed out");
-            }
-            socket.setSoTimeout((int) Math.min(upgradeLeftMs, Integer.MAX_VALUE));
-            byte[] headerBytes = readHttpHeaderBytes(in, config.maxHttpHeaderBytes());
+            byte[] headerBytes = readHttpHeaderBytes(in, config.maxHttpHeaderBytes(), socket, deadlineNanos, isLookup, closed);
             ParsedUpgradeHeaders parsed = parseUpgradeResponseHeaders(headerBytes, expectedAccept, expectedAuthority);
 
             if (parsed.status >= 300 && parsed.status <= 399) {
@@ -403,26 +692,48 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 );
             }
             if (parsed.status != 101) {
-                String errorCode = readOptionalErrorCode(in, parsed.contentLength, config.maxFrameBytes());
+                String errorCode = readOptionalErrorCode(in, parsed.contentLength, config.maxFrameBytes(), socket, deadlineNanos, isLookup, closed);
                 throw new UpgradeRefusedException(parsed.status, errorCode);
             }
             return new DiscoveryWsConnection(socket, in, out, rng, config.maxFrameBytes());
-        } catch (IOException | RuntimeException e) {
+        } catch (Throwable e) {
+            if (trackedSockets != null) {
+                trackedSockets.remove(socket);
+            }
+            if (isLookup) {
+                activeLookupSocketsByThread.remove(currentThread, socket);
+            }
             try {
                 socket.close();
             } catch (IOException ignored) {
                 // ignore
             }
-            throw e;
+            if (e instanceof IOException) {
+                throw (IOException) e;
+            }
+            if (e instanceof RuntimeException) {
+                throw (RuntimeException) e;
+            }
+            throw (Error) e;
+        } finally {
+            if (inFlightSocketRef != null) {
+                inFlightSocketRef.compareAndSet(socket, null);
+            }
         }
     }
 
     private LookupResult decodeLookupResponse(byte[] bytes, String expectedRequestId) {
         Map<String, Object> obj = StrictMc1Json.parseObject(bytes, config.maxFrameBytes());
+        return decodeLookupResponse(obj, expectedRequestId);
+    }
+
+    private LookupResult decodeLookupResponse(Map<String, Object> obj, String expectedRequestId) {
         validateMc1Format(obj);
         if (obj.containsKey("error")) {
             ErrorReply err = decodeErrorReply(obj, expectedRequestId);
-            if ("authority_unavailable".equals(err.code)) {
+            if ("authority_unavailable".equals(err.code)
+                    || "capacity_exhausted".equals(err.code)
+                    || "rate_limited".equals(err.code)) {
                 return LookupResult.unavailable(err.code);
             }
             return LookupResult.refused(err.code, err.code);
@@ -530,8 +841,12 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     }
 
     private String encodeWatchSubscribeRequest(String requestId, ManagedCursor resumeAfter) {
+        String effectiveDatabaseId = config.expectedDatabaseId();
+        if (effectiveDatabaseId == null && resumeAfter != null) {
+            effectiveDatabaseId = resumeAfter.databaseId();
+        }
         Map<String, Object> payload = new LinkedHashMap<String, Object>(3);
-        payload.put("database_id", config.expectedDatabaseId());
+        payload.put("database_id", effectiveDatabaseId);
         payload.put("resume_after", resumeAfter == null ? null : resumeAfter.toJsonMap());
         payload.put("scope", config.scope().toJsonMap());
         return encodeEnvelope(requestId, payload);
@@ -576,7 +891,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     "binding database_id does not match expected database_id"
             );
         }
-        if (cursor.databaseId() != null && !cursor.databaseId().equals(binding.databaseId())) {
+        if (cursor.databaseId() == null || !cursor.databaseId().equals(binding.databaseId())) {
             throw new ManagedProtocolException(
                     ManagedProtocolException.Kind.DATABASE_MISMATCH,
                     "cursor database_id does not match binding database_id"
@@ -612,7 +927,10 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 || "unsupported_configuration".equals(reason)
                 || "persistence_failed".equals(reason)
                 || "persistence_uncertain".equals(reason)
-                || "authority_unavailable".equals(reason)) {
+                || "authority_unavailable".equals(reason)
+                || "authority_mismatch".equals(reason)
+                || "invalid_message".equals(reason)
+                || "unauthenticated".equals(reason)) {
             return reason;
         }
         return "not_authorized";
@@ -678,46 +996,49 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             }
             String name = line.substring(0, colon).trim();
             String value = line.substring(colon + 1).trim();
-            if ("upgrade".equalsIgnoreCase(name)) {
-                if (!"websocket".equalsIgnoreCase(value)) {
-                    throw new ManagedProtocolException(
-                            ManagedProtocolException.Kind.WEBSOCKET_PROTOCOL_ERROR,
-                            "Upgrade header is not websocket"
-                    );
-                }
-                upgradeOk = true;
-            } else if ("connection".equalsIgnoreCase(name)) {
-                String[] tokens = value.split(",");
-                for (int t = 0; t < tokens.length; t++) {
-                    if ("upgrade".equalsIgnoreCase(tokens[t].trim())) {
-                        connectionOk = true;
-                        break;
+            if (status == 101) {
+                if ("upgrade".equalsIgnoreCase(name)) {
+                    if (!"websocket".equalsIgnoreCase(value)) {
+                        throw new ManagedProtocolException(
+                                ManagedProtocolException.Kind.WEBSOCKET_PROTOCOL_ERROR,
+                                "Upgrade header is not websocket"
+                        );
                     }
+                    upgradeOk = true;
+                } else if ("connection".equalsIgnoreCase(name)) {
+                    String[] tokens = value.split(",");
+                    for (int t = 0; t < tokens.length; t++) {
+                        if ("upgrade".equalsIgnoreCase(tokens[t].trim())) {
+                            connectionOk = true;
+                            break;
+                        }
+                    }
+                } else if ("sec-websocket-accept".equalsIgnoreCase(name)) {
+                    if (acceptVal != null) {
+                        throw new ManagedProtocolException(
+                                ManagedProtocolException.Kind.WEBSOCKET_PROTOCOL_ERROR,
+                                "duplicate Sec-WebSocket-Accept header"
+                        );
+                    }
+                    acceptVal = value;
+                } else if ("sec-websocket-extensions".equalsIgnoreCase(name)) {
+                    if (!value.isEmpty()) {
+                        throw new ManagedProtocolException(
+                                ManagedProtocolException.Kind.WEBSOCKET_PROTOCOL_ERROR,
+                                "unnegotiated Sec-WebSocket-Extensions header"
+                        );
+                    }
+                } else if ("x-questdb-authority".equalsIgnoreCase(name)) {
+                    if (authoritySeen || !expectedAuthority.equals(value)) {
+                        throw new ManagedProtocolException(
+                                ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
+                                "X-QuestDB-Authority header mismatch"
+                        );
+                    }
+                    authoritySeen = true;
                 }
-            } else if ("sec-websocket-accept".equalsIgnoreCase(name)) {
-                if (acceptVal != null) {
-                    throw new ManagedProtocolException(
-                            ManagedProtocolException.Kind.WEBSOCKET_PROTOCOL_ERROR,
-                            "duplicate Sec-WebSocket-Accept header"
-                    );
-                }
-                acceptVal = value;
-            } else if ("sec-websocket-extensions".equalsIgnoreCase(name)) {
-                if (!value.isEmpty()) {
-                    throw new ManagedProtocolException(
-                            ManagedProtocolException.Kind.WEBSOCKET_PROTOCOL_ERROR,
-                            "unnegotiated Sec-WebSocket-Extensions header"
-                    );
-                }
-            } else if ("x-questdb-authority".equalsIgnoreCase(name)) {
-                if (authoritySeen || !expectedAuthority.equals(value)) {
-                    throw new ManagedProtocolException(
-                            ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
-                            "X-QuestDB-Authority header mismatch"
-                    );
-                }
-                authoritySeen = true;
-            } else if ("content-length".equalsIgnoreCase(name)) {
+            }
+            if ("content-length".equalsIgnoreCase(name)) {
                 int parsedLen;
                 try {
                     parsedLen = Integer.parseInt(value);
@@ -748,11 +1069,46 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         return new ParsedUpgradeHeaders(status, contentLength);
     }
 
-    private static byte[] readHttpHeaderBytes(InputStream in, int maxHeaderBytes) throws IOException {
+    private static byte[] readHttpHeaderBytes(
+            InputStream in,
+            int maxHeaderBytes,
+            SSLSocket socket,
+            long deadlineNanos,
+            boolean checkInterrupt,
+            AtomicBoolean closedFlag
+    ) throws IOException {
         ByteArrayOutputStream buf = new ByteArrayOutputStream(1024);
         int state = 0;
+        long lastTimeoutUpdateNanos = 0L;
+        int lastSoTimeoutMs = -1;
         while (true) {
-            int b = in.read();
+            if (closedFlag.get() || (checkInterrupt && Thread.currentThread().isInterrupted())) {
+                throw new IOException("discovery HTTP upgrade cancelled or closed");
+            }
+            long now = System.nanoTime();
+            long remNanos = deadlineNanos - now;
+            if (remNanos <= 0L) {
+                throw new SocketTimeoutException("discovery HTTP upgrade headers timed out");
+            }
+            if (lastTimeoutUpdateNanos == 0L || now - lastTimeoutUpdateNanos >= 5_000_000L) {
+                long remMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remNanos));
+                long boundedMs = checkInterrupt ? Math.min(250L, remMs) : remMs;
+                int soTimeoutMs = (int) Math.min(boundedMs, Integer.MAX_VALUE);
+                if (soTimeoutMs != lastSoTimeoutMs) {
+                    socket.setSoTimeout(soTimeoutMs);
+                    lastSoTimeoutMs = soTimeoutMs;
+                }
+                lastTimeoutUpdateNanos = now;
+            }
+            int b;
+            try {
+                b = in.read();
+            } catch (SocketTimeoutException timeout) {
+                if (checkInterrupt && remainingMillis(deadlineNanos) > 0L) {
+                    continue;
+                }
+                throw timeout;
+            }
             if (b < 0) {
                 throw new EOFException("EOF before end of HTTP upgrade response headers");
             }
@@ -777,15 +1133,51 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         }
     }
 
-    private static String readOptionalErrorCode(InputStream in, int contentLength, int maxBytes) {
+    private static String readOptionalErrorCode(
+            InputStream in,
+            int contentLength,
+            int maxBytes,
+            SSLSocket socket,
+            long deadlineNanos,
+            boolean checkInterrupt,
+            AtomicBoolean closedFlag
+    ) {
         if (contentLength <= 0 || contentLength > maxBytes) {
             return null;
         }
         try {
             byte[] body = new byte[contentLength];
             int off = 0;
+            int lastSoTimeoutMs = -1;
+            long lastTimeoutUpdateNanos = 0L;
             while (off < contentLength) {
-                int n = in.read(body, off, contentLength - off);
+                if (closedFlag.get() || (checkInterrupt && Thread.currentThread().isInterrupted())) {
+                    return null;
+                }
+                long now = System.nanoTime();
+                long remNanos = deadlineNanos - now;
+                if (remNanos <= 0L) {
+                    return null;
+                }
+                if (lastTimeoutUpdateNanos == 0L || now - lastTimeoutUpdateNanos >= 5_000_000L) {
+                    long remMs = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remNanos));
+                    long boundedMs = checkInterrupt ? Math.min(250L, remMs) : remMs;
+                    int soTimeoutMs = (int) Math.min(boundedMs, Integer.MAX_VALUE);
+                    if (soTimeoutMs != lastSoTimeoutMs) {
+                        socket.setSoTimeout(soTimeoutMs);
+                        lastSoTimeoutMs = soTimeoutMs;
+                    }
+                    lastTimeoutUpdateNanos = now;
+                }
+                int n;
+                try {
+                    n = in.read(body, off, contentLength - off);
+                } catch (SocketTimeoutException timeout) {
+                    if (checkInterrupt && remainingMillis(deadlineNanos) > 0L) {
+                        continue;
+                    }
+                    return null;
+                }
                 if (n < 0) {
                     return null;
                 }
@@ -813,11 +1205,22 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     }
 
     private static final class DiscoveryWsConnection {
+        private final byte[] hdrBuf = new byte[10];
         private final InputStream in;
         private final int maxFrameBytes;
         private final OutputStream out;
         private final SecureRandom rng;
         private final SSLSocket socket;
+        private ByteArrayOutputStream fragmentBuf;
+        private int fragmentCount;
+        private boolean frameFin;
+        private int frameOpcode;
+        private byte[] framePayload;
+        private int framePayloadOff;
+        private int hdrCount;
+        private boolean headerParsed;
+        private boolean inFragment;
+        private int lastSoTimeoutMs = -1;
 
         private DiscoveryWsConnection(
                 SSLSocket socket,
@@ -833,6 +1236,21 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             this.maxFrameBytes = maxFrameBytes;
         }
 
+        private void applyRemainingTimeout(long deadlineNanos) throws IOException {
+            long remNanos = deadlineNanos - System.nanoTime();
+            if (remNanos <= 0L) {
+                throw new SocketTimeoutException("WebSocket frame read timed out");
+            }
+            if (in.available() > 0) {
+                return;
+            }
+            int remMs = (int) Math.min(Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remNanos)), Integer.MAX_VALUE);
+            if (remMs != lastSoTimeoutMs) {
+                socket.setSoTimeout(remMs);
+                lastSoTimeoutMs = remMs;
+            }
+        }
+
         private void closeQuietly() {
             try {
                 socket.close();
@@ -842,65 +1260,97 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         }
 
         private WsFrame readFrame(int timeoutMs) throws IOException {
-            socket.setSoTimeout(Math.max(1, timeoutMs));
-            ByteArrayOutputStream fragmentBuf = null;
-            boolean inFragment = false;
+            long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1, timeoutMs));
 
             while (true) {
-                int b0 = readByte();
-                int b1 = readByte();
-
-                boolean fin = (b0 & 0x80) != 0;
-                int rsv = b0 & 0x70;
-                int opcode = b0 & 0x0F;
-                boolean masked = (b1 & 0x80) != 0;
-                long payloadLen = b1 & 0x7F;
-
-                if (rsv != 0) {
-                    throw new ManagedProtocolException(
-                            ManagedProtocolException.Kind.WEBSOCKET_PROTOCOL_ERROR,
-                            "non-zero RSV bits in server WebSocket frame"
-                    );
-                }
-                if (masked) {
-                    throw new ManagedProtocolException(
-                            ManagedProtocolException.Kind.WEBSOCKET_PROTOCOL_ERROR,
-                            "server-to-client WebSocket frame MUST NOT be masked (RFC 6455 §5.1)"
-                    );
-                }
-                if (payloadLen == 126L) {
-                    int hi = readByte();
-                    int lo = readByte();
-                    payloadLen = ((hi & 0xFFL) << 8) | (lo & 0xFFL);
-                } else if (payloadLen == 127L) {
-                    payloadLen = 0L;
-                    for (int i = 0; i < 8; i++) {
-                        payloadLen = (payloadLen << 8) | (readByte() & 0xFFL);
+                if (!headerParsed) {
+                    while (hdrCount < 2) {
+                        applyRemainingTimeout(deadlineNanos);
+                        hdrBuf[hdrCount] = (byte) readByte();
+                        hdrCount++;
                     }
-                    if (payloadLen < 0L) {
+                    int b0 = hdrBuf[0] & 0xFF;
+                    int b1 = hdrBuf[1] & 0xFF;
+                    int len7 = b1 & 0x7F;
+                    int hdrNeeded = len7 == 126 ? 4 : (len7 == 127 ? 10 : 2);
+                    while (hdrCount < hdrNeeded) {
+                        applyRemainingTimeout(deadlineNanos);
+                        hdrBuf[hdrCount] = (byte) readByte();
+                        hdrCount++;
+                    }
+
+                    boolean fin = (b0 & 0x80) != 0;
+                    int rsv = b0 & 0x70;
+                    int opcode = b0 & 0x0F;
+                    boolean masked = (b1 & 0x80) != 0;
+                    long payloadLen = len7;
+
+                    if (rsv != 0) {
                         throw new ManagedProtocolException(
                                 ManagedProtocolException.Kind.WEBSOCKET_PROTOCOL_ERROR,
-                                "64-bit WebSocket payload length has MSB set"
+                                "non-zero RSV bits in server WebSocket frame"
                         );
                     }
-                }
-
-                boolean isControl = (opcode & 0x08) != 0;
-                if (isControl) {
-                    if (!fin || payloadLen > 125L) {
+                    if (masked) {
                         throw new ManagedProtocolException(
                                 ManagedProtocolException.Kind.WEBSOCKET_PROTOCOL_ERROR,
-                                "invalid fragmented or oversized WebSocket control frame"
+                                "server-to-client WebSocket frame MUST NOT be masked (RFC 6455 §5.1)"
                         );
                     }
-                } else if (payloadLen > maxFrameBytes) {
-                    throw new ManagedProtocolException(
-                            ManagedProtocolException.Kind.MESSAGE_TOO_LARGE,
-                            "WebSocket frame payload exceeds " + maxFrameBytes + " bytes: " + payloadLen
-                    );
+                    if (len7 == 126) {
+                        payloadLen = ((hdrBuf[2] & 0xFFL) << 8) | (hdrBuf[3] & 0xFFL);
+                    } else if (len7 == 127) {
+                        payloadLen = 0L;
+                        for (int i = 2; i < 10; i++) {
+                            payloadLen = (payloadLen << 8) | (hdrBuf[i] & 0xFFL);
+                        }
+                        if (payloadLen < 0L) {
+                            throw new ManagedProtocolException(
+                                    ManagedProtocolException.Kind.WEBSOCKET_PROTOCOL_ERROR,
+                                    "64-bit WebSocket payload length has MSB set"
+                            );
+                        }
+                    }
+
+                    boolean isControl = (opcode & 0x08) != 0;
+                    if (isControl) {
+                        if (!fin || payloadLen > 125L) {
+                            throw new ManagedProtocolException(
+                                    ManagedProtocolException.Kind.WEBSOCKET_PROTOCOL_ERROR,
+                                    "invalid fragmented or oversized WebSocket control frame"
+                            );
+                        }
+                    } else if (payloadLen > maxFrameBytes) {
+                        throw new ManagedProtocolException(
+                                ManagedProtocolException.Kind.MESSAGE_TOO_LARGE,
+                                "WebSocket frame payload exceeds " + maxFrameBytes + " bytes: " + payloadLen
+                        );
+                    }
+
+                    frameFin = fin;
+                    frameOpcode = opcode;
+                    framePayload = new byte[(int) payloadLen];
+                    framePayloadOff = 0;
+                    headerParsed = true;
                 }
 
-                byte[] payload = readExact((int) payloadLen);
+                while (framePayloadOff < framePayload.length) {
+                    applyRemainingTimeout(deadlineNanos);
+                    int n = in.read(framePayload, framePayloadOff, framePayload.length - framePayloadOff);
+                    if (n < 0) {
+                        throw new EOFException("EOF reading WebSocket frame payload");
+                    }
+                    framePayloadOff += n;
+                }
+
+                boolean fin = frameFin;
+                int opcode = frameOpcode;
+                byte[] payload = framePayload;
+                hdrCount = 0;
+                headerParsed = false;
+                framePayload = null;
+                framePayloadOff = 0;
+
                 switch (opcode) {
                     case OPCODE_PING:
                         return new WsFrame(WsFrame.Kind.PING, payload);
@@ -930,6 +1380,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                             return new WsFrame(WsFrame.Kind.TEXT, payload);
                         }
                         inFragment = true;
+                        fragmentCount = 1;
                         fragmentBuf = new ByteArrayOutputStream(Math.min(maxFrameBytes, payload.length * 2 + 64));
                         fragmentBuf.write(payload);
                         break;
@@ -940,6 +1391,12 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                                     "unexpected CONTINUATION frame without start"
                             );
                         }
+                        if (++fragmentCount > MAX_FRAGMENTS_PER_MESSAGE) {
+                            throw new ManagedProtocolException(
+                                    ManagedProtocolException.Kind.MESSAGE_TOO_LARGE,
+                                    "fragmented WebSocket message exceeds " + MAX_FRAGMENTS_PER_MESSAGE + " fragments"
+                            );
+                        }
                         if (fragmentBuf.size() + payload.length > maxFrameBytes) {
                             throw new ManagedProtocolException(
                                     ManagedProtocolException.Kind.MESSAGE_TOO_LARGE,
@@ -948,7 +1405,11 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                         }
                         fragmentBuf.write(payload);
                         if (fin) {
-                            return new WsFrame(WsFrame.Kind.TEXT, fragmentBuf.toByteArray());
+                            byte[] assembled = fragmentBuf.toByteArray();
+                            inFragment = false;
+                            fragmentCount = 0;
+                            fragmentBuf = null;
+                            return new WsFrame(WsFrame.Kind.TEXT, assembled);
                         }
                         break;
                     default:
@@ -968,30 +1429,17 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             return b;
         }
 
-        private byte[] readExact(int len) throws IOException {
-            byte[] outBytes = new byte[len];
-            int off = 0;
-            while (off < len) {
-                int n = in.read(outBytes, off, len - off);
-                if (n < 0) {
-                    throw new EOFException("EOF reading WebSocket frame payload");
-                }
-                off += n;
-            }
-            return outBytes;
-        }
-
         private synchronized void sendFrame(int opcode, byte[] payload) throws IOException {
             int len = payload.length;
             byte[] mask = new byte[4];
             rng.nextBytes(mask);
-            int headerLen = 2 + (len <= 125 ? 0 : (len <= 65535 ? 2 : 8)) + 4;
+            int headerLen = 2 + (len <= 125 ? 0 : (len <= 65_535 ? 2 : 8)) + 4;
             byte[] frame = new byte[headerLen + len];
             int pos = 0;
             frame[pos++] = (byte) (0x80 | (opcode & 0x0F));
             if (len <= 125) {
                 frame[pos++] = (byte) (0x80 | len);
-            } else if (len <= 65535) {
+            } else if (len <= 65_535) {
                 frame[pos++] = (byte) (0x80 | 126);
                 frame[pos++] = (byte) ((len >> 8) & 0xFF);
                 frame[pos++] = (byte) (len & 0xFF);
@@ -1029,11 +1477,13 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
 
     private final class LiveWatchHandle implements WatchHandle {
         private final ManagedCursor afterCursor;
+        private final AtomicReference<SSLSocket> connectingSocket = new AtomicReference<SSLSocket>();
         private final WatchListener listener;
         private final AtomicBoolean running = new AtomicBoolean(true);
         private final CoordinatorWatchStateMachine stateMachine;
         private volatile DiscoveryWsConnection activeConn;
-        private Thread thread;
+        private boolean resnapshotNotified;
+        private volatile Thread thread;
 
         private LiveWatchHandle(ManagedCursor afterCursor, WatchListener listener) {
             this.afterCursor = afterCursor;
@@ -1051,18 +1501,30 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             if (!running.compareAndSet(true, false)) {
                 return;
             }
-            DiscoveryWsConnection conn = activeConn;
-            if (conn != null) {
-                conn.closeQuietly();
-            }
-            Thread t = thread;
-            if (t != null && t != Thread.currentThread()) {
-                t.interrupt();
-                try {
-                    t.join(2_000L);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
+            try {
+                SSLSocket inFlight = connectingSocket.getAndSet(null);
+                if (inFlight != null) {
+                    try {
+                        inFlight.close();
+                    } catch (IOException ignored) {
+                        // ignore
+                    }
                 }
+                DiscoveryWsConnection conn = activeConn;
+                if (conn != null) {
+                    conn.closeQuietly();
+                }
+                Thread t = thread;
+                if (t != null && t != Thread.currentThread()) {
+                    t.interrupt();
+                    try {
+                        t.join(2_000L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            } finally {
+                activeWatches.remove(this);
             }
         }
 
@@ -1090,15 +1552,35 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 DiscoveryWsConnection conn = null;
                 try {
                     long attachDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10L);
-                    conn = connectAndUpgrade(endpoint, attachDeadline);
+                    conn = connectAndUpgrade(endpoint, attachDeadline, connectingSocket, running, null);
                     activeConn = conn;
+                    if (!running.get() || closed.get()) {
+                        break;
+                    }
                     String reqId = UUID.randomUUID().toString().toLowerCase(Locale.ROOT);
-                    conn.sendText(encodeWatchSubscribeRequest(reqId, resumeCursor));
+                    // When expectedDatabaseId is pinned and resumeCursor is pre-init (databaseId == null),
+                    // attach fresh (resume_after=null) so C5 strict cursor-scope validation never rejects
+                    // a pinned database_id alongside a null resume_after.database_id.
+                    ManagedCursor effectiveResumeCursor = (resumeCursor != null
+                            && config.expectedDatabaseId() != null
+                            && resumeCursor.databaseId() == null)
+                            ? null
+                            : resumeCursor;
+                    conn.sendText(encodeWatchSubscribeRequest(reqId, effectiveResumeCursor));
 
                     // Wait for initial attach frame (snapshot / resnapshot_required / unavailable / refused).
                     boolean attached = false;
-                    while (running.get() && !attached) {
-                        WsFrame frame = conn.readFrame(1_000);
+                    while (running.get() && !closed.get() && !attached) {
+                        long remainingMs = TimeUnit.NANOSECONDS.toMillis(attachDeadline - System.nanoTime());
+                        if (remainingMs <= 0L) {
+                            throw new SocketTimeoutException("timed out waiting for watch attach frame");
+                        }
+                        WsFrame frame;
+                        try {
+                            frame = conn.readFrame((int) Math.min(1_000L, remainingMs));
+                        } catch (SocketTimeoutException timeout) {
+                            continue;
+                        }
                         if (frame.kind == WsFrame.Kind.PING) {
                             conn.sendPong(frame.bytes);
                             continue;
@@ -1107,9 +1589,10 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                             continue;
                         }
                         if (frame.kind == WsFrame.Kind.CLOSE) {
+                            resumeCursor = null;
                             break;
                         }
-                        attached = handleAttachFrame(frame.bytes, reqId);
+                        attached = handleAttachFrame(frame.bytes, reqId, effectiveResumeCursor);
                         if (!attached) {
                             // Resnapshot required or unavailable/refused: discard resumeCursor and reconnect.
                             resumeCursor = null;
@@ -1117,47 +1600,47 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                         }
                         resumeCursor = stateMachine.currentCursor();
                     }
-                    if (!attached) {
-                        continue;
-                    }
-                    backoffMs = 50L;
+                    if (attached) {
+                        backoffMs = 50L;
+                        resnapshotNotified = false;
 
-                    // Stream events with bounded read timeout so staleness is observed promptly.
-                    int pollSliceMs = (int) Math.min(500L, Math.max(25L, config.staleThresholdMillis() / 4L));
-                    while (running.get() && !closed.get()) {
-                        try {
-                            WsFrame frame = conn.readFrame(pollSliceMs);
-                            if (frame.kind == WsFrame.Kind.PING) {
-                                // Transport Ping/Pong NEVER refreshes discovery staleness.
-                                conn.sendPong(frame.bytes);
+                        // Stream events with bounded read timeout so staleness is observed promptly.
+                        int pollSliceMs = (int) Math.min(500L, Math.max(25L, config.staleThresholdMillis() / 4L));
+                        while (running.get() && !closed.get()) {
+                            try {
+                                WsFrame frame = conn.readFrame(pollSliceMs);
+                                if (frame.kind == WsFrame.Kind.PING) {
+                                    // Transport Ping/Pong NEVER refreshes discovery staleness.
+                                    conn.sendPong(frame.bytes);
+                                    checkStaleness();
+                                    continue;
+                                }
+                                if (frame.kind == WsFrame.Kind.PONG) {
+                                    checkStaleness();
+                                    continue;
+                                }
+                                if (frame.kind == WsFrame.Kind.CLOSE) {
+                                    notifyResnapshotOnce("stream_closed");
+                                    resumeCursor = null;
+                                    break;
+                                }
+                                if (!handleStreamFrame(frame.bytes)) {
+                                    resumeCursor = null;
+                                    break;
+                                }
+                                resumeCursor = stateMachine.currentCursor();
+                            } catch (SocketTimeoutException timeout) {
                                 checkStaleness();
-                                continue;
                             }
-                            if (frame.kind == WsFrame.Kind.PONG) {
-                                checkStaleness();
-                                continue;
-                            }
-                            if (frame.kind == WsFrame.Kind.CLOSE) {
-                                stateMachine.onResnapshotRequired();
-                                listener.onResnapshotRequired("stream_closed");
-                                resumeCursor = null;
-                                break;
-                            }
-                            if (!handleStreamFrame(frame.bytes)) {
-                                resumeCursor = null;
-                                break;
-                            }
-                            resumeCursor = stateMachine.currentCursor();
-                        } catch (SocketTimeoutException timeout) {
-                            checkStaleness();
                         }
                     }
                 } catch (Exception e) {
                     if (running.get() && !closed.get()) {
                         LOG.debug("managed discovery watch disconnected from {}: {}", endpoint, e.getMessage());
-                        if (stateMachine.currentCursor() != null && !stateMachine.isResnapshotRequired()) {
-                            stateMachine.onResnapshotRequired();
-                            listener.onResnapshotRequired("watch_disconnected");
+                        if (stateMachine.currentCursor() != null) {
+                            notifyResnapshotOnce(
+                                    e instanceof ManagedProtocolException ? "protocol_error" : "watch_disconnected"
+                            );
                         }
                         resumeCursor = null;
                     }
@@ -1186,26 +1669,30 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             }
         }
 
-        private boolean handleAttachFrame(byte[] bytes, String expectedRequestId) {
+        private boolean handleAttachFrame(byte[] bytes, String expectedRequestId, ManagedCursor attachResumeCursor) {
             Map<String, Object> obj = StrictMc1Json.parseObject(bytes, config.maxFrameBytes());
             if (!obj.containsKey("format") && "resnapshot_required".equals(obj.get("kind"))) {
                 StrictMc1Json.requireExactKeys(obj, "WatchFrame.ResnapshotRequired", "kind", "reason");
                 String reason = StrictMc1Json.requireString(obj, "reason", "WatchFrame.ResnapshotRequired");
-                stateMachine.onResnapshotRequired();
-                listener.onResnapshotRequired(reason);
+                notifyResnapshotOnce(reason);
                 return false;
             }
             validateMc1Format(obj);
             if (obj.containsKey("error")) {
                 ErrorReply err = decodeErrorReply(obj, expectedRequestId);
-                stateMachine.onResnapshotRequired();
-                listener.onResnapshotRequired(err.code);
+                notifyResnapshotOnce(err.code);
                 return false;
             }
             if (obj.containsKey("outcome")) {
-                LookupResult reply = decodeLookupResponse(bytes, expectedRequestId);
-                stateMachine.onResnapshotRequired();
-                listener.onResnapshotRequired(reply.reason());
+                LookupResult reply = decodeLookupResponse(obj, expectedRequestId);
+                if (reply.outcome() == LookupResult.Outcome.ACTIVE
+                        || reply.outcome() == LookupResult.Outcome.NO_ACTIVE) {
+                    throw new ManagedProtocolException(
+                            ManagedProtocolException.Kind.INVALID_JSON,
+                            "unexpected lookup reply outcome on watch attach: " + reply.outcome()
+                    );
+                }
+                notifyResnapshotOnce(reply.reason());
                 return false;
             }
             StrictMc1Json.requireExactKeys(
@@ -1237,7 +1724,13 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             WatchProjection projection = decodeProjection(
                     StrictMc1Json.requireObject(obj, "projection", "DiscoveryWatchSnapshotFrame")
             );
-            stateMachine.onSnapshot(cursor, projection, System.nanoTime());
+            long now = System.nanoTime();
+            if (attachResumeCursor != null && !attachResumeCursor.equals(cursor)) {
+                stateMachine.prepareResume(attachResumeCursor, now);
+                stateMachine.validateResumeAttachSnapshot(cursor, projection);
+                return true;
+            }
+            stateMachine.onSnapshot(cursor, projection, now);
             listener.onProjection(cursor, projection);
             return true;
         }
@@ -1247,16 +1740,14 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             if (obj.containsKey("error")) {
                 validateMc1Format(obj);
                 ErrorReply err = decodeErrorReply(obj, null);
-                stateMachine.onResnapshotRequired();
-                listener.onResnapshotRequired(err.code);
+                notifyResnapshotOnce(err.code);
                 return false;
             }
             String kind = StrictMc1Json.requireString(obj, "kind", "WatchFrame");
             if ("resnapshot_required".equals(kind)) {
                 StrictMc1Json.requireExactKeys(obj, "WatchFrame.ResnapshotRequired", "kind", "reason");
                 String reason = StrictMc1Json.requireString(obj, "reason", "WatchFrame.ResnapshotRequired");
-                stateMachine.onResnapshotRequired();
-                listener.onResnapshotRequired(reason);
+                notifyResnapshotOnce(reason);
                 return false;
             }
             if ("event".equals(kind)) {
@@ -1288,13 +1779,21 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 if (action == CoordinatorWatchStateMachine.EventAction.IGNORED_DUPLICATE) {
                     return true;
                 }
-                listener.onResnapshotRequired("stream_continuity_broken");
+                notifyResnapshotOnce("stream_continuity_broken");
                 return false;
             }
             throw new ManagedProtocolException(
                     ManagedProtocolException.Kind.INVALID_JSON,
                     "unknown WatchFrame kind: " + kind
             );
+        }
+
+        private void notifyResnapshotOnce(String reason) {
+            stateMachine.onResnapshotRequired();
+            if (!resnapshotNotified) {
+                resnapshotNotified = true;
+                listener.onResnapshotRequired(reason);
+            }
         }
     }
 

@@ -36,7 +36,10 @@ import io.questdb.client.cutlass.qwp.client.QwpAuthFailedException;
 import io.questdb.client.std.Os;
 import io.questdb.client.cutlass.qwp.client.QwpDurableAckMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpIngressRoleRejectedException;
+import io.questdb.client.cutlass.qwp.client.QwpManagedDiscoveryUnavailableException;
+import io.questdb.client.cutlass.qwp.client.QwpManagedHandshakeRefusedException;
 import io.questdb.client.cutlass.qwp.client.QwpOwnedByMismatchException;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedProtocolException;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainer;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainerListener;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorWebSocketSendLoop;
@@ -228,6 +231,126 @@ public class BackgroundDrainerDurableAckRetryTest {
             assertNull(out);
             assertEquals(BackgroundDrainer.DrainOutcome.FAILED, drainer.outcome());
             assertTrue(Files.exists(slotPath + "/" + OrphanScanner.FAILED_SENTINEL_NAME));
+        });
+    }
+
+    @Test(timeout = 60_000)
+    public void testManagedDiscoveryQuorumUnavailableRetriesUntilQuorumRecovers() throws Exception {
+        assertMemoryLeak(() -> {
+            ScriptedFactory factory = ScriptedFactory.failingTimes(2,
+                    () -> new QwpManagedDiscoveryUnavailableException(
+                            QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
+                            "authority_unavailable",
+                            "coordinator quorum unavailable"
+                    ));
+            BackgroundDrainer drainer = newDrainer(factory);
+            WebSocketClient out = drainer.connectWithDurableAckRetry();
+            assertSame(factory.successSentinel(), out);
+            assertEquals(3, factory.attempts());
+            assertEquals(BackgroundDrainer.DrainOutcome.PENDING, drainer.outcome());
+            assertFalse(Files.exists(slotPath + "/" + OrphanScanner.FAILED_SENTINEL_NAME));
+        });
+    }
+
+    @Test(timeout = 60_000)
+    public void testManagedDiscoveryRefusedQuarantinesSlotImmediately() throws Exception {
+        assertMemoryLeak(() -> {
+            ScriptedFactory factory = ScriptedFactory.alwaysFailing(
+                    () -> new QwpManagedDiscoveryUnavailableException(
+                            QwpManagedDiscoveryUnavailableException.Reason.REFUSED,
+                            "not_authorized",
+                            "coordinator refused client"
+                    ));
+            BackgroundDrainer drainer = newDrainer(factory);
+            List<SenderError> captured = Collections.synchronizedList(new ArrayList<SenderError>());
+            drainer.setErrorSink(captured::add);
+            WebSocketClient out = drainer.connectWithDurableAckRetry();
+            assertNull(out);
+            assertEquals(BackgroundDrainer.DrainOutcome.FAILED, drainer.outcome());
+            assertEquals("managed discovery refusal must quarantine on first attempt", 1, factory.attempts());
+            assertTrue(Files.exists(slotPath + "/" + OrphanScanner.FAILED_SENTINEL_NAME));
+            assertEquals("exactly one abandonment report: " + captured, 1, captured.size());
+            SenderError err = captured.get(0);
+            assertEquals(SenderError.Category.DATA_LOSS, err.getCategory());
+            assertEquals(SenderError.Policy.ABANDONED, err.getAppliedPolicy());
+            assertEquals(slotPath, err.getQuarantinedPath());
+            assertTrue("reason must carry managed-discovery-refused prefix [msg=" + err.getServerMessage() + ']',
+                    err.getServerMessage() != null && err.getServerMessage().startsWith("managed-discovery-refused: "));
+        });
+    }
+
+    @Test(timeout = 60_000)
+    public void testManagedNonRetriableHandshakeRefusalQuarantinesSlotImmediately() throws Exception {
+        assertMemoryLeak(() -> {
+            ScriptedFactory factory = ScriptedFactory.alwaysFailing(
+                    () -> new QwpManagedHandshakeRefusedException(
+                            503,
+                            "unsupported_configuration",
+                            null,
+                            false,
+                            "header buffer < 16 KiB"
+                    ));
+            BackgroundDrainer drainer = newDrainer(factory);
+            List<SenderError> captured = Collections.synchronizedList(new ArrayList<SenderError>());
+            drainer.setErrorSink(captured::add);
+            WebSocketClient out = drainer.connectWithDurableAckRetry();
+            assertNull(out);
+            assertEquals(BackgroundDrainer.DrainOutcome.FAILED, drainer.outcome());
+            assertEquals("non-retriable managed handshake refusal must quarantine on first attempt", 1, factory.attempts());
+            assertTrue(Files.exists(slotPath + "/" + OrphanScanner.FAILED_SENTINEL_NAME));
+            assertEquals("exactly one abandonment report: " + captured, 1, captured.size());
+            SenderError err = captured.get(0);
+            assertEquals(SenderError.Category.DATA_LOSS, err.getCategory());
+            assertEquals(SenderError.Policy.ABANDONED, err.getAppliedPolicy());
+            assertEquals(slotPath, err.getQuarantinedPath());
+            assertTrue("reason must carry managed-handshake-refused prefix [msg=" + err.getServerMessage() + ']',
+                    err.getServerMessage() != null && err.getServerMessage().startsWith("managed-handshake-refused: "));
+        });
+    }
+
+    @Test(timeout = 60_000)
+    public void testManagedProtocolViolationQuarantinesSlotImmediately() throws Exception {
+        assertMemoryLeak(() -> {
+            ScriptedFactory factory = ScriptedFactory.alwaysFailing(
+                    () -> new ManagedProtocolException(
+                            ManagedProtocolException.Kind.TERM_REGRESSION,
+                            "cursor term regressed"
+                    ));
+            BackgroundDrainer drainer = newDrainer(factory);
+            List<SenderError> captured = Collections.synchronizedList(new ArrayList<SenderError>());
+            drainer.setErrorSink(captured::add);
+            WebSocketClient out = drainer.connectWithDurableAckRetry();
+            assertNull(out);
+            assertEquals(BackgroundDrainer.DrainOutcome.FAILED, drainer.outcome());
+            assertEquals("managed protocol violation must quarantine on first attempt", 1, factory.attempts());
+            assertTrue(Files.exists(slotPath + "/" + OrphanScanner.FAILED_SENTINEL_NAME));
+            assertEquals("exactly one abandonment report: " + captured, 1, captured.size());
+            SenderError err = captured.get(0);
+            assertEquals(SenderError.Category.DATA_LOSS, err.getCategory());
+            assertEquals(SenderError.Policy.ABANDONED, err.getAppliedPolicy());
+            assertEquals(slotPath, err.getQuarantinedPath());
+            assertTrue("reason must carry managed-protocol-violation prefix [msg=" + err.getServerMessage() + ']',
+                    err.getServerMessage() != null && err.getServerMessage().startsWith("managed-protocol-violation: "));
+        });
+    }
+
+    @Test(timeout = 60_000)
+    public void testManagedRetriableHandshakeRefusalRetriesUntilPrimaryRecovers() throws Exception {
+        assertMemoryLeak(() -> {
+            ScriptedFactory factory = ScriptedFactory.failingTimes(2,
+                    () -> new QwpManagedHandshakeRefusedException(
+                            409,
+                            "superseded",
+                            "grant",
+                            true,
+                            "primary superseded"
+                    ));
+            BackgroundDrainer drainer = newDrainer(factory);
+            WebSocketClient out = drainer.connectWithDurableAckRetry();
+            assertSame(factory.successSentinel(), out);
+            assertEquals(3, factory.attempts());
+            assertEquals(BackgroundDrainer.DrainOutcome.PENDING, drainer.outcome());
+            assertFalse(Files.exists(slotPath + "/" + OrphanScanner.FAILED_SENTINEL_NAME));
         });
     }
 

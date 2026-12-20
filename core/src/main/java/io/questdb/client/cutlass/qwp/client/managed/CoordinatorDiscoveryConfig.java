@@ -357,7 +357,7 @@ public final class CoordinatorDiscoveryConfig {
             if (port < 0) {
                 port = 443;
             }
-            if (port < 1 || port > 65535) {
+            if (port < 1 || port > 65_535) {
                 throw new IllegalArgumentException("coordinator endpoint port out of range: " + port);
             }
             String path = uri.getRawPath();

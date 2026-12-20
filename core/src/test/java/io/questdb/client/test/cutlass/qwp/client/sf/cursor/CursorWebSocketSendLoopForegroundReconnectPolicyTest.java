@@ -29,9 +29,13 @@ import io.questdb.client.test.tools.TestWebSocketClient;
 import io.questdb.client.DefaultHttpClientConfiguration;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
 import io.questdb.client.cutlass.http.client.WebSocketClientFactory;
+import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.qwp.client.QwpAuthFailedException;
 import io.questdb.client.cutlass.qwp.client.QwpDurableAckMismatchException;
+import io.questdb.client.cutlass.qwp.client.QwpManagedDiscoveryUnavailableException;
+import io.questdb.client.cutlass.qwp.client.QwpManagedHandshakeRefusedException;
 import io.questdb.client.cutlass.qwp.client.QwpOwnedByMismatchException;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedProtocolException;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorWebSocketSendLoop;
 import io.questdb.client.network.PlainSocketFactory;
@@ -55,8 +59,12 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
     private static final long SEGMENT_SIZE_BYTES = 16_384L;
@@ -79,10 +87,161 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
     }
 
     @Test
+    public void testAsyncInitialManagedDiscoveryQuorumUnavailableRetriesAndConnects() throws Exception {
+        assertAsyncInitialForegroundRetriesAndConnects(
+                () -> new QwpManagedDiscoveryUnavailableException(
+                        QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
+                        "authority_unavailable",
+                        "quorum temporarily unavailable"
+                ));
+    }
+
+    @Test
+    public void testAsyncInitialManagedDiscoveryRefusedSurfacesTerminalToTheCaller() throws Exception {
+        assertAsyncInitialForegroundSurfacesTerminal(true,
+                () -> new QwpManagedDiscoveryUnavailableException(
+                        QwpManagedDiscoveryUnavailableException.Reason.REFUSED,
+                        "not_authorized",
+                        "coordinator refused client"
+                ),
+                "managed-discovery-refused",
+                SenderError.Category.SECURITY_ERROR);
+        assertAsyncInitialForegroundSurfacesTerminal(true,
+                () -> new QwpManagedDiscoveryUnavailableException(
+                        QwpManagedDiscoveryUnavailableException.Reason.REFUSED,
+                        "unauthenticated",
+                        "mTLS principal unauthenticated"
+                ),
+                "managed-discovery-refused",
+                SenderError.Category.SECURITY_ERROR);
+        assertAsyncInitialForegroundSurfacesTerminal(true,
+                () -> new QwpManagedDiscoveryUnavailableException(
+                        QwpManagedDiscoveryUnavailableException.Reason.REFUSED,
+                        "authority_mismatch",
+                        "wrong authority id"
+                ),
+                "managed-discovery-refused",
+                SenderError.Category.PROTOCOL_VIOLATION);
+    }
+
+    @Test
+    public void testAsyncInitialManagedNonRetriableHandshakeRefusalSurfacesTerminalToTheCaller() throws Exception {
+        assertAsyncInitialForegroundSurfacesTerminal(true,
+                () -> new QwpManagedHandshakeRefusedException(
+                        503,
+                        "unsupported_configuration",
+                        null,
+                        false,
+                        "header buffer < 16 KiB"
+                ),
+                "managed-handshake-refused");
+    }
+
+    @Test
+    public void testAsyncInitialManagedProtocolViolationSurfacesTerminalToTheCaller() throws Exception {
+        assertAsyncInitialForegroundSurfacesTerminal(true,
+                () -> new ManagedProtocolException(
+                        ManagedProtocolException.Kind.TERM_REGRESSION,
+                        "cursor term regressed"
+                ),
+                "managed-protocol-violation");
+    }
+
+    @Test
+    public void testAsyncInitialManagedRetriableHandshakeRefusalRetriesAndConnects() throws Exception {
+        assertAsyncInitialForegroundRetriesAndConnects(
+                () -> new QwpManagedHandshakeRefusedException(
+                        409,
+                        "superseded",
+                        "grant",
+                        true,
+                        "primary superseded"
+                ));
+        assertAsyncInitialForegroundRetriesAndConnects(
+                () -> new QwpManagedHandshakeRefusedException(
+                        429,
+                        "capacity_exhausted",
+                        null,
+                        true,
+                        "HTTP 429 rate limited"
+                ));
+    }
+
+    @Test
     public void testAsyncInitialOwnedByMismatchSurfacesTerminalToTheCaller() throws Exception {
         assertAsyncInitialForegroundSurfacesTerminal(false,
                 () -> new QwpOwnedByMismatchException("localhost", 1, "team_a", null),
                 "ws-upgrade-failed: WebSocket upgrade failed: server did not confirm owned_by");
+    }
+
+    @Test
+    public void testConnectCancellationInterruptsThreadBeforeRunningCancelAction() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (CursorSendEngine engine = new CursorSendEngine(
+                    sfDir.newFolder().getAbsolutePath(), SEGMENT_SIZE_BYTES)) {
+                CountDownLatch enteredReconnect = new CountDownLatch(1);
+                AtomicBoolean interruptedBeforeCancelAction = new AtomicBoolean(false);
+                AtomicBoolean cancelActionRan = new AtomicBoolean(false);
+                CursorWebSocketSendLoop.ReconnectFactory blockingFactory = new CursorWebSocketSendLoop.ReconnectFactory() {
+                    @Override
+                    public WebSocketClient reconnect() {
+                        throw new AssertionError("expected cancellation overload");
+                    }
+
+                    @Override
+                    public WebSocketClient reconnect(CursorWebSocketSendLoop.ConnectCancellation cancellation) {
+                        final Thread ioThread = Thread.currentThread();
+                        cancellation.publishCredentialPull(ioThread);
+                        cancellation.publishCancelAction(() -> {
+                            interruptedBeforeCancelAction.set(ioThread.isInterrupted());
+                            cancelActionRan.set(true);
+                            LockSupport.unpark(ioThread);
+                        });
+                        enteredReconnect.countDown();
+                        try {
+                            // Park without clearing interrupt status and hold until cancelAction observes
+                            // ioThread.isInterrupted() and sets cancelActionRan, avoiding any interrupt-clear
+                            // or early-exit race with ConnectCancellation.cancel().
+                            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                            while (!cancelActionRan.get() && System.nanoTime() < deadline) {
+                                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+                            }
+                        } finally {
+                            cancellation.clearCancelAction();
+                            cancellation.clearCredentialPull();
+                        }
+                        throw new QwpManagedDiscoveryUnavailableException(
+                                QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
+                                "request_cancelled",
+                                "cancelled by close"
+                        );
+                    }
+                };
+                CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(
+                        null,
+                        engine,
+                        0L,
+                        blockingFactory,
+                        1L,
+                        4L,
+                        DurableAckTiers.NONE,
+                        0L,
+                        CursorWebSocketSendLoop.DEFAULT_MAX_HEAD_FRAME_REJECTIONS,
+                        0L,
+                        0L,
+                        CursorWebSocketSendLoop.ReconnectPolicy.FOREGROUND,
+                        0L);
+                try {
+                    loop.start();
+                    Assert.assertTrue("reconnect must enter blocking lookup", enteredReconnect.await(5, TimeUnit.SECONDS));
+                } finally {
+                    loop.close();
+                }
+                Assert.assertTrue("ConnectCancellation.cancel() must run published cancelAction", cancelActionRan.get());
+                Assert.assertTrue("ConnectCancellation.cancel() must interrupt thread BEFORE running cancelAction (Dekker)",
+                        interruptedBeforeCancelAction.get());
+            }
+        });
     }
 
     @Test
@@ -135,19 +294,257 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
     @Test
     public void testPostStartAuthFailureRetriesUntilCredentialsRecover() throws Exception {
         assertForegroundRecovers(false,
-                () -> new QwpAuthFailedException(401, "localhost", 1));
+                () -> new QwpAuthFailedException(401, "localhost", 1),
+                SenderError.Category.SECURITY_ERROR);
     }
 
     @Test
     public void testPostStartDurableAckMismatchRetriesUntilCapabilityRecovers() throws Exception {
         assertForegroundRecovers(true,
-                () -> new QwpDurableAckMismatchException("localhost", 1, "primary"));
+                () -> new QwpDurableAckMismatchException("localhost", 1, "primary"),
+                SenderError.Category.PROTOCOL_VIOLATION);
+    }
+
+    @Test
+    public void testPostStartManagedDiscoveryAuthorityMismatchDispatchesProtocolViolation() throws Exception {
+        assertForegroundRecovers(true,
+                () -> new QwpManagedDiscoveryUnavailableException(
+                        QwpManagedDiscoveryUnavailableException.Reason.REFUSED,
+                        "authority_mismatch",
+                        "wrong authority id"
+                ),
+                SenderError.Category.PROTOCOL_VIOLATION);
+    }
+
+    @Test
+    public void testPostStartManagedDiscoveryQuorumUnavailableRetriesWithoutErrorDispatch() throws Exception {
+        assertForegroundRecovers(true,
+                () -> new QwpManagedDiscoveryUnavailableException(
+                        QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
+                        "authority_unavailable",
+                        "quorum temporarily unavailable"
+                ),
+                null);
+    }
+
+    @Test
+    public void testPostStartManagedDiscoveryRefusedRetriesAndDispatchesError() throws Exception {
+        assertForegroundRecovers(true,
+                () -> new QwpManagedDiscoveryUnavailableException(
+                        QwpManagedDiscoveryUnavailableException.Reason.REFUSED,
+                        "not_authorized",
+                        "coordinator refused client"
+                ),
+                SenderError.Category.SECURITY_ERROR);
+    }
+
+    @Test
+    public void testPostStartManagedNonRetriableHandshakeRefusalRetriesAndDispatchesError() throws Exception {
+        assertForegroundRecovers(true,
+                () -> new QwpManagedHandshakeRefusedException(
+                        503,
+                        "unsupported_configuration",
+                        null,
+                        false,
+                        "header buffer < 16 KiB"
+                ),
+                SenderError.Category.PROTOCOL_VIOLATION);
+    }
+
+    @Test
+    public void testPostStartManagedProtocolViolationRetriesAndDispatchesError() throws Exception {
+        assertForegroundRecovers(true,
+                () -> new ManagedProtocolException(
+                        ManagedProtocolException.Kind.TERM_REGRESSION,
+                        "cursor term regressed"
+                ),
+                SenderError.Category.PROTOCOL_VIOLATION);
+    }
+
+    @Test
+    public void testPostStartManagedRetriableHandshakeRefusalRetriesWithoutErrorDispatch() throws Exception {
+        assertForegroundRecovers(true,
+                () -> new QwpManagedHandshakeRefusedException(
+                        409,
+                        "superseded",
+                        "grant",
+                        true,
+                        "primary superseded"
+                ),
+                null);
     }
 
     @Test
     public void testPostStartOwnedByMismatchRetriesUntilCapabilityRecovers() throws Exception {
         assertForegroundRecovers(false,
-                () -> new QwpOwnedByMismatchException("localhost", 1, "team_a", null));
+                () -> new QwpOwnedByMismatchException("localhost", 1, "team_a", null),
+                SenderError.Category.SECURITY_ERROR);
+    }
+
+    @Test
+    public void testSyncConnectWithRetryStopsImmediatelyOnInterruptClosedClientOrProtocolViolation() throws Exception {
+        // 1. Interrupted thread on QUORUM_UNAVAILABLE must NOT busy-spin on LockSupport.parkNanos.
+        AtomicInteger interruptAttempts = new AtomicInteger();
+        Thread.currentThread().interrupt();
+        try {
+            try {
+                CursorWebSocketSendLoop.connectWithRetry(
+                        () -> {
+                            interruptAttempts.incrementAndGet();
+                            throw new QwpManagedDiscoveryUnavailableException(
+                                    QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
+                                    "request_cancelled",
+                                    "interrupted lookup"
+                            );
+                        },
+                        10L,
+                        100L,
+                        30_000L,
+                        "sync-interrupt-test"
+                );
+                Assert.fail("expected QwpManagedDiscoveryUnavailableException");
+            } catch (QwpManagedDiscoveryUnavailableException expected) {
+                Assert.assertEquals("interrupted SYNC connect must stop on attempt 1 without busy-spin",
+                        1, interruptAttempts.get());
+            }
+        } finally {
+            Thread.interrupted();
+        }
+
+        // 2. Closed discovery client ("client_closed") must fail fast on attempt 1.
+        AtomicInteger closedAttempts = new AtomicInteger();
+        try {
+            CursorWebSocketSendLoop.connectWithRetry(
+                    () -> {
+                        closedAttempts.incrementAndGet();
+                        throw new QwpManagedDiscoveryUnavailableException(
+                                QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
+                                "client_closed",
+                                "discovery client closed"
+                        );
+                    },
+                    10L,
+                    100L,
+                    30_000L,
+                    "sync-closed-test"
+            );
+            Assert.fail("expected QwpManagedDiscoveryUnavailableException");
+        } catch (QwpManagedDiscoveryUnavailableException expected) {
+            Assert.assertEquals(1, closedAttempts.get());
+        }
+
+        // 3. ManagedProtocolException must fail fast on attempt 1.
+        AtomicInteger protoAttempts = new AtomicInteger();
+        try {
+            CursorWebSocketSendLoop.connectWithRetry(
+                    () -> {
+                        protoAttempts.incrementAndGet();
+                        throw new ManagedProtocolException(
+                                ManagedProtocolException.Kind.TERM_REGRESSION,
+                                "cursor term regressed"
+                        );
+                    },
+                    10L,
+                    100L,
+                    30_000L,
+                    "sync-proto-test"
+            );
+            Assert.fail("expected ManagedProtocolException");
+        } catch (ManagedProtocolException expected) {
+            Assert.assertEquals(1, protoAttempts.get());
+        }
+
+        // 4. Interrupt arriving DURING backoff parkNanos must exit promptly without retrying.
+        AtomicInteger midBackoffAttempts = new AtomicInteger();
+        CountDownLatch enteredBackoff = new CountDownLatch(1);
+        CountDownLatch workerDone = new CountDownLatch(1);
+        AtomicReference<Throwable> workerError = new AtomicReference<>();
+        AtomicBoolean interruptedAtExit = new AtomicBoolean(false);
+        Thread worker = new Thread(() -> {
+            try {
+                CursorWebSocketSendLoop.connectWithRetry(
+                        () -> {
+                            midBackoffAttempts.incrementAndGet();
+                            enteredBackoff.countDown();
+                            throw new QwpManagedDiscoveryUnavailableException(
+                                    QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
+                                    "authority_unavailable",
+                                    "transient outage"
+                            );
+                        },
+                        30_000L,
+                        5_000L,
+                        10_000L,
+                        "sync-mid-backoff-interrupt"
+                );
+            } catch (Throwable t) {
+                workerError.set(t);
+                interruptedAtExit.set(Thread.currentThread().isInterrupted());
+            } finally {
+                workerDone.countDown();
+            }
+        }, "sync-mid-backoff-worker");
+        worker.setDaemon(true);
+        worker.start();
+        Assert.assertTrue(enteredBackoff.await(5, TimeUnit.SECONDS));
+        await(() -> worker.getState() == Thread.State.TIMED_WAITING,
+                "worker did not enter backoff parkNanos");
+        long t0 = System.nanoTime();
+        worker.interrupt();
+        Assert.assertTrue("mid-backoff interrupt must unwind promptly", workerDone.await(2, TimeUnit.SECONDS));
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+        Assert.assertTrue("mid-backoff unwind took " + elapsedMs + " ms", elapsedMs < 1_000L);
+        Assert.assertEquals("mid-backoff interrupt must not start attempt 2", 1, midBackoffAttempts.get());
+        Assert.assertTrue("expected LineSenderException wrapping QwpManagedDiscoveryUnavailableException, got: " + workerError.get(),
+                workerError.get() instanceof LineSenderException
+                        && workerError.get().getCause() instanceof QwpManagedDiscoveryUnavailableException);
+        Assert.assertTrue("interrupt status must remain preserved on exit", interruptedAtExit.get());
+    }
+
+    private void assertAsyncInitialForegroundRetriesAndConnects(FailureSupplier failureSupplier) throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            DropFirstConnectionHandler handler = new DropFirstConnectionHandler(true, false);
+            try (TestWebSocketServer server = new TestWebSocketServer(handler, true);
+                 CursorSendEngine engine = new CursorSendEngine(
+                         sfDir.newFolder().getAbsolutePath(), SEGMENT_SIZE_BYTES)) {
+                server.start();
+                Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
+
+                ScriptedFactory factory = new ScriptedFactory(server.getPort(), true, failureSupplier);
+                CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(
+                        null,
+                        engine,
+                        0L,
+                        factory,
+                        1L,
+                        4L,
+                        DurableAckTiers.REPLICATED | DurableAckTiers.LEGACY_TRUE,
+                        10L,
+                        CursorWebSocketSendLoop.DEFAULT_MAX_HEAD_FRAME_REJECTIONS,
+                        0L,
+                        0L,
+                        CursorWebSocketSendLoop.ReconnectPolicy.FOREGROUND,
+                        0L);
+                List<SenderError> dispatched = Collections.synchronizedList(new ArrayList<>());
+                SenderErrorDispatcher dispatcher = new SenderErrorDispatcher(dispatched::add, 16);
+                loop.setErrorDispatcher(dispatcher);
+                try {
+                    long target = appendFrame(engine, (byte) 1);
+                    loop.start();
+
+                    await(() -> engine.ackedFsn() >= target || loop.getTerminalError() != null,
+                            "transient managed refusal/unavailability during async startup must retry and deliver");
+                    Assert.assertNull("transient managed refusal must not latch startup terminal",
+                            loop.getTerminalError());
+                    Assert.assertTrue("must retry past scripted failures", factory.attempts() >= 3);
+                    Assert.assertTrue("transient managed retry must not dispatch policy error: " + dispatched,
+                            dispatched.isEmpty());
+                } finally {
+                    loop.close();
+                    dispatcher.close();
+                }
+            }
+        });
     }
 
     /**
@@ -162,6 +559,15 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
             boolean durableAck,
             FailureSupplier failureSupplier,
             String expectedDetail
+    ) throws Exception {
+        assertAsyncInitialForegroundSurfacesTerminal(durableAck, failureSupplier, expectedDetail, null);
+    }
+
+    private void assertAsyncInitialForegroundSurfacesTerminal(
+            boolean durableAck,
+            FailureSupplier failureSupplier,
+            String expectedDetail,
+            SenderError.Category expectedCategory
     ) throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             DropFirstConnectionHandler handler = new DropFirstConnectionHandler(durableAck, false);
@@ -187,6 +593,9 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
                         0L,
                         CursorWebSocketSendLoop.ReconnectPolicy.FOREGROUND,
                         0L);
+                List<SenderError> dispatched = Collections.synchronizedList(new ArrayList<>());
+                SenderErrorDispatcher dispatcher = new SenderErrorDispatcher(dispatched::add, 16);
+                loop.setErrorDispatcher(dispatcher);
                 try {
                     appendFrame(engine, (byte) 1);
                     loop.start();
@@ -203,9 +612,15 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
                     // this pins. Attempts cannot climb once running flips false.
                     Assert.assertEquals("a startup endpoint-policy failure must not be retried",
                             1, factory.attempts());
+                    if (expectedCategory != null) {
+                        await(() -> !dispatched.isEmpty(),
+                                "expected terminal SenderError dispatch with category " + expectedCategory);
+                        Assert.assertEquals(expectedCategory, dispatched.get(0).getCategory());
+                    }
                 } finally {
                     factory.allowConnect();
                     loop.close();
+                    dispatcher.close();
                 }
             }
         });
@@ -218,7 +633,11 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
      * endpoint-policy failure is then a transient to ride out, never a terminal
      * (Invariant B).
      */
-    private void assertForegroundRecovers(boolean durableAck, FailureSupplier failureSupplier) throws Exception {
+    private void assertForegroundRecovers(
+            boolean durableAck,
+            FailureSupplier failureSupplier,
+            SenderError.Category expectedErrorCategory
+    ) throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             DropFirstConnectionHandler handler = new DropFirstConnectionHandler(durableAck, true);
             try (TestWebSocketServer server = new TestWebSocketServer(handler, true);
@@ -264,11 +683,18 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
                             "foreground reconnect did not complete");
                     Assert.assertNull("post-start endpoint-policy failures must not stop the producer",
                             loop.getTerminalError());
-                    await(() -> !dispatched.isEmpty(),
-                            "a retried endpoint-policy failure must reach the error handler");
-                    SenderError observed = dispatched.get(0);
-                    Assert.assertEquals("the retry must be reported as retriable, not terminal",
-                            SenderError.Policy.RETRIABLE, observed.getAppliedPolicy());
+                    if (expectedErrorCategory != null) {
+                        await(() -> !dispatched.isEmpty(),
+                                "a retried endpoint-policy failure must reach the error handler");
+                        SenderError observed = dispatched.get(0);
+                        Assert.assertEquals("the retry must be reported as retriable, not terminal",
+                                SenderError.Policy.RETRIABLE, observed.getAppliedPolicy());
+                        Assert.assertEquals("unexpected SenderError category",
+                                expectedErrorCategory, observed.getCategory());
+                    } else {
+                        Assert.assertTrue("transient managed retry must not dispatch policy error: " + dispatched,
+                                dispatched.isEmpty());
+                    }
                     Assert.assertTrue("the reconnect loop must retry both scripted failures",
                             factory.attempts() >= 3);
 

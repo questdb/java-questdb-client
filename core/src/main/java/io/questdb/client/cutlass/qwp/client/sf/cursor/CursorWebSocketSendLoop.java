@@ -44,6 +44,7 @@ import io.questdb.client.cutlass.qwp.client.QwpOwnedByMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpRoleMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpVersionMismatchException;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedProtocolException;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.cutlass.qwp.websocket.WebSocketCloseCode;
 import io.questdb.client.cutlass.qwp.websocket.WebSocketFrameWriter;
@@ -1163,7 +1164,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                         contextLabel, e.getMessage());
                 throw e;
             } catch (QwpManagedHandshakeRefusedException e) {
-                if (!e.isRetriable()) {
+                if (!e.isRetriable() || Thread.currentThread().isInterrupted()) {
                     LOG.error("{} hit non-retriable managed handshake refusal [status={}, code={}]: {}",
                             contextLabel, e.getStatusCode(), e.getErrorCode(), e.getMessage());
                     throw e;
@@ -1176,9 +1177,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                     lastLogNanos = now;
                 }
             } catch (QwpManagedDiscoveryUnavailableException e) {
-                if (e.isRefused()) {
-                    LOG.error("{} managed discovery refused [code={}]: {}",
-                            contextLabel, e.getCode(), e.getMessage());
+                if (e.isRefused() || "client_closed".equals(e.getCode()) || Thread.currentThread().isInterrupted()) {
+                    LOG.error("{} managed discovery stopped [reason={}, code={}]: {}",
+                            contextLabel, e.getReason(), e.getCode(), e.getMessage());
                     throw e;
                 }
                 lastError = e;
@@ -1188,6 +1189,10 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                             contextLabel, attempts, e.getReason(), e.getCode());
                     lastLogNanos = now;
                 }
+            } catch (ManagedProtocolException e) {
+                LOG.error("{} hit managed protocol violation [kind={}]: {}",
+                        contextLabel, e.getKind(), e.getMessage());
+                throw e;
             } catch (QwpCredentialUnavailableException e) {
                 // A credential the client cannot ACQUIRE (the configured token provider threw) is classified by
                 // the provider (design/qwp-token-provider-spec.md, section 8.3 and decisions D6/D8):
@@ -1247,13 +1252,16 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             long jitter = ThreadLocalRandom.current().nextLong(Math.max(1L, backoffMillis));
             long sleepMillis = backoffMillis + jitter;
             long remainingMillis = (budgetNanos - (System.nanoTime() - startNanos)) / 1_000_000L;
-            if (remainingMillis <= 0) {
+            if (remainingMillis <= 0 || Thread.currentThread().isInterrupted()) {
                 break;
             }
             if (sleepMillis > remainingMillis) {
                 sleepMillis = remainingMillis;
             }
             LockSupport.parkNanos(sleepMillis * 1_000_000L);
+            if (Thread.currentThread().isInterrupted()) {
+                break;
+            }
             backoffMillis = Math.min(backoffMillis * 2, maxBackoffMillis);
         }
         long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
@@ -2381,6 +2389,12 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 }
                 resetCatchUpCapGapEpisode();
                 lastReconnectError = e;
+                if (!e.isRetriable()) {
+                    dispatchRetriedEndpointPolicyFailure(
+                            SenderError.Category.PROTOCOL_VIOLATION,
+                            "managed-handshake-refused: " + e.getMessage()
+                    );
+                }
                 long now = System.nanoTime();
                 if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
                     LOG.warn("{} attempt {}: managed handshake refused [status={}, code={}]; retrying with fresh discovery",
@@ -2388,13 +2402,17 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                     lastLogNanos = now;
                 }
             } catch (QwpManagedDiscoveryUnavailableException e) {
+                SenderError.Category refusalCategory =
+                        ("unauthenticated".equals(e.getCode()) || "not_authorized".equals(e.getCode()))
+                                ? SenderError.Category.SECURITY_ERROR
+                                : SenderError.Category.PROTOCOL_VIOLATION;
                 if (e.isRefused() && endpointPolicyFailureIsTerminal()) {
                     LOG.error("managed discovery refused during {} [code={}]: {}",
                             phase, e.getCode(), e.getMessage());
                     long fromFsn = externalFsnBase + engine.ackedFsn() + 1L;
                     long toFsn = Math.max(fromFsn, externalFsnBase + engine.publishedFsn());
                     SenderError err = new SenderError(
-                            SenderError.Category.SECURITY_ERROR,
+                            refusalCategory,
                             SenderError.Policy.TERMINAL,
                             SenderError.NO_STATUS_BYTE,
                             "managed-discovery-refused: " + e.getMessage(),
@@ -2411,10 +2429,50 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 }
                 resetCatchUpCapGapEpisode();
                 lastReconnectError = e;
+                if (e.isRefused()) {
+                    dispatchRetriedEndpointPolicyFailure(
+                            refusalCategory,
+                            "managed-discovery-refused: " + e.getMessage()
+                    );
+                }
                 long now = System.nanoTime();
                 if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
                     LOG.warn("{} attempt {}: managed discovery unavailable [reason={}, code={}]; retaining SF backlog and retrying without cached route",
                             phase, attempts, e.getReason(), e.getCode());
+                    lastLogNanos = now;
+                }
+            } catch (ManagedProtocolException e) {
+                if (endpointPolicyFailureIsTerminal()) {
+                    LOG.error("managed protocol violation during {} [kind={}]: {}",
+                            phase, e.getKind(), e.getMessage());
+                    long fromFsn = externalFsnBase + engine.ackedFsn() + 1L;
+                    long toFsn = Math.max(fromFsn, externalFsnBase + engine.publishedFsn());
+                    SenderError err = new SenderError(
+                            SenderError.Category.PROTOCOL_VIOLATION,
+                            SenderError.Policy.TERMINAL,
+                            SenderError.NO_STATUS_BYTE,
+                            "managed-protocol-violation: " + e.getMessage(),
+                            SenderError.NO_MESSAGE_SEQUENCE,
+                            fromFsn,
+                            toFsn,
+                            null,
+                            System.nanoTime()
+                    );
+                    counters.serverErrors.incrementAndGet();
+                    recordFatal(new LineSenderServerException(err));
+                    dispatchError(err);
+                    return;
+                }
+                resetCatchUpCapGapEpisode();
+                lastReconnectError = e;
+                dispatchRetriedEndpointPolicyFailure(
+                        SenderError.Category.PROTOCOL_VIOLATION,
+                        "managed-protocol-violation: " + e.getMessage()
+                );
+                long now = System.nanoTime();
+                if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                    LOG.warn("{} attempt {}: managed protocol violation [kind={}]; retaining SF backlog and retrying with fresh discovery",
+                            phase, attempts, e.getKind());
                     lastLogNanos = now;
                 }
             } catch (QwpRoleMismatchException | QwpIngressRoleRejectedException e) {
@@ -4350,6 +4408,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         // Latched once close() requested cancellation. Written by the owner
         // thread (cancel); read by the I/O thread's pre-connect guard.
         private volatile boolean cancelled;
+        // Optional per-call cancellation callback (e.g., aborting an in-flight
+        // CoordinatorDiscoveryClient lookupFresh SSLSocket during close()).
+        private volatile Runnable cancelAction;
         // The I/O thread while it is inside a credential pull -- the one
         // blocking call in the connect walk that closeTraffic() cannot reach,
         // because it runs caller-supplied HttpTokenProvider code. Written by
@@ -4357,12 +4418,20 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         // read by the owner thread (cancel). null when no pull is in flight.
         private volatile Thread credentialPullThread;
 
+        public void clearCancelAction() {
+            cancelAction = null;
+        }
+
         public void clearCredentialPull() {
             credentialPullThread = null;
         }
 
         public boolean isCancelled() {
             return cancelled;
+        }
+
+        public void publishCancelAction(Runnable action) {
+            cancelAction = action;
         }
 
         /**
@@ -4428,9 +4497,23 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             // and the I/O thread's exit is native frees plus a latch countdown, none of it interruptible.
             // It does NOT cover a provider stalled in an OS-level TCP connect, which ignores interrupts --
             // close() still loud-fails on its budget there, as it did before.
+            // Interrupt BEFORE invoking cancelAction so Dekker pairing with
+            // CoordinatorDiscoveryClient.connectAndUpgrade() holds strictly:
+            //   lookup thread: activeLookupSocketsByThread.put(t, sock) -> t.isInterrupted()
+            //   cancel thread: t.interrupt()                            -> abortInFlightLookup(t)
+            // Either cancelAction sees and closes the socket, or the lookup thread
+            // observes the interrupt immediately after publishing it.
             Thread t = credentialPullThread;
             if (t != null) {
                 t.interrupt();
+            }
+            Runnable action = cancelAction;
+            if (action != null) {
+                try {
+                    action.run();
+                } catch (Throwable ignored) {
+                    // Best-effort abort of in-flight discovery socket.
+                }
             }
         }
 
@@ -4441,7 +4524,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
          * connection to close gracefully then, so close() cancels at once.
          */
         boolean isConnectInFlight() {
-            return inFlight != null || credentialPullThread != null;
+            return inFlight != null || credentialPullThread != null || cancelAction != null;
         }
     }
 

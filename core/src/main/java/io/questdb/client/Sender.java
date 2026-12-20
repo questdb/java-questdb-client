@@ -1267,6 +1267,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         private long sfSyncIntervalMillis = PARAMETER_NOT_SET_EXPLICITLY;
         private boolean shouldDestroyPrivKey;
         private boolean tlsEnabled;
+        private boolean tlsEnabledExplicitly;
         private TlsValidationMode tlsValidationMode;
         private char[] trustStorePassword;
         private String trustStorePath;
@@ -2018,10 +2019,11 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * @return this instance for method chaining.
          */
         public LineSenderBuilder enableTls() {
-            if (tlsEnabled) {
+            if (tlsEnabledExplicitly) {
                 throw new LineSenderException("tls was already enabled");
             }
             tlsEnabled = true;
+            tlsEnabledExplicitly = true;
             return this;
         }
 
@@ -2379,13 +2381,6 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         }
 
         /**
-         * Cap on concurrent background drainer threads when
-         * {@link #drainOrphans(boolean)} is on. Default {@code 4}. Each
-         * drainer carries one segment-manager thread + one I/O thread +
-         * one socket, so users running many senders per JVM should set
-         * this low.
-         */
-        /**
          * Configures Seam 2 managed failover discovery for WebSocket QWP transport.
          *
          * <p>Every new connection and reconnect performs a fresh quorum-linearizable lookup via
@@ -2472,6 +2467,13 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             return this;
         }
 
+        /**
+         * Cap on concurrent background drainer threads when
+         * {@link #drainOrphans(boolean)} is on. Default {@code 4}. Each
+         * drainer carries one segment-manager thread + one I/O thread +
+         * one socket, so users running many senders per JVM should set
+         * this low.
+         */
         public LineSenderBuilder maxBackgroundDrainers(int n) {
             if (protocol != PARAMETER_NOT_SET_EXPLICITLY && protocol != PROTOCOL_WEBSOCKET) {
                 throw new LineSenderException("max_background_drainers is only supported for WebSocket transport");
@@ -4149,9 +4151,11 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             } else if (Chars.equals("https", sink)) {
                 http();
                 tlsEnabled = true;
+                tlsEnabledExplicitly = true;
             } else if (Chars.equals("tcps", sink)) {
                 tcp();
                 tlsEnabled = true;
+                tlsEnabledExplicitly = true;
             } else if (Chars.equals("ws", sink)) {
                 if (tlsEnabled) {
                     throw new LineSenderException("cannot use ws protocol when TLS is enabled. use wss instead");
@@ -4160,6 +4164,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             } else if (Chars.equals("wss", sink)) {
                 websocket();
                 tlsEnabled = true;
+                tlsEnabledExplicitly = true;
             } else if (Chars.equals("udp", sink)) {
                 udp();
             } else if (Chars.equals("udps", sink)) {

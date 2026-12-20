@@ -31,13 +31,10 @@ import java.nio.charset.CharsetDecoder;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * Strict A1 {@code mc/1} JSON parser and canonical JSON encoder (Java 8 compatible, zero
@@ -58,7 +55,7 @@ public final class StrictMc1Json {
 
     public static final String FORMAT_MC1 = "mc/1";
     public static final int MAX_JSON_DEPTH = 16;
-    public static final int MAX_WIRE_JSON_BYTES = 16384;
+    public static final int MAX_WIRE_JSON_BYTES = 16_384;
     public static final String QUESTDB_LONG_NULL_UUID = "80000000-0000-0000-8000-000000000000";
 
     private StrictMc1Json() {
@@ -167,8 +164,8 @@ public final class StrictMc1Json {
     }
 
     public static void requireExactKeys(Map<String, Object> obj, String context, String... expectedKeys) {
-        Set<String> expected = new HashSet<String>(Arrays.asList(expectedKeys));
-        for (String key : expectedKeys) {
+        for (int i = 0; i < expectedKeys.length; i++) {
+            String key = expectedKeys[i];
             if (!obj.containsKey(key)) {
                 throw new ManagedProtocolException(
                         ManagedProtocolException.Kind.MISSING_REQUIRED_FIELD,
@@ -177,7 +174,14 @@ public final class StrictMc1Json {
             }
         }
         for (String actual : obj.keySet()) {
-            if (!expected.contains(actual)) {
+            boolean found = false;
+            for (int i = 0; i < expectedKeys.length; i++) {
+                if (expectedKeys[i].equals(actual)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
                 throw new ManagedProtocolException(
                         ManagedProtocolException.Kind.UNEXPECTED_FIELD,
                         context + " contains unexpected field '" + actual + "'"

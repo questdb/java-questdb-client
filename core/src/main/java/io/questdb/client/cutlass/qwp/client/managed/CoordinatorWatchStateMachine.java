@@ -24,6 +24,7 @@
 
 package io.questdb.client.cutlass.qwp.client.managed;
 
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -50,9 +51,10 @@ public final class CoordinatorWatchStateMachine {
     private ManagedDiscoveryClient.WatchProjection currentProjection;
     private String currentStreamId;
     private long lastActivityNanos;
+    private ManagedDiscoveryClient.WatchProjection lastCommittedProjection;
     private String observedStorageNamespace;
     private boolean resnapshotRequired;
-    private boolean viewStale;
+    private volatile boolean viewStale;
 
     public CoordinatorWatchStateMachine(ManagedScope scope, String expectedDatabaseId, long staleThresholdMillis) {
         this(scope, expectedDatabaseId, staleThresholdMillis, true);
@@ -129,15 +131,77 @@ public final class CoordinatorWatchStateMachine {
     ) {
         validateCoherence(cursor, projection);
         if (currentCursor != null) {
-            // Even across a resnapshot, cursor must never regress or change lineage.
-            currentCursor.validateProgressionTo(cursor);
+            // Even across a resnapshot, cursor must never regress, change lineage,
+            // or carry a conflicting projection at the same committed Raft index.
+            ManagedCursor.Relation rel = currentCursor.validateProgressionTo(cursor);
+            if (rel == ManagedCursor.Relation.DUPLICATE
+                    && lastCommittedProjection != null
+                    && !lastCommittedProjection.equals(projection)) {
+                discardViewForResnapshot();
+                throw new ManagedProtocolException(
+                        ManagedProtocolException.Kind.CONFLICTING_HISTORY,
+                        "conflicting watch snapshot projection for duplicate cursor index "
+                                + Long.toUnsignedString(cursor.index())
+                );
+            }
         }
         this.currentCursor = cursor;
         this.currentProjection = projection;
+        this.lastCommittedProjection = projection;
         this.currentStreamId = null;
         this.resnapshotRequired = false;
         this.viewStale = false;
         this.lastActivityNanos = nowNanos;
+    }
+
+    /**
+     * Prepares the state machine for a {@code resume_after} watch attach before the attach
+     * snapshot and replayed events arrive. Keeps {@code currentCursor = afterCursor} so
+     * replayed {@code WatchFrame::Event}s starting at {@code previous_cursor == afterCursor}
+     * validate strictly without being jumped ahead by the attach snapshot frame.
+     */
+    public void prepareResume(ManagedCursor afterCursor, long nowNanos) {
+        if (afterCursor == null) {
+            throw new IllegalArgumentException("afterCursor cannot be null");
+        }
+        afterCursor.validateScope(scope, expectedDatabaseId);
+        if (currentCursor != null) {
+            ManagedCursor.Relation rel = currentCursor.validateProgressionTo(afterCursor);
+            if (rel != ManagedCursor.Relation.DUPLICATE) {
+                this.lastCommittedProjection = null;
+            }
+        }
+        this.currentCursor = afterCursor;
+        this.currentProjection = null;
+        this.currentStreamId = null;
+        this.resnapshotRequired = false;
+        this.viewStale = false;
+        this.lastActivityNanos = nowNanos;
+    }
+
+    /**
+     * Validates the initial {@code DiscoveryWatchSnapshotFrame} received during a
+     * {@code resume_after} attach WITHOUT advancing {@code currentCursor} ahead of the
+     * replayed {@code WatchFrame::Event}s that immediately follow it.
+     */
+    public void validateResumeAttachSnapshot(
+            ManagedCursor snapshotCursor,
+            ManagedDiscoveryClient.WatchProjection projection
+    ) {
+        validateCoherence(snapshotCursor, projection);
+        if (currentCursor != null) {
+            ManagedCursor.Relation rel = currentCursor.validateProgressionTo(snapshotCursor);
+            if (rel == ManagedCursor.Relation.DUPLICATE
+                    && lastCommittedProjection != null
+                    && !lastCommittedProjection.equals(projection)) {
+                discardViewForResnapshot();
+                throw new ManagedProtocolException(
+                        ManagedProtocolException.Kind.CONFLICTING_HISTORY,
+                        "conflicting watch snapshot projection for duplicate cursor index "
+                                + Long.toUnsignedString(snapshotCursor.index())
+                );
+            }
+        }
     }
 
     /**
@@ -160,14 +224,51 @@ public final class CoordinatorWatchStateMachine {
         validateCoherence(cursor, projection);
         previousCursor.validateScope(scope, expectedDatabaseId);
 
+        // Within any single event frame, cursor must strictly advance previousCursor
+        // without silently changing database_id scope.
+        final ManagedCursor.Relation stepRel;
+        try {
+            stepRel = previousCursor.validateProgressionTo(cursor);
+        } catch (ManagedProtocolException e) {
+            discardViewForResnapshot();
+            throw e;
+        }
+        if (stepRel != ManagedCursor.Relation.NEWER) {
+            discardViewForResnapshot();
+            throw new ManagedProtocolException(
+                    ManagedProtocolException.Kind.CONFLICTING_HISTORY,
+                    "watch event cursor did not strictly advance previous_cursor"
+            );
+        }
+        if (!Objects.equals(previousCursor.databaseId(), cursor.databaseId())) {
+            discardViewForResnapshot();
+            return EventAction.RESNAPSHOT_REQUIRED;
+        }
+
         if (currentCursor == null || resnapshotRequired) {
             discardViewForResnapshot();
             return EventAction.RESNAPSHOT_REQUIRED;
         }
 
         // Exact duplicate suppression before checking predecessor chain.
-        ManagedCursor.Relation rel = currentCursor.validateProgressionTo(cursor);
+        final ManagedCursor.Relation rel;
+        try {
+            rel = currentCursor.validateProgressionTo(cursor);
+        } catch (ManagedProtocolException e) {
+            discardViewForResnapshot();
+            throw e;
+        }
         if (rel == ManagedCursor.Relation.DUPLICATE) {
+            ManagedDiscoveryClient.WatchProjection baseline =
+                    currentProjection != null ? currentProjection : lastCommittedProjection;
+            if (baseline != null && !baseline.equals(projection)) {
+                discardViewForResnapshot();
+                throw new ManagedProtocolException(
+                        ManagedProtocolException.Kind.CONFLICTING_HISTORY,
+                        "conflicting watch projection payload for duplicate cursor index "
+                                + Long.toUnsignedString(cursor.index())
+                );
+            }
             if (currentStreamId != null && !currentStreamId.equals(streamId)) {
                 discardViewForResnapshot();
                 return EventAction.RESNAPSHOT_REQUIRED;
@@ -184,14 +285,14 @@ public final class CoordinatorWatchStateMachine {
             return EventAction.RESNAPSHOT_REQUIRED;
         }
 
-        // Broken predecessor chain -> gap detected, must resnapshot!
-        if (!currentCursor.equals(previousCursor)) {
+        // Scope/DataId binding transition requires explicit resnapshot per A5.
+        if (!Objects.equals(currentCursor.databaseId(), cursor.databaseId())) {
             discardViewForResnapshot();
             return EventAction.RESNAPSHOT_REQUIRED;
         }
 
-        // Scope/DataId binding transition from null -> bound requires explicit resnapshot per A5.
-        if (currentCursor.databaseId() == null && cursor.databaseId() != null) {
+        // Broken predecessor chain -> gap detected, must resnapshot!
+        if (!currentCursor.equals(previousCursor)) {
             discardViewForResnapshot();
             return EventAction.RESNAPSHOT_REQUIRED;
         }
@@ -199,6 +300,7 @@ public final class CoordinatorWatchStateMachine {
         currentStreamId = streamId;
         currentCursor = cursor;
         currentProjection = projection;
+        lastCommittedProjection = projection;
         viewStale = false;
         lastActivityNanos = nowNanos;
         return EventAction.DELIVERED;
@@ -261,7 +363,7 @@ public final class CoordinatorWatchStateMachine {
                         "binding database_id does not match expected database_id"
                 );
             }
-            if (cursor.databaseId() != null && !cursor.databaseId().equals(binding.databaseId())) {
+            if (cursor.databaseId() == null || !cursor.databaseId().equals(binding.databaseId())) {
                 throw new ManagedProtocolException(
                         ManagedProtocolException.Kind.DATABASE_MISMATCH,
                         "cursor database_id does not match binding database_id"

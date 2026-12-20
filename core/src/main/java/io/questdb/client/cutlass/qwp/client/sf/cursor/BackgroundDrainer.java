@@ -33,9 +33,12 @@ import io.questdb.client.cutlass.qwp.client.QwpAuthFailedException;
 import io.questdb.client.cutlass.qwp.client.QwpCredentialUnavailableException;
 import io.questdb.client.cutlass.qwp.client.QwpDurableAckMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpIngressRoleRejectedException;
+import io.questdb.client.cutlass.qwp.client.QwpManagedDiscoveryUnavailableException;
+import io.questdb.client.cutlass.qwp.client.QwpManagedHandshakeRefusedException;
 import io.questdb.client.cutlass.qwp.client.QwpOwnedByMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpRoleMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpVersionMismatchException;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedProtocolException;
 import org.jetbrains.annotations.TestOnly;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -626,6 +629,62 @@ public final class BackgroundDrainer implements Runnable {
                     outcome = DrainOutcome.FAILED;
                     return null;
                 }
+            } catch (QwpManagedHandshakeRefusedException e) {
+                if (!e.isRetriable()) {
+                    String msg = e.getMessage();
+                    LOG.error("drainer terminal managed handshake refusal for slot {} [status={}, code={}]: {}",
+                            slotPath, e.getStatusCode(), e.getErrorCode(), msg);
+                    lastErrorMessage = msg;
+                    String reason = "managed-handshake-refused: " + msg;
+                    OrphanScanner.markFailed(slotPath, reason);
+                    dispatchDataLoss(reason);
+                    outcome = DrainOutcome.FAILED;
+                    return null;
+                }
+                lastErrorMessage = e.getMessage();
+                capabilityGapAttempts = 0;
+                capabilityGapElapsedNanos = 0L;
+                lastCapabilityGapNanos = 0L;
+                firstDynamicCredentialAuthFailureNanos = 0L;
+                long nowWarn = System.nanoTime();
+                if (nowWarn - lastReplicaWarnNanos >= 5_000_000_000L) {
+                    LOG.warn("drainer slot {}: managed handshake refused [status={}, code={}]; retrying with fresh discovery",
+                            slotPath, e.getStatusCode(), e.getErrorCode());
+                    lastReplicaWarnNanos = nowWarn;
+                }
+            } catch (QwpManagedDiscoveryUnavailableException e) {
+                if (e.isRefused()) {
+                    String msg = e.getMessage();
+                    LOG.error("drainer terminal managed discovery refusal for slot {} [code={}]: {}",
+                            slotPath, e.getCode(), msg);
+                    lastErrorMessage = msg;
+                    String reason = "managed-discovery-refused: " + msg;
+                    OrphanScanner.markFailed(slotPath, reason);
+                    dispatchDataLoss(reason);
+                    outcome = DrainOutcome.FAILED;
+                    return null;
+                }
+                lastErrorMessage = e.getMessage();
+                capabilityGapAttempts = 0;
+                capabilityGapElapsedNanos = 0L;
+                lastCapabilityGapNanos = 0L;
+                firstDynamicCredentialAuthFailureNanos = 0L;
+                long nowWarn = System.nanoTime();
+                if (nowWarn - lastTransportWarnNanos >= 5_000_000_000L) {
+                    LOG.warn("drainer slot {}: managed discovery unavailable [reason={}, code={}]; retrying after backoff",
+                            slotPath, e.getReason(), e.getCode());
+                    lastTransportWarnNanos = nowWarn;
+                }
+            } catch (ManagedProtocolException e) {
+                String msg = e.getMessage();
+                LOG.error("drainer terminal managed protocol violation for slot {} [kind={}]: {}",
+                        slotPath, e.getKind(), msg);
+                lastErrorMessage = msg;
+                String reason = "managed-protocol-violation: " + msg;
+                OrphanScanner.markFailed(slotPath, reason);
+                dispatchDataLoss(reason);
+                outcome = DrainOutcome.FAILED;
+                return null;
             } catch (QwpRoleMismatchException | QwpIngressRoleRejectedException e) {
                 // INVARIANT B: every reachable endpoint is a REPLICA right now.
                 // A replica is promotable and a primary will reappear, so this is
