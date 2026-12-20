@@ -108,7 +108,9 @@ public final class QwpConnectionHealthTracker {
                         ? failure(ConnectionHealth.FailureClass.ROLE_REJECTED, 0, t, nowMillis)
                         : failure(ConnectionHealth.FailureClass.OTHER, Math.max(0, e.getStatusCode()), t, nowMillis);
             }
-            if (t instanceof QwpVersionMismatchException || t instanceof QwpDurableAckMismatchException) {
+            if (t instanceof QwpVersionMismatchException
+                    || t instanceof QwpDurableAckMismatchException
+                    || t instanceof QwpSchemaMismatchException) {
                 return failure(ConnectionHealth.FailureClass.OTHER, 0, t, nowMillis);
             }
         }

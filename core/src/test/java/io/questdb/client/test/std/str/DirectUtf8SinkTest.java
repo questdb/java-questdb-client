@@ -53,6 +53,46 @@ public class DirectUtf8SinkTest extends AbstractTest {
     }
 
     @Test
+    public void testPutAsciiCharArray() {
+        try (DirectUtf8Sink sink = new DirectUtf8Sink(4)) {
+            String expected = "01234567890123456789012345678901234567890123456789";
+            char[] chars = ("xx" + expected + "yy").toCharArray();
+            sink.putAscii(chars, 2, 0);
+            sink.putAscii(chars, 2, -5);
+            Assert.assertEquals(0, sink.size());
+            sink.putAscii("pre:");
+            sink.putAscii(chars, 2, expected.length());
+            TestUtils.assertEquals("pre:" + expected, sink);
+            Assert.assertTrue(sink.isAscii());
+
+            sink.clear();
+            sink.put("Здравей");
+            Assert.assertFalse(sink.isAscii());
+            sink.putAscii(chars, 2, 10);
+            TestUtils.assertEquals("Здравей0123456789", sink);
+            Assert.assertFalse(sink.isAscii());
+        }
+    }
+
+    @Test
+    public void testPutAsciiCharArrayRejectsBadBounds() {
+        try (DirectUtf8Sink sink = new DirectUtf8Sink(4)) {
+            sink.putAscii("keep");
+            char[] chars = "abc".toCharArray();
+            int[][] badRanges = {{-1, 1}, {0, 4}, {2, 2}, {3, 1}, {0, 1_000_000_000}, {Integer.MAX_VALUE, 1}};
+            for (int[] range : badRanges) {
+                try {
+                    sink.putAscii(chars, range[0], range[1]);
+                    Assert.fail("expected IndexOutOfBoundsException for start=" + range[0] + ", len=" + range[1]);
+                } catch (IndexOutOfBoundsException expected) {
+                    // expected
+                }
+            }
+            TestUtils.assertEquals("keep", sink);
+        }
+    }
+
+    @Test
     public void testBorrowNativeByteSink() {
         try (DirectUtf8Sink sink = new DirectUtf8Sink(16)) {
             final long ptr = sink.ptr();

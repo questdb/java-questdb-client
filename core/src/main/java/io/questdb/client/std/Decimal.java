@@ -109,6 +109,17 @@ public interface Decimal {
     void negate();
 
     /**
+     * Sets this decimal to {@code digits * 10^power}.
+     * <p>
+     * When {@code power >= 0}, the value is {@code digits * 10^power} with scale 0.
+     * When {@code power < 0}, the value is {@code digits} with scale {@code -power}.
+     *
+     * @param digits the significant digits
+     * @param power  the base-10 exponent
+     */
+    void ofDigitsAndPower(long digits, int power);
+
+    /**
      * Sets this decimal to the null value.
      * <p>
      * After calling this method, the decimal represents a NULL, which is distinct
@@ -127,6 +138,13 @@ public interface Decimal {
      * any previous value and resetting the scale to 0.
      */
     void ofZero();
+
+    /**
+     * Returns a reusable {@code int[1]} scratch slot for {@link Numbers#doubleToDecimal}.
+     * Each instance caches one array to avoid a thread-local lookup per conversion;
+     * callers read the slot before returning, so one slot per instance suffices.
+     */
+    int[] ryuScratch();
 
     /**
      * Sets the scale directly without performing any rescaling operations on the underlying value.
