@@ -2305,17 +2305,26 @@ public class QwpWebSocketSender implements Sender {
                 //    sender to discard the batch, so honour that:
                 //    discard it, remember the error, and let the rest of
                 //    close() run. rethrowTerminal below still surfaces it.
+                boolean isServerRollbackEnabled = serverRollbackEnabled;
+                boolean isLoopLive = cursorSendLoop != null && cursorSendLoop.getTerminalError() == null;
+                boolean hasDiskBarrierNeed = !isServerRollbackEnabled
+                        && cursorEngine.sfDir() != null
+                        && Math.max(lastCommitBoundaryFsn, cursorEngine.recoveredCommitBoundaryFsn())
+                                > cursorEngine.ackedFsn();
                 if (pendingRollbackAction != null) {
-                    // A prior rollback()/reset() already discarded the pending rows
-                    // and failed to publish the rollback frame. Never fall through to
-                    // the non-strict commit path below: publish the rollback frame if
-                    // the server supports it, or leave the deferred frames uncommitted
-                    // for connection close / orphan-tail recovery to discard.
-                    if (hasDeferredMessages && serverRollbackEnabled) {
+                    // A prior rollback(), reset(), or discardTransactionForReuse() already
+                    // discarded the pending rows and left the rollback pending. Never fall
+                    // through to the non-strict commit path below: publish the rollback
+                    // frame when the server supports it (blocking while the loop is live,
+                    // non-blocking when halted or absent), or non-blockingly as an on-disk
+                    // barrier when an unacked commit precedes the deferred tail so later
+                    // sessions cannot erase the orphan-tail boundary; otherwise leave the
+                    // deferred frames uncommitted for connection close / orphan-tail recovery.
+                    if (hasDeferredMessages && (isServerRollbackEnabled || hasDiskBarrierNeed)) {
                         try {
-                            completePendingRollback();
+                            completePendingRollback(isServerRollbackEnabled && isLoopLive, isServerRollbackEnabled);
                         } catch (Throwable t) {
-                            terminalError = captureCloseError(terminalError, t);
+                            terminalError = captureCloseErrorIfUnowned(terminalError, t, alreadyOwnedByUser);
                         }
                     } else {
                         long committedRows = txnRowsCommittedInParts;
@@ -2329,18 +2338,24 @@ public class QwpWebSocketSender implements Sender {
                     // closing without one discards it. The pending rows never left the
                     // client. The frames of the open transaction already sent stay
                     // uncommitted: a server with rollback support discards them on the
-                    // rollback frame, whose ack the drain below waits for; any other
-                    // server rolls them back when the connection closes, and a
-                    // recovered slot retires them as an aborted transaction.
+                    // rollback frame, whose ack the drain below waits for while the loop
+                    // is live (or appends non-blockingly when the loop is halted/absent);
+                    // on a disk ring with an unacked commit below, append [R] non-blockingly
+                    // even without server rollback support so later sessions cannot resurrect
+                    // the deferred tail; any other case relies on connection close and
+                    // orphan-tail recovery.
                     warnDiscardedTransaction("close()");
                     discardPendingRows();
-                    if (hasDeferredMessages && serverRollbackEnabled) {
+                    if (hasDeferredMessages && (isServerRollbackEnabled || hasDiskBarrierNeed)) {
                         try {
-                            publishRollbackFrame();
-                            lastCommitBoundaryFsn = cursorEngine.publishedFsn();
-                            clearTransactionState();
+                            if (publishRollbackFrame(isServerRollbackEnabled && isLoopLive)) {
+                                if (isServerRollbackEnabled) {
+                                    lastCommitBoundaryFsn = cursorEngine.publishedFsn();
+                                }
+                                clearTransactionState();
+                            }
                         } catch (Throwable t) {
-                            terminalError = captureCloseError(terminalError, t);
+                            terminalError = captureCloseErrorIfUnowned(terminalError, t, alreadyOwnedByUser);
                         }
                     }
                 } else {
@@ -2352,7 +2367,7 @@ public class QwpWebSocketSender implements Sender {
                         flushPendingRows(deferCommit, false);
                     } catch (BatchTooLargeForCapException e) {
                         resetTableBuffersAfterFlush();
-                        terminalError = captureCloseError(terminalError, e);
+                        terminalError = captureCloseErrorIfUnowned(terminalError, e, alreadyOwnedByUser);
                     } catch (Throwable t) {
                         // Same reasoning as the pre-flight rejection above, for the
                         // failures a size check cannot see: sealAndSwapBuffer's
@@ -2365,7 +2380,7 @@ public class QwpWebSocketSender implements Sender {
                         // NOT discarded here (unlike the over-cap case, this failure is
                         // not a verdict on the batch's contents), but the rest of close()
                         // must still run. rethrowTerminal below surfaces it.
-                        terminalError = captureCloseError(terminalError, t);
+                        terminalError = captureCloseErrorIfUnowned(terminalError, t, alreadyOwnedByUser);
                     }
                     if (!deferCommit && hasDeferredMessages) {
                         sendCommitMessage();
@@ -2416,7 +2431,14 @@ public class QwpWebSocketSender implements Sender {
                 }
             }
         } catch (Throwable t) {
-            terminalError = t;
+            terminalError = captureCloseErrorIfUnowned(terminalError, t, alreadyOwnedByUser);
+        }
+
+        // Clear any interrupt that landed during step 1-3 before joining the I/O
+        // thread so cursorSendLoop.close() does not immediately abort its await;
+        // restoreInterrupt restores the flag when close0() exits.
+        if (Thread.interrupted()) {
+            restoreInterrupt[0] = true;
         }
 
         // Shut down the I/O thread before closing the socket or buffers
@@ -3994,30 +4016,33 @@ public class QwpWebSocketSender implements Sender {
      */
     @Override
     public void reset() {
-        checkNotClosed();
-        if (pendingRollbackAction != null) {
-            completePendingRollback();
-            return;
+        if (closed) {
+            throw new LineSenderException("Sender is closed");
         }
-        discardPendingRows();
         discardSchemaStateOfAllTables();
-        if (!hasDeferredMessages) {
-            // No frame of the open transaction was sent, so there is nothing to roll
-            // back: end the transaction as rollback() does. That also clears the
-            // refusal a strict auto-flush latches when the client buffer cannot hold
-            // it, which would otherwise refuse every later row.
-            clearTransactionState();
-        } else if (transactional) {
-            if (strictTransactional || !isServerRollbackDeclined) {
-                rollbackOpenTransaction("reset()");
-            } else if (!isResetRollbackWarned) {
-                isResetRollbackWarned = true;
-                LOG.warn("reset() discarded the rows not yet sent, but the server does not support QWP "
-                        + "rollback, so the open transaction's rows already sent stay on the server and the "
-                        + "next flush() or close() commits them. Call rollback() to discard them; on such a "
-                        + "server it closes the connection that holds them");
+        if (pendingRollbackAction == null) {
+            discardPendingRows();
+            if (!hasDeferredMessages) {
+                // No frame of the open transaction was sent, so there is nothing to roll
+                // back: end the transaction as rollback() does. That also clears the
+                // refusal a strict auto-flush latches when the client buffer cannot hold
+                // it, which would otherwise refuse every later row.
+                clearTransactionState();
+            } else if (transactional) {
+                if (strictTransactional || !isServerRollbackDeclined) {
+                    pendingRollbackAction = "reset()";
+                } else if (!isResetRollbackWarned) {
+                    isResetRollbackWarned = true;
+                    LOG.warn("reset() discarded the rows not yet sent, but the server does not support QWP "
+                            + "rollback, so the open transaction's rows already sent stay on the server and the "
+                            + "next flush() or close() commits them. Call rollback() to discard them; on such a "
+                            + "server it closes the connection that holds them");
+                }
             }
         }
+        checkConnectionError();
+        checkRecycleFailure();
+        completePendingRollback();
     }
 
     /**
@@ -4047,18 +4072,20 @@ public class QwpWebSocketSender implements Sender {
      */
     @Override
     public void rollback() {
-        checkNotClosed();
+        if (closed) {
+            throw new LineSenderException("Sender is closed");
+        }
+        if (pendingRollbackAction == null) {
+            discardPendingRows();
+            if (hasDeferredMessages) {
+                pendingRollbackAction = "rollback()";
+            } else {
+                clearTransactionState();
+            }
+        }
+        checkConnectionError();
         checkRecycleFailure();
-        if (pendingRollbackAction != null) {
-            completePendingRollback();
-            return;
-        }
-        discardPendingRows();
-        if (!hasDeferredMessages) {
-            clearTransactionState();
-            return;
-        }
-        rollbackOpenTransaction("rollback()");
+        completePendingRollback();
     }
 
     /**
@@ -4068,18 +4095,21 @@ public class QwpWebSocketSender implements Sender {
      * server, and the pool keeps the sender for the next borrower.
      */
     public void discardTransactionForReuse() {
-        checkNotClosed();
-        if (pendingRollbackAction != null) {
-            completePendingRollback();
-            return;
+        if (closed) {
+            throw new LineSenderException("Sender is closed");
         }
-        warnDiscardedTransaction("returning the sender to the pool");
-        discardPendingRows();
-        if (!hasDeferredMessages) {
-            clearTransactionState();
-            return;
+        if (pendingRollbackAction == null) {
+            warnDiscardedTransaction("returning the sender to the pool");
+            discardPendingRows();
+            if (hasDeferredMessages) {
+                pendingRollbackAction = "returning the sender to the pool";
+            } else {
+                clearTransactionState();
+            }
         }
-        rollbackOpenTransaction("returning the sender to the pool");
+        checkConnectionError();
+        checkRecycleFailure();
+        completePendingRollback();
     }
 
     private void discardPendingRows() {
@@ -4153,24 +4183,9 @@ public class QwpWebSocketSender implements Sender {
     }
 
     /**
-     * Publishes the rollback control frame behind the open transaction's
-     * frames: a bare header the server answers by rolling back every row this
-     * connection holds uncommitted. Sent only to a server that confirmed
-     * X-QWP-Rollback.
-     */
-    private void publishRollbackFrame() {
-        int messageSize = encoder.encodeRollbackMessage();
-        QwpBufferWriter buffer = encoder.getBuffer();
-        ensureActiveBufferReady();
-        activeBuffer.ensureCapacity(messageSize);
-        activeBuffer.write(buffer.getBufferPtr(), messageSize);
-        activeBuffer.incrementRowCount();
-        sealAndSwapBuffer();
-    }
-
-    /**
-     * Rolls back the open transaction: publishes the rollback frame behind its
-     * frames and ends it, without waiting for the server.
+     * Completes a pending rollback of the open transaction: publishes the
+     * rollback frame behind its frames and ends it, without waiting for the
+     * server.
      * <p>
      * No wait is needed to keep the rolled-back frames from ever committing. The
      * store-and-forward log orders the rollback frame ahead of every frame
@@ -4187,34 +4202,55 @@ public class QwpWebSocketSender implements Sender {
      * drainer, which use the same loop.
      * <p>
      * The rows a transaction=on transaction committed in parts stay committed;
-     * {@code action} names the call in the warning that says so.
+     * {@link #pendingRollbackAction} names the call in the warning that says so.
      */
-    private void rollbackOpenTransaction(String action) {
-        if (pendingRollbackAction == null) {
-            pendingRollbackAction = action;
-        }
-        completePendingRollback();
+    private void completePendingRollback() {
+        completePendingRollback(true, true);
     }
 
-    private void completePendingRollback() {
+    private void completePendingRollback(boolean isBlocking, boolean isAdvancingCommitBoundary) {
         if (pendingRollbackAction == null) {
             return;
         }
         String action = pendingRollbackAction;
         if (hasDeferredMessages) {
             long committedRows = txnRowsCommittedInParts;
-            publishRollbackFrame();
-            // The rollback frame gets an OK ack covering the transaction's frames, or the
-            // I/O loop acknowledges it when it discards the transaction itself, so
-            // close-time drains may wait for it like for a commit.
-            lastCommitBoundaryFsn = cursorEngine.publishedFsn();
-            clearTransactionState();
+            if (publishRollbackFrame(isBlocking)) {
+                if (isAdvancingCommitBoundary) {
+                    // The rollback frame gets an OK ack covering the transaction's frames, or the
+                    // I/O loop acknowledges it when it discards the transaction itself, so
+                    // close-time drains may wait for it like for a commit.
+                    lastCommitBoundaryFsn = cursorEngine.publishedFsn();
+                }
+                clearTransactionState();
+            }
             pendingRollbackAction = null;
             warnRollbackCommittedInParts(action, committedRows);
         } else {
             clearTransactionState();
             pendingRollbackAction = null;
         }
+    }
+
+    /**
+     * Publishes the rollback control frame behind an open transaction's frames
+     * or a recovered orphan deferred tail: a bare header the server answers by
+     * rolling back every row this connection holds uncommitted. Sent on the
+     * wire only to a server that confirmed X-QWP-Rollback.
+     *
+     * @param isBlocking when {@code false}, returns {@code false} without waiting for
+     *                   ACK-driven trim if the ring is at its segment cap or a pending
+     *                   periodic durability barrier / in-flight prefetch times out
+     * @return {@code true} if the rollback frame was appended to the ring
+     */
+    private boolean publishRollbackFrame(boolean isBlocking) {
+        int messageSize = encoder.encodeRollbackMessage();
+        QwpBufferWriter buffer = encoder.getBuffer();
+        ensureActiveBufferReady();
+        activeBuffer.ensureCapacity(messageSize);
+        activeBuffer.write(buffer.getBufferPtr(), messageSize);
+        activeBuffer.incrementRowCount();
+        return sealAndSwapBuffer(isBlocking);
     }
 
     private static void warnRollbackCommittedInParts(String action, long committedRows) {
@@ -5677,6 +5713,23 @@ public class QwpWebSocketSender implements Sender {
         throw ex;
     }
 
+    private Throwable captureCloseErrorIfUnowned(
+            Throwable terminalError,
+            Throwable t,
+            Throwable alreadyOwnedByUser
+    ) {
+        if (t == alreadyOwnedByUser) {
+            return terminalError;
+        }
+        if (cursorSendLoop != null
+                && t == cursorSendLoop.getTerminalError()
+                && errorDispatcher != null
+                && errorDispatcher.hasDeliveredTerminalToCustomHandler()) {
+            return terminalError;
+        }
+        return captureCloseError(terminalError, t);
+    }
+
     private void checkConnectionError() {
         LineSenderException error = connectionError.get();
         if (error != null) {
@@ -5720,15 +5773,15 @@ public class QwpWebSocketSender implements Sender {
      * post-cleanup fsync warning, a failed step-7 reconnect -- is transient:
      * it throws to the triggering caller, leaves the counter un-bumped and
      * the recycle pending ({@link #recycleResume}), and the next send
-     * finishes the swap. Checked by
-     * {@link #table(CharSequence)}, the flush-family
-     * entry points ({@link #flush()}, {@link #flushAndGetSequence()},
-     * {@link #drain(long)}, {@link #awaitAckedFsn(long, long)}), and
-     * {@code sendRow()} (closing the fluent-chain corner where a caller
-     * continues {@code .symbol(...).atNow()} against a {@code currentTableBuffer}
-     * selected before the latch, without an intervening {@code table()} call)
-     * -- deliberately NOT by {@link #close()}, which must still be able to
-     * tear down a latched sender.
+     * finishes the swap. Checked by {@link #table(CharSequence)}, the
+     * flush-family entry points ({@link #flush()}, {@link #flushAndGetSequence()},
+     * {@link #drain(long)}, {@link #awaitAckedFsn(long, long)}), the
+     * rollback/reset entry points ({@link #reset()}, {@link #rollback()},
+     * {@link #discardTransactionForReuse()}), and {@code sendRow()} (closing
+     * the fluent-chain corner where a caller continues {@code .symbol(...).atNow()}
+     * against a {@code currentTableBuffer} selected before the latch, without
+     * an intervening {@code table()} call) -- deliberately NOT by
+     * {@link #close()}, which must still be able to tear down a latched sender.
      */
     private void checkRecycleFailure() {
         if (recycleFailure != null) {
@@ -6755,6 +6808,25 @@ public class QwpWebSocketSender implements Sender {
         }
     }
 
+    private boolean ensureRecoveredOrphanTailBarrier() {
+        if (cursorEngine == null || !cursorEngine.isRecoveredOrphanTailBarrierPending()) {
+            return true;
+        }
+        boolean isBlocking = cursorSendLoop == null || cursorSendLoop.getTerminalError() == null;
+        if (publishRollbackFrame(isBlocking)) {
+            cursorEngine.clearRecoveredOrphanTailBarrierPending();
+            return true;
+        }
+        // Halted loop on a cap-full ring: never append a user frame behind an unprotected
+        // orphan tail. During close(), if a custom handler already owns the terminal, abort
+        // silently so close() does not double-signal; otherwise surface the terminal error.
+        if (closed && errorDispatcher != null && errorDispatcher.hasDeliveredTerminalToCustomHandler()) {
+            return false;
+        }
+        cursorSendLoop.checkError();
+        return false;
+    }
+
     /**
      * Flushes pending rows by encoding and sending them.
      * When all tables fit in a single message, the encoder produces one
@@ -6802,6 +6874,9 @@ public class QwpWebSocketSender implements Sender {
 
         readSchemaFlushClock(tableCount);
         ensureActiveBufferReady();
+        if (!ensureRecoveredOrphanTailBarrier()) {
+            return;
+        }
         // In full-dict mode every frame is self-sufficient: it carries the whole
         // symbol dictionary from id 0 so orphan-drain / recovery replay to a fresh
         // server never dangles a symbol id. In delta mode (memory-mode, and
@@ -8235,6 +8310,9 @@ public class QwpWebSocketSender implements Sender {
         // Any symbol a cancelled row leaked is picked up (and, in delta mode,
         // persisted) by the next real flush, whose persistNewSymbolsBeforePublish
         // resumes from pd.size().
+        if (!ensureRecoveredOrphanTailBarrier()) {
+            return;
+        }
         int commitBaseline = symbolDeltaBaseline();
         encoder.beginMessage(0, globalSymbolDictionary, commitBaseline, commitBaseline);
         int messageSize = encoder.finishMessage();
@@ -8546,6 +8624,9 @@ public class QwpWebSocketSender implements Sender {
                                     + "column instead of symbol for this data");
                 }
             }
+            if (!ensureRecoveredOrphanTailBarrier()) {
+                return;
+            }
             // Pass two publishes. Every chunk is a DEFERRED frame, so from the first
             // successful publish onward this method owns a commit debt: if a later chunk
             // throws (sealAndSwapBuffer's buffer-recycle timeout, or appendBlocking's
@@ -8852,8 +8933,15 @@ public class QwpWebSocketSender implements Sender {
      * Enqueues the sealed buffer for async sending.
      */
     private void sealAndSwapBuffer() {
+        boolean isHaltedClose = closed && cursorSendLoop != null && cursorSendLoop.getTerminalError() != null;
+        if (!sealAndSwapBuffer(!isHaltedClose)) {
+            cursorSendLoop.checkError();
+        }
+    }
+
+    private boolean sealAndSwapBuffer(boolean isBlocking) {
         if (!activeBuffer.hasData()) {
-            return; // Nothing to send
+            return true; // Nothing to send
         }
 
         MicrobatchBuffer toSend = activeBuffer;
@@ -8901,7 +8989,13 @@ public class QwpWebSocketSender implements Sender {
             boolean isTxnFrame = transactional && isDeferredFrame;
             long activeRemaining = isTxnFrame && txnSimSegments == 0
                     ? cursorEngine.activeSegment().capacityRemaining() : 0;
-            long fsn = cursorEngine.appendBlocking(payloadAddr, payloadLen);
+            long fsn = isBlocking
+                    ? cursorEngine.appendBlocking(payloadAddr, payloadLen)
+                    : cursorEngine.appendIfSpaceAvailable(payloadAddr, payloadLen);
+            if (fsn < 0L) {
+                toSend.markRecycled();
+                return false;
+            }
             // The frame is on the ring: a deferred frame opens or extends the group, and
             // a commit or rollback frame closes it. Every frame passes here, so the group
             // follows the ring even when a run of frames fails partway, and rollback(),
@@ -8919,8 +9013,9 @@ public class QwpWebSocketSender implements Sender {
             if (schemaMode != Sender.SchemaMode.OFF) {
                 sendBacklog.onFramePublished(fsnEpochBase + fsn, backlogNanoClock.getAsLong(), okFsn());
             }
+            return true;
         } catch (Throwable t) {
-            // appendBlocking failed synchronously on the user thread — the
+            // The cursor append failed synchronously on the user thread — the
             // payload never reached the engine, so no I/O thread will
             // recycle toSend. Recycle it here so a later flush can swap
             // back to it; flushPendingRows aborts its post-enqueue state
@@ -8932,10 +9027,12 @@ public class QwpWebSocketSender implements Sender {
             } else if (toSend.isSealed()) {
                 toSend.rollbackSealForRetry();
             }
-            // Surface any I/O thread error first — appendBlocking itself only
-            // throws on PAYLOAD_TOO_LARGE / backpressure deadline, but the
-            // I/O loop can have failed independently.
-            if (cursorSendLoop != null) {
+            // Surface any I/O thread error first on blocking appends — appendBlocking
+            // only throws on PAYLOAD_TOO_LARGE / durability / backpressure deadline,
+            // while the I/O loop can have failed independently. On non-blocking
+            // close-time appends, preserve the local disk/durability failure rather
+            // than replacing it with an already-latched I/O loop error.
+            if (isBlocking && cursorSendLoop != null) {
                 cursorSendLoop.checkError();
             }
             throw new LineSenderException("cursor SF append failed", t);

@@ -1248,6 +1248,16 @@ public final class SegmentRing implements QuietCloseable {
         syncRequested = true;
     }
 
+    boolean isActiveSyncPending() {
+        MmapSegment current = active;
+        return periodicSyncEnabled && current != null && !current.isPublishedDurable();
+    }
+
+    boolean isSpareProvisionInFlight() {
+        SegmentSource source = segmentSource;
+        return source != null && source.isProvisionInFlight();
+    }
+
     boolean isSyncRequested() {
         return syncRequested;
     }

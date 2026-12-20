@@ -46,8 +46,11 @@ import io.questdb.client.cutlass.qwp.client.QwpStrictTransactionMismatchExceptio
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.TransactionTooLargeException;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
+import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.MmapSegment;
+import io.questdb.client.cutlass.qwp.client.sf.cursor.MmapSegmentException;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.SegmentBudget;
+import io.questdb.client.cutlass.qwp.client.sf.cursor.SegmentManager;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.cutlass.qwp.protocol.QwpTableBuffer;
 import io.questdb.client.impl.PooledSender;
@@ -4136,47 +4139,53 @@ public class QwpLargeTransactionTest {
         // frame, commit zero rolled-back rows, and keep the sender reusable.
         for (String mode : new String[]{"transaction=on;", "transaction=strict;"}) {
             assertMemoryLeak(() -> {
-                int port = TestPorts.findUnusedPort();
-                TxnServer before = new TxnServer();
-                TxnServer after = new TxnServer();
-                TestWebSocketServer revived = null;
-                int fillers;
-                int deferred;
-                try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, true)) {
-                    try (QuestDB db = QuestDB.connect(fullRingRollbackConf(port, mode)
-                            + "sender_pool_max=1;query_pool_min=0;")) {
-                        Sender lease = db.borrowSender();
-                        QwpWebSocketSender ws = (QwpWebSocketSender) ((PooledSender) lease).getDelegateForTesting();
-                        first.close();
-                        fillers = fillFourSegmentRingDuringOutage(ws);
-                        deferred = packDeferredFramesLeavingRawBytes(ws, 19);
-                        writeRows(lease, "t_rolled_back", 10_000, 5);
+                ListAppender<ILoggingEvent> log = captureSenderLog();
+                try {
+                    int port = TestPorts.findUnusedPort();
+                    TxnServer before = new TxnServer();
+                    TxnServer after = new TxnServer();
+                    TestWebSocketServer revived = null;
+                    int fillers;
+                    int deferred;
+                    try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, true)) {
+                        try (QuestDB db = QuestDB.connect(fullRingRollbackConf(port, mode)
+                                + "sender_pool_max=1;query_pool_min=0;")) {
+                            Sender lease = db.borrowSender();
+                            QwpWebSocketSender ws = (QwpWebSocketSender) ((PooledSender) lease).getDelegateForTesting();
+                            first.close();
+                            fillers = fillFourSegmentRingDuringOutage(ws);
+                            deferred = packDeferredFramesLeavingRawBytes(ws, 19);
+                            writeRows(lease, "t_rolled_back", 10_000, 5);
 
-                        assertBackpressured(lease::rollback);
-                        Assert.assertTrue(ws.hasPendingRollbackForTesting());
+                            assertBackpressured(lease::rollback);
+                            Assert.assertTrue(ws.hasPendingRollbackForTesting());
 
-                        revived = start(after, OUTAGE_SPLIT_CAP, port, true);
-                        Assert.assertTrue(after.awaitFrames(fillers));
-                        // Lease return completes the rollback without committing T1.
-                        lease.close();
-                        Assert.assertFalse(ws.hasPendingRollbackForTesting());
+                            revived = start(after, OUTAGE_SPLIT_CAP, port, true);
+                            Assert.assertTrue(after.awaitFrames(fillers));
+                            // Lease return completes the rollback without committing T1.
+                            lease.close();
+                            Assert.assertFalse(ws.hasPendingRollbackForTesting());
 
-                        Sender next = db.borrowSender();
-                        writeRows(next, "t_next", 20_000, 3);
-                        next.flush();
-                        Assert.assertTrue(next.drain(10_000));
-                        next.close();
+                            Sender next = db.borrowSender();
+                            writeRows(next, "t_next", 20_000, 3);
+                            next.flush();
+                            Assert.assertTrue(next.drain(10_000));
+                            next.close();
+                        }
+                    } finally {
+                        if (revived != null) {
+                            revived.close();
+                        }
                     }
+                    Assert.assertEquals(mode, Collections.emptyList(), discardWarnings(log));
+                    Assert.assertEquals(0, before.frames.size());
+                    Assert.assertEquals(mode, TestUtils.repeat("C", fillers) + TestUtils.repeat("D", deferred) + "RC",
+                            frameKinds(after));
+                    Assert.assertEquals(mode, 1, after.rolledBackGroups);
+                    Assert.assertEquals(mode, fillers + 1, after.committedFrames().size());
                 } finally {
-                    if (revived != null) {
-                        revived.close();
-                    }
+                    releaseSenderLog(log);
                 }
-                Assert.assertEquals(0, before.frames.size());
-                Assert.assertEquals(mode, TestUtils.repeat("C", fillers) + TestUtils.repeat("D", deferred) + "RC",
-                        frameKinds(after));
-                Assert.assertEquals(mode, 1, after.rolledBackGroups);
-                Assert.assertEquals(mode, fillers + 1, after.committedFrames().size());
             });
         }
     }
@@ -4221,6 +4230,1556 @@ public class QwpLargeTransactionTest {
             Assert.assertEquals(1, after.rolledBackGroups);
             Assert.assertEquals(fillers + 1, after.committedFrames().size());
         });
+    }
+
+    @Test
+    public void testAsyncInitPreHandshakeTerminalCloseWritesDiskRollbackBarrier() throws Exception {
+        for (String mode : new String[]{"transaction=on;", "transaction=strict;"}) {
+            assertMemoryLeak(() -> {
+                String sfDir = TestUtils.createTmpDir("qwp-halted-async-init-");
+                try {
+                    int port = TestPorts.findUnusedPort();
+                    String baseConf = haltedSfConf(port, sfDir, "slot1", mode, 2)
+                            + "reconnect_initial_backoff_millis=10;reconnect_max_backoff_millis=50;";
+                    QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(
+                            baseConf + "initial_connect_retry=async;");
+                    TestWebSocketServer rejectServer = null;
+                    try {
+                        writeRows(s, "t_committed_0", 0, 1);
+                        s.flush();
+                        writeRows(s, "t_discarded", 10, 4);
+                        Assert.assertFalse("no handshake has completed yet", s.isServerRollbackEnabled());
+
+                        rejectServer = new TestWebSocketServer(new TxnServer(), false, null, port);
+                        rejectServer.setRejectWithStatus(403, "Forbidden");
+                        rejectServer.start();
+                        Assert.assertTrue(rejectServer.awaitStart(5, TimeUnit.SECONDS));
+                        awaitTerminalError(s);
+
+                        if ("transaction=on;".equals(mode)) {
+                            assertTerminalAuthError(s::rollback);
+                            Assert.assertTrue(s.hasPendingRollbackForTesting());
+                            s.close();
+                        } else {
+                            assertTerminalAuthError(s::close);
+                        }
+                    } finally {
+                        closeQuietly(s);
+                        if (rejectServer != null) {
+                            rejectServer.close();
+                        }
+                    }
+
+                    assertSession2AppendAndSession3ReplayCommitsOnly(
+                            baseConf, port, CAP, true, true, 2, mode);
+                } finally {
+                    TestUtils.removeTmpDirRec(sfDir);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testCloseLoopRecycleResumePublishesOrphanTailBarrierBeforeDictionaryChunks() throws Exception {
+        assertMemoryLeak(() -> {
+            String sfDir = TestUtils.createTmpDir("qwp-closeloop-orphan-barrier-");
+            try {
+                int port = TestPorts.findUnusedPort();
+                TxnServer before = new TxnServer();
+                TxnServer rejector = new TxnServer();
+                rejector.rejectAtFrame = 1;
+                TestWebSocketServer revived = null;
+                int fillers;
+                int deferred;
+                String confCap = "ws::addr=localhost:" + port
+                        + ";reconnect_initial_backoff_millis=10;reconnect_max_backoff_millis=50;"
+                        + "close_flush_timeout_millis=5000;transaction=on;"
+                        + "sf_dir=" + sfDir + ";sender_id=slot1;"
+                        + "auto_flush_bytes=off;auto_flush_rows=10;auto_flush_interval=off;"
+                        + "sf_max_segment_bytes=64k;sf_max_total_bytes=4376k;"
+                        + "sf_append_deadline_millis=5000;";
+                try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, true)) {
+                    QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(confCap);
+                    try {
+                        // Seed persisted .symbol-dict so Session 2 recovers sentMaxSymbolId >= 0.
+                        s.table("t_sym").symbol("sym", "alpha").longColumn("v", 1L).atNow();
+                        s.flush();
+                        Assert.assertTrue(s.drain(5_000));
+
+                        first.close();
+                        fillers = fillFourSegmentRingDuringOutage(s);
+                        deferred = packDeferredFramesLeavingRawBytes(s, 19);
+                        writeRows(s, "t_rolled_back", 10_000, 5);
+
+                        revived = start(rejector, OUTAGE_SPLIT_CAP, port, true);
+                        Assert.assertTrue(rejector.awaitFrames(1));
+                        awaitTerminalError(s);
+                        assertSecurityError(s::rollback);
+                        s.close();
+                    } finally {
+                        closeQuietly(s);
+                    }
+                } finally {
+                    if (revived != null) {
+                        revived.close();
+                    }
+                }
+
+                // Session 2: handshake learns serverMaxBatchSize > 0 while unacked fillers keep
+                // isRecoveredOrphanTailBarrierPending true. Force CLOSE_LOOP recycle abandon so
+                // table() resumes directly into publishDictionaryChunks() with cursorSendLoop == null.
+                String conf2 = confCap
+                        .replace("sf_max_total_bytes=4376k;", "sf_max_total_bytes=4608k;")
+                        .replace("close_flush_timeout_millis=5000;", "close_flush_timeout_millis=0;");
+                TxnServer s2Handler = new TxnServer();
+                s2Handler.isDeferringRejection = true;
+                s2Handler.rejectAtFrame = 1;
+                try (TestWebSocketServer s2 = start(s2Handler, OUTAGE_SPLIT_CAP, port, true)) {
+                    QwpWebSocketSender sender2 = (QwpWebSocketSender) Sender.fromConfig(conf2);
+                    try {
+                        Assert.assertTrue(s2Handler.awaitDeferredRejection());
+                        Assert.assertTrue(sender2.getSentMaxSymbolIdForTesting() >= 0);
+                        Assert.assertTrue(sender2.getCursorEngineForTesting().isRecoveredOrphanTailBarrierPending());
+
+                        s2.close();
+                        sender2.forceCloseLoopAbandonForTesting();
+                        sender2.table("t_after");
+                        Assert.assertFalse("CLOSE_LOOP publishDictionaryChunks must publish and clear [R] barrier",
+                                sender2.getCursorEngineForTesting().isRecoveredOrphanTailBarrierPending());
+                        sender2.cancelRow();
+                        sender2.close();
+                    } finally {
+                        closeQuietly(sender2);
+                    }
+                }
+
+                // Phase 3: [R] must sit ahead of the dictionary chunk + commit ("...RDc"), never after
+                // the dictionary chunk ("...DRc").
+                TxnServer phase3 = new TxnServer();
+                try (TestWebSocketServer s3 = start(phase3, OUTAGE_SPLIT_CAP, port, true)) {
+                    try (QwpWebSocketSender recovered = (QwpWebSocketSender) Sender.fromConfig(
+                            conf2.replace("close_flush_timeout_millis=0;", "close_flush_timeout_millis=5000;"))) {
+                        Assert.assertTrue(recovered.drain(5_000));
+                    }
+                }
+                // Leading D is the I/O-thread dictionary catch-up frame ahead of the replayed commits.
+                Assert.assertEquals(
+                        "D" + TestUtils.repeat("C", fillers) + TestUtils.repeat("D", deferred) + "RDc",
+                        frameKinds(phase3)
+                );
+                Assert.assertEquals(1, phase3.rolledBackGroups);
+                Assert.assertEquals(fillers + 3, phase3.committedFrames().size());
+            } finally {
+                TestUtils.removeTmpDirRec(sfDir);
+            }
+        });
+    }
+
+    @Test
+    public void testClosedSenderRejectsRollbackResetAndDiscard() throws Exception {
+        assertMemoryLeak(() -> {
+            TxnServer h = new TxnServer();
+            try (TestWebSocketServer server = start(h, CAP)) {
+                QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(conf(server) + "transaction=strict;");
+                s.close();
+                assertClosed(s::rollback);
+                assertClosed(s::reset);
+                assertClosed(s::discardTransactionForReuse);
+            }
+        });
+    }
+
+    @Test
+    public void testCustomErrorHandlerCloseWithBufferedRowsAndUnretiredOrphanTailDoesNotDoubleSignal() throws Exception {
+        // Mode 0: 384k free space in Session 2 ([R] + t_buffered both fit).
+        // Mode 1: 260k cap-full with 19 raw bytes left ([R] does not fit; also checks !closed auto-flush throws).
+        // Mode 2: 260k cap-full with 21 raw bytes left ([R] fits in 20 bytes, leaving 1 byte so t_buffered hits
+        //         halted non-blocking close without stalling or double-signalling).
+        for (int mode = 0; mode < 3; mode++) {
+            final int testMode = mode;
+            assertMemoryLeak(() -> {
+                String sfDir = TestUtils.createTmpDir("qwp-custom-handler-orphan-");
+                try {
+                    int port = TestPorts.findUnusedPort();
+                    TxnServer before = new TxnServer();
+                    TxnServer rejector = new TxnServer();
+                    rejector.rejectAtFrame = 1;
+                    TestWebSocketServer revived = null;
+                    int fillers;
+                    String conf260k = "ws::addr=localhost:" + port
+                            + ";reconnect_initial_backoff_millis=10;reconnect_max_backoff_millis=50;"
+                            + "close_flush_timeout_millis=5000;transaction=on;"
+                            + "sf_dir=" + sfDir + ";sender_id=slot1;"
+                            + "auto_flush_bytes=off;auto_flush_rows=10;auto_flush_interval=off;"
+                            + "sf_max_segment_bytes=64k;sf_max_total_bytes=260k;"
+                            + "sf_append_deadline_millis=10000;";
+                    try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, true)) {
+                        QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(conf260k);
+                        try {
+                            first.close();
+                            fillers = fillFourSegmentRingDuringOutage(s);
+                            packDeferredFramesLeavingRawBytes(s, testMode == 2 ? 21 : 19);
+                            writeRows(s, "t_rolled_back", 10_000, 5);
+
+                            revived = start(rejector, OUTAGE_SPLIT_CAP, port, true);
+                            Assert.assertTrue(rejector.awaitFrames(1));
+                            awaitTerminalError(s);
+                            if (testMode == 2) {
+                                // Without rollback(), neither the 5 buffered rows nor the 22-byte
+                                // bare commit fit in 21 raw bytes, leaving the orphan tail + 21 bytes.
+                                assertSecurityError(s::close);
+                            } else {
+                                assertSecurityError(s::rollback);
+                                s.close();
+                            }
+                        } finally {
+                            closeQuietly(s);
+                        }
+                    } finally {
+                        if (revived != null) {
+                            revived.close();
+                        }
+                    }
+
+                    // Session 2: custom error handler receives terminal SECURITY_ERROR while a
+                    // buffered row is pending behind an unretired orphan tail. close() must never
+                    // double-signal the terminal and must not stall on a cap-full ring.
+                    String conf2 = testMode == 0
+                            ? conf260k.replace("sf_max_total_bytes=260k;", "sf_max_total_bytes=384k;")
+                            : conf260k;
+                    TxnServer s2Handler = new TxnServer();
+                    s2Handler.isDeferringRejection = true;
+                    s2Handler.rejectAtFrame = 1;
+                    CountDownLatch delivered = new CountDownLatch(1);
+                    try (TestWebSocketServer s2 = start(s2Handler, OUTAGE_SPLIT_CAP, port, true)) {
+                        QwpWebSocketSender sender2 = (QwpWebSocketSender) Sender.builder(conf2)
+                                .errorHandler(err -> {
+                                    if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                                        delivered.countDown();
+                                    }
+                                })
+                                .build();
+                        try {
+                            CursorSendEngine engine2 = sender2.getCursorEngineForTesting();
+                            Assert.assertTrue(engine2.isRecoveredOrphanTailBarrierPending());
+                            if (testMode == 2) {
+                                Assert.assertEquals(21L, rawBytesRemaining(sender2));
+                            }
+                            writeRows(sender2, "t_buffered", 20_000, 1);
+                            Assert.assertTrue(s2Handler.awaitDeferredRejection());
+                            s2Handler.sendDeferredRejection();
+                            Assert.assertTrue("custom error handler must receive terminal",
+                                    delivered.await(5, TimeUnit.SECONDS));
+                            awaitTerminalError(sender2);
+
+                            if (testMode == 1) {
+                                // Lower serverMaxBatchSize below t_buffered's encoded size so falling
+                                // past ensureRecoveredOrphanTailBarrier()'s false return would throw
+                                // BatchTooLargeForCapException out of close().
+                                sender2.applyServerBatchSizeLimit(30);
+                            }
+                            long closeStart = System.nanoTime();
+                            sender2.close();
+                            long closeMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closeStart);
+                            Assert.assertTrue("close() must not stall [mode=" + testMode
+                                            + ", closeMillis=" + closeMillis + ']',
+                                    closeMillis < 5_000L);
+                            if (testMode == 2) {
+                                Assert.assertFalse("21 raw bytes must allow [R] barrier before halting t_buffered",
+                                        engine2.isRecoveredOrphanTailBarrierPending());
+                            }
+                        } finally {
+                            closeQuietly(sender2);
+                        }
+                    }
+
+                    if (testMode == 1) {
+                        // While !closed on a cap-full ring with a custom error handler, an auto-flush
+                        // entering flushPendingRows() -> ensureRecoveredOrphanTailBarrier() after
+                        // checkNotClosed() passed must throw the terminal error rather than returning
+                        // silently.
+                        TxnServer s2bHandler = new TxnServer();
+                        s2bHandler.isDeferringRejection = true;
+                        s2bHandler.rejectAtFrame = 1;
+                        CountDownLatch delivered2b = new CountDownLatch(1);
+                        String conf2b = conf2.replace("auto_flush_interval=off;", "auto_flush_interval=1;");
+                        try (TestWebSocketServer s2b = start(s2bHandler, OUTAGE_SPLIT_CAP, port, true)) {
+                            QwpWebSocketSender sender2b = (QwpWebSocketSender) Sender.builder(conf2b)
+                                    .errorHandler(err -> {
+                                        if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                                            delivered2b.countDown();
+                                        }
+                                    })
+                                    .build();
+                            try {
+                                Assert.assertTrue(sender2b.getCursorEngineForTesting()
+                                        .isRecoveredOrphanTailBarrierPending());
+                                Assert.assertTrue(s2bHandler.awaitDeferredRejection());
+                                AtomicBoolean isFirstClockRead = new AtomicBoolean(true);
+                                sender2b.setNanoClockForTesting(() -> {
+                                    if (isFirstClockRead.compareAndSet(true, false)) {
+                                        return 0L;
+                                    }
+                                    // Fires inside sendRow() -> shouldAutoFlush() AFTER atNow()'s
+                                    // checkNotClosed() passed, right before flushPendingRows().
+                                    try {
+                                        s2bHandler.sendDeferredRejection();
+                                        Assert.assertTrue(delivered2b.await(5, TimeUnit.SECONDS));
+                                        awaitTerminalError(sender2b);
+                                    } catch (Exception e) {
+                                        throw new RuntimeException(e);
+                                    }
+                                    return TimeUnit.SECONDS.toNanos(1L);
+                                });
+                                writeRows(sender2b, "t_auto", 21_000, 1);
+                                assertSecurityError(() -> writeRows(sender2b, "t_auto", 21_001, 1));
+                                sender2b.close();
+                            } finally {
+                                closeQuietly(sender2b);
+                            }
+                        }
+                    }
+
+                    TxnServer phase3 = new TxnServer();
+                    try (TestWebSocketServer s3 = start(phase3, OUTAGE_SPLIT_CAP, port, true)) {
+                        try (QwpWebSocketSender recovered = (QwpWebSocketSender) Sender.fromConfig(conf2)) {
+                            Assert.assertTrue(recovered.drain(5_000));
+                        }
+                    }
+                    int expectedCommits = testMode == 0 ? fillers + 1 : fillers;
+                    Assert.assertEquals("mode=" + testMode,
+                            expectedCommits, phase3.committedFrames().size());
+                    for (TxnFrame f : phase3.committedFrames()) {
+                        Assert.assertTrue("deferred frame must not commit: " + phase3.frames, f.isCommit());
+                    }
+                } finally {
+                    TestUtils.removeTmpDirRec(sfDir);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testFullRingHaltedCloseAndSession2AppendNeverResurrectsRolledBackRows() throws Exception {
+        // When a full ring causes Session 1 close() to skip [R] behind unacked commits,
+        // Session 2's partial-segment ACK/trim frees space while a later commit remains
+        // unacked. Session 2 must write [R] ahead of its first new frame so Session 3
+        // cannot resurrect Session 1's discarded deferred frames.
+        for (boolean isPhase3RollbackSupported : new boolean[]{true, false}) {
+            assertMemoryLeak(() -> {
+                String sfDir = TestUtils.createTmpDir("qwp-halted-full-resurrect-");
+                try {
+                    int port = TestPorts.findUnusedPort();
+                    TxnServer before = new TxnServer();
+                    TxnServer rejector = new TxnServer();
+                    rejector.rejectAtFrame = 1;
+                    TestWebSocketServer revived = null;
+                    int fillers;
+                    String conf = "ws::addr=localhost:" + port
+                            + ";reconnect_initial_backoff_millis=10;reconnect_max_backoff_millis=50;"
+                            + "close_flush_timeout_millis=5000;transaction=on;"
+                            + "sf_dir=" + sfDir + ";sender_id=slot1;"
+                            + "auto_flush_bytes=off;auto_flush_rows=10;auto_flush_interval=off;"
+                            + "sf_max_segment_bytes=64k;sf_max_total_bytes=260k;"
+                            + "sf_append_deadline_millis=5000;";
+                    try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, true)) {
+                        QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(conf);
+                        try {
+                            first.close();
+                            fillers = fillFourSegmentRingDuringOutage(s);
+                            packDeferredFramesLeavingRawBytes(s, 19);
+                            writeRows(s, "t_rolled_back", 10_000, 5);
+
+                            revived = start(rejector, OUTAGE_SPLIT_CAP, port, true);
+                            Assert.assertTrue(rejector.awaitFrames(1));
+                            awaitTerminalError(s);
+
+                            assertSecurityError(s::rollback);
+                            s.close();
+                            Assert.assertTrue("Session 1 must skip [R] on a cap-full ring",
+                                    s.hasDeferredMessagesForTesting());
+                        } finally {
+                            closeQuietly(s);
+                        }
+                    } finally {
+                        if (revived != null) {
+                            revived.close();
+                        }
+                    }
+
+                    // While the server is down (live loop, cap-full ring with unretired orphan tail),
+                    // flush() must block on the orphan-tail barrier until the append deadline rather
+                    // than silently returning without backpressure.
+                    if (isPhase3RollbackSupported) {
+                        String downConf = conf.replace("sf_append_deadline_millis=5000;",
+                                "initial_connect_retry=async;sf_append_deadline_millis=200;close_flush_timeout_millis=0;");
+                        QwpWebSocketSender senderDown = (QwpWebSocketSender) Sender.fromConfig(downConf);
+                        try {
+                            Assert.assertTrue(senderDown.getCursorEngineForTesting()
+                                    .isRecoveredOrphanTailBarrierPending());
+                            writeRows(senderDown, "t_down", 15_000, 1);
+                            assertBackpressured(senderDown::flush);
+                            senderDown.reset();
+                            senderDown.close();
+                        } finally {
+                            closeQuietly(senderDown);
+                        }
+                    }
+
+                    // Session 2 (identical 260k cap): server ACKs filler 0 so Segment 0 trims,
+                    // while deferring rejection on filler 1 so earlier commits stay unacked and
+                    // recoveredOrphanTipFsn cannot retire. Session 2 appends C_next into the
+                    // freed budget, halts on filler 1, and closes.
+                    TxnServer s2Handler = new TxnServer();
+                    s2Handler.isDeferringRejection = true;
+                    s2Handler.rejectAtFrame = 2;
+                    try (TestWebSocketServer s2 = start(s2Handler, OUTAGE_SPLIT_CAP, port, true)) {
+                        QwpWebSocketSender sender2 = (QwpWebSocketSender) Sender.fromConfig(conf);
+                        try {
+                            Assert.assertTrue("filler 1 must reach server before Session 2 appends",
+                                    s2Handler.awaitDeferredRejection());
+                            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                            while (sender2.getCursorEngineForTesting().getRingForTesting().liveSegmentCount() >= 4) {
+                                if (System.nanoTime() > deadline) {
+                                    Assert.fail("Segment 0 never trimmed after filler 0 was acked");
+                                }
+                                Thread.sleep(5);
+                            }
+                            Assert.assertTrue("recovered orphan tail must stay unretired while filler 1 is unacked",
+                                    sender2.getCursorEngineForTesting().isRecoveredOrphanTailBarrierPending());
+
+                            writeRows(sender2, "t_next", 20_000, 1);
+                            sender2.flush();
+                            Assert.assertFalse("Session 2 must publish [R] barrier before C_next",
+                                    sender2.getCursorEngineForTesting().isRecoveredOrphanTailBarrierPending());
+
+                            s2Handler.sendDeferredRejection();
+                            awaitTerminalError(sender2);
+                            assertSecurityError(sender2::close);
+                        } finally {
+                            closeQuietly(sender2);
+                        }
+                    }
+
+                    // Session 3 accepts everything: only remaining fillers (fillers - 1) and C_next commit.
+                    TxnServer phase3 = new TxnServer();
+                    try (TestWebSocketServer s3 = start(phase3, OUTAGE_SPLIT_CAP, port, isPhase3RollbackSupported)) {
+                        try (QwpWebSocketSender recovered = (QwpWebSocketSender) Sender.fromConfig(conf)) {
+                            Assert.assertTrue(recovered.drain(5_000));
+                        }
+                    }
+                    String label = "phase3Rollback=" + isPhase3RollbackSupported;
+                    Assert.assertEquals(label, fillers, phase3.committedFrames().size());
+                    for (TxnFrame f : phase3.committedFrames()) {
+                        Assert.assertTrue(label + " deferred frame must not commit: " + phase3.frames, f.isCommit());
+                    }
+                } finally {
+                    TestUtils.removeTmpDirRec(sfDir);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testHaltedClosePreservesLocalDurabilityErrorWhenTerminalAlreadySurfaced() throws Exception {
+        for (boolean isCustomErrorHandler : new boolean[]{false, true}) {
+            assertMemoryLeak(() -> {
+                String sfDir = TestUtils.createTmpDir("qwp-halted-durability-");
+                try {
+                    TxnServer h = new TxnServer();
+                    h.isDeferringRejection = true;
+                    h.rejectAtFrame = 1;
+                    try (TestWebSocketServer server = start(h, CAP)) {
+                        server.setRollbackSupported(true);
+                        String mode = isCustomErrorHandler ? "transaction=strict;" : "transaction=on;";
+                        String conf = conf(server)
+                                + mode + "sf_dir=" + sfDir + ";sender_id=slot1;"
+                                + "sf_durability=periodic;sf_sync_interval_millis=60000;"
+                                + "close_flush_timeout_millis=100;"
+                                + "auto_flush_bytes=off;auto_flush_rows=10;auto_flush_interval=off;"
+                                + "sf_max_segment_bytes=64k;sf_max_total_bytes=384k;";
+                        CountDownLatch delivered = new CountDownLatch(1);
+                        QwpWebSocketSender s = isCustomErrorHandler
+                                ? (QwpWebSocketSender) Sender.builder(conf)
+                                        .errorHandler(err -> {
+                                            if (err.getAppliedPolicy() == SenderError.Policy.TERMINAL) {
+                                                delivered.countDown();
+                                            }
+                                        })
+                                        .build()
+                                : (QwpWebSocketSender) Sender.fromConfig(conf);
+                        try {
+                            // Frame 0 is an unacked commit so drainOnClose() enters its loop and throws
+                            // alreadyOwnedByUser after Step 1 already captured the local durability error.
+                            writeRows(s, "t_commit", 0, 1);
+                            s.flush();
+                            Assert.assertTrue(h.awaitDeferredRejection());
+                            writeRows(s, "t_rolled_back", 100, 10);
+                            h.sendDeferredRejection();
+                            if (isCustomErrorHandler) {
+                                Assert.assertTrue(delivered.await(5, TimeUnit.SECONDS));
+                            }
+                            awaitTerminalError(s);
+
+                            if (!isCustomErrorHandler) {
+                                assertSecurityError(s::rollback);
+                                Assert.assertTrue(s.hasPendingRollbackForTesting());
+                            }
+
+                            s.getCursorEngineForTesting().getRingForTesting().recordDurabilityFailureForTesting(
+                                    new MmapSegmentException("injected periodic disk fault"));
+                            try {
+                                s.close();
+                                Assert.fail("close() must surface local durability error even when terminal was owned"
+                                        + " [customHandler=" + isCustomErrorHandler + ']');
+                            } catch (LineSenderException expected) {
+                                TestUtils.assertContains(expected.getMessage(), "cursor SF append failed");
+                                Assert.assertNotNull(expected.getCause());
+                                TestUtils.assertContains(expected.getCause().getMessage(),
+                                        "injected periodic disk fault");
+                                Assert.assertEquals("owned terminal error must not be attached as suppressed",
+                                        0, expected.getSuppressed().length);
+                            }
+                        } finally {
+                            closeQuietly(s);
+                        }
+                    }
+                } finally {
+                    TestUtils.removeTmpDirRec(sfDir);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testHaltedNonStrictSplitCloseAbortsOnFirstUnfittingFrame() throws Exception {
+        assertMemoryLeak(() -> {
+            String sfDir = TestUtils.createTmpDir("qwp-halted-split-close-");
+            try {
+                int port = TestPorts.findUnusedPort();
+                TxnServer before = new TxnServer();
+                TxnServer rejector = new TxnServer();
+                rejector.rejectAtFrame = 1;
+                TestWebSocketServer revived = null;
+                String conf = "ws::addr=localhost:" + port
+                        + ";reconnect_initial_backoff_millis=10;reconnect_max_backoff_millis=50;"
+                        + "close_flush_timeout_millis=0;transaction=off;"
+                        + "sf_dir=" + sfDir + ";sender_id=slot1;"
+                        + "auto_flush_bytes=off;auto_flush_rows=100;auto_flush_interval=off;"
+                        + "sf_max_segment_bytes=64k;sf_max_total_bytes=260k;"
+                        + "sf_append_deadline_millis=5000;";
+                try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, true)) {
+                    QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(conf);
+                    try {
+                        first.close();
+                        fillFourSegmentRingDuringOutage(s);
+                        // Leave 200..320 raw bytes in segment 3: solo "a" (450 raw B) cannot fit,
+                        // whereas solo "b" (150 raw B) would fit if a halted split failed to abort.
+                        String bigPad = TestUtils.repeat("p", 500);
+                        while (rawBytesRemaining(s) > 800) {
+                            s.table("t_pad").longColumn("v", 1L).stringColumn("s", bigPad).atNow();
+                            s.flush();
+                        }
+                        while (rawBytesRemaining(s) > 320) {
+                            s.table("t_pad").longColumn("v", 2L).stringColumn("s", "").atNow();
+                            s.flush();
+                        }
+                        long remaining = rawBytesRemaining(s);
+                        Assert.assertTrue("expected 200..320 raw bytes left, got " + remaining,
+                                remaining >= 200 && remaining <= 320);
+
+                        s.table("a").longColumn("v", 1L).stringColumn("s", TestUtils.repeat("a", 400)).atNow();
+                        s.table("b").longColumn("v", 2L).stringColumn("s", TestUtils.repeat("b", 100)).atNow();
+
+                        revived = start(rejector, OUTAGE_SPLIT_CAP, port, true);
+                        Assert.assertTrue(rejector.awaitFrames(1));
+                        awaitTerminalError(s);
+                        // Combined "a"+"b" (570 B) > 500 B forces flushPendingRowsSplit() into
+                        // solo "a" (442 B <= 500 B) and solo "b" (142 B <= 500 B).
+                        s.applyServerBatchSizeLimit(500);
+
+                        CursorSendEngine engine = s.getCursorEngineForTesting();
+                        long publishedBeforeClose = engine.publishedFsn();
+                        assertSecurityError(s::close);
+                        Assert.assertEquals(
+                                "halted split close must abort on first unfitting frame without appending later table",
+                                publishedBeforeClose, engine.publishedFsn());
+                    } finally {
+                        closeQuietly(s);
+                    }
+                } finally {
+                    if (revived != null) {
+                        revived.close();
+                    }
+                }
+            } finally {
+                TestUtils.removeTmpDirRec(sfDir);
+            }
+        });
+    }
+
+    @Test
+    public void testHaltedSenderCloseOnFullRingDoesNotStall() throws Exception {
+        String[] durabilityModes = {"", "sf_durability=periodic;sf_sync_interval_millis=60000;"};
+        for (String durability : durabilityModes) {
+            for (String mode : new String[]{"transaction=on;", "transaction=strict;"}) {
+                assertMemoryLeak(() -> {
+                    String sfDir = TestUtils.createTmpDir("qwp-halted-full-ring-");
+                    try {
+                        int port = TestPorts.findUnusedPort();
+                        TxnServer before = new TxnServer();
+                        TxnServer rejector = new TxnServer();
+                        rejector.rejectAtFrame = 1;
+                        TestWebSocketServer revived = null;
+                        int fillers;
+                        String conf = "ws::addr=localhost:" + port
+                                + ";reconnect_initial_backoff_millis=10;reconnect_max_backoff_millis=50;"
+                                + "close_flush_timeout_millis=5000;"
+                                + mode
+                                + durability
+                                + "sf_dir=" + sfDir + ";sender_id=slot1;"
+                                + "auto_flush_bytes=off;auto_flush_rows=10;auto_flush_interval=off;"
+                                + "sf_max_segment_bytes=64k;sf_max_total_bytes=260k;"
+                                + "sf_append_deadline_millis=10000;";
+                        try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, true)) {
+                            QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(conf);
+                            try {
+                                first.close();
+                                fillers = fillFourSegmentRingDuringOutage(s);
+                                packDeferredFramesLeavingRawBytes(s, 19);
+                                writeRows(s, "t_rolled_back", 10_000, 5);
+
+                                revived = start(rejector, OUTAGE_SPLIT_CAP, port, true);
+                                Assert.assertTrue(rejector.awaitFrames(1));
+                                awaitTerminalError(s);
+
+                                if ("transaction=on;".equals(mode)) {
+                                    assertSecurityError(s::rollback);
+                                    Assert.assertEquals(0L, s.getPendingBytes());
+                                    Assert.assertTrue(s.hasPendingRollbackForTesting());
+                                }
+                                long closeStart = System.nanoTime();
+                                if ("transaction=on;".equals(mode)) {
+                                    s.close();
+                                } else {
+                                    assertSecurityError(s::close);
+                                }
+                                long closeMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closeStart);
+                                Assert.assertTrue(mode + durability
+                                                + " close() must not stall on a full ring when halted; took "
+                                                + closeMillis + " ms",
+                                        closeMillis < 5_000L);
+                                Assert.assertTrue(mode + durability
+                                                + " deferred state must remain when full ring skips [R]",
+                                        s.hasDeferredMessagesForTesting());
+                            } finally {
+                                closeQuietly(s);
+                            }
+                        } finally {
+                            if (revived != null) {
+                                revived.close();
+                            }
+                        }
+
+                        TxnServer phase2 = new TxnServer();
+                        try (TestWebSocketServer s2 = start(phase2, OUTAGE_SPLIT_CAP, port, true)) {
+                            try (QwpWebSocketSender recovered = (QwpWebSocketSender) Sender.fromConfig(conf)) {
+                                Assert.assertTrue(recovered.drain(5_000));
+                            }
+                        }
+                        Assert.assertEquals(mode + durability, TestUtils.repeat("C", fillers), frameKinds(phase2));
+                        Assert.assertEquals(mode + durability, fillers, phase2.committedFrames().size());
+                    } finally {
+                        TestUtils.removeTmpDirRec(sfDir);
+                    }
+                });
+            }
+        }
+    }
+
+    @Test
+    public void testHaltedSenderCloseRotatesAfterPeriodicSyncToWriteRollbackBarrier() throws Exception {
+        // When a halted sender's active segment has < 20 raw bytes left under periodic sync
+        // and the ring still has segment budget, close() waits for the manager's durability
+        // barrier, rotates, and writes [R] so a Session 2 append cannot resurrect the tail.
+        assertMemoryLeak(() -> {
+            String sfDir = TestUtils.createTmpDir("qwp-halted-periodic-rot-");
+            try {
+                int port = TestPorts.findUnusedPort();
+                TxnServer before = new TxnServer();
+                TxnServer rejector = new TxnServer();
+                rejector.rejectAtFrame = 1;
+                TestWebSocketServer revived = null;
+                int fillers;
+                String conf = "ws::addr=localhost:" + port
+                        + ";reconnect_initial_backoff_millis=10;reconnect_max_backoff_millis=50;"
+                        + "close_flush_timeout_millis=5000;transaction=on;"
+                        + "sf_dir=" + sfDir + ";sender_id=slot1;"
+                        + "sf_durability=periodic;sf_sync_interval_millis=60000;"
+                        + "auto_flush_bytes=off;auto_flush_rows=10;auto_flush_interval=off;"
+                        + "sf_max_segment_bytes=64k;sf_max_total_bytes=384k;"
+                        + "sf_append_deadline_millis=5000;";
+                try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, true)) {
+                    QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(conf);
+                    try {
+                        first.close();
+                        fillers = fillFourSegmentRingDuringOutage(s);
+                        // Quiesce any lingering syncRequested from rotating into segment 3: run two
+                        // worker passes (pass 1 finishes any in-flight seg2 cleanup; pass 2 runs
+                        // servicePeriodicSync if syncRequested remained true) so syncRequested is
+                        // guaranteed false and the worker parks for 60 s before we pack deferred frames.
+                        SegmentManager mgr = s.getCursorEngineForTesting().getManagerForTesting();
+                        CountDownLatch settled = new CountDownLatch(2);
+                        mgr.setBeforeTrimSyncHook(() -> {
+                            if (settled.getCount() > 1) {
+                                mgr.wakeWorker();
+                            } else {
+                                mgr.setBeforeTrimSyncHook(null);
+                            }
+                            settled.countDown();
+                        });
+                        mgr.wakeWorker();
+                        Assert.assertTrue("periodic sync worker never settled segment 3",
+                                settled.await(5, TimeUnit.SECONDS));
+
+                        packDeferredFramesLeavingRawBytes(s, 19);
+                        writeRows(s, "t_rolled_back", 10_000, 5);
+
+                        revived = start(rejector, OUTAGE_SPLIT_CAP, port, true);
+                        Assert.assertTrue(rejector.awaitFrames(1));
+                        awaitTerminalError(s);
+
+                        assertSecurityError(s::rollback);
+                        Assert.assertTrue(s.hasPendingRollbackForTesting());
+                        Assert.assertFalse("active segment must require periodic sync before rotation",
+                                s.getCursorEngineForTesting().activeSegment().isPublishedDurable());
+                        s.close();
+                        Assert.assertFalse("Session 1 close() must have rotated and written [R]",
+                                s.hasDeferredMessagesForTesting());
+                    } finally {
+                        closeQuietly(s);
+                    }
+                } finally {
+                    if (revived != null) {
+                        revived.close();
+                    }
+                }
+
+                assertSession2AppendAndSession3ReplayCommitsOnly(
+                        conf, port, OUTAGE_SPLIT_CAP, true, true, fillers + 1, "periodic-rot");
+            } finally {
+                TestUtils.removeTmpDirRec(sfDir);
+            }
+        });
+    }
+
+    @Test
+    public void testHaltedSenderCloseWritesRollbackBarrierForMultiSessionReplay() throws Exception {
+        // When an unacked commit precedes discarded deferred frames on a halted sender with free
+        // ring space, close() still writes [R] non-blockingly so a Session 2 append before ACK
+        // cannot erase the orphan-tail boundary and resurrect the discarded rows in Session 3.
+        for (boolean isSession1RollbackSupported : new boolean[]{true, false}) {
+            for (boolean isPhase3RollbackSupported : new boolean[]{true, false}) {
+                assertMultiSessionBarrier("transaction=strict;", false, "none",
+                        isSession1RollbackSupported, isPhase3RollbackSupported);
+                assertMultiSessionBarrier("transaction=strict;", true, "none",
+                        isSession1RollbackSupported, isPhase3RollbackSupported);
+                assertMultiSessionBarrier("transaction=on;", false, "rollback",
+                        isSession1RollbackSupported, isPhase3RollbackSupported);
+                if (isSession1RollbackSupported) {
+                    assertMultiSessionBarrier("transaction=on;", false, "reset",
+                            true, isPhase3RollbackSupported);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testInterruptedCloseDuringStep1StillStopsLoopAndRestoresInterrupt() throws Exception {
+        assertMemoryLeak(() -> {
+            String sfDir = TestUtils.createTmpDir("qwp-close-step1-interrupt-");
+            try {
+                int port = TestPorts.findUnusedPort();
+                TxnServer h = new TxnServer();
+                try (TestWebSocketServer server = start(h, CAP, port, true)) {
+                    QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(
+                            haltedSfConf(port, sfDir, "slot1", "transaction=strict;", 2)
+                                    + "close_flush_timeout_millis=0;");
+                    try {
+                        writeRows(s, "t", 0, 1);
+                        s.flush();
+                        Assert.assertTrue(s.drain(5_000));
+                        // Deliver an interrupt after close0() begins (past close()'s entry clear)
+                        // with close_flush_timeout_millis=0 so drainOnClose() does not run.
+                        s.setCloseStartedHook(() -> Thread.currentThread().interrupt());
+                        s.close();
+                        Assert.assertTrue("interrupt status must be restored on close() return",
+                                Thread.interrupted());
+                        Assert.assertTrue("cursorSendLoop.close() must stop cleanly and release slot lock",
+                                s.isSlotLockReleased());
+                    } finally {
+                        Thread.interrupted();
+                        closeQuietly(s);
+                    }
+                }
+            } finally {
+                TestUtils.removeTmpDirRec(sfDir);
+            }
+        });
+    }
+
+    @Test
+    public void testLiveNonRollbackCloseWithUnackedCommitHandlesFullRingDrainAndMemoryMode() throws Exception {
+        // 1) Live !serverRollbackEnabled disk sender on a cap-full ring must append [R]
+        //    non-blockingly (never stalling or throwing backpressure in close()).
+        for (String mode : new String[]{"transaction=strict;", "transaction=on;"}) {
+            assertMemoryLeak(() -> {
+                String sfDir = TestUtils.createTmpDir("qwp-live-norb-full-");
+                try {
+                    int port = TestPorts.findUnusedPort();
+                    TxnServer before = new TxnServer();
+                    long deadlineMs = "transaction=strict;".equals(mode) ? 10_000L : 3_000L;
+                    long maxCloseMillis = "transaction=strict;".equals(mode) ? 5_000L : 2_500L;
+                    String conf = "ws::addr=localhost:" + port
+                            + ";reconnect_initial_backoff_millis=10;reconnect_max_backoff_millis=50;"
+                            + "close_flush_timeout_millis=0;"
+                            + mode
+                            + "sf_dir=" + sfDir + ";sender_id=slot1;"
+                            + "auto_flush_bytes=off;auto_flush_rows=10;auto_flush_interval=off;"
+                            + "sf_max_segment_bytes=64k;sf_max_total_bytes=260k;"
+                            + "sf_append_deadline_millis=" + deadlineMs + ";";
+                    try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, false)) {
+                        QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(conf);
+                        try {
+                            first.close();
+                            fillFourSegmentRingDuringOutage(s);
+                            packDeferredFramesLeavingRawBytes(s, 19);
+                            writeRows(s, "t_rolled_back", 10_000, 5);
+                            if ("transaction=on;".equals(mode)) {
+                                assertBackpressured(s::rollback);
+                                Assert.assertTrue(s.hasPendingRollbackForTesting());
+                            }
+                            long closeStart = System.nanoTime();
+                            s.close();
+                            long closeMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closeStart);
+                            Assert.assertTrue(mode + " live !serverRollbackEnabled full-ring close must not stall: "
+                                    + closeMillis + " ms", closeMillis < maxCloseMillis);
+                            Assert.assertTrue(mode, s.hasDeferredMessagesForTesting());
+                        } finally {
+                            closeQuietly(s);
+                        }
+                    }
+                } finally {
+                    TestUtils.removeTmpDirRec(sfDir);
+                }
+            });
+        }
+
+        // 2) Live !serverRollbackEnabled disk sender with free ring space appends [R] without
+        //    advancing lastCommitBoundaryFsn, so drainOnClose targets the last real commit FSN
+        //    rather than [R] (both strict close and pending rollback completion).
+        for (String mode : new String[]{"transaction=strict;", "transaction=on;"}) {
+            assertMemoryLeak(() -> {
+                String sfDir = TestUtils.createTmpDir("qwp-live-norb-drain-");
+                try {
+                    int port = TestPorts.findUnusedPort();
+                    TxnServer before = new TxnServer();
+                    TestWebSocketServer revived = null;
+                    long expectedTargetFsn;
+                    String conf = "ws::addr=localhost:" + port
+                            + ";reconnect_initial_backoff_millis=10;reconnect_max_backoff_millis=50;"
+                            + "close_flush_timeout_millis=50;"
+                            + mode
+                            + "sf_dir=" + sfDir + ";sender_id=slot1;"
+                            + "auto_flush_bytes=off;auto_flush_rows=10;auto_flush_interval=off;"
+                            + "sf_max_segment_bytes=64k;sf_max_total_bytes=260k;"
+                            + "sf_append_deadline_millis=200;";
+                    try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, false)) {
+                        QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(conf);
+                        try {
+                            first.close();
+                            if ("transaction=strict;".equals(mode)) {
+                                writeRows(s, "t_commit", 0, 1);
+                                expectedTargetFsn = s.flushAndGetSequence();
+                                writeRows(s, "t_discarded", 10, 20);
+                            } else {
+                                int fillers = fillFourSegmentRingDuringOutage(s);
+                                expectedTargetFsn = fillers - 1L;
+                                packDeferredFramesLeavingRawBytes(s, 19);
+                                writeRows(s, "t_rolled_back", 10_000, 5);
+                                assertBackpressured(s::rollback);
+                                Assert.assertTrue(s.hasPendingRollbackForTesting());
+
+                                // ACK filler 0 so Segment 0 trims and close() can append [R], while
+                                // leaving fillers 1..N-1 unacked so hasDiskBarrierNeed stays true.
+                                TxnServer partial = new TxnServer();
+                                partial.maxAckFrames = 1;
+                                revived = start(partial, OUTAGE_SPLIT_CAP, port, false);
+                                Assert.assertTrue(partial.awaitFrames(1));
+                                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                                while (s.getCursorEngineForTesting().getRingForTesting().liveSegmentCount() >= 4) {
+                                    if (System.nanoTime() > deadline) {
+                                        Assert.fail("Segment 0 never trimmed");
+                                    }
+                                    Thread.sleep(5);
+                                }
+                                revived.close();
+                                revived = null;
+                            }
+                            CursorSendEngine engine = s.getCursorEngineForTesting();
+                            long publishedBeforeClose = engine.publishedFsn();
+                            try {
+                                s.close();
+                                Assert.fail(mode + " expected drain timeout");
+                            } catch (LineSenderException expected) {
+                                TestUtils.assertContains(expected.getMessage(),
+                                        "targetFsn=" + expectedTargetFsn + ",");
+                            }
+                            Assert.assertEquals(mode + " close() must append on-disk [R] barrier",
+                                    publishedBeforeClose + 1L, engine.publishedFsn());
+                        } finally {
+                            closeQuietly(s);
+                        }
+                    } finally {
+                        if (revived != null) {
+                            revived.close();
+                        }
+                    }
+                    if ("transaction=strict;".equals(mode)) {
+                        Assert.assertEquals(MmapSegment.VERSION_ROLLBACK,
+                                readOnlySegmentVersion(new File(sfDir, "slot1")));
+                    }
+                } finally {
+                    TestUtils.removeTmpDirRec(sfDir);
+                }
+            });
+        }
+
+        // 3) Memory mode (!serverRollbackEnabled, sfDir == null) must not append [R] on close().
+        assertMemoryLeak(() -> {
+            int port = TestPorts.findUnusedPort();
+            TxnServer before = new TxnServer();
+            try (TestWebSocketServer first = start(before, CAP, port, false)) {
+                QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(
+                        "ws::addr=localhost:" + port + ";transaction=strict;auto_flush_rows=2;"
+                                + "auto_flush_bytes=off;auto_flush_interval=off;close_flush_timeout_millis=0;");
+                try {
+                    first.close();
+                    writeRows(s, "t_commit", 0, 1);
+                    s.flush();
+                    writeRows(s, "t_discarded", 10, 4);
+                    CursorSendEngine engine = s.getCursorEngineForTesting();
+                    long publishedBeforeClose = engine.publishedFsn();
+                    s.close();
+                    Assert.assertEquals("memory mode !serverRollbackEnabled must not append [R]",
+                            publishedBeforeClose, engine.publishedFsn());
+                } finally {
+                    closeQuietly(s);
+                }
+            }
+        });
+
+        // 4) Disk mode (!serverRollbackEnabled) with all prior commits already acknowledged
+        //    (ackedFsn == lastCommitBoundaryFsn >= 0) must not append an unnecessary [R].
+        assertMemoryLeak(() -> {
+            String sfDir = TestUtils.createTmpDir("qwp-live-norb-acked-");
+            try {
+                int port = TestPorts.findUnusedPort();
+                TxnServer h = new TxnServer();
+                try (TestWebSocketServer server = start(h, CAP, port, false)) {
+                    QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(
+                            "ws::addr=localhost:" + port + ";transaction=strict;sf_dir=" + sfDir
+                                    + ";sender_id=slot1;auto_flush_rows=2;auto_flush_bytes=off;"
+                                    + "auto_flush_interval=off;close_flush_timeout_millis=0;");
+                    try {
+                        writeRows(s, "t_commit", 0, 1);
+                        long commitFsn = s.flushAndGetSequence();
+                        Assert.assertTrue(s.drain(5_000));
+                        Assert.assertEquals(commitFsn, s.getCursorEngineForTesting().ackedFsn());
+
+                        writeRows(s, "t_discarded", 10, 4);
+                        CursorSendEngine engine = s.getCursorEngineForTesting();
+                        long publishedBeforeClose = engine.publishedFsn();
+                        s.close();
+                        Assert.assertEquals("acked commit on legacy server must not trigger [R]",
+                                publishedBeforeClose, engine.publishedFsn());
+                        Assert.assertEquals(MmapSegment.VERSION,
+                                readOnlySegmentVersion(new File(sfDir, "slot1")));
+                    } finally {
+                        closeQuietly(s);
+                    }
+                }
+            } finally {
+                TestUtils.removeTmpDirRec(sfDir);
+            }
+        });
+    }
+
+    @Test
+    public void testLiveNonStrictCloseOnFullRingStillBlocksUntilAppendDeadline() throws Exception {
+        assertMemoryLeak(() -> {
+            String sfDir = TestUtils.createTmpDir("qwp-live-nonstrict-full-");
+            try {
+                int port = TestPorts.findUnusedPort();
+                TxnServer before = new TxnServer();
+                String conf = "ws::addr=localhost:" + port
+                        + ";reconnect_initial_backoff_millis=10;reconnect_max_backoff_millis=50;"
+                        + "close_flush_timeout_millis=0;transaction=off;"
+                        + "sf_dir=" + sfDir + ";sender_id=slot1;"
+                        + "auto_flush_bytes=off;auto_flush_rows=10;auto_flush_interval=off;"
+                        + "sf_max_segment_bytes=64k;sf_max_total_bytes=260k;"
+                        + "sf_append_deadline_millis=250;";
+                try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, true)) {
+                    QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(conf);
+                    try {
+                        first.close();
+                        fillFourSegmentRingDuringOutage(s);
+                        // Pack committed rows into segment 3 until <= 80 bytes remain so a buffered
+                        // row on close() must rotate against the full 260k cap.
+                        String pad = TestUtils.repeat("p", 500);
+                        while (rawBytesRemaining(s) > 1_000) {
+                            s.table("t_pad").longColumn("v", 1L).stringColumn("s", pad).atNow();
+                            s.flush();
+                        }
+                        while (rawBytesRemaining(s) > 80) {
+                            s.table("t_pad").longColumn("v", 2L).stringColumn("s", "").atNow();
+                            s.flush();
+                        }
+                        writeRows(s, "t_live_close", 10_000, 1);
+
+                        long closeStart = System.nanoTime();
+                        assertBackpressured(s::close);
+                        long closeMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closeStart);
+                        Assert.assertTrue("live non-strict close must wait out sf_append_deadline_millis"
+                                + " [closeMillis=" + closeMillis + ']', closeMillis >= 200L);
+                    } finally {
+                        closeQuietly(s);
+                    }
+                }
+            } finally {
+                TestUtils.removeTmpDirRec(sfDir);
+            }
+        });
+    }
+
+    @Test
+    public void testPooledRollbackOnHaltedSenderNeverCommitsOnReplay() throws Exception {
+        for (String mode : new String[]{"transaction=on;", "transaction=strict;"}) {
+            assertPooledHaltedCloseNeverCommits(mode, true);
+        }
+    }
+
+    @Test
+    public void testPooledStrictCloseOnFullRingWhenHaltedDoesNotStall() throws Exception {
+        assertMemoryLeak(() -> {
+            String sfDir = TestUtils.createTmpDir("qwp-halted-pool-full-");
+            try {
+                int port = TestPorts.findUnusedPort();
+                TxnServer before = new TxnServer();
+                TxnServer rejector = new TxnServer();
+                rejector.rejectAtFrame = 1;
+                TestWebSocketServer revived = null;
+                int fillers;
+                String baseConf = "ws::addr=localhost:" + port
+                        + ";reconnect_initial_backoff_millis=10;reconnect_max_backoff_millis=50;"
+                        + "close_flush_timeout_millis=5000;transaction=strict;"
+                        + "sf_dir=" + sfDir + ";"
+                        + "auto_flush_bytes=off;auto_flush_rows=10;auto_flush_interval=off;"
+                        + "sf_max_segment_bytes=64k;sf_max_total_bytes=260k;"
+                        + "sf_append_deadline_millis=10000;";
+                try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, true)) {
+                    try (QuestDB db = QuestDB.connect(baseConf + "sender_id=pool;sender_pool_max=1;query_pool_min=0;")) {
+                        Sender lease = db.borrowSender();
+                        try {
+                            QwpWebSocketSender ws = (QwpWebSocketSender) ((PooledSender) lease).getDelegateForTesting();
+                            first.close();
+                            fillers = fillFourSegmentRingDuringOutage(ws);
+                            packDeferredFramesLeavingRawBytes(ws, 19);
+                            writeRows(lease, "t_rolled_back", 10_000, 5);
+
+                            revived = start(rejector, OUTAGE_SPLIT_CAP, port, true);
+                            Assert.assertTrue(rejector.awaitFrames(1));
+                            awaitTerminalError(ws);
+
+                            long closeStart = System.nanoTime();
+                            assertSecurityError(lease::close);
+                            long closeMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closeStart);
+                            Assert.assertTrue("pooled strict close() must not stall on a full ring when halted; took "
+                                    + closeMillis + " ms", closeMillis < 5_000L);
+                            Assert.assertEquals(0L, ws.getPendingBytes());
+                            Assert.assertTrue(ws.hasDeferredMessagesForTesting());
+                        } finally {
+                            closeQuietly(lease);
+                        }
+                    }
+                } finally {
+                    if (revived != null) {
+                        revived.close();
+                    }
+                }
+
+                TxnServer phase2 = new TxnServer();
+                try (TestWebSocketServer s2 = start(phase2, OUTAGE_SPLIT_CAP, port, true)) {
+                    try (QwpWebSocketSender recovered = (QwpWebSocketSender) Sender.fromConfig(
+                            baseConf + "sender_id=pool-0;")) {
+                        Assert.assertTrue(recovered.drain(5_000));
+                    }
+                }
+                Assert.assertEquals(TestUtils.repeat("C", fillers), frameKinds(phase2));
+                Assert.assertEquals(fillers, phase2.committedFrames().size());
+            } finally {
+                TestUtils.removeTmpDirRec(sfDir);
+            }
+        });
+    }
+
+    @Test
+    public void testPooledStrictCloseOnHaltedSenderDiscardsWithoutDuplicateWarning() throws Exception {
+        assertPooledHaltedCloseNeverCommits("transaction=strict;", false);
+    }
+
+    @Test
+    public void testRecoveredUnackedCommitWithNewDeferredTailWritesDiskRollbackBarrier() throws Exception {
+        // Session 1 leaves an unacked commit C0; Session 2 reopens on a non-rollback server
+        // (lastCommitBoundaryFsn == -1, recoveredCommitBoundaryFsn == 0 > ackedFsn == -1),
+        // writes only deferred frames D1, D2, halts, and closes. hasDiskBarrierNeed must see
+        // recoveredCommitBoundaryFsn() and write [R] so Session 3's C_next cannot resurrect D1, D2.
+        for (String mode : new String[]{"transaction=on;", "transaction=strict;"}) {
+            assertMemoryLeak(() -> {
+                String sfDir = TestUtils.createTmpDir("qwp-recovered-commit-barrier-");
+                try {
+                    int port = TestPorts.findUnusedPort();
+                    String conf = haltedSfConf(port, sfDir, "slot1", mode, 2);
+
+                    // Session 1: write C0, halt on rejection, close.
+                    TxnServer s1Handler = new TxnServer();
+                    s1Handler.isDeferringRejection = true;
+                    s1Handler.rejectAtFrame = 1;
+                    try (TestWebSocketServer s1 = start(s1Handler, CAP, port, false)) {
+                        QwpWebSocketSender sender1 = (QwpWebSocketSender) Sender.fromConfig(conf);
+                        try {
+                            writeRows(sender1, "t_committed_0", 0, 1);
+                            sender1.flush();
+                            Assert.assertTrue(s1Handler.awaitDeferredRejection());
+                            s1Handler.sendDeferredRejection();
+                            awaitTerminalError(sender1);
+                            assertSecurityError(sender1::close);
+                        } finally {
+                            closeQuietly(sender1);
+                        }
+                    }
+
+                    // Session 2: reopen with recovered unacked C0, write only deferred frames, halt, close.
+                    TxnServer s2Handler = new TxnServer();
+                    s2Handler.isDeferringRejection = true;
+                    s2Handler.rejectAtFrame = 1;
+                    try (TestWebSocketServer s2 = start(s2Handler, CAP, port, false)) {
+                        QwpWebSocketSender sender2 = (QwpWebSocketSender) Sender.fromConfig(conf);
+                        try {
+                            writeRows(sender2, "t_discarded", 10, 4);
+                            Assert.assertTrue(s2Handler.awaitDeferredRejection());
+                            s2Handler.sendDeferredRejection();
+                            awaitTerminalError(sender2);
+                            if ("transaction=on;".equals(mode)) {
+                                assertSecurityError(sender2::rollback);
+                                sender2.close();
+                            } else {
+                                assertSecurityError(sender2::close);
+                            }
+                        } finally {
+                            closeQuietly(sender2);
+                        }
+                    }
+                    Assert.assertEquals(mode + " Session 2 must write on-disk [R] barrier",
+                            MmapSegment.VERSION_ROLLBACK, readOnlySegmentVersion(new File(sfDir, "slot1")));
+
+                    assertSession2AppendAndSession3ReplayCommitsOnly(conf, port, CAP, false, false, 2, mode);
+                } finally {
+                    TestUtils.removeTmpDirRec(sfDir);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testResetOnHaltedSenderNeverCommitsOnReplay() throws Exception {
+        assertDiscardOnHaltedSenderNeverCommitsOnReplay(false, true);
+    }
+
+    @Test
+    public void testRollbackOnHaltedSenderDiscardsBufferedOnlyRows() throws Exception {
+        assertMemoryLeak(() -> {
+            String sfDir = TestUtils.createTmpDir("qwp-halted-buf-only-");
+            try {
+                int port = TestPorts.findUnusedPort();
+                TxnServer first = new TxnServer();
+                first.isDeferringRejection = true;
+                first.rejectAtFrame = 1;
+                try (TestWebSocketServer s1 = start(first, CAP, port, true);
+                     QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(
+                             haltedSfConf(port, sfDir, "slot1", "transaction=on;", 100))) {
+                    writeRows(s, "t_first", 0, 1);
+                    s.flush();
+                    writeRows(s, "t_discarded", 10, 1);
+                    Assert.assertTrue(s.getPendingBytes() > 0);
+                    Assert.assertTrue(first.awaitDeferredRejection());
+                    first.sendDeferredRejection();
+                    awaitTerminalError(s);
+
+                    assertSecurityError(s::rollback);
+                    Assert.assertEquals(0L, s.getPendingBytes());
+                    Assert.assertFalse(s.hasPendingRollbackForTesting());
+                }
+
+                TxnServer second = new TxnServer();
+                try (TestWebSocketServer s2 = start(second, CAP, port, true)) {
+                    try (QwpWebSocketSender recovered = (QwpWebSocketSender) Sender.fromConfig(
+                            haltedSfConf(port, sfDir, "slot1", "transaction=on;", 100))) {
+                        Assert.assertTrue(recovered.drain(5_000));
+                    }
+                }
+                Assert.assertEquals("C", frameKinds(second));
+                Assert.assertEquals(1, second.committedFrames().size());
+            } finally {
+                TestUtils.removeTmpDirRec(sfDir);
+            }
+        });
+    }
+
+    @Test
+    public void testRollbackOnHaltedSenderNeverCommitsOnReplay() throws Exception {
+        for (boolean isServerRollbackSupported : new boolean[]{true, false}) {
+            assertDiscardOnHaltedSenderNeverCommitsOnReplay(true, isServerRollbackSupported);
+        }
+    }
+
+    @Test
+    public void testStrictCloseOnFullRingDuringOutageReportsBackpressure() throws Exception {
+        for (int closeTimeoutMillis : new int[]{0, 100}) {
+            assertMemoryLeak(() -> {
+                int port = TestPorts.findUnusedPort();
+                TxnServer before = new TxnServer();
+                try (TestWebSocketServer first = start(before, OUTAGE_SPLIT_CAP, port, true)) {
+                    QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(
+                            fullRingRollbackConf(port, "transaction=strict;")
+                                    + "close_flush_timeout_millis=" + closeTimeoutMillis + ';');
+                    try {
+                        first.close();
+                        fillFourSegmentRingDuringOutage(s);
+                        packDeferredFramesLeavingRawBytes(s, 19);
+                        writeRows(s, "t_rolled_back", 10_000, 5);
+                        assertBackpressured(s::close);
+                        Assert.assertTrue(s.hasDeferredMessagesForTesting());
+                    } finally {
+                        closeQuietly(s);
+                    }
+                }
+                Assert.assertEquals(0, before.frames.size());
+            });
+        }
+    }
+
+    private static void assertClosed(Runnable action) {
+        try {
+            action.run();
+            Assert.fail("expected Sender is closed");
+        } catch (LineSenderException e) {
+            Assert.assertTrue("unexpected message: " + e.getMessage(),
+                    e.getMessage() != null && e.getMessage().contains("Sender is closed"));
+        }
+    }
+
+    private static void assertDiscardOnHaltedSenderNeverCommitsOnReplay(
+            boolean isRollback,
+            boolean isServerRollbackSupported
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            ListAppender<ILoggingEvent> log = captureSenderLog();
+            try {
+                String sfDir = TestUtils.createTmpDir("qwp-halted-discard-");
+                try {
+                    int port = TestPorts.findUnusedPort();
+                    TxnServer first = new TxnServer();
+                    first.isDeferringRejection = true;
+                    first.rejectAtFrame = 2;
+                    try (TestWebSocketServer s1 = start(first, CAP, port, isServerRollbackSupported);
+                         QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(
+                                 haltedSfConf(port, sfDir, "slot1", "transaction=on;", 2))) {
+                        // 4 rows auto-flush 2 deferred frames; 1 more stays buffered in memory.
+                        writeRows(s, "t_rolled_back", 0, 4);
+                        writeRows(s, "t_rolled_back", 10, 1);
+                        Assert.assertTrue(s.getPendingBytes() > 0);
+                        Assert.assertTrue(first.awaitDeferredRejection());
+                        first.sendDeferredRejection();
+                        awaitTerminalError(s);
+
+                        assertSecurityError(isRollback ? s::rollback : s::reset);
+                        Assert.assertEquals(0L, s.getPendingBytes());
+                        Assert.assertTrue(s.hasPendingRollbackForTesting());
+                        Assert.assertTrue(s.hasDeferredMessagesForTesting());
+                        if (isRollback && !isServerRollbackSupported) {
+                            // A follow-up reset() must respect pendingRollbackAction without warning.
+                            assertSecurityError(s::reset);
+                            Assert.assertTrue(s.hasPendingRollbackForTesting());
+                        }
+                    }
+
+                    Assert.assertEquals(Collections.emptyList(), resetKeepsRowsWarnings(log));
+                    int expectedVersion = isServerRollbackSupported ? MmapSegment.VERSION_ROLLBACK : MmapSegment.VERSION;
+                    Assert.assertEquals(expectedVersion, readOnlySegmentVersion(new File(sfDir, "slot1")));
+
+                    TxnServer second = new TxnServer();
+                    try (TestWebSocketServer s2 = start(second, CAP, port, isServerRollbackSupported)) {
+                        try (QwpWebSocketSender recovered = (QwpWebSocketSender) Sender.fromConfig(
+                                haltedSfConf(port, sfDir, "slot1", "transaction=on;", 2))) {
+                            Assert.assertTrue(recovered.drain(5_000));
+                            Assert.assertFalse("retired orphan tail must clear barrier pending flag",
+                                    recovered.getCursorEngineForTesting().isRecoveredOrphanTailBarrierPending());
+                            Assert.assertEquals("", frameKinds(second));
+                            long publishedBeforeFlush = recovered.getCursorEngineForTesting().publishedFsn();
+                            writeRows(recovered, "t_next", 100, 1);
+                            recovered.flush();
+                            Assert.assertEquals("retired orphan tail must not publish a spurious [R]",
+                                    publishedBeforeFlush + 1L, recovered.getCursorEngineForTesting().publishedFsn());
+                            Assert.assertTrue(recovered.drain(5_000));
+                        }
+                    }
+                    Assert.assertEquals("C", frameKinds(second));
+                    Assert.assertEquals(1, second.committedFrames().size());
+                } finally {
+                    TestUtils.removeTmpDirRec(sfDir);
+                }
+            } finally {
+                releaseSenderLog(log);
+            }
+        });
+    }
+
+    private static void assertMultiSessionBarrier(
+            String mode,
+            boolean isPooled,
+            String action,
+            boolean isSession1RollbackSupported,
+            boolean isPhase3RollbackSupported
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            String sfDir = TestUtils.createTmpDir("qwp-halted-barrier-");
+            String slotId = isPooled ? "pool-0" : "slot1";
+            try {
+                int port = TestPorts.findUnusedPort();
+                // Session 1: unacked commit C0 followed by deferred D1, D2; server rejects C0.
+                TxnServer s1Handler = new TxnServer();
+                s1Handler.isDeferringRejection = true;
+                s1Handler.rejectAtFrame = 1;
+                try (TestWebSocketServer s1 = start(s1Handler, CAP, port, isSession1RollbackSupported)) {
+                    if (isPooled) {
+                        try (QuestDB db = QuestDB.connect(
+                                haltedSfConf(port, sfDir, "pool", mode, 2)
+                                        + "sender_pool_max=1;query_pool_min=0;")) {
+                            Sender lease = db.borrowSender();
+                            try {
+                                QwpWebSocketSender ws = (QwpWebSocketSender) ((PooledSender) lease).getDelegateForTesting();
+                                writeRows(lease, "t_committed_0", 0, 1);
+                                lease.flush();
+                                writeRows(lease, "t_discarded", 10, 4);
+                                Assert.assertTrue(s1Handler.awaitDeferredRejection());
+                                s1Handler.sendDeferredRejection();
+                                awaitTerminalError(ws);
+                                assertSecurityError(lease::close);
+                            } finally {
+                                closeQuietly(lease);
+                            }
+                        }
+                    } else {
+                        QwpWebSocketSender sender = (QwpWebSocketSender) Sender.fromConfig(
+                                haltedSfConf(port, sfDir, "slot1", mode, 2));
+                        try {
+                            writeRows(sender, "t_committed_0", 0, 1);
+                            sender.flush();
+                            writeRows(sender, "t_discarded", 10, 4);
+                            Assert.assertTrue(s1Handler.awaitDeferredRejection());
+                            s1Handler.sendDeferredRejection();
+                            awaitTerminalError(sender);
+                            if ("rollback".equals(action)) {
+                                assertSecurityError(sender::rollback);
+                                sender.close();
+                            } else if ("reset".equals(action)) {
+                                assertSecurityError(sender::reset);
+                                sender.close();
+                            } else {
+                                assertSecurityError(sender::close);
+                            }
+                        } finally {
+                            closeQuietly(sender);
+                        }
+                    }
+                }
+
+                String label = mode + " pooled=" + isPooled + " action=" + action
+                        + " s1Rollback=" + isSession1RollbackSupported
+                        + " phase3Rollback=" + isPhase3RollbackSupported;
+                assertSession2AppendAndSession3ReplayCommitsOnly(
+                        haltedSfConf(port, sfDir, slotId, mode, 2),
+                        port, CAP, isSession1RollbackSupported, isPhase3RollbackSupported, 2, label);
+            } finally {
+                TestUtils.removeTmpDirRec(sfDir);
+            }
+        });
+    }
+
+    private static void assertPooledHaltedCloseNeverCommits(String mode, boolean isCallingRollback) throws Exception {
+        assertMemoryLeak(() -> {
+            ListAppender<ILoggingEvent> log = captureSenderLog();
+            try {
+                String sfDir = TestUtils.createTmpDir("qwp-halted-pool-");
+                try {
+                    int port = TestPorts.findUnusedPort();
+                    TxnServer first = new TxnServer();
+                    first.isDeferringRejection = true;
+                    first.rejectAtFrame = 2;
+                    try (TestWebSocketServer s1 = start(first, CAP, port, true);
+                         QuestDB db = QuestDB.connect(
+                                 haltedSfConf(port, sfDir, "pool", mode, 2)
+                                         + "sender_pool_max=1;query_pool_min=0;")) {
+                        Sender lease = db.borrowSender();
+                        try {
+                            QwpWebSocketSender ws = (QwpWebSocketSender) ((PooledSender) lease).getDelegateForTesting();
+                            writeRows(lease, "t_rolled_back", 0, 4);
+                            writeRows(lease, "t_rolled_back", 10, 1);
+                            Assert.assertTrue(ws.getPendingBytes() > 0);
+                            Assert.assertTrue(first.awaitDeferredRejection());
+                            first.sendDeferredRejection();
+                            awaitTerminalError(ws);
+
+                            if (isCallingRollback) {
+                                assertSecurityError(lease::rollback);
+                                Assert.assertEquals(0L, ws.getPendingBytes());
+                                Assert.assertTrue(ws.hasPendingRollbackForTesting());
+                            }
+                            assertSecurityError(lease::close);
+                            Assert.assertEquals(0L, ws.getPendingBytes());
+                        } finally {
+                            closeQuietly(lease);
+                        }
+                    }
+
+                    List<String> warnings = discardWarnings(log);
+                    if (isCallingRollback) {
+                        Assert.assertEquals(mode, Collections.emptyList(), warnings);
+                    } else {
+                        Assert.assertEquals(1, warnings.size());
+                        Assert.assertTrue("expected pool return warning, got: " + warnings.get(0),
+                                warnings.get(0).startsWith("returning the sender to the pool"));
+                    }
+
+                    TxnServer second = new TxnServer();
+                    try (TestWebSocketServer s2 = start(second, CAP, port, true)) {
+                        try (QwpWebSocketSender recovered = (QwpWebSocketSender) Sender.fromConfig(
+                                haltedSfConf(port, sfDir, "pool-0", mode, 2))) {
+                            Assert.assertTrue(recovered.drain(5_000));
+                        }
+                    }
+                    Assert.assertEquals(mode, "", frameKinds(second));
+                    Assert.assertEquals(mode, 0, second.committedFrames().size());
+                } finally {
+                    TestUtils.removeTmpDirRec(sfDir);
+                }
+            } finally {
+                releaseSenderLog(log);
+            }
+        });
+    }
+
+    private static void assertSecurityError(Runnable action) {
+        try {
+            action.run();
+            Assert.fail("expected SECURITY_ERROR");
+        } catch (LineSenderServerException e) {
+            Assert.assertEquals(SenderError.Category.SECURITY_ERROR, e.getServerError().getCategory());
+        }
+    }
+
+    private static void assertSession2AppendAndSession3ReplayCommitsOnly(
+            String conf,
+            int port,
+            int cap,
+            boolean isSession2RollbackSupported,
+            boolean isPhase3RollbackSupported,
+            int expectedCommits,
+            String label
+    ) throws Exception {
+        // Session 2: reopen the slot while the first frame is still rejected, append C_next, and close.
+        TxnServer s2Handler = new TxnServer();
+        s2Handler.isDeferringRejection = true;
+        s2Handler.rejectAtFrame = 1;
+        try (TestWebSocketServer s2 = start(s2Handler, cap, port, isSession2RollbackSupported)) {
+            QwpWebSocketSender sender2 = (QwpWebSocketSender) Sender.fromConfig(conf);
+            try {
+                Assert.assertFalse(label + " Session 1 must have written [R] barrier",
+                        sender2.getCursorEngineForTesting().isRecoveredOrphanTailBarrierPending());
+                long publishedBeforeFlush = sender2.getCursorEngineForTesting().publishedFsn();
+                writeRows(sender2, "t_committed_next", 100, 1);
+                sender2.flush();
+                Assert.assertEquals(label + " Session 2 must not append a duplicate [R]",
+                        publishedBeforeFlush + 1L, sender2.getCursorEngineForTesting().publishedFsn());
+                Assert.assertTrue(s2Handler.awaitDeferredRejection());
+                s2Handler.sendDeferredRejection();
+                awaitTerminalError(sender2);
+                assertSecurityError(sender2::close);
+            } finally {
+                closeQuietly(sender2);
+            }
+        }
+
+        // Session 3: server accepts everything; only real commits may commit, never discarded deferred frames.
+        TxnServer s3Handler = new TxnServer();
+        try (TestWebSocketServer s3 = start(s3Handler, cap, port, isPhase3RollbackSupported)) {
+            try (QwpWebSocketSender sender3 = (QwpWebSocketSender) Sender.fromConfig(conf)) {
+                Assert.assertTrue(sender3.drain(5_000));
+            }
+        }
+        Assert.assertEquals(label, expectedCommits, s3Handler.committedFrames().size());
+        for (TxnFrame f : s3Handler.committedFrames()) {
+            Assert.assertTrue(label + " must commit only non-deferred frames: " + s3Handler.frames,
+                    f.isCommit());
+        }
+    }
+
+    private static void assertTerminalAuthError(Runnable action) {
+        try {
+            action.run();
+            Assert.fail("expected terminal startup auth error");
+        } catch (LineSenderException e) {
+            Assert.assertTrue("unexpected terminal error: " + e.getMessage(),
+                    e.getMessage() != null && (e.getMessage().contains("403")
+                            || e.getMessage().contains("Forbidden")
+                            || e.getMessage().contains("ws-upgrade-failed")));
+        }
+    }
+
+    private static void awaitTerminalError(QwpWebSocketSender s) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (s.cursorSendLoopForTest().getTerminalError() == null) {
+            if (System.nanoTime() > deadline) {
+                Assert.fail("the sender never latched a terminal error");
+            }
+            Thread.sleep(1);
+        }
+    }
+
+    private static void closeQuietly(Sender s) {
+        try {
+            s.close();
+        } catch (Throwable ignored) {
+            // Cleanup after a failing assertion; close() is idempotent if already closed.
+        }
+    }
+
+    private static String haltedSfConf(int port, String sfDir, String senderId, String mode, int autoFlushRows) {
+        return "ws::addr=127.0.0.1:" + port + ";"
+                + mode
+                + "sf_dir=" + sfDir + ";sender_id=" + senderId + ";"
+                + "auto_flush_rows=" + autoFlushRows + ";auto_flush_bytes=off;auto_flush_interval=off;";
     }
 
     private static void assertFailedDiscardNeverCommitsOnNextTransaction(String mode, Consumer<Sender> discard) throws Exception {
@@ -5348,21 +6907,30 @@ public class QwpLargeTransactionTest {
     private static final class TxnServer implements TestWebSocketServer.WebSocketServerHandler {
         // The message the server refuses a strict frame with.
         static final String REFUSAL = "strict transaction too large";
+        private static final String REJECT_MESSAGE = "permission denied";
         // Every frame received, over all connections, in arrival order.
         final List<TxnFrame> frames = new CopyOnWriteArrayList<>();
-        volatile boolean isAckingRollback = true;
-        // Refuses a strict commit frame, as the QuestDB server does one whose rows take a
-        // table to qwp.max.uncommitted.rows.
-        volatile boolean isRefusingStrictCommit;
-        // Refuses the strict deferred frame at this position in its group, 0 for none.
-        volatile int refusingStrictDeferredFrame;
-        // The message of a refusal; null sends none.
-        volatile String refusalMessage = REFUSAL;
-        volatile int rolledBackGroups;
-        private int refusals;
         // Frames a commit frame committed, in commit order.
         private final List<TxnFrame> committed = new ArrayList<>();
         private final Map<TestWebSocketServer.ClientHandler, Connection> connections = new IdentityHashMap<>();
+        volatile boolean isAckingRollback = true;
+        // Holds the first connection's rejectAtFrame reply until sendDeferredRejection() is called.
+        volatile boolean isDeferringRejection;
+        // Refuses a strict commit frame, as the QuestDB server does one whose rows take a
+        // table to qwp.max.uncommitted.rows.
+        volatile boolean isRefusingStrictCommit;
+        // Stops acking commit frames after this per-connection count, 0 for unlimited.
+        volatile int maxAckFrames;
+        // The message of a refusal; null sends none.
+        volatile String refusalMessage = REFUSAL;
+        // Refuses the strict deferred frame at this position in its group, 0 for none.
+        volatile int refusingStrictDeferredFrame;
+        // Rejects the Nth frame received on each connection (1-based) with SECURITY_ERROR, 0 for none.
+        volatile int rejectAtFrame;
+        volatile int rolledBackGroups;
+        private TestWebSocketServer.ClientHandler deferredRejectClient;
+        private byte[] deferredRejectPayload;
+        private int refusals;
 
         @Override
         public synchronized void onBinaryMessage(TestWebSocketServer.ClientHandler client, byte[] data) {
@@ -5381,6 +6949,19 @@ public class QwpLargeTransactionTest {
                 if (connection.isRefused) {
                     return;
                 }
+                if (rejectAtFrame > 0 && seq + 1 == rejectAtFrame) {
+                    connection.group.clear();
+                    connection.isRefused = true;
+                    byte[] err = errorResponse(WebSocketResponse.STATUS_SECURITY_ERROR, seq, REJECT_MESSAGE);
+                    if (isDeferringRejection && connection.index == 0) {
+                        deferredRejectClient = client;
+                        deferredRejectPayload = err;
+                        notifyAll();
+                    } else {
+                        client.sendBinary(err);
+                    }
+                    return;
+                }
                 if (frame.isStrict() && (frame.isCommit() ? isRefusingStrictCommit
                         : ++connection.strictDeferredFrames == refusingStrictDeferredFrame)) {
                     refusals++;
@@ -5394,7 +6975,9 @@ public class QwpLargeTransactionTest {
                     committed.add(frame);
                     connection.group.clear();
                     connection.strictDeferredFrames = 0;
-                    client.sendBinary(ack(seq));
+                    if (maxAckFrames == 0 || seq + 1 <= maxAckFrames) {
+                        client.sendBinary(ack(seq));
+                    }
                 } else if (frame.isRollback() && client.isRollbackConfirmed()) {
                     rolledBackGroups++;
                     connection.group.clear();
@@ -5410,20 +6993,53 @@ public class QwpLargeTransactionTest {
             }
         }
 
-        synchronized int refusals() {
-            return refusals;
+        private static byte[] ack(long seq) {
+            byte[] buf = new byte[1 + 8 + 2];
+            ByteBuffer bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN);
+            bb.put((byte) 0x00);
+            bb.putLong(seq);
+            bb.putShort((short) 0);
+            return buf;
         }
 
-        // STATUS_TRANSACTION_TOO_LARGE for the frame at seq.
-        private static byte[] refusal(long seq, String message) {
+        private static byte[] errorResponse(byte status, long seq, String message) {
             byte[] text = message == null ? new byte[0] : message.getBytes(StandardCharsets.UTF_8);
             byte[] buf = new byte[1 + 8 + 2 + text.length];
             ByteBuffer bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN);
-            bb.put(WebSocketResponse.STATUS_TRANSACTION_TOO_LARGE);
+            bb.put(status);
             bb.putLong(seq);
             bb.putShort((short) text.length);
             bb.put(text);
             return buf;
+        }
+
+        // STATUS_TRANSACTION_TOO_LARGE for the frame at seq.
+        private static byte[] refusal(long seq, String message) {
+            return errorResponse(WebSocketResponse.STATUS_TRANSACTION_TOO_LARGE, seq, message);
+        }
+
+        synchronized boolean awaitDeferredRejection() throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (deferredRejectPayload == null) {
+                long left = deadline - System.nanoTime();
+                if (left <= 0) {
+                    return false;
+                }
+                TimeUnit.NANOSECONDS.timedWait(this, left);
+            }
+            return true;
+        }
+
+        synchronized boolean awaitFrames(int count) throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (frames.size() < count) {
+                long left = deadline - System.nanoTime();
+                if (left <= 0) {
+                    return false;
+                }
+                TimeUnit.NANOSECONDS.timedWait(this, left);
+            }
+            return true;
         }
 
         synchronized boolean awaitRollbackFrames(int count) throws InterruptedException {
@@ -5436,6 +7052,16 @@ public class QwpLargeTransactionTest {
                 TimeUnit.NANOSECONDS.timedWait(this, left);
             }
             return true;
+        }
+
+        synchronized int commitFrames() {
+            int n = 0;
+            for (TxnFrame f : frames) {
+                if (f.isCommit()) {
+                    n++;
+                }
+            }
+            return n;
         }
 
         synchronized List<TxnFrame> committedFrames() {
@@ -5458,26 +7084,8 @@ public class QwpLargeTransactionTest {
             return byConnection;
         }
 
-        synchronized boolean awaitFrames(int count) throws InterruptedException {
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (frames.size() < count) {
-                long left = deadline - System.nanoTime();
-                if (left <= 0) {
-                    return false;
-                }
-                TimeUnit.NANOSECONDS.timedWait(this, left);
-            }
-            return true;
-        }
-
-        synchronized int commitFrames() {
-            int n = 0;
-            for (TxnFrame f : frames) {
-                if (f.isCommit()) {
-                    n++;
-                }
-            }
-            return n;
+        synchronized int refusals() {
+            return refusals;
         }
 
         synchronized int rollbackFrames() {
@@ -5490,13 +7098,17 @@ public class QwpLargeTransactionTest {
             return n;
         }
 
-        private static byte[] ack(long seq) {
-            byte[] buf = new byte[1 + 8 + 2];
-            ByteBuffer bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN);
-            bb.put((byte) 0x00);
-            bb.putLong(seq);
-            bb.putShort((short) 0);
-            return buf;
+        void sendDeferredRejection() throws IOException {
+            final TestWebSocketServer.ClientHandler client;
+            final byte[] payload;
+            synchronized (this) {
+                client = deferredRejectClient;
+                payload = deferredRejectPayload;
+                deferredRejectClient = null;
+                deferredRejectPayload = null;
+            }
+            Assert.assertNotNull("no deferred rejection captured", client);
+            client.sendBinary(payload);
         }
 
         private static final class Connection {

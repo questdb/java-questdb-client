@@ -837,20 +837,23 @@ public final class SegmentManager implements QuietCloseable {
         if (segment == null) {
             return;
         }
-        Runnable hook = beforePrefetchInstallHook;
-        if (hook != null) {
-            hook.run();
-        }
-        // Under the manager lock, gated on the entry still being registered:
-        // deregister releases ring.totalSegmentBytes() under the same lock, so
-        // it either sees the installed segment (via heldBytes()) and releases
-        // it, or runs first and the segment is abandoned here, charge and all.
-        boolean installed;
-        synchronized (lock) {
-            installed = e.isRegistered() && provisioner.installPrefetch(segment);
-        }
-        if (!installed) {
-            provisioner.abandonPrefetch(segment);
+        boolean isInstalled = false;
+        try {
+            Runnable hook = beforePrefetchInstallHook;
+            if (hook != null) {
+                hook.run();
+            }
+            // Under the manager lock, gated on the entry still being registered:
+            // deregister releases ring.totalSegmentBytes() under the same lock, so
+            // it either sees the installed segment (via heldBytes()) and releases
+            // it, or runs first and the segment is abandoned here, charge and all.
+            synchronized (lock) {
+                isInstalled = e.isRegistered() && provisioner.installPrefetch(segment);
+            }
+        } finally {
+            if (!isInstalled) {
+                provisioner.abandonPrefetch(segment);
+            }
         }
     }
 
