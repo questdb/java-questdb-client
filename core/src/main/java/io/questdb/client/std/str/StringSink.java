@@ -116,6 +116,19 @@ public class StringSink implements MutableUtf16Sink, CharSequence, Utf16Sink {
     }
 
     @Override
+    public Utf16Sink putAscii(char @NotNull [] chars, int start, int len) {
+        if (len > 0) {
+            if (start < 0 || start > chars.length - len) {
+                throw new IndexOutOfBoundsException("putAscii(char[]) range out of bounds [start=" + start + ", len=" + len + ", chars.length=" + chars.length + ']');
+            }
+            checkCapacity(len);
+            System.arraycopy(chars, start, buffer, pos, len);
+            pos += len;
+        }
+        return this;
+    }
+
+    @Override
     public @NotNull CharSequence subSequence(int lo, int hi) {
         return new String(buffer, lo, hi - lo);
     }
