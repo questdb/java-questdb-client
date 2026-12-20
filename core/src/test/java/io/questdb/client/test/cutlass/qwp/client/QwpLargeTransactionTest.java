@@ -4531,8 +4531,9 @@ public class QwpLargeTransactionTest {
     }
 
     // Asserts the error of a strict transaction a memory-mode client buffer of
-    // bufferSegments 64 KiB segments, not shared, cannot hold, and returns the
-    // transaction size it reports.
+    // bufferSegments 64 KiB segments cannot hold where no share of it bounds the
+    // transaction (a sender of its own, or frames that fit one segment), and returns
+    // the transaction size it reports.
     private static long assertClientBufferRefusal(
             TransactionTooLargeException e,
             long neededSegments,
@@ -5235,8 +5236,8 @@ public class QwpLargeTransactionTest {
     }
 
     // Writes rows 0, 1, ... of table t until a memory-mode client buffer of bufferSegments
-    // 64 KiB segments, not shared, refuses one as assertClientBufferRefusal describes,
-    // and returns the refused row.
+    // 64 KiB segments refuses one where no share of it bounds the transaction, as
+    // assertClientBufferRefusal describes, and returns the refused row.
     private static int writeUntilRefused(
             Sender s,
             long neededSegments,

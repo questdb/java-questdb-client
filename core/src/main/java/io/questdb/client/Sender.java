@@ -3250,10 +3250,14 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * sender's own {@code sf_max_total_bytes} then caps only the
          * background orphan drainers it starts. A strict transaction that
          * spans more than one segment counts only on this sender's share of
-         * the budget, as {@link #strictTransactional(boolean)} describes it,
-         * among the larger of the senders it was built for
+         * the budget: its capacity, less the symbol-dictionary files with
+         * {@code sf_dir}, divided by the larger of the senders it was built for
          * ({@link SegmentBudget#SegmentBudget(long, int)}) and the senders
-         * currently charging it. The connection pool
+         * currently charging it, in whole segments and one segment less with
+         * {@code sf_dir}; {@link #strictTransactional(boolean)} describes the room
+         * such a transaction also keeps for its commit. Where this sender's
+         * refusals name {@code sf_max_total_bytes}, read the budget's capacity.
+         * The connection pool
          * behind {@link QuestDB} builds every sender this way, on a budget
          * built for its maximum size. WebSocket transport only.
          *
