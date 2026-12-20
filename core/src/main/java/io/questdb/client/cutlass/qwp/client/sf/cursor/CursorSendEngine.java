@@ -1946,6 +1946,23 @@ public final class CursorSendEngine implements QuietCloseable {
     }
 
     /**
+     * The smallest {@code sf_max_total_bytes} under which a strict transaction that
+     * needs {@code segments} segments, the room for its commit included, fits: the
+     * inverse of {@link #shareSegments(long, int)} for {@code sharers} senders (the
+     * whole budget for one), plus the side-file bytes the budget charged when the
+     * transaction was checked against {@code capacityBytes}, the
+     * {@link #ringCapacityBytes()} of that check.
+     */
+    public long minTotalBytes(long segments, long capacityBytes, int sharers) {
+        long sideFileBytes = manager.getBudget().getCapacityBytes() - capacityBytes;
+        if (sharers <= 1) {
+            return segments * segmentSizeBytes + sideFileBytes;
+        }
+        long shareSegments = sfDir == null ? segments : segments + 1;
+        return sharers * shareSegments * segmentSizeBytes + sideFileBytes;
+    }
+
+    /**
      * Configured per-segment size in bytes.
      */
     public long segmentSizeBytes() {

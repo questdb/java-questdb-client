@@ -810,15 +810,26 @@ public class QwpWebSocketSender implements Sender {
     // Transactional mode: payload bytes of the open transaction's frames on the
     // ring. Reset with the transaction.
     private long txnBytes;
+    // Strict mode only: whether the flush the client buffer last refused did fit
+    // the whole buffer but not this sender's share of it. Reset with the transaction.
+    private boolean isTxnRefusedAtShare;
     // Strict mode only: the size the open transaction would have reached with the
     // flush the client buffer last refused, for the error messages. Reset with the
     // transaction.
     private long txnRefusedBytes;
-    // Strict mode only: when > 1, the flush the client buffer last refused did
-    // fit the whole buffer but not this sender's share among that many sharers
-    // (snapshotted at the refusal so a sibling closing later cannot turn the
-    // error's sharer count to 1); 0 when not refused at a share. Reset with the
-    // transaction.
+    // Strict mode only, for the error messages of the flush the client buffer last
+    // refused: the segments its frames and the room for the commit need, the part of
+    // them only that room needs, the segments the refusing limit (the buffer or this
+    // sender's share) allows, and the smallest sf_max_total_bytes that holds the
+    // transaction. Reset with the transaction.
+    private int txnRefusedCommitSegments;
+    private long txnRefusedLimitSegments;
+    private long txnRefusedMinTotalBytes;
+    private int txnRefusedSegments;
+    // Strict mode only: the senders sharing the budget whose share bounds the
+    // transaction the client buffer last refused, 1 when no share bounds it
+    // (snapshotted at the refusal so a sibling closing later cannot change the
+    // error's sharer count); 0 when nothing was refused. Reset with the transaction.
     private int txnRefusedSharers;
     // Scratch for hasTransactionRoom: the frame sizes a flush will publish.
     // Producer thread only.
@@ -8116,7 +8127,12 @@ public class QwpWebSocketSender implements Sender {
         txnRefusal = null;
         txnMaxCheckedRows = 0;
         txnBytes = 0;
+        isTxnRefusedAtShare = false;
         txnRefusedBytes = 0;
+        txnRefusedCommitSegments = 0;
+        txnRefusedLimitSegments = 0;
+        txnRefusedMinTotalBytes = 0;
+        txnRefusedSegments = 0;
         txnRefusedSharers = 0;
         txnRowsCommittedInParts = 0;
         txnSimSegments = 0;
@@ -8169,9 +8185,7 @@ public class QwpWebSocketSender implements Sender {
      * them; dictionary chunks of the full-dictionary fallback count as full
      * frames. Runs before anything of the flush is published, so a refusal
      * leaves the batch pending and the ring untouched. On a strict refusal it
-     * records the size the transaction would have reached in
-     * {@link #txnRefusedBytes}, and in {@link #txnRefusedSharers} the sharer
-     * count (> 1) when only the share refused it (0 otherwise).
+     * records what the error reports (see {@link #recordTransactionRefusal}).
      */
     private boolean hasTransactionRoom(int cap, int deltaBaseline, int messageSize, boolean deferCommit) {
         CursorSendEngine engine = cursorEngine;
@@ -8238,10 +8252,14 @@ public class QwpWebSocketSender implements Sender {
             }
         }
         long capacity = engine.ringCapacityBytes();
-        if (segments > Math.max(2, capacity / engine.segmentSizeBytes())) {
+        long bufferSegments = Math.max(2, capacity / engine.segmentSizeBytes());
+        if (segments > bufferSegments) {
             if (strictTransactional) {
-                txnRefusedBytes = bytes;
-                txnRefusedSharers = 0;
+                // Only a larger buffer can take the transaction: one large enough
+                // for this sender's share too once that bounds it, as it does a
+                // transaction whose frames span segments.
+                int sharers = frameSegments > 1 ? engine.budgetSharers() : 1;
+                recordTransactionRefusal(bytes, segments, frameSegments, capacity, bufferSegments, sharers, false);
             }
             return false;
         }
@@ -8256,10 +8274,12 @@ public class QwpWebSocketSender implements Sender {
         // fits one frame.
         if (strictTransactional && frameSegments > 1) {
             int sharers = engine.budgetSharers();
-            if (sharers > 1 && segments > Math.max(2, engine.shareSegments(capacity, sharers))) {
-                txnRefusedBytes = bytes;
-                txnRefusedSharers = sharers;
-                return false;
+            if (sharers > 1) {
+                long shareSegments = Math.max(2, engine.shareSegments(capacity, sharers));
+                if (segments > shareSegments) {
+                    recordTransactionRefusal(bytes, segments, frameSegments, capacity, shareSegments, sharers, true);
+                    return false;
+                }
             }
         }
         return true;
@@ -8332,6 +8352,33 @@ public class QwpWebSocketSender implements Sender {
     }
 
     /**
+     * Strict mode: records a flush the client buffer refused, for the errors that
+     * report it: the size the transaction would have reached, the segments it needs
+     * with the room for its commit and how many of them only that room needs, the
+     * segments the refusing limit allows, whether that limit was this sender's
+     * share, the senders whose shares bound the transaction (1 when none does),
+     * and the smallest {@code sf_max_total_bytes} that holds the transaction given
+     * the {@code capacity} it was checked against.
+     */
+    private void recordTransactionRefusal(
+            long bytes,
+            int segments,
+            int frameSegments,
+            long capacity,
+            long limitSegments,
+            int sharers,
+            boolean isAtShare
+    ) {
+        isTxnRefusedAtShare = isAtShare;
+        txnRefusedBytes = bytes;
+        txnRefusedSegments = segments;
+        txnRefusedCommitSegments = segments - frameSegments;
+        txnRefusedLimitSegments = limitSegments;
+        txnRefusedSharers = sharers;
+        txnRefusedMinTotalBytes = cursorEngine.minTotalBytes(segments, capacity, sharers);
+    }
+
+    /**
      * Largest frame payload a store-and-forward segment can hold, or
      * {@link Long#MAX_VALUE} before an engine is attached.
      */
@@ -8365,31 +8412,49 @@ public class QwpWebSocketSender implements Sender {
     /**
      * The error for a strict transaction the client buffer, or this sender's share
      * of a buffer other senders share, cannot hold: the size the transaction would
-     * have reached, the buffer, what was refused, and the settings that make room.
+     * have reached, the segments it needs, room for its commit included, against
+     * those the limit allows, what was refused, and the settings that make room,
+     * with the smallest {@code sf_max_total_bytes} that holds the transaction.
      */
     private LineSenderException transactionTooLargeForClientBuffer(String outcome) {
         CursorSendEngine engine = cursorEngine;
-        if (txnRefusedSharers > 1) {
+        LineSenderException e;
+        if (isTxnRefusedAtShare) {
             int senders = txnRefusedSharers;
-            return new TransactionTooLargeException("transaction too large for this sender's share of the client buffer")
+            e = new TransactionTooLargeException("transaction too large for this sender's share of the client buffer")
                     .put(" [transactionBytes=").put(txnRefusedBytes)
-                    .put(", ringCapacityBytes=").put(engine.ringCapacityBytes())
+                    .put(", neededSegments=").put(txnRefusedSegments)
+                    .put(", commitSegments=").put(txnRefusedCommitSegments)
+                    .put(", shareSegments=").put(txnRefusedLimitSegments)
                     .put(", senders=").put(senders)
                     .put(", segmentBytes=").put(engine.segmentSizeBytes())
-                    .put("]; the client holds a strict transaction until the server commits it, and the ").put(senders)
+                    .put("]; the client holds a strict transaction, and room for its commit, until the server commits "
+                            + "it, and the ").put(senders)
                     .put(" senders that share sf_max_total_bytes may each hold one at the same time, so a transaction "
                             + "that spans segments can count only on this sender's share, which cannot hold this one, ")
                     .put(outcome)
-                    .put(". Raise sf_max_total_bytes, lower sender_pool_max, or set sf_dir to keep the transaction "
-                            + "on disk");
+                    .put(". Raise sf_max_total_bytes to at least ").put(txnRefusedMinTotalBytes)
+                    .put(", or lower sender_pool_max");
+        } else {
+            e = new TransactionTooLargeException("transaction too large for the client buffer")
+                    .put(" [transactionBytes=").put(txnRefusedBytes)
+                    .put(", neededSegments=").put(txnRefusedSegments)
+                    .put(", commitSegments=").put(txnRefusedCommitSegments)
+                    .put(", bufferSegments=").put(txnRefusedLimitSegments)
+                    .put(", segmentBytes=").put(engine.segmentSizeBytes())
+                    .put("]; the client holds a strict transaction, and room for its commit, until the server commits "
+                            + "it, and sf_max_total_bytes cannot hold this one, ").put(outcome)
+                    .put(". Raise sf_max_total_bytes to at least ").put(txnRefusedMinTotalBytes);
+            if (txnRefusedSharers > 1) {
+                e.put(", which gives each of the ").put(txnRefusedSharers)
+                        .put(" senders that share it a share that holds this transaction");
+            }
         }
-        return new TransactionTooLargeException("transaction too large for the client buffer")
-                .put(" [transactionBytes=").put(txnRefusedBytes)
-                .put(", ringCapacityBytes=").put(engine.ringCapacityBytes())
-                .put(", segmentBytes=").put(engine.segmentSizeBytes())
-                .put("]; the client holds a strict transaction until the server commits it, and "
-                        + "sf_max_total_bytes cannot hold this one, ").put(outcome)
-                .put(". Raise sf_max_total_bytes, or set sf_dir to keep the transaction on disk");
+        if (engine.sfDir() == null) {
+            // With sf_dir already set, only the settings above make room.
+            e.put(", or set sf_dir to keep the transaction on disk, where the default sf_max_total_bytes is larger");
+        }
+        return e;
     }
 
     /**

@@ -1943,8 +1943,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * On WebSocket, a sender with no auto-flush trigger is in strict transactional mode (see
          * {@link #strictTransactional(boolean)}) unless {@link #transactional(boolean)} or
          * {@code strictTransactional(false)} selects the mode: rows still go
-         * to the server in frames sized for the connection, so a batch can be any size, but only {@code flush()}
-         * commits them, and closing the sender or returning a pooled sender without a flush discards them.
+         * to the server in frames sized for the connection, so a batch can outgrow a frame, up to the limits
+         * {@link #strictTransactional(boolean)} describes, but only {@code flush()} commits them, and closing the
+         * sender or returning a pooled sender without a flush discards them.
          * {@code transactional(true)} keeps such a sender non-strict, so closing it commits;
          * {@code transactional(false)} (or {@code strictTransactional(false)} without {@code transactional(true)})
          * cannot be combined with it. Nor can a positive {@link #autoFlushBytes(int)},
@@ -2880,7 +2881,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * never commits in parts: a row that would take a table past the server's
          * {@code qwp.max.uncommitted.rows}, which counts the rows sent under every name
          * that differs from the table's only in letter case, or the transaction past
-         * {@code sf_max_total_bytes}, throws
+         * what {@code sf_max_total_bytes} holds, throws
          * {@link io.questdb.client.cutlass.qwp.client.TransactionTooLargeException}
          * and is not added, and {@code close()} without {@code flush()} discards the
          * transaction instead of committing it.
@@ -2894,10 +2895,17 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * {@code flush()} had already committed it, the sender halts with a
          * {@link io.questdb.client.SenderError.Category#TRANSACTION_TOO_LARGE} error and
          * keeps the transaction in its store-and-forward buffer.
-         * The senders of a pool share {@code sf_max_total_bytes} and may all hold
-         * strict transactions at once, so there a transaction that spans more than
-         * one segment counts only on its sender's share: {@code sf_max_total_bytes}
-         * divided by {@code sender_pool_max}, less one segment with {@code sf_dir}.
+         * The client buffer holds the transaction until the server commits it,
+         * together with room for the commit that ends it: up to three frames of the
+         * server's batch size limit. It keeps whole frames in whole segments, so a
+         * transaction gets less than {@code sf_max_total_bytes}, by how much depending
+         * on its frame size. The senders of a pool share {@code sf_max_total_bytes}
+         * and may all hold strict transactions at once, so there a transaction that
+         * spans more than one segment counts only on its sender's share:
+         * {@code sf_max_total_bytes} divided by {@code sender_pool_max} in whole
+         * segments, and with {@code sf_dir} one segment less, after the
+         * symbol-dictionary files. The exception names the {@code sf_max_total_bytes}
+         * that would hold the transaction.
          * A sender with no auto-flush trigger (see {@link #disableAutoFlush()}) is
          * in this mode unless {@link #transactional(boolean)} or
          * {@code strictTransactional(false)} selects the mode.
@@ -3239,9 +3247,10 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * sender's own {@code sf_max_total_bytes} then caps only the
          * background orphan drainers it starts. A strict transaction that
          * spans more than one segment counts only on this sender's share of
-         * the budget: its capacity divided by the larger of the senders it was
-         * built for ({@link SegmentBudget#SegmentBudget(long, int)}) and the
-         * senders currently charging it. The connection pool
+         * the budget, as {@link #strictTransactional(boolean)} describes it,
+         * among the larger of the senders it was built for
+         * ({@link SegmentBudget#SegmentBudget(long, int)}) and the senders
+         * currently charging it. The connection pool
          * behind {@link QuestDB} builds every sender this way, on a budget
          * built for its maximum size. WebSocket transport only.
          *
