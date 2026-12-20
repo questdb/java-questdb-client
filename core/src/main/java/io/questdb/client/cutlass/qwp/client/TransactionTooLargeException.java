@@ -35,16 +35,15 @@ import io.questdb.client.cutlass.line.LineSenderException;
  * whole uncommitted transaction, together with room for the commit that ends it,
  * until the server commits it. The client buffer keeps whole frames in whole
  * segments, so how much of it a transaction can use depends on its frame sizes.
- * In a sender pool, whose
- * senders share {@code sf_max_total_bytes} and may all hold such transactions at
- * once, a transaction that spans more than one segment gets only its sender's
- * share of it. To send transactions of that size, raise the limit the message
- * names: {@code qwp.max.uncommitted.rows} on the server, or
- * {@code sf_max_total_bytes} on the client to at least the size the message gives,
- * with {@code sf_dir} plus room for the symbol-dictionary files, which grow as
- * senders start and new symbols arrive; its default is larger with {@code sf_dir}
- * set, and in a pool a lower
- * {@code sender_pool_max} also makes each share larger.
+ * In a sender pool, whose senders share {@code sf_max_total_bytes} and may all
+ * hold such transactions at once, a transaction that spans more than one segment
+ * gets only its sender's share of it. To send transactions of that size, raise
+ * the limit the message names: {@code qwp.max.uncommitted.rows} on the server, or
+ * {@code sf_max_total_bytes} on the client to at least the size the message gives
+ * and, with {@code sf_dir}, leave room on top for the symbol-dictionary files,
+ * which grow as senders start and new symbols arrive. Its default is larger with
+ * {@code sf_dir} set, and in a pool a lower {@code sender_pool_max} also makes
+ * each share larger.
  * <p>
  * {@code at()} and {@code atNow()} throw it for the row that would take the
  * transaction past either limit, and that row is not part of the transaction.
