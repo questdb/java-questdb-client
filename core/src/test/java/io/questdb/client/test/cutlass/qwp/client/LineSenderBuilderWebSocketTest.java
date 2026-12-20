@@ -35,6 +35,7 @@ import org.junit.Assert;
 import org.junit.Ignore;
 import org.junit.Test;
 
+import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 
 import static io.questdb.client.test.tools.TestUtils.assertMemoryLeak;
@@ -254,6 +255,126 @@ public class LineSenderBuilderWebSocketTest extends AbstractTest {
         assertThrows("catch_up_cap_gap_min_escalation_window_millis is only supported for WebSocket transport",
                 () -> Sender.builder("tcp::addr=localhost:9009;"
                         + "catch_up_cap_gap_min_escalation_window_millis=300000;"));
+    }
+
+    @Test
+    public void testSchemaModeBuilderNotSupportedForTcp() {
+        assertThrows("schema_mode is only supported for WebSocket transport",
+                () -> Sender.builder(Sender.Transport.TCP)
+                        .address(LOCALHOST)
+                        .schemaMode(Sender.SchemaMode.STRICT));
+    }
+
+    @Test
+    public void testSchemaModeConfigStringInvalidRejected() {
+        assertThrows("invalid schema_mode [value=maybe, allowed-values=[auto, strict, off]]",
+                () -> Sender.builder("ws::addr=localhost:9000;schema_mode=maybe;"));
+    }
+
+    @Test
+    public void testSchemaModeConfigStringNotSupportedForTcp() {
+        assertThrows("schema_mode is only supported for WebSocket transport",
+                () -> Sender.builder("tcp::addr=localhost:9009;schema_mode=auto;"));
+    }
+
+    @Test
+    public void testSchemaModeConfigStringValuesAreCaseInsensitive() {
+        Assert.assertEquals("AUTO",
+                Sender.builder("ws::addr=localhost:9000;schema_mode=Auto;").wsConfigSnapshotForTest().get("schema_mode"));
+        Assert.assertEquals("OFF",
+                Sender.builder("ws::addr=localhost:9000;schema_mode=OFF;").wsConfigSnapshotForTest().get("schema_mode"));
+        Assert.assertNull(Sender.builder("ws::addr=localhost:9000;").wsConfigSnapshotForTest().get("schema_mode"));
+    }
+
+    @Test
+    public void testSchemaTtlMillisBuilderNotSupportedForTcp() {
+        assertThrows("schema_ttl_millis is only supported for WebSocket transport",
+                () -> Sender.builder(Sender.Transport.TCP)
+                        .address(LOCALHOST)
+                        .schemaTtlMillis(1000));
+    }
+
+    @Test
+    public void testSchemaTtlMillisConfigStringNotSupportedForTcp() {
+        assertThrows("schema_ttl_millis is only supported for WebSocket transport",
+                () -> Sender.builder("tcp::addr=localhost:9009;schema_ttl_millis=1000;"));
+    }
+
+    @Test
+    public void testSchemaTtlMillisBuilderZeroAndNegativeRejected() {
+        assertThrows("schema_ttl_millis must be > 0: 0",
+                () -> Sender.builder(Sender.Transport.WEBSOCKET)
+                        .address(LOCALHOST)
+                        .schemaTtlMillis(0));
+        assertThrows("schema_ttl_millis must be > 0: -1",
+                () -> Sender.builder(Sender.Transport.WEBSOCKET)
+                        .address(LOCALHOST)
+                        .schemaTtlMillis(-1));
+        assertThrows("schema_ttl_millis must be > 0: " + (Long.MIN_VALUE + 1),
+                () -> Sender.builder(Sender.Transport.WEBSOCKET)
+                        .address(LOCALHOST)
+                        .schemaTtlMillis(Long.MIN_VALUE + 1));
+        assertThrows("schema_ttl_millis must be > 0: null",
+                () -> Sender.builder(Sender.Transport.WEBSOCKET)
+                        .address(LOCALHOST)
+                        .schemaTtlMillis(Long.MIN_VALUE));
+    }
+
+    @Test
+    public void testSchemaTtlMillisConfigStringZeroAndNegativeRejected() {
+        assertThrows("schema_ttl_millis must be > 0: 0",
+                () -> Sender.builder("ws::addr=localhost:9000;schema_ttl_millis=0;"));
+        assertThrows("schema_ttl_millis must be > 0: -5",
+                () -> Sender.builder("ws::addr=localhost:9000;schema_ttl_millis=-5;"));
+    }
+
+    @Test
+    public void testSchemaTtlMillisValidBoundariesAndUnsetInSnapshot() {
+        Assert.assertEquals(-1L,
+                Sender.builder("ws::addr=localhost:9000;").wsConfigSnapshotForTest().get("schema_ttl_millis"));
+        Assert.assertEquals(1L,
+                Sender.builder("ws::addr=localhost:9000;schema_ttl_millis=1;").wsConfigSnapshotForTest().get("schema_ttl_millis"));
+        Assert.assertEquals(60_000L,
+                Sender.builder(Sender.Transport.WEBSOCKET)
+                        .address(LOCALHOST)
+                        .schemaTtlMillis(60_000L)
+                        .wsConfigSnapshotForTest()
+                        .get("schema_ttl_millis"));
+        Assert.assertEquals(Long.MAX_VALUE,
+                Sender.builder("ws::addr=localhost:9000;schema_ttl_millis=" + Long.MAX_VALUE + ";")
+                        .wsConfigSnapshotForTest()
+                        .get("schema_ttl_millis"));
+    }
+
+    @Test
+    public void testSchemaTtlMillisConnectDirectZeroRejected() {
+        assertThrows("schema_ttl_millis must be > 0: 0",
+                () -> QwpWebSocketSender.connectWithCredentialSupplier(
+                        Collections.singletonList(new QwpWebSocketSender.Endpoint(LOCALHOST, 9000)),
+                        null, 1_000, 0, 100_000_000L, null, 0, null,
+                        0, 1_000, 100, 5_000, Sender.InitialConnectMode.OFF, null, 16,
+                        0, 0, 0, null, 16, 5, 1_000, 1_000,
+                        true, 100_000, 2_000, 0, null, Sender.SchemaMode.AUTO, 30_000, 0));
+    }
+
+    @Test
+    public void testSchemaWaitMillisBuilderNotSupportedForTcp() {
+        assertThrows("schema_wait_millis is only supported for WebSocket transport",
+                () -> Sender.builder(Sender.Transport.TCP)
+                        .address(LOCALHOST)
+                        .schemaWaitMillis(1000));
+    }
+
+    @Test
+    public void testSchemaWaitMillisConfigStringZeroRejected() {
+        assertThrows("schema_wait_millis must be > 0: 0",
+                () -> Sender.builder("ws::addr=localhost:9000;schema_wait_millis=0;"));
+    }
+
+    @Test
+    public void testSchemaWaitMillisUnsetInSnapshot() {
+        Assert.assertEquals(-1L,
+                Sender.builder("ws::addr=localhost:9000;").wsConfigSnapshotForTest().get("schema_wait_millis"));
     }
 
     @Test

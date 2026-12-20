@@ -30,15 +30,18 @@ import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.line.array.ArrayBufferAppender;
 import io.questdb.client.cutlass.line.array.DoubleArray;
 import io.questdb.client.cutlass.line.array.LongArray;
+import io.questdb.client.cutlass.qwp.client.QwpSchemaFreshness;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.std.CharSequenceIntHashMap;
 import io.questdb.client.std.Chars;
+import io.questdb.client.std.Decimal;
 import io.questdb.client.std.Decimal128;
 import io.questdb.client.std.Decimal256;
 import io.questdb.client.std.Decimal64;
 import io.questdb.client.std.Decimals;
 import io.questdb.client.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.client.std.MemoryTag;
+import io.questdb.client.std.Numbers;
 import io.questdb.client.std.NumericException;
 import io.questdb.client.std.ObjList;
 import io.questdb.client.std.QuietCloseable;
@@ -65,6 +68,11 @@ public class QwpTableBuffer implements QuietCloseable {
     private final LowerCaseCharSequenceIntHashMap columnNameToIndex;
     private final ObjList<ColumnBuffer> columns;
     private final byte[] encodedTableName;
+    // lower-cased table name, the schema cache key; the name itself when already lower case
+    private final String schemaKey;
+    // Survives reset() and clear(): it tracks the sender's cached schema of the
+    // table, not this buffer's binding.
+    private final QwpSchemaFreshness schemaFreshness = new QwpSchemaFreshness();
     private final QwpWebSocketSender sender;
     private final String tableName;
     private QwpColumnDef[] cachedColumnDefs;
@@ -85,6 +93,7 @@ public class QwpTableBuffer implements QuietCloseable {
     private boolean listedPending;
     private QwpTableBuffer nextSpelling;
     private int rowCount;
+    private QwpSchemaBinding schemaBinding;
     // Rows of this buffer the sender already shipped in FLAG_DEFER_COMMIT frames
     // of the open transaction, not counting the other spellings of its table.
     // Producer thread only.
@@ -95,14 +104,16 @@ public class QwpTableBuffer implements QuietCloseable {
     }
 
     /**
-     * Use this constructor overload to allow writing to a symbol column.
-     * {@link ColumnBuffer#addSymbol(CharSequence)} needs the sender to
-     * call {@link QwpWebSocketSender#getOrAddGlobalSymbol(CharSequence)}, registering
-     * the symbol in the global dictionary shared with the server.
+     * Use this constructor overload to encode symbol columns with the sender's
+     * global dictionary IDs. {@link ColumnBuffer#addSymbol(CharSequence)} calls
+     * {@link QwpWebSocketSender#getOrAddGlobalSymbol(CharSequence)}; buffers built
+     * without a sender instead maintain a local per-column symbol dictionary.
      */
     public QwpTableBuffer(String tableName, QwpWebSocketSender sender) {
         this.tableName = tableName;
         this.encodedTableName = encodeName(tableName);
+        String lowerCaseName = Chars.toLowerCase(tableName);
+        this.schemaKey = tableName.equals(lowerCaseName) ? tableName : lowerCaseName;
         this.sender = sender;
         this.columns = new ObjList<>();
         this.columnNameToIndex = new LowerCaseCharSequenceIntHashMap();
@@ -151,6 +162,7 @@ public class QwpTableBuffer implements QuietCloseable {
      * Frees all off-heap memory.
      */
     public void clear() {
+        schemaBinding = null;
         for (int i = 0, n = columns.size(); i < n; i++) {
             columns.get(i).close();
         }
@@ -257,6 +269,39 @@ public class QwpTableBuffer implements QuietCloseable {
     }
 
     /**
+     * Claims {@code column}, found by {@link #findColumn}, for the in-progress
+     * row. Returns {@code null} when the row already holds a value for it, with
+     * the same first-value-wins semantics as {@link #getOrCreateColumn}.
+     */
+    ColumnBuffer claimColumn(ColumnBuffer column) {
+        if (column.size > rowCount) {
+            return null;
+        }
+        inProgressColumnCount++;
+        return column;
+    }
+
+    /**
+     * Finds a column by name without checking its type, advancing the
+     * sequential access cursor on a predicted hit exactly like
+     * {@link #getOrCreateColumn}. Returns {@code null} when absent.
+     */
+    ColumnBuffer findColumn(CharSequence name) {
+        int n = columns.size();
+        if (columnAccessCursor < n) {
+            ColumnBuffer candidate = fastColumns[columnAccessCursor];
+            // Callers almost always pass the same String constant row after
+            // row: identity settles it without the call.
+            if (candidate.name == name || Chars.equalsIgnoreCase(candidate.name, name)) {
+                columnAccessCursor++;
+                return candidate;
+            }
+        }
+        int idx = columnNameToIndex.get(name);
+        return idx >= 0 ? columns.get(idx) : null;
+    }
+
+    /**
      * Gets or creates a column with the given name and type.
      * <p>
      * Optimized for the common case where columns are accessed in the same
@@ -277,11 +322,7 @@ public class QwpTableBuffer implements QuietCloseable {
             // col.size > rowCount means this column already received a value
             // for the in-progress row.  Silently ignore the duplicate (first
             // value wins, same as the ILP server behaviour).
-            if (existing.size > rowCount) {
-                return null;
-            }
-            inProgressColumnCount++;
-            return existing;
+            return claimColumn(existing);
         }
         if (TableUtils.isValidColumnName(name, MAX_COLUMN_NAME_LENGTH)) {
             ColumnBuffer col = createColumn(name, type, useNullBitmap);
@@ -320,6 +361,39 @@ public class QwpTableBuffer implements QuietCloseable {
      */
     public String getTableName() {
         return tableName;
+    }
+
+    public QwpSchemaBinding getSchemaBinding() {
+        return schemaBinding;
+    }
+
+    /**
+     * Returns the lower-cased table name that keys the schema cache, computed
+     * once so a schema lookup does not allocate.
+     */
+    public String getSchemaKey() {
+        return schemaKey;
+    }
+
+    /**
+     * Returns the tracker of when the server last confirmed the sender's cached
+     * schema of this table. The producer thread owns it.
+     */
+    public QwpSchemaFreshness getSchemaFreshness() {
+        return schemaFreshness;
+    }
+
+    void attachSchemaBinding(QwpSchemaBinding binding) {
+        if (schemaBinding != null || rowCount != 0 || hasInProgressRow() || columns.size() != 0) {
+            throw new IllegalStateException("schema binding requires an empty, unbound table buffer");
+        }
+        schemaBinding = binding;
+    }
+
+    void requireSchemaBinding(QwpSchemaBinding binding) {
+        if (schemaBinding != binding) {
+            throw new IllegalStateException("schema binding is no longer attached to the table buffer");
+        }
     }
 
     /**
@@ -438,6 +512,9 @@ public class QwpTableBuffer implements QuietCloseable {
         columnAccessCursor = 0;
         for (int i = 0, n = columns.size(); i < n; i++) {
             ColumnBuffer col = fastColumns[i];
+            if (i < committedColumnCount && col.geohashPrecision != -1) {
+                col.isGeoHashPrecisionLocked = true;
+            }
             if (sizeBefore[i] > -1) {
                 col.retainTailRow(
                         sizeBefore[i],
@@ -572,28 +649,11 @@ public class QwpTableBuffer implements QuietCloseable {
     }
 
     private ColumnBuffer lookupColumn(CharSequence name, byte type) {
-        // Fast path: predict next column in sequence
-        int n = columns.size();
-        if (columnAccessCursor < n) {
-            ColumnBuffer candidate = fastColumns[columnAccessCursor];
-            // Callers almost always pass the same String constant row after
-            // row: identity settles it without the call.
-            if (candidate.name == name || Chars.equalsIgnoreCase(candidate.name, name)) {
-                columnAccessCursor++;
-                assertColumnType(name, type, candidate);
-                return candidate;
-            }
-        }
-
-        // Slow path: hash map lookup
-        int idx = columnNameToIndex.get(name);
-        if (idx >= 0) {
-            ColumnBuffer existing = columns.get(idx);
+        ColumnBuffer existing = findColumn(name);
+        if (existing != null) {
             assertColumnType(name, type, existing);
-            return existing;
         }
-
-        return null;
+        return existing;
     }
 
     private void rebuildColumnAccessStructures() {
@@ -762,6 +822,7 @@ public class QwpTableBuffer implements QuietCloseable {
      * operation and efficient bulk copy to network buffers.
      */
     public static class ColumnBuffer implements QuietCloseable {
+        static final int SCHEMA_UNRESOLVED = Integer.MIN_VALUE;
         private static final long DOUBLE_ARRAY_BASE_OFFSET = Unsafe.getUnsafe().arrayBaseOffset(double[].class);
         final int elemSize;
         final String name;
@@ -780,9 +841,15 @@ public class QwpTableBuffer implements QuietCloseable {
         private OffHeapAppendMemory dataBuffer;
         // Decimal storage
         private byte decimalScale = -1;
+        private boolean isSchemaDecimalScaleLocked;
+        // Schema column index the binding resolved this column to, -1 when the
+        // schema lacks it, or SCHEMA_UNRESOLVED before any binding resolved it.
+        private int schemaIndex = SCHEMA_UNRESOLVED;
+        private int inferredArrayDimensionality = -1;
         private double[] doubleArrayData;
         // GeoHash precision (number of bits, 1-60)
         private int geohashPrecision = -1;
+        private boolean isGeoHashPrecisionLocked;
         private boolean hasNulls;
         private int index;
         private long[] longArrayData;
@@ -841,10 +908,17 @@ public class QwpTableBuffer implements QuietCloseable {
                 throw new LineSenderException(
                         "BINARY value cannot be null; mark the row null via the null bitmap instead");
             }
-            if (value.length > 0) {
-                stringData.putBytes(value, 0, value.length);
+            long dataOffset = stringData.getAppendOffset();
+            long offsetsOffset = stringOffsets.getAppendOffset();
+            try {
+                if (value.length > 0) {
+                    stringData.putBytes(value, 0, value.length);
+                }
+                stringOffsets.putInt(checkedStringOffset(stringData.getAppendOffset()));
+            } catch (RuntimeException | Error e) {
+                restoreStringAppendPositions(dataOffset, offsetsOffset);
+                throw e;
             }
-            stringOffsets.putInt(checkedStringOffset(stringData.getAppendOffset()));
             valueCount++;
             size++;
         }
@@ -862,10 +936,17 @@ public class QwpTableBuffer implements QuietCloseable {
             if (len > 0 && ptr == 0) {
                 throw new LineSenderException("BINARY pointer cannot be 0 for a non-empty value");
             }
-            if (len > 0) {
-                stringData.putBlockOfBytes(ptr, len);
+            long dataOffset = stringData.getAppendOffset();
+            long offsetsOffset = stringOffsets.getAppendOffset();
+            try {
+                if (len > 0) {
+                    stringData.putBlockOfBytes(ptr, len);
+                }
+                stringOffsets.putInt(checkedStringOffset(stringData.getAppendOffset()));
+            } catch (RuntimeException | Error e) {
+                restoreStringAppendPositions(dataOffset, offsetsOffset);
+                throw e;
             }
-            stringOffsets.putInt(checkedStringOffset(stringData.getAppendOffset()));
             valueCount++;
             size++;
         }
@@ -967,6 +1048,89 @@ public class QwpTableBuffer implements QuietCloseable {
             }
             valueCount++;
             size++;
+        }
+
+        public boolean addSchemaDecimal(Decimal value, int targetPrecision, int targetScale) throws NumericException {
+            value.toDecimal256(rescaleTemp);
+            return appendSchemaDecimal(targetPrecision, targetScale);
+        }
+
+        public void addSchemaDecimalNull(int targetScale) {
+            lockSchemaDecimalScale(targetScale);
+            addNull();
+        }
+
+        public void addSchemaDoubleDecimal(double value, int targetPrecision, int targetScale) throws NumericException {
+            if (type == TYPE_DECIMAL64) {
+                long unscaled = Numbers.doubleToDecimal64(value, targetPrecision, targetScale, false);
+                lockSchemaDecimalScale(targetScale);
+                dataBuffer.putLong(unscaled);
+                valueCount++;
+                size++;
+                return;
+            }
+            addSchemaWideDoubleDecimal(value, targetPrecision, targetScale);
+        }
+
+        public boolean addSchemaLongDecimal(long value, int targetPrecision, int targetScale) throws NumericException {
+            rescaleTemp.ofLong(value, 0);
+            return appendSchemaDecimal(targetPrecision, targetScale);
+        }
+
+        public boolean addSchemaStringDecimal(CharSequence value, int targetPrecision, int targetScale) throws NumericException {
+            rescaleTemp.ofString(value, 0, value.length(), targetPrecision, targetScale, false, false);
+            if (rescaleTemp.isNull()) {
+                addSchemaDecimalNull(targetScale);
+                return true;
+            }
+            return appendSchemaDecimal(targetPrecision, targetScale);
+        }
+
+        private boolean appendSchemaDecimal(int targetPrecision, int targetScale) throws NumericException {
+            if (rescaleTemp.getScale() != targetScale) {
+                rescaleTemp.rescale(targetScale);
+            }
+            if (!rescaleTemp.comparePrecision(targetPrecision)) {
+                return false;
+            }
+            int storageSizePow2;
+            switch (type) {
+                case TYPE_DECIMAL64:
+                    storageSizePow2 = 3;
+                    break;
+                case TYPE_DECIMAL128:
+                    storageSizePow2 = 4;
+                    break;
+                case TYPE_DECIMAL256:
+                    storageSizePow2 = 5;
+                    break;
+                default:
+                    throw new IllegalStateException("not a decimal column: " + type);
+            }
+            if (!rescaleTemp.fitsInStorageSizePow2(storageSizePow2)) {
+                return false;
+            }
+            lockSchemaDecimalScale(targetScale);
+            switch (type) {
+                case TYPE_DECIMAL64:
+                    dataBuffer.putLong(rescaleTemp.getLl());
+                    break;
+                case TYPE_DECIMAL128:
+                    dataBuffer.putLong(rescaleTemp.getLh());
+                    dataBuffer.putLong(rescaleTemp.getLl());
+                    break;
+                case TYPE_DECIMAL256:
+                    dataBuffer.putLong(rescaleTemp.getHh());
+                    dataBuffer.putLong(rescaleTemp.getHl());
+                    dataBuffer.putLong(rescaleTemp.getLh());
+                    dataBuffer.putLong(rescaleTemp.getLl());
+                    break;
+                default:
+                    throw new AssertionError();
+            }
+            valueCount++;
+            size++;
+            return true;
         }
 
         public void addDouble(double value) {
@@ -1088,16 +1252,7 @@ public class QwpTableBuffer implements QuietCloseable {
          * @param precision number of bits (1-60)
          */
         public void addGeoHash(long value, int precision) {
-            if (precision < 1 || precision > 60) {
-                throw new LineSenderException("invalid GeoHash precision: " + precision + " (must be 1-60)");
-            }
-            if (geohashPrecision == -1) {
-                geohashPrecision = precision;
-            } else if (geohashPrecision != precision) {
-                throw new LineSenderException(
-                        "GeoHash precision mismatch: column has " + geohashPrecision + " bits, got " + precision
-                );
-            }
+            initGeoHashPrecision(precision);
             dataBuffer.putLong(value);
             valueCount++;
             size++;
@@ -1322,10 +1477,17 @@ public class QwpTableBuffer implements QuietCloseable {
                 ensureNullBitmapCapacity(size + 1);
                 markNull(size);
             } else {
-                if (value != null) {
-                    stringData.putUtf8(value);
+                long dataOffset = stringData.getAppendOffset();
+                long offsetsOffset = stringOffsets.getAppendOffset();
+                try {
+                    if (value != null) {
+                        stringData.putUtf8(value);
+                    }
+                    stringOffsets.putInt(checkedStringOffset(stringData.getAppendOffset()));
+                } catch (RuntimeException | Error e) {
+                    restoreStringAppendPositions(dataOffset, offsetsOffset);
+                    throw e;
                 }
-                stringOffsets.putInt(checkedStringOffset(stringData.getAppendOffset()));
                 valueCount++;
             }
             size++;
@@ -1515,7 +1677,11 @@ public class QwpTableBuffer implements QuietCloseable {
         }
 
         public byte getDecimalScale() {
-            return decimalScale;
+            // A decimal column containing only nulls has no natural scale yet.
+            // Scale -1 is internal state, not valid QWP metadata; emit the
+            // deterministic scale-zero representation without locking it so a
+            // later finite batch can still select its natural scale.
+            return decimalScale == -1 ? 0 : decimalScale;
         }
 
         public double[] getDoubleArrayData() {
@@ -1546,8 +1712,37 @@ public class QwpTableBuffer implements QuietCloseable {
             return nullBufPtr;
         }
 
+        int getSchemaIndex() {
+            return schemaIndex;
+        }
+
         public int getSize() {
             return size;
+        }
+
+        void setSchemaIndex(int schemaIndex) {
+            this.schemaIndex = schemaIndex;
+        }
+
+        int pinInferredArrayDimensionality(int dimensionality) {
+            if (inferredArrayDimensionality < 0) {
+                inferredArrayDimensionality = dimensionality;
+            }
+            return inferredArrayDimensionality;
+        }
+
+        /**
+         * Replaces the NULL this nullable fixed-width column holds as its last entry
+         * with {@code value}. A bitmap NULL stores no data, so the value goes after
+         * the column's last stored value, where an append would put it.
+         */
+        void replaceTrailingNullWithLong(long value) {
+            assert useNullBitmap && elemSize == Long.BYTES && size > 0 && isNull(size - 1);
+            int index = size - 1;
+            long longAddr = nullBufPtr + ((long) (index >>> 6)) * 8;
+            Unsafe.getUnsafe().putLong(longAddr, Unsafe.getUnsafe().getLong(longAddr) & ~(1L << (index & 63)));
+            dataBuffer.putLong(value);
+            valueCount++;
         }
 
         public long getStringDataAddress() {
@@ -1596,6 +1791,10 @@ public class QwpTableBuffer implements QuietCloseable {
             return symbolDict != null && symbolDict.get(value) != CharSequenceIntHashMap.NO_ENTRY_VALUE;
         }
 
+        boolean isSchemaResolved() {
+            return schemaIndex != SCHEMA_UNRESOLVED;
+        }
+
         public boolean isNull(int index) {
             if (nullBufPtr == 0 || index >= nullBufCapRows) {
                 return false;
@@ -1603,6 +1802,11 @@ public class QwpTableBuffer implements QuietCloseable {
             long longAddr = nullBufPtr + ((long) (index >>> 6)) * 8;
             int bitIndex = index & 63;
             return (Unsafe.getUnsafe().getLong(longAddr) & (1L << bitIndex)) != 0;
+        }
+
+        public void lockGeoHashPrecision(int precision) {
+            initGeoHashPrecision(precision);
+            isGeoHashPrecisionLocked = true;
         }
 
         /**
@@ -1642,12 +1846,15 @@ public class QwpTableBuffer implements QuietCloseable {
             maxGlobalSymbolId = -1;
             arrayShapeOffset = 0;
             arrayDataOffset = 0;
-            decimalScale = -1;
-            // geohashPrecision is intentionally NOT cleared here. It is a
-            // schema property, locked on first write and matched by the
-            // server's auto-created GEOHASH(Nb) type, so preserving it across
-            // batches lets a later all-null batch encode the column with the
-            // correct varint instead of falling back to precision=1.
+            if (!isSchemaDecimalScaleLocked) {
+                decimalScale = -1;
+            }
+            // Preserve geohashPrecision across batches and lock it once set so a
+            // later row rollback in an all-null batch cannot wipe the server's
+            // GEOHASH(Nb) precision back to -1 (which would encode as 1 bit).
+            if (geohashPrecision != -1) {
+                isGeoHashPrecisionLocked = true;
+            }
         }
 
         public void retainTailRow(
@@ -1753,27 +1960,18 @@ public class QwpTableBuffer implements QuietCloseable {
                 arrayDataOffset = newDataOffset;
             }
 
-            // When all values are removed, reset type-specific metadata so the
-            // column behaves as freshly created. truncateTo is reached from
-            // cancelCurrentRow, where newly-added in-progress columns must be
-            // free to re-acquire a different precision/scale on the next row
-            // (the server has not seen them yet). The between-batch path goes
-            // through ColumnBuffer.reset() and intentionally preserves
-            // geohashPrecision there to keep its server-locked value.
             if (newValueCount == 0) {
-                decimalScale = -1;
-                geohashPrecision = -1;
-                maxGlobalSymbolId = -1;
-                storeGlobalSymbolIdsOnly = false;
-                if (symbolDict != null && symbolList.size() > 0) {
-                    symbolDict.clear();
-                    symbolList.clear();
-                }
+                resetEmptyMetadata();
             }
         }
 
         public boolean usesNullBitmap() {
             return useNullBitmap;
+        }
+
+        private void restoreStringAppendPositions(long dataOffset, long offsetsOffset) {
+            stringData.jumpTo(dataOffset);
+            stringOffsets.jumpTo(offsetsOffset);
         }
 
         private static int checkedElementCount(long product) {
@@ -1788,6 +1986,38 @@ public class QwpTableBuffer implements QuietCloseable {
                 throw new LineSenderException("string column data exceeds 2 GiB per batch, flush more frequently");
             }
             return (int) offset;
+        }
+
+        private void addSchemaWideDoubleDecimal(double value, int targetPrecision, int targetScale) throws NumericException {
+            int maxPrecision;
+            switch (type) {
+                case TYPE_DECIMAL128:
+                    maxPrecision = Decimal128.MAX_PRECISION;
+                    break;
+                case TYPE_DECIMAL256:
+                    maxPrecision = Decimals.MAX_PRECISION;
+                    break;
+                default:
+                    throw new IllegalStateException("not a decimal column: " + type);
+            }
+            if (targetPrecision > maxPrecision) {
+                throw NumericException.instance()
+                        .put("target precision exceeds column capacity: ")
+                        .put(targetPrecision).put(" > ").put(maxPrecision);
+            }
+            Numbers.doubleToDecimal(value, rescaleTemp, targetPrecision, targetScale, false);
+            lockSchemaDecimalScale(targetScale);
+            if (type == TYPE_DECIMAL128) {
+                dataBuffer.putLong(rescaleTemp.getLh());
+                dataBuffer.putLong(rescaleTemp.getLl());
+            } else {
+                dataBuffer.putLong(rescaleTemp.getHh());
+                dataBuffer.putLong(rescaleTemp.getHl());
+                dataBuffer.putLong(rescaleTemp.getLh());
+                dataBuffer.putLong(rescaleTemp.getLl());
+            }
+            valueCount++;
+            size++;
         }
 
         private void allocateStorage(byte type) {
@@ -1995,6 +2225,19 @@ public class QwpTableBuffer implements QuietCloseable {
             return idx;
         }
 
+        private void initGeoHashPrecision(int precision) {
+            if (precision < 1 || precision > 60) {
+                throw new LineSenderException("invalid GeoHash precision: " + precision + " (must be 1-60)");
+            }
+            if (geohashPrecision == -1) {
+                geohashPrecision = precision;
+            } else if (geohashPrecision != precision) {
+                throw new LineSenderException(
+                        "GeoHash precision mismatch: column has " + geohashPrecision + " bits, got " + precision
+                );
+            }
+        }
+
         private void markNull(int index) {
             long longAddr = nullBufPtr + ((long) (index >>> 6)) * 8;
             int bitIndex = index & 63;
@@ -2003,9 +2246,24 @@ public class QwpTableBuffer implements QuietCloseable {
             hasNulls = true;
         }
 
+        private void lockSchemaDecimalScale(int targetScale) {
+            if (isSchemaDecimalScaleLocked) {
+                if ((decimalScale & 0xFF) != targetScale) {
+                    throw new IllegalStateException("schema decimal scale changed");
+                }
+                return;
+            }
+            decimalScale = (byte) targetScale;
+            isSchemaDecimalScaleLocked = true;
+        }
+
         private void resetEmptyMetadata() {
-            decimalScale = -1;
-            geohashPrecision = -1;
+            if (!isSchemaDecimalScaleLocked) {
+                decimalScale = -1;
+            }
+            if (!isGeoHashPrecisionLocked) {
+                geohashPrecision = -1;
+            }
             maxGlobalSymbolId = -1;
             storeGlobalSymbolIdsOnly = false;
             if (symbolDict != null && symbolList.size() > 0) {
