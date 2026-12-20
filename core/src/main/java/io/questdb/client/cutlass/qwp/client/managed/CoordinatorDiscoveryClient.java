@@ -98,6 +98,38 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         this.socketFactory = config.sslContext().getSocketFactory();
     }
 
+    /**
+     * Constructs a live {@link CoordinatorDiscoveryClient} solely from a symmetric {@code wss::}
+     * discovery connect string (parsing grammar, verifying PEM files, and extracting/validating
+     * single-SAN {@code X-QuestDB-Identity} before any socket is opened).
+     */
+    public static CoordinatorDiscoveryClient fromConnectString(CharSequence connectString) {
+        return new CoordinatorDiscoveryClient(CoordinatorDiscoveryConfig.fromConnectString(connectString));
+    }
+
+    /**
+     * Constructs a live {@link CoordinatorDiscoveryClient} from a symmetric {@code wss::}
+     * discovery connect string with optional pinned {@code storageNamespace} and
+     * {@code expectedDatabaseId}.
+     */
+    public static CoordinatorDiscoveryClient fromConnectString(
+            CharSequence connectString,
+            String storageNamespace,
+            String expectedDatabaseId
+    ) {
+        return new CoordinatorDiscoveryClient(
+                CoordinatorDiscoveryConfig.fromConnectString(connectString, storageNamespace, expectedDatabaseId)
+        );
+    }
+
+    public CoordinatorDiscoveryConfig config() {
+        return config;
+    }
+
+    public String resolvedIdentity() {
+        return config.clientIdentity();
+    }
+
     @Override
     public void close() {
         closed.set(true);
@@ -234,7 +266,10 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     int type = ((Integer) typeObj).intValue();
                     String val = ((String) valObj).toLowerCase(Locale.ROOT);
                     // 2 = dNSName, 7 = iPAddress
-                    if ((type == 2 || type == 7) && matchesSan(target, val, type == 2)) {
+                    if (type == 2 && matchesSan(target, val, true)) {
+                        return;
+                    }
+                    if (type == 7 && matchesIpSan(target, val)) {
                         return;
                     }
                 }
@@ -259,6 +294,25 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             }
         }
         return true;
+    }
+
+    private static boolean matchesIpSan(String target, String san) {
+        String cleanTarget = (target.startsWith("[") && target.endsWith("]") && target.length() > 2)
+                ? target.substring(1, target.length() - 1)
+                : target;
+        if (cleanTarget.equals(san)) {
+            return true;
+        }
+        if (!isIpLiteral(cleanTarget)) {
+            return false;
+        }
+        try {
+            byte[] a = java.net.InetAddress.getByName(cleanTarget).getAddress();
+            byte[] b = java.net.InetAddress.getByName(san).getAddress();
+            return java.util.Arrays.equals(a, b);
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     private static boolean matchesSan(String target, String san, boolean allowWildcard) {
@@ -499,11 +553,21 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     }
 
     private void validateActiveCoherence(ManagedCursor cursor, ManagedBinding binding) {
-        if (!binding.scope().equals(config.scope())) {
-            throw new ManagedProtocolException(
-                    ManagedProtocolException.Kind.SCOPE_MISMATCH,
-                    "binding scope does not match configured scope"
-            );
+        if (config.isStorageNamespacePinned()) {
+            if (!binding.scope().equals(config.scope())) {
+                throw new ManagedProtocolException(
+                        ManagedProtocolException.Kind.SCOPE_MISMATCH,
+                        "binding scope does not match configured scope"
+                );
+            }
+        } else {
+            if (!binding.scope().authorityId().equals(config.scope().authorityId())
+                    || !binding.scope().cluster().equals(config.scope().cluster())) {
+                throw new ManagedProtocolException(
+                        ManagedProtocolException.Kind.SCOPE_MISMATCH,
+                        "binding authority/cluster does not match configured scope"
+                );
+            }
         }
         cursor.validateScope(config.scope(), config.expectedDatabaseId());
         if (config.expectedDatabaseId() != null && !config.expectedDatabaseId().equals(binding.databaseId())) {
@@ -977,7 +1041,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             this.stateMachine = new CoordinatorWatchStateMachine(
                     config.scope(),
                     config.expectedDatabaseId(),
-                    config.staleThresholdMillis()
+                    config.staleThresholdMillis(),
+                    config.isStorageNamespacePinned()
             );
         }
 

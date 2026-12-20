@@ -39,6 +39,9 @@ import io.questdb.client.cutlass.line.tcp.PlainTcpLineChannel;
 import io.questdb.client.cutlass.qwp.client.DurableAckTiers;
 import io.questdb.client.cutlass.qwp.client.QwpUdpSender;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
+import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryClient;
+import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryConfig;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryConnectConfig;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorWebSocketSendLoop;
@@ -1162,6 +1165,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         private boolean durableAckTiersExplicitlySet;
         private long keepaliveIntervalMillis = CursorWebSocketSendLoop.DEFAULT_KEEPALIVE_INTERVAL_MILLIS;
         private ManagedDiscoveryClient managedDiscoveryClient;
+        private DiscoveryConnectConfig managedDiscoveryConnectConfig;
+        private String managedStorageNamespace;
+        private String managedDatabaseId;
         private long managedLookupTimeoutMillis = 5_000L;
         // Optional user-supplied async error handler. When null, the sender
         // uses DefaultSenderErrorHandler.INSTANCE (loud-not-silent log).
@@ -2399,6 +2405,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             if (discoveryClient == null) {
                 throw new LineSenderException("managedDiscovery client cannot be null");
             }
+            if (managedDiscoveryConnectConfig != null) {
+                throw new LineSenderException("cannot combine managedDiscovery(connectString) with managedDiscovery(ManagedDiscoveryClient)");
+            }
             if (lookupTimeoutMillis <= 0L) {
                 throw new LineSenderException("managedLookupTimeoutMillis must be > 0: ").put(lookupTimeoutMillis);
             }
@@ -2406,6 +2415,60 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             this.managedDiscoveryClient = discoveryClient;
             this.managedLookupTimeoutMillis = lookupTimeoutMillis;
             this.tlsEnabled = true;
+            return this;
+        }
+
+        /**
+         * Configures Seam 2 managed failover discovery from a symmetric {@code wss::} discovery
+         * connect string (matching {@code managed_types::DiscoveryConnectConfig}).
+         * <p>
+         * Parses and validates the connect string, PEM roots/cert/key, and single-SAN automatic
+         * {@code X-QuestDB-Identity} extraction immediately at config time before any socket is opened.
+         */
+        public LineSenderBuilder managedDiscovery(CharSequence connectString) {
+            return managedDiscovery(connectString, 5_000L);
+        }
+
+        /**
+         * Configures Seam 2 managed failover discovery from a symmetric {@code wss::} discovery
+         * connect string with an explicit per-lookup timeout.
+         */
+        public LineSenderBuilder managedDiscovery(CharSequence connectString, long lookupTimeoutMillis) {
+            if (protocol != PARAMETER_NOT_SET_EXPLICITLY && protocol != PROTOCOL_WEBSOCKET) {
+                throw new LineSenderException("managedDiscovery is only supported for WebSocket transport");
+            }
+            if (managedDiscoveryClient != null) {
+                throw new LineSenderException("cannot combine managedDiscovery(connectString) with managedDiscovery(ManagedDiscoveryClient)");
+            }
+            if (lookupTimeoutMillis <= 0L) {
+                throw new LineSenderException("managedLookupTimeoutMillis must be > 0: ").put(lookupTimeoutMillis);
+            }
+            DiscoveryConnectConfig parsed = DiscoveryConnectConfig.parse(connectString);
+            // Fail closed immediately on unreadable PEM files, 0 SANs, >1 SANs without explicit
+            // identity=<san>;, or mismatched explicit identity before any socket is opened.
+            CoordinatorDiscoveryConfig.fromConnectString(parsed, managedStorageNamespace, managedDatabaseId);
+            this.protocol = PROTOCOL_WEBSOCKET;
+            this.managedDiscoveryConnectConfig = parsed;
+            this.managedLookupTimeoutMillis = lookupTimeoutMillis;
+            this.tlsEnabled = true;
+            return this;
+        }
+
+        /**
+         * Pins the expected {@code storage_namespace} ({@code sha256:<64-hex>}) when using
+         * {@link #managedDiscovery(CharSequence)}.
+         */
+        public LineSenderBuilder managedStorageNamespace(String storageNamespace) {
+            this.managedStorageNamespace = storageNamespace;
+            return this;
+        }
+
+        /**
+         * Pins the expected {@code database_id} (canonical lowercase UUID) when using
+         * {@link #managedDiscovery(CharSequence)}.
+         */
+        public LineSenderBuilder managedDatabaseId(String databaseId) {
+            this.managedDatabaseId = databaseId;
             return this;
         }
 
@@ -3625,7 +3688,8 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         }
 
         private QwpWebSocketSender buildWebSocket(HttpTokenProvider tokenProvider) {
-            if (managedDiscoveryClient == null && hosts.size() < 1) {
+            final boolean managedMode = managedDiscoveryClient != null || managedDiscoveryConnectConfig != null;
+            if (!managedMode && hosts.size() < 1) {
                 throw new LineSenderException("WebSocket transport requires at least one host:port pair");
             }
             if (tokenProvider != null && !tlsEnabled && CLEARTEXT_PROVIDER_WARNED.compareAndSet(false, true)) {
@@ -3650,9 +3714,12 @@ public interface Sender extends Closeable, ArraySender<Sender> {
 
             ClientTlsConfiguration wsTlsConfig = null;
             if (tlsEnabled) {
-                assert trustStorePassword == null || trustStorePath != null;
+                String effectiveTrustStorePath = trustStorePath != null
+                        ? trustStorePath
+                        : (managedDiscoveryConnectConfig != null ? managedDiscoveryConnectConfig.tlsRoots() : null);
+                assert trustStorePassword == null || effectiveTrustStorePath != null;
                 wsTlsConfig = new ClientTlsConfiguration(
-                        trustStorePath,
+                        effectiveTrustStorePath,
                         trustStorePassword,
                         tlsValidationMode == TlsValidationMode.DEFAULT
                                 ? ClientTlsConfiguration.TLS_VALIDATION_MODE_FULL
@@ -3811,6 +3878,21 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 // Quarantining on anything weaker would set aside slots that recovery can
                 // still rescue, so build() waits for that verdict rather than pre-judging it.
                 while (connected == null) {
+                    final ManagedDiscoveryClient effectiveManagedClient;
+                    final boolean ownsManagedClient;
+                    if (managedDiscoveryConnectConfig != null) {
+                        effectiveManagedClient = new CoordinatorDiscoveryClient(
+                                CoordinatorDiscoveryConfig.fromConnectString(
+                                        managedDiscoveryConnectConfig,
+                                        managedStorageNamespace,
+                                        managedDatabaseId
+                                )
+                        );
+                        ownsManagedClient = true;
+                    } else {
+                        effectiveManagedClient = managedDiscoveryClient;
+                        ownsManagedClient = false;
+                    }
                     try {
                         connected = QwpWebSocketSender.connectWithCredentialSupplier(
                                 wsEndpoints,
@@ -3841,8 +3923,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                                 actualSymbolDictResetMaxWaitMillis,
                                 keepaliveIntervalMillis,
                                 ownedBy,
-                                managedDiscoveryClient,
-                                managedLookupTimeoutMillis
+                                effectiveManagedClient,
+                                managedLookupTimeoutMillis,
+                                ownsManagedClient
                         );
                     } catch (UnreplayableSlotException e) {
                         // The one failure build() recovers from. The slot's frames reference ids
@@ -4003,7 +4086,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             } else {
                 defaultPort = DEFAULT_TCP_PORT;
             }
-            int hostsCount = managedDiscoveryClient != null ? hosts.size() : Math.max(hosts.size(), 1);
+            int hostsCount = (managedDiscoveryClient != null || managedDiscoveryConnectConfig != null)
+                    ? hosts.size()
+                    : Math.max(hosts.size(), 1);
             for (int i = 0, n = ports.size(); i < n; i++) {
                 if (ports.getQuick(i) == PORT_NOT_SET) {
                     ports.set(i, defaultPort);
@@ -4042,6 +4127,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         private LineSenderBuilder fromConfig(CharSequence configurationString) {
             if (Chars.isBlank(configurationString)) {
                 throw new LineSenderException("configuration string cannot be empty nor null");
+            }
+            if (DiscoveryConnectConfig.looksLikeDiscoveryConnectString(configurationString)) {
+                return managedDiscovery(configurationString);
             }
             StringSink sink = new StringSink();
             int pos = ConfStringParser.of(configurationString, sink);
@@ -4991,7 +5079,10 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         }
 
         private void validateParameters() {
-            if (managedDiscoveryClient != null) {
+            if (managedDiscoveryClient != null || managedDiscoveryConnectConfig != null) {
+                if (managedDiscoveryClient != null && managedDiscoveryConnectConfig != null) {
+                    throw new LineSenderException("cannot combine managedDiscovery(connectString) with managedDiscovery(ManagedDiscoveryClient)");
+                }
                 if (protocol != PROTOCOL_WEBSOCKET) {
                     throw new LineSenderException("managedDiscovery is only supported for WebSocket transport");
                 }

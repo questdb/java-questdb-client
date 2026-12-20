@@ -309,6 +309,7 @@ public class QwpWebSocketSender implements Sender {
     private volatile int currentEndpointIdx = -1;
     private volatile ManagedBinding currentManagedBinding;
     private ManagedDiscoveryClient managedDiscoveryClient;
+    private boolean ownsManagedDiscoveryClient;
     private long managedLookupTimeoutMs = 5_000L;
     private volatile ManagedDiscoveryClient.WatchHandle managedWatchHandle;
     private QwpTableBuffer currentTableBuffer;
@@ -1389,6 +1390,74 @@ public class QwpWebSocketSender implements Sender {
             @Nullable ManagedDiscoveryClient managedDiscoveryClient,
             long managedLookupTimeoutMs
     ) {
+        return connectWithCredentialSupplier(
+                endpoints,
+                tlsConfig,
+                autoFlushRows,
+                autoFlushBytes,
+                autoFlushIntervalNanos,
+                authorizationHeaderSupplier,
+                durableAckTiers,
+                cursorEngine,
+                closeFlushTimeoutMillis,
+                reconnectMaxDurationMillis,
+                reconnectInitialBackoffMillis,
+                reconnectMaxBackoffMillis,
+                initialConnectMode,
+                errorHandler,
+                errorInboxCapacity,
+                durableAckKeepaliveIntervalMillis,
+                authTimeoutMs,
+                connectTimeoutMs,
+                connectionListener,
+                connectionListenerInboxCapacity,
+                maxFrameRejections,
+                poisonMinEscalationWindowMillis,
+                catchUpCapGapMinEscalationWindowMillis,
+                symbolDictResetEnabled,
+                symbolDictResetThresholdSymbols,
+                symbolDictResetMaxWaitMillis,
+                keepaliveIntervalMillis,
+                ownedBy,
+                managedDiscoveryClient,
+                managedLookupTimeoutMs,
+                false
+        );
+    }
+
+    public static QwpWebSocketSender connectWithCredentialSupplier(
+            List<Endpoint> endpoints,
+            ClientTlsConfiguration tlsConfig,
+            int autoFlushRows,
+            int autoFlushBytes,
+            long autoFlushIntervalNanos,
+            Supplier<String> authorizationHeaderSupplier,
+            int durableAckTiers,
+            CursorSendEngine cursorEngine,
+            long closeFlushTimeoutMillis,
+            long reconnectMaxDurationMillis,
+            long reconnectInitialBackoffMillis,
+            long reconnectMaxBackoffMillis,
+            Sender.InitialConnectMode initialConnectMode,
+            SenderErrorHandler errorHandler,
+            int errorInboxCapacity,
+            long durableAckKeepaliveIntervalMillis,
+            long authTimeoutMs,
+            int connectTimeoutMs,
+            SenderConnectionListener connectionListener,
+            int connectionListenerInboxCapacity,
+            int maxFrameRejections,
+            long poisonMinEscalationWindowMillis,
+            long catchUpCapGapMinEscalationWindowMillis,
+            boolean symbolDictResetEnabled,
+            int symbolDictResetThresholdSymbols,
+            long symbolDictResetMaxWaitMillis,
+            long keepaliveIntervalMillis,
+            @Nullable String ownedBy,
+            @Nullable ManagedDiscoveryClient managedDiscoveryClient,
+            long managedLookupTimeoutMs,
+            boolean ownsManagedDiscoveryClient
+    ) {
         if (symbolDictResetThresholdSymbols <= 0
                 || symbolDictResetThresholdSymbols > QwpConstants.MAX_SYMBOL_DICTIONARY_SIZE / 2) {
             throw new LineSenderException("symbol_dict_reset_threshold must be > 0 and <= ")
@@ -1413,6 +1482,7 @@ public class QwpWebSocketSender implements Sender {
         );
         try {
             sender.managedDiscoveryClient = managedDiscoveryClient;
+            sender.ownsManagedDiscoveryClient = ownsManagedDiscoveryClient;
             sender.managedLookupTimeoutMs = managedLookupTimeoutMs;
             sender.durableAckTiers = managedDiscoveryClient != null
                     ? (DurableAckTiers.REPLICATED | DurableAckTiers.LEGACY_TRUE)
@@ -4268,6 +4338,10 @@ public class QwpWebSocketSender implements Sender {
         return managedConnectFencer;
     }
 
+    public ManagedDiscoveryClient getManagedDiscoveryClient() {
+        return managedDiscoveryClient;
+    }
+
     private WebSocketClient connectWalkManaged(ReconnectSupplier ctx, CursorWebSocketSendLoop.ConnectCancellation cancellation) {
         final boolean background = ctx.isBackground();
         if (ctx.hadConnectedManaged) {
@@ -5205,6 +5279,14 @@ public class QwpWebSocketSender implements Sender {
                     watch.close();
                 } catch (Throwable t) {
                     LOG.error("Error closing managed discovery watch: {}", String.valueOf(t));
+                    terminalError = captureCloseError(terminalError, t);
+                }
+            }
+            if (ownsManagedDiscoveryClient && managedDiscoveryClient != null) {
+                try {
+                    managedDiscoveryClient.close();
+                } catch (Throwable t) {
+                    LOG.error("Error closing managed discovery client: {}", String.valueOf(t));
                     terminalError = captureCloseError(terminalError, t);
                 }
             }

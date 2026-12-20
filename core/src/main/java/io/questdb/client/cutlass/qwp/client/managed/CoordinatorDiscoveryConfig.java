@@ -27,6 +27,8 @@ package io.questdb.client.cutlass.qwp.client.managed;
 import javax.net.ssl.SSLContext;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.security.PrivateKey;
+import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -49,8 +51,16 @@ public final class CoordinatorDiscoveryConfig {
     public static final long DEFAULT_STALE_THRESHOLD_MILLIS = 30_000L;
     public static final int MAX_WIRE_FRAME_BYTES = StrictMc1Json.MAX_WIRE_JSON_BYTES;
     public static final int MIN_HTTP_HEADER_BYTES = ManagedBinding.MIN_HTTP_HEADER_CAPACITY_BYTES;
+    /**
+     * Unbound {@code storage_namespace} sentinel used when constructing a discovery config solely
+     * from a symmetric {@code wss::} connect string without an explicit {@code storage_namespace}
+     * pin (matches the 64-zero {@code sha256:} digest format).
+     */
+    public static final String UNBOUND_STORAGE_NAMESPACE =
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
     private final String clientIdentity;
+    private final DiscoveryConnectConfig connectConfig;
     private final List<CoordinatorEndpoint> endpoints;
     private final String expectedDatabaseId;
     private final int maxFrameBytes;
@@ -58,6 +68,8 @@ public final class CoordinatorDiscoveryConfig {
     private final ManagedScope scope;
     private final SSLContext sslContext;
     private final long staleThresholdMillis;
+    private final boolean storageNamespacePinned;
+    private final String tlsRootsPath;
 
     private CoordinatorDiscoveryConfig(Builder builder) {
         if (builder.scope == null) {
@@ -92,6 +104,9 @@ public final class CoordinatorDiscoveryConfig {
             }
         }
         this.clientIdentity = builder.clientIdentity;
+        this.connectConfig = builder.connectConfig;
+        this.tlsRootsPath = builder.tlsRootsPath;
+        this.storageNamespacePinned = builder.storageNamespacePinned;
         this.maxHttpHeaderBytes = builder.maxHttpHeaderBytes;
         this.maxFrameBytes = builder.maxFrameBytes;
         this.staleThresholdMillis = builder.staleThresholdMillis;
@@ -101,8 +116,89 @@ public final class CoordinatorDiscoveryConfig {
         return new Builder(scope, sslContext);
     }
 
+    /**
+     * Parses a symmetric {@code wss::} discovery connect string (matching
+     * {@code managed_types::DiscoveryConnectConfig}), loads the configured PEM roots,
+     * client certificate chain, and private key, extracts or validates the leaf certificate's
+     * single DNS/URI SAN as {@code X-QuestDB-Identity} (failing closed on 0 SANs, &gt; 1 SANs
+     * without explicit {@code identity=<san>;}, or mismatched explicit {@code identity}), and
+     * builds a verified TLS 1.3 mTLS {@link CoordinatorDiscoveryConfig}.
+     */
+    public static CoordinatorDiscoveryConfig fromConnectString(CharSequence connectString) {
+        return fromConnectString(DiscoveryConnectConfig.parse(connectString), null, null);
+    }
+
+    /**
+     * Parses a symmetric {@code wss::} discovery connect string with optional pinned
+     * {@code storageNamespace} and {@code expectedDatabaseId}.
+     */
+    public static CoordinatorDiscoveryConfig fromConnectString(
+            CharSequence connectString,
+            String storageNamespace,
+            String expectedDatabaseId
+    ) {
+        return fromConnectString(DiscoveryConnectConfig.parse(connectString), storageNamespace, expectedDatabaseId);
+    }
+
+    /**
+     * Builds a verified TLS 1.3 mTLS {@link CoordinatorDiscoveryConfig} from an already-parsed
+     * {@link DiscoveryConnectConfig}.
+     */
+    public static CoordinatorDiscoveryConfig fromConnectString(
+            DiscoveryConnectConfig parsed,
+            String storageNamespace,
+            String expectedDatabaseId
+    ) {
+        if (parsed == null) {
+            throw new ManagedDiscoveryConfigException(
+                    ManagedDiscoveryConfigException.ErrorKind.EMPTY,
+                    "discovery connect config cannot be null"
+            );
+        }
+        List<X509Certificate> roots = LeafCertificateIdentity.loadCertificateChain(parsed.tlsRoots(), "tls_roots");
+        List<X509Certificate> clientChain = LeafCertificateIdentity.loadCertificateChain(parsed.tlsCert(), "tls_cert");
+        LeafCertificateIdentity leafIdentity = LeafCertificateIdentity.extractFromCertificate(clientChain.get(0));
+        String resolvedIdentity = leafIdentity.resolveIdentity(parsed.identity());
+        PrivateKey privateKey = LeafCertificateIdentity.loadPrivateKey(parsed.tlsKey());
+        SSLContext sslContext = LeafCertificateIdentity.buildMtlsSslContext(roots, clientChain, privateKey);
+
+        boolean pinned = storageNamespace != null;
+        String effectiveNs = pinned ? storageNamespace : UNBOUND_STORAGE_NAMESPACE;
+        ManagedScope scope = new ManagedScope(parsed.authority(), parsed.cluster(), effectiveNs);
+
+        Builder b = builder(scope, sslContext)
+                .clientIdentity(resolvedIdentity)
+                .staleThresholdMillis(parsed.effectiveStaleAfterMs())
+                .connectConfig(parsed)
+                .tlsRootsPath(parsed.tlsRoots())
+                .storageNamespacePinned(pinned);
+        if (expectedDatabaseId != null) {
+            b.expectedDatabaseId(expectedDatabaseId);
+        }
+        List<DiscoveryConnectConfig.HostPort> addrs = parsed.addrs();
+        for (int i = 0, n = addrs.size(); i < n; i++) {
+            DiscoveryConnectConfig.HostPort hp = addrs.get(i);
+            String host = hp.host();
+            String authorityHost = host.indexOf(':') >= 0 ? ("[" + host + "]") : host;
+            b.addEndpoint(CoordinatorEndpoint.parse("wss://" + authorityHost + ":" + hp.port() + "/v1/discovery", host));
+        }
+        return b.build();
+    }
+
     public String clientIdentity() {
         return clientIdentity;
+    }
+
+    public DiscoveryConnectConfig connectConfig() {
+        return connectConfig;
+    }
+
+    public boolean isStorageNamespacePinned() {
+        return storageNamespacePinned;
+    }
+
+    public String tlsRootsPath() {
+        return tlsRootsPath;
     }
 
     public List<CoordinatorEndpoint> endpoints() {
@@ -138,10 +234,13 @@ public final class CoordinatorDiscoveryConfig {
         private final ManagedScope scope;
         private final SSLContext sslContext;
         private String clientIdentity;
+        private DiscoveryConnectConfig connectConfig;
         private String expectedDatabaseId;
         private int maxFrameBytes = MAX_WIRE_FRAME_BYTES;
         private int maxHttpHeaderBytes = MIN_HTTP_HEADER_BYTES;
         private long staleThresholdMillis = DEFAULT_STALE_THRESHOLD_MILLIS;
+        private boolean storageNamespacePinned = true;
+        private String tlsRootsPath;
 
         private Builder(ManagedScope scope, SSLContext sslContext) {
             this.scope = scope;
@@ -192,6 +291,21 @@ public final class CoordinatorDiscoveryConfig {
             this.staleThresholdMillis = staleThresholdMillis;
             return this;
         }
+
+        Builder connectConfig(DiscoveryConnectConfig connectConfig) {
+            this.connectConfig = connectConfig;
+            return this;
+        }
+
+        Builder storageNamespacePinned(boolean storageNamespacePinned) {
+            this.storageNamespacePinned = storageNamespacePinned;
+            return this;
+        }
+
+        Builder tlsRootsPath(String tlsRootsPath) {
+            this.tlsRootsPath = tlsRootsPath;
+            return this;
+        }
     }
 
     /**
@@ -209,7 +323,8 @@ public final class CoordinatorDiscoveryConfig {
             this.port = port;
             this.path = path;
             this.expectedTlsSan = expectedTlsSan;
-            this.hostHeader = port == 443 ? host : (host + ":" + port);
+            String authorityHost = (host.indexOf(':') >= 0 && !host.startsWith("[")) ? ("[" + host + "]") : host;
+            this.hostHeader = port == 443 ? authorityHost : (authorityHost + ":" + port);
         }
 
         public static CoordinatorEndpoint parse(String wssOrigin, String expectedTlsSanOverride) {
@@ -231,10 +346,13 @@ public final class CoordinatorDiscoveryConfig {
             if (uri.getRawFragment() != null) {
                 throw new IllegalArgumentException("coordinator endpoint must not contain fragment");
             }
-            String host = uri.getHost();
-            if (host == null || host.isEmpty()) {
+            String rawHost = uri.getHost();
+            if (rawHost == null || rawHost.isEmpty()) {
                 throw new IllegalArgumentException("coordinator endpoint missing host: " + wssOrigin);
             }
+            String host = (rawHost.startsWith("[") && rawHost.endsWith("]") && rawHost.length() > 2)
+                    ? rawHost.substring(1, rawHost.length() - 1)
+                    : rawHost;
             int port = uri.getPort();
             if (port < 0) {
                 port = 443;
@@ -250,6 +368,9 @@ public final class CoordinatorDiscoveryConfig {
                 path = path + "?" + uri.getRawQuery();
             }
             String san = expectedTlsSanOverride != null ? expectedTlsSanOverride : host;
+            if (san.startsWith("[") && san.endsWith("]") && san.length() > 2) {
+                san = san.substring(1, san.length() - 1);
+            }
             if (san.isEmpty() || !StrictMc1Json.isPrintableAsciiNoWs(san)) {
                 throw new IllegalArgumentException("expectedTlsSan must be non-empty printable ASCII");
             }

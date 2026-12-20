@@ -42,6 +42,30 @@ import java.util.Objects;
  */
 public interface ManagedDiscoveryClient extends AutoCloseable {
 
+    /**
+     * Constructs a live TLS 1.3 mTLS {@link ManagedDiscoveryClient} solely from a symmetric
+     * {@code wss::} discovery connect string (matching {@code managed_types::DiscoveryConnectConfig}).
+     * Extracts {@code X-QuestDB-Identity} automatically from a single-SAN leaf certificate when
+     * {@code identity} is omitted, and fails closed on invalid syntax, 0 SANs, &gt; 1 SANs without
+     * explicit {@code identity}, or mismatched explicit {@code identity}.
+     */
+    static CoordinatorDiscoveryClient fromConfig(CharSequence connectString) {
+        return CoordinatorDiscoveryClient.fromConnectString(connectString);
+    }
+
+    /**
+     * Constructs a live TLS 1.3 mTLS {@link ManagedDiscoveryClient} from a symmetric {@code wss::}
+     * discovery connect string with optional pinned {@code storageNamespace} and
+     * {@code expectedDatabaseId}.
+     */
+    static CoordinatorDiscoveryClient fromConfig(
+            CharSequence connectString,
+            String storageNamespace,
+            String expectedDatabaseId
+    ) {
+        return CoordinatorDiscoveryClient.fromConnectString(connectString, storageNamespace, expectedDatabaseId);
+    }
+
     @Override
     void close();
 
@@ -50,6 +74,14 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
      * NEVER falls back to a cached binding when quorum is unavailable.
      */
     LookupResult lookupFresh(long timeoutMs);
+
+    /**
+     * Returns the resolved {@code X-QuestDB-Identity} SAN for this discovery client,
+     * or {@code null} when not backed by a client certificate identity.
+     */
+    default String resolvedIdentity() {
+        return null;
+    }
 
     /**
      * Attaches a gap-free revisioned watch starting from {@code afterCursor} (or a fresh

@@ -45,14 +45,25 @@ public final class CoordinatorWatchStateMachine {
     private final String expectedDatabaseId;
     private final ManagedScope scope;
     private final long staleThresholdNanos;
+    private final boolean storageNamespacePinned;
     private ManagedCursor currentCursor;
     private ManagedDiscoveryClient.WatchProjection currentProjection;
     private String currentStreamId;
     private long lastActivityNanos;
+    private String observedStorageNamespace;
     private boolean resnapshotRequired;
     private boolean viewStale;
 
     public CoordinatorWatchStateMachine(ManagedScope scope, String expectedDatabaseId, long staleThresholdMillis) {
+        this(scope, expectedDatabaseId, staleThresholdMillis, true);
+    }
+
+    public CoordinatorWatchStateMachine(
+            ManagedScope scope,
+            String expectedDatabaseId,
+            long staleThresholdMillis,
+            boolean storageNamespacePinned
+    ) {
         if (scope == null) {
             throw new IllegalArgumentException("scope cannot be null");
         }
@@ -62,6 +73,7 @@ public final class CoordinatorWatchStateMachine {
         this.scope = scope;
         this.expectedDatabaseId = expectedDatabaseId;
         this.staleThresholdNanos = TimeUnit.MILLISECONDS.toNanos(staleThresholdMillis);
+        this.storageNamespacePinned = storageNamespacePinned;
     }
 
     /**
@@ -216,11 +228,32 @@ public final class CoordinatorWatchStateMachine {
         cursor.validateScope(scope, expectedDatabaseId);
         if (projection.kind() == ManagedDiscoveryClient.WatchProjection.Kind.ACTIVE) {
             ManagedBinding binding = projection.binding();
-            if (!binding.scope().equals(scope)) {
-                throw new ManagedProtocolException(
-                        ManagedProtocolException.Kind.SCOPE_MISMATCH,
-                        "binding scope does not match discovery scope"
-                );
+            if (storageNamespacePinned) {
+                if (!binding.scope().equals(scope)) {
+                    throw new ManagedProtocolException(
+                            ManagedProtocolException.Kind.SCOPE_MISMATCH,
+                            "binding scope does not match discovery scope"
+                    );
+                }
+            } else {
+                if (!binding.scope().authorityId().equals(scope.authorityId())
+                        || !binding.scope().cluster().equals(scope.cluster())) {
+                    throw new ManagedProtocolException(
+                            ManagedProtocolException.Kind.SCOPE_MISMATCH,
+                            "binding authority/cluster does not match discovery scope"
+                    );
+                }
+                String ns = binding.scope().storageNamespace();
+                if (observedStorageNamespace == null) {
+                    if (!CoordinatorDiscoveryConfig.UNBOUND_STORAGE_NAMESPACE.equals(ns)) {
+                        observedStorageNamespace = ns;
+                    }
+                } else if (!observedStorageNamespace.equals(ns)) {
+                    throw new ManagedProtocolException(
+                            ManagedProtocolException.Kind.SCOPE_MISMATCH,
+                            "binding storage_namespace drifted unexpectedly"
+                    );
+                }
             }
             if (expectedDatabaseId != null && !expectedDatabaseId.equals(binding.databaseId())) {
                 throw new ManagedProtocolException(

@@ -1,0 +1,642 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.client.cutlass.qwp.client.managed;
+
+import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryConfigException.ErrorKind;
+
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.security.GeneralSecurityException;
+import java.security.KeyFactory;
+import java.security.KeyStore;
+import java.security.PrivateKey;
+import java.security.SecureRandom;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.security.spec.PKCS8EncodedKeySpec;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.TreeSet;
+
+/**
+ * Pure-JDK X.509 PEM certificate/key loader, strict Subject Alternative Name (SAN)
+ * identity resolver, and TLS 1.3 mTLS {@link SSLContext} builder.
+ * <p>
+ * Rules ({@code docs/tasks/R2-CLIENT.md} §2):
+ * <ul>
+ *   <li>Extracts DNS ({@code type 2}, lowercased) and URI ({@code type 6}, exact ASCII) SANs
+ *       from the leaf {@link X509Certificate}.</li>
+ *   <li>When {@code identity} is omitted, auto-selects the sole valid DNS/URI SAN if and only
+ *       if the leaf certificate contains <strong>exactly one</strong>; fails closed on 0 or &gt;1 SANs.</li>
+ *   <li>When {@code identity} is explicit, verifies it matches one of the leaf certificate's
+ *       SANs before any socket is opened.</li>
+ * </ul>
+ */
+public final class LeafCertificateIdentity {
+
+    private static final int GENERAL_NAME_DNS = 2;
+    private static final int GENERAL_NAME_URI = 6;
+    private static final int MAX_SAN_LENGTH = 1_028;
+
+    // DER-encoded OID for rsaEncryption (1.2.840.113549.1.1.1) with NULL parameters:
+    // SEQUENCE { OID 1.2.840.113549.1.1.1, NULL }
+    private static final byte[] PKCS8_RSA_ALGID = new byte[]{
+            0x30, 0x0D,
+            0x06, 0x09, 0x2A, (byte) 0x86, 0x48, (byte) 0x86, (byte) 0xF7, 0x0D, 0x01, 0x01, 0x01,
+            0x05, 0x00
+    };
+
+    private static final byte[] OID_RSA = new byte[]{
+            0x2A, (byte) 0x86, 0x48, (byte) 0x86, (byte) 0xF7, 0x0D, 0x01, 0x01, 0x01
+    };
+    private static final byte[] OID_EC = new byte[]{
+            0x2A, (byte) 0x86, 0x48, (byte) 0xCE, 0x3D, 0x02, 0x01
+    };
+    private static final byte[] OID_ED25519 = new byte[]{0x2B, 0x65, 0x70};
+    private static final byte[] OID_ED448 = new byte[]{0x2B, 0x65, 0x71};
+
+    private final Set<String> dnsSans;
+    private final Set<String> uriSans;
+
+    private LeafCertificateIdentity(Set<String> dnsSans, Set<String> uriSans) {
+        this.dnsSans = Collections.unmodifiableSet(dnsSans);
+        this.uriSans = Collections.unmodifiableSet(uriSans);
+    }
+
+    /**
+     * Build a TLS 1.3 mutual-TLS {@link SSLContext} anchored exclusively on {@code tlsRootsPath}
+     * (never falling back to ambient OS trust roots) and authenticating with {@code tlsCertPath}
+     * + {@code tlsKeyPath}.
+     */
+    public static SSLContext buildMtlsSslContext(
+            String tlsRootsPath,
+            String tlsCertPath,
+            String tlsKeyPath
+    ) {
+        List<X509Certificate> roots = loadCertificateChain(tlsRootsPath, "tls_roots");
+        List<X509Certificate> clientChain = loadCertificateChain(tlsCertPath, "tls_cert");
+        PrivateKey clientKey = loadPrivateKey(tlsKeyPath);
+        return buildMtlsSslContext(roots, clientChain, clientKey);
+    }
+
+    /**
+     * Build a TLS 1.3 mutual-TLS {@link SSLContext} from already-loaded certificates and private key.
+     */
+    public static SSLContext buildMtlsSslContext(
+            List<X509Certificate> roots,
+            List<X509Certificate> clientChain,
+            PrivateKey clientKey
+    ) {
+        if (roots == null || roots.isEmpty()) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.CERT_LOAD_FAILED,
+                    "tls_roots",
+                    "no CA certificates found in tls_roots"
+            );
+        }
+        if (clientChain == null || clientChain.isEmpty()) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.CERT_LOAD_FAILED,
+                    "tls_cert",
+                    "no leaf certificate found in tls_cert"
+            );
+        }
+        if (clientKey == null) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.KEY_LOAD_FAILED,
+                    "tls_key",
+                    "missing private key"
+            );
+        }
+        try {
+            KeyStore trustStore = KeyStore.getInstance(KeyStore.getDefaultType());
+            trustStore.load(null, null);
+            for (int i = 0; i < roots.size(); i++) {
+                trustStore.setCertificateEntry("root-" + i, roots.get(i));
+            }
+            TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            tmf.init(trustStore);
+
+            char[] ephemeralPass = new char[0];
+            KeyStore keyStore = KeyStore.getInstance("PKCS12");
+            keyStore.load(null, null);
+            Certificate[] chainArr = clientChain.toArray(new Certificate[0]);
+            keyStore.setKeyEntry("client", clientKey, ephemeralPass, chainArr);
+            KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            kmf.init(keyStore, ephemeralPass);
+
+            SSLContext ctx = SSLContext.getInstance("TLSv1.3");
+            ctx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), new SecureRandom());
+            return ctx;
+        } catch (GeneralSecurityException | IOException e) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.CERT_LOAD_FAILED,
+                    "failed to initialize mTLS SSLContext: " + e.getMessage(),
+                    e
+            );
+        }
+    }
+
+    /**
+     * Extract validated DNS (type 2, lowercased) and URI (type 6, exact ASCII) SANs from {@code leaf}.
+     */
+    public static LeafCertificateIdentity extractFromCertificate(X509Certificate leaf) {
+        if (leaf == null) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.CERT_LOAD_FAILED,
+                    "tls_cert",
+                    "leaf certificate is null"
+            );
+        }
+        Set<String> dns = new TreeSet<>();
+        Set<String> uri = new TreeSet<>();
+        Collection<List<?>> altNames;
+        try {
+            altNames = leaf.getSubjectAlternativeNames();
+        } catch (GeneralSecurityException e) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.CERT_LOAD_FAILED,
+                    "tls_cert",
+                    "failed to parse certificate Subject Alternative Names: " + e.getMessage(),
+                    e
+            );
+        }
+        if (altNames != null) {
+            for (List<?> entry : altNames) {
+                if (entry == null || entry.size() < 2) {
+                    continue;
+                }
+                Object typeObj = entry.get(0);
+                Object valObj = entry.get(1);
+                if (!(typeObj instanceof Integer) || !(valObj instanceof String)) {
+                    continue;
+                }
+                int type = ((Integer) typeObj).intValue();
+                String rawVal = (String) valObj;
+                if (type == GENERAL_NAME_DNS) {
+                    if (isValidSanAscii(rawVal)) {
+                        dns.add(rawVal.toLowerCase(Locale.ROOT));
+                    }
+                } else if (type == GENERAL_NAME_URI) {
+                    if (isValidSanAscii(rawVal)) {
+                        uri.add(rawVal);
+                    }
+                }
+            }
+        }
+        return new LeafCertificateIdentity(dns, uri);
+    }
+
+    /**
+     * Load all X.509 certificates from a PEM file at {@code path}.
+     */
+    public static List<X509Certificate> loadCertificateChain(String path, String keyName) {
+        byte[] bytes = readFileBytes(path, keyName, ErrorKind.CERT_LOAD_FAILED);
+        return parsePemCertificates(bytes, path, keyName);
+    }
+
+    /**
+     * Load a private key from a PEM file (PKCS#8 {@code PRIVATE KEY}, PKCS#1 {@code RSA PRIVATE KEY},
+     * or SEC1 {@code EC PRIVATE KEY}).
+     */
+    public static PrivateKey loadPrivateKey(String path) {
+        byte[] bytes = readFileBytes(path, "tls_key", ErrorKind.KEY_LOAD_FAILED);
+        return parsePemPrivateKey(bytes, path);
+    }
+
+    /**
+     * Parse X.509 certificates from PEM bytes.
+     */
+    public static List<X509Certificate> parsePemCertificates(byte[] pemBytes, String sourceDesc, String keyName) {
+        if (pemBytes == null || pemBytes.length == 0) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.CERT_LOAD_FAILED,
+                    keyName,
+                    "empty PEM certificate file [" + sourceDesc + "]"
+            );
+        }
+        try {
+            CertificateFactory cf = CertificateFactory.getInstance("X.509");
+            Collection<? extends Certificate> certs = cf.generateCertificates(new ByteArrayInputStream(pemBytes));
+            if (certs == null || certs.isEmpty()) {
+                throw new ManagedDiscoveryConfigException(
+                        ErrorKind.CERT_LOAD_FAILED,
+                        keyName,
+                        "no X.509 certificates found in PEM [" + sourceDesc + "]"
+                );
+            }
+            List<X509Certificate> out = new ArrayList<>(certs.size());
+            for (Certificate c : certs) {
+                if (!(c instanceof X509Certificate)) {
+                    throw new ManagedDiscoveryConfigException(
+                            ErrorKind.CERT_LOAD_FAILED,
+                            keyName,
+                            "non-X.509 certificate in PEM [" + sourceDesc + "]"
+                    );
+                }
+                out.add((X509Certificate) c);
+            }
+            return out;
+        } catch (ManagedDiscoveryConfigException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.CERT_LOAD_FAILED,
+                    keyName,
+                    "failed to parse X.509 certificate PEM [" + sourceDesc + "]: " + e.getMessage(),
+                    e
+            );
+        }
+    }
+
+    /**
+     * Parse a private key from PEM bytes (supports PKCS#8, PKCS#1 RSA, and SEC1 EC).
+     */
+    public static PrivateKey parsePemPrivateKey(byte[] pemBytes, String sourceDesc) {
+        if (pemBytes == null || pemBytes.length == 0) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.KEY_LOAD_FAILED,
+                    "tls_key",
+                    "empty PEM private key [" + sourceDesc + "]"
+            );
+        }
+        String pem = new String(pemBytes, StandardCharsets.US_ASCII);
+        PemBlock block = extractFirstPrivateKeyBlock(pem);
+        if (block == null) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.KEY_LOAD_FAILED,
+                    "tls_key",
+                    "no supported PEM private key block found in [" + sourceDesc + "]"
+            );
+        }
+        byte[] pkcs8Der;
+        String preferredAlg = null;
+        if ("PRIVATE KEY".equals(block.label)) {
+            pkcs8Der = block.der;
+            preferredAlg = detectPkcs8KeyAlgorithm(pkcs8Der);
+        } else if ("RSA PRIVATE KEY".equals(block.label)) {
+            pkcs8Der = wrapPkcs1RsaInPkcs8(block.der);
+            preferredAlg = "RSA";
+        } else if ("EC PRIVATE KEY".equals(block.label)) {
+            pkcs8Der = wrapSec1EcInPkcs8(block.der, sourceDesc);
+            preferredAlg = "EC";
+        } else {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.KEY_LOAD_FAILED,
+                    "tls_key",
+                    "unsupported PEM private key type '" + block.label + "' in [" + sourceDesc + "]"
+            );
+        }
+
+        List<String> candidates = new ArrayList<>();
+        if (preferredAlg != null) {
+            candidates.add(preferredAlg);
+        }
+        for (String fallback : new String[]{"EC", "RSA", "Ed25519", "Ed448"}) {
+            if (!candidates.contains(fallback)) {
+                candidates.add(fallback);
+            }
+        }
+        PKCS8EncodedKeySpec spec = new PKCS8EncodedKeySpec(pkcs8Der);
+        Exception lastErr = null;
+        for (int i = 0; i < candidates.size(); i++) {
+            try {
+                return KeyFactory.getInstance(candidates.get(i)).generatePrivate(spec);
+            } catch (Exception e) {
+                lastErr = e;
+            }
+        }
+        throw new ManagedDiscoveryConfigException(
+                ErrorKind.KEY_LOAD_FAILED,
+                "tls_key",
+                "failed to decode private key [" + sourceDesc + "]: " + (lastErr != null ? lastErr.getMessage() : "unknown error"),
+                lastErr
+        );
+    }
+
+    /**
+     * Load the leaf certificate from {@code tlsCertPath} and resolve/verify {@code X-QuestDB-Identity}.
+     */
+    public static String resolveFromPemFile(String tlsCertPath, String explicitIdentity) {
+        List<X509Certificate> chain = loadCertificateChain(tlsCertPath, "tls_cert");
+        LeafCertificateIdentity leafId = extractFromCertificate(chain.get(0));
+        return leafId.resolveIdentity(explicitIdentity);
+    }
+
+    public Set<String> dnsSans() {
+        return dnsSans;
+    }
+
+    /**
+     * Resolves {@code X-QuestDB-Identity} from this leaf certificate's SANs.
+     *
+     * @param explicitIdentity explicit {@code identity=...} selector from the connect string, or {@code null} when omitted
+     * @return the validated {@code X-QuestDB-Identity} value to present on {@code WSS /v1/discovery}
+     * @throws ManagedDiscoveryConfigException if the identity cannot be unambiguously resolved or is absent from the cert SANs
+     */
+    public String resolveIdentity(String explicitIdentity) {
+        if (explicitIdentity != null) {
+            if (uriSans.contains(explicitIdentity)) {
+                return explicitIdentity;
+            }
+            String lower = explicitIdentity.toLowerCase(Locale.ROOT);
+            if (dnsSans.contains(lower)) {
+                return lower;
+            }
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.IDENTITY_NOT_IN_CERT_SANS,
+                    "identity",
+                    "explicit identity '" + explicitIdentity + "' does not match any DNS or URI SAN on leaf certificate"
+            );
+        }
+
+        int total = dnsSans.size() + uriSans.size();
+        if (total == 0) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.NO_VALID_SAN,
+                    "identity",
+                    "leaf certificate contains 0 valid DNS/URI SANs; provision a certificate with a SAN and/or specify identity=<san>;"
+            );
+        }
+        if (total > 1) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.AMBIGUOUS_SAN,
+                    "identity",
+                    "leaf certificate contains " + total + " DNS/URI SANs; explicit identity=<san>; is required"
+            );
+        }
+        if (!uriSans.isEmpty()) {
+            return uriSans.iterator().next();
+        }
+        return dnsSans.iterator().next();
+    }
+
+    public Set<String> uriSans() {
+        return uriSans;
+    }
+
+    private static String detectPkcs8KeyAlgorithm(byte[] pkcs8Der) {
+        // PrivateKeyInfo ::= SEQUENCE { version INTEGER, privateKeyAlgorithm AlgorithmIdentifier, ... }
+        try {
+            DerSlice top = readDerTlv(pkcs8Der, 0, pkcs8Der.length, 0x30);
+            DerSlice ver = readDerAny(pkcs8Der, top.valueStart, top.end);
+            DerSlice algSeq = readDerTlv(pkcs8Der, ver.end, top.end, 0x30);
+            DerSlice oid = readDerTlv(pkcs8Der, algSeq.valueStart, algSeq.end, 0x06);
+            byte[] oidBytes = Arrays.copyOfRange(pkcs8Der, oid.valueStart, oid.end);
+            if (Arrays.equals(oidBytes, OID_EC)) {
+                return "EC";
+            }
+            if (Arrays.equals(oidBytes, OID_RSA)) {
+                return "RSA";
+            }
+            if (Arrays.equals(oidBytes, OID_ED25519)) {
+                return "Ed25519";
+            }
+            if (Arrays.equals(oidBytes, OID_ED448)) {
+                return "Ed448";
+            }
+        } catch (Exception ignored) {
+            // Fall back to trying candidate KeyFactory algorithms.
+        }
+        return null;
+    }
+
+    private static byte[] encodeDerTlv(int tag, byte[] content) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(content.length + 6);
+        out.write(tag);
+        int len = content.length;
+        if (len < 0x80) {
+            out.write(len);
+        } else if (len < 0x100) {
+            out.write(0x81);
+            out.write(len);
+        } else if (len < 0x10000) {
+            out.write(0x82);
+            out.write((len >> 8) & 0xFF);
+            out.write(len & 0xFF);
+        } else {
+            out.write(0x83);
+            out.write((len >> 16) & 0xFF);
+            out.write((len >> 8) & 0xFF);
+            out.write(len & 0xFF);
+        }
+        out.write(content, 0, content.length);
+        return out.toByteArray();
+    }
+
+    private static PemBlock extractFirstPrivateKeyBlock(String pem) {
+        String[] labels = {"PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"};
+        for (int i = 0; i < labels.length; i++) {
+            String label = labels[i];
+            String begin = "-----BEGIN " + label + "-----";
+            String end = "-----END " + label + "-----";
+            int startIdx = pem.indexOf(begin);
+            if (startIdx < 0) {
+                continue;
+            }
+            int bodyStart = startIdx + begin.length();
+            int endIdx = pem.indexOf(end, bodyStart);
+            if (endIdx < 0) {
+                return null;
+            }
+            String b64 = pem.substring(bodyStart, endIdx).replaceAll("\\s+", "");
+            try {
+                byte[] der = Base64.getDecoder().decode(b64);
+                return new PemBlock(label, der);
+            } catch (IllegalArgumentException e) {
+                throw new ManagedDiscoveryConfigException(
+                        ErrorKind.KEY_LOAD_FAILED,
+                        "tls_key",
+                        "invalid base64 in PEM private key",
+                        e
+                );
+            }
+        }
+        return null;
+    }
+
+    private static boolean isValidSanAscii(String raw) {
+        if (raw == null || raw.isEmpty() || raw.length() > MAX_SAN_LENGTH) {
+            return false;
+        }
+        for (int i = 0, n = raw.length(); i < n; i++) {
+            char c = raw.charAt(i);
+            if (c < 0x21 || c > 0x7E) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static DerSlice readDerAny(byte[] data, int offset, int limit) {
+        if (offset + 2 > limit) {
+            throw new IllegalArgumentException("truncated DER");
+        }
+        int tag = data[offset] & 0xFF;
+        int lenByte = data[offset + 1] & 0xFF;
+        int valueStart;
+        int len;
+        if (lenByte < 0x80) {
+            len = lenByte;
+            valueStart = offset + 2;
+        } else {
+            int numBytes = lenByte & 0x7F;
+            if (numBytes == 0 || numBytes > 4 || offset + 2 + numBytes > limit) {
+                throw new IllegalArgumentException("invalid DER length");
+            }
+            len = 0;
+            for (int i = 0; i < numBytes; i++) {
+                len = (len << 8) | (data[offset + 2 + i] & 0xFF);
+            }
+            valueStart = offset + 2 + numBytes;
+        }
+        int end = valueStart + len;
+        if (len < 0 || end > limit) {
+            throw new IllegalArgumentException("DER length out of bounds");
+        }
+        return new DerSlice(tag, valueStart, end);
+    }
+
+    private static DerSlice readDerTlv(byte[] data, int offset, int limit, int expectedTag) {
+        DerSlice slice = readDerAny(data, offset, limit);
+        if (slice.tag != expectedTag) {
+            throw new IllegalArgumentException("unexpected DER tag: 0x" + Integer.toHexString(slice.tag));
+        }
+        return slice;
+    }
+
+    private static byte[] readFileBytes(String path, String keyName, ErrorKind errorKind) {
+        try {
+            return Files.readAllBytes(Paths.get(path));
+        } catch (IOException | RuntimeException e) {
+            throw new ManagedDiscoveryConfigException(
+                    errorKind,
+                    keyName,
+                    "failed to read " + keyName + " from '" + path + "': " + e.getMessage(),
+                    e
+            );
+        }
+    }
+
+    private static byte[] wrapPkcs1RsaInPkcs8(byte[] pkcs1Der) {
+        byte[] version = new byte[]{0x02, 0x01, 0x00};
+        byte[] octets = encodeDerTlv(0x04, pkcs1Der);
+        ByteArrayOutputStream inner = new ByteArrayOutputStream(version.length + PKCS8_RSA_ALGID.length + octets.length);
+        inner.write(version, 0, version.length);
+        inner.write(PKCS8_RSA_ALGID, 0, PKCS8_RSA_ALGID.length);
+        inner.write(octets, 0, octets.length);
+        return encodeDerTlv(0x30, inner.toByteArray());
+    }
+
+    private static byte[] wrapSec1EcInPkcs8(byte[] sec1Der, String sourceDesc) {
+        // SEC1 ECPrivateKey ::= SEQUENCE { version INTEGER(1), privateKey OCTET STRING, [0] EXPLICIT parameters OPTIONAL, [1] EXPLICIT publicKey OPTIONAL }
+        try {
+            DerSlice top = readDerTlv(sec1Der, 0, sec1Der.length, 0x30);
+            DerSlice ver = readDerTlv(sec1Der, top.valueStart, top.end, 0x02);
+            DerSlice privOctets = readDerTlv(sec1Der, ver.end, top.end, 0x04);
+            byte[] curveOidTlv = null;
+            int pos = privOctets.end;
+            ByteArrayOutputStream strippedSec1Body = new ByteArrayOutputStream();
+            strippedSec1Body.write(sec1Der, top.valueStart, privOctets.end - top.valueStart);
+            while (pos < top.end) {
+                DerSlice field = readDerAny(sec1Der, pos, top.end);
+                if (field.tag == 0xA0) {
+                    // [0] EXPLICIT namedCurve OID
+                    curveOidTlv = Arrays.copyOfRange(sec1Der, field.valueStart, field.end);
+                } else {
+                    strippedSec1Body.write(sec1Der, pos, field.end - pos);
+                }
+                pos = field.end;
+            }
+            if (curveOidTlv == null) {
+                throw new ManagedDiscoveryConfigException(
+                        ErrorKind.KEY_LOAD_FAILED,
+                        "tls_key",
+                        "SEC1 EC private key missing named curve OID [" + sourceDesc + "]"
+                );
+            }
+            byte[] ecOidTlv = encodeDerTlv(0x06, OID_EC);
+            ByteArrayOutputStream algBody = new ByteArrayOutputStream(ecOidTlv.length + curveOidTlv.length);
+            algBody.write(ecOidTlv, 0, ecOidTlv.length);
+            algBody.write(curveOidTlv, 0, curveOidTlv.length);
+            byte[] algSeq = encodeDerTlv(0x30, algBody.toByteArray());
+
+            byte[] version = new byte[]{0x02, 0x01, 0x00};
+            byte[] innerEc = encodeDerTlv(0x30, strippedSec1Body.toByteArray());
+            byte[] octets = encodeDerTlv(0x04, innerEc);
+
+            ByteArrayOutputStream pkcs8Body = new ByteArrayOutputStream(version.length + algSeq.length + octets.length);
+            pkcs8Body.write(version, 0, version.length);
+            pkcs8Body.write(algSeq, 0, algSeq.length);
+            pkcs8Body.write(octets, 0, octets.length);
+            return encodeDerTlv(0x30, pkcs8Body.toByteArray());
+        } catch (ManagedDiscoveryConfigException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.KEY_LOAD_FAILED,
+                    "tls_key",
+                    "failed to wrap SEC1 EC private key [" + sourceDesc + "]: " + e.getMessage(),
+                    e
+            );
+        }
+    }
+
+    private static final class DerSlice {
+        final int end;
+        final int tag;
+        final int valueStart;
+
+        DerSlice(int tag, int valueStart, int end) {
+            this.tag = tag;
+            this.valueStart = valueStart;
+            this.end = end;
+        }
+    }
+
+    private static final class PemBlock {
+        final byte[] der;
+        final String label;
+
+        PemBlock(String label, byte[] der) {
+            this.label = label;
+            this.der = der;
+        }
+    }
+}
