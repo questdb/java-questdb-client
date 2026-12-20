@@ -41,9 +41,9 @@ import io.questdb.client.cutlass.line.LineSenderException;
  * share of it. To send transactions of that size, raise the limit the message
  * names: {@code qwp.max.uncommitted.rows} on the server, or
  * {@code sf_max_total_bytes} on the client to at least the size the message gives,
- * with {@code sf_dir} plus what the transaction's new symbols add to the
- * symbol-dictionary files; its default is larger with {@code sf_dir} set, and in a
- * pool a lower
+ * with {@code sf_dir} plus room for the symbol-dictionary files, which grow as
+ * senders start and new symbols arrive; its default is larger with {@code sf_dir}
+ * set, and in a pool a lower
  * {@code sender_pool_max} also makes each share larger.
  * <p>
  * {@code at()} and {@code atNow()} throw it for the row that would take the

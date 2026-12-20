@@ -120,8 +120,8 @@ public class QwpLargeTransactionTest {
             + "transaction on disk";
     // What a refusal adds on disk, where the symbol dictionary files count against
     // sf_max_total_bytes too.
-    private static final String DICTIONARY_FILES_NOTE = ". The transaction's new symbols also grow the "
-            + "symbol-dictionary files, which count against sf_max_total_bytes too";
+    private static final String DICTIONARY_FILES_NOTE = ". Leave room on top for the symbol-dictionary files, "
+            + "which count against sf_max_total_bytes too and grow as senders start and new symbols arrive";
     // What closing a sender or returning a pooled lease logs when it discards an open
     // strict transaction of 1000 rows, behind the action that discarded it.
     private static final String DISCARD_WARNING = " discarded an uncommitted transaction of 1000 rows: a strict "

@@ -8460,10 +8460,10 @@ public class QwpWebSocketSender implements Sender {
             }
         }
         if (!isMemoryMode) {
-            // The check counts the dictionary files as they stood, but publishing the
-            // transaction's new symbols can grow them by a whole append window.
-            e.put(". The transaction's new symbols also grow the symbol-dictionary files, which count against "
-                    + "sf_max_total_bytes too");
+            // The check counts the dictionary files as they stood: a sender that starts
+            // adds one, and a new symbol can grow one by a whole append window.
+            e.put(". Leave room on top for the symbol-dictionary files, which count against sf_max_total_bytes too "
+                    + "and grow as senders start and new symbols arrive");
         }
         return e;
     }

@@ -2897,7 +2897,8 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * keeps the transaction in its store-and-forward buffer.
          * The client buffer holds the transaction until the server commits it,
          * together with room for the commit that ends it: up to three frames of the
-         * server's batch size limit. It keeps whole frames in whole segments, so how
+         * server's batch size limit, or of a whole segment while the sender does not
+         * know that limit. It keeps whole frames in whole segments, so how
          * much of {@code sf_max_total_bytes} a transaction can use depends on its frame
          * size. The senders of a pool share {@code sf_max_total_bytes}
          * and may all hold strict transactions at once, so there a transaction that
@@ -2905,8 +2906,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * {@code sf_max_total_bytes} divided by {@code sender_pool_max} in whole
          * segments, and with {@code sf_dir} one segment less, after the
          * symbol-dictionary files. The exception names the least
-         * {@code sf_max_total_bytes} the transaction needs, not counting, with
-         * {@code sf_dir}, what its new symbols add to the symbol-dictionary files.
+         * {@code sf_max_total_bytes} the transaction needs as the buffer stands; with
+         * {@code sf_dir}, leave room on top for the symbol-dictionary files, which grow
+         * as senders start and new symbols arrive.
          * A sender with no auto-flush trigger (see {@link #disableAutoFlush()}) is
          * in this mode unless {@link #transactional(boolean)} or
          * {@code strictTransactional(false)} selects the mode.
