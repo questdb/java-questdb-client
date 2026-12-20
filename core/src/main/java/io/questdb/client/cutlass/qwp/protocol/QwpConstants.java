@@ -65,8 +65,11 @@ public final class QwpConstants {
      * Flag bit: roll back the connection's open deferred-commit group. Only ever
      * set on the rollback control frame (see {@link #ROLLBACK_FRAME_FLAGS}), which
      * the client sends only after the server confirmed {@code X-QWP-Rollback}.
+     * Not 0x20: that bit is {@link QwpSchemaProtocol#FLAG_CONTROL}, and a server
+     * hands any frame that carries it to its schema control handler, never to the
+     * data path that rolls back.
      */
-    public static final byte FLAG_ROLLBACK = 0x20;
+    public static final byte FLAG_ROLLBACK = (byte) 0x80;
     /**
      * Flag bit: the frame belongs to a strict transaction, which must commit as one or
      * not at all. A strict sender sets it on every data frame. The server then never

@@ -1479,7 +1479,7 @@ public class QwpWebSocketEncoderTest {
                         headerFlags(encoder.getBuffer().getBufferPtr()));
 
                 encoder.encodeRollbackMessage();
-                Assert.assertEquals(ROLLBACK_FRAME_FLAGS, headerFlags(encoder.getBuffer().getBufferPtr()));
+                Assert.assertEquals(ROLLBACK_FRAME_FLAGS & 0xFF, headerFlags(encoder.getBuffer().getBufferPtr()));
 
                 encoder.setStrict(false);
                 encoder.encode(table);
