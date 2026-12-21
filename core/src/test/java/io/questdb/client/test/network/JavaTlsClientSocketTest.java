@@ -787,6 +787,11 @@ public class JavaTlsClientSocketTest {
                      PlainSocket plain = new PlainSocket(NetworkFacadeImpl.INSTANCE, LoggerFactory.getLogger(JavaTlsClientSocketTest.class))) {
                     plain.of(fd);
                     Assert.assertFalse("live plain socket must report not closed", plain.isPeerClosed());
+                    long mallocsAfterFirstProbe = Unsafe.getMallocCount();
+                    long freesAfterFirstProbe = Unsafe.getFreeCount();
+                    Assert.assertFalse("repeated probe must report not closed", plain.isPeerClosed());
+                    Assert.assertEquals("repeated isPeerClosed() must reuse scratch buffer", mallocsAfterFirstProbe, Unsafe.getMallocCount());
+                    Assert.assertEquals("repeated isPeerClosed() must not free scratch buffer", freesAfterFirstProbe, Unsafe.getFreeCount());
                     accepted.close();
                     awaitPeerClosed(plain);
                     Assert.assertTrue("peer FIN must be detected", plain.isPeerClosed());
