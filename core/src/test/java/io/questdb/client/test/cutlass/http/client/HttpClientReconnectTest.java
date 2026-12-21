@@ -92,22 +92,7 @@ public class HttpClientReconnectTest {
                 server.setReuseAddress(true);
                 server.bind(new InetSocketAddress("127.0.0.1", 0));
                 int port = server.getLocalPort();
-                Thread t = new Thread(() -> {
-                    try (Socket conn = server.accept()) {
-                        accepted.incrementAndGet();
-                        InputStream in = conn.getInputStream();
-                        OutputStream out = conn.getOutputStream();
-                        for (String rsp : responses) {
-                            readHttpHeaders(in);
-                            out.write(rsp.getBytes(StandardCharsets.US_ASCII));
-                            out.flush();
-                        }
-                    } catch (Throwable th) {
-                        serverError.compareAndSet(null, th);
-                    }
-                }, "http-bodyless-reuse-server");
-                t.setDaemon(true);
-                t.start();
+                Thread t = startSequentialResponseServer(server, "http-bodyless-reuse-server", responses, accepted, serverError);
 
                 try (HttpClient client = HttpClientFactory.newPlainTextInstance(DefaultHttpClientConfiguration.INSTANCE)) {
                     HttpClient.ResponseHeaders h1 = client.newRequest("127.0.0.1", port).GET().url("/204").send(5_000);
@@ -142,22 +127,11 @@ public class HttpClientReconnectTest {
                 server.setReuseAddress(true);
                 server.bind(new InetSocketAddress("127.0.0.1", 0));
                 int port = server.getLocalPort();
-                Thread t = new Thread(() -> {
-                    try (Socket conn = server.accept()) {
-                        accepted.incrementAndGet();
-                        InputStream in = conn.getInputStream();
-                        OutputStream out = conn.getOutputStream();
-                        for (int i = 0; i < 2; i++) {
-                            readHttpHeaders(in);
-                            out.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".getBytes(StandardCharsets.US_ASCII));
-                            out.flush();
-                        }
-                    } catch (Throwable th) {
-                        serverError.compareAndSet(null, th);
-                    }
-                }, "http-case-host-server");
-                t.setDaemon(true);
-                t.start();
+                String[] responses = {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                };
+                Thread t = startSequentialResponseServer(server, "http-case-host-server", responses, accepted, serverError);
 
                 try (HttpClient client = HttpClientFactory.newPlainTextInstance(DefaultHttpClientConfiguration.INSTANCE)) {
                     HttpClient.ResponseHeaders h1 = client.newRequest("LOCALHOST", port).GET().url("/1").send(5_000);
@@ -553,13 +527,57 @@ public class HttpClientReconnectTest {
         return sink.toString();
     }
 
+    private static Thread startSequentialResponseServer(
+            ServerSocket server,
+            String threadName,
+            String[] responses,
+            AtomicInteger accepted,
+            AtomicReference<Throwable> serverError
+    ) {
+        Thread t = new Thread(() -> {
+            int nextResponse = 0;
+            try {
+                server.setSoTimeout(5_000);
+                while (nextResponse < responses.length) {
+                    try (Socket conn = server.accept()) {
+                        accepted.incrementAndGet();
+                        InputStream in = conn.getInputStream();
+                        OutputStream out = conn.getOutputStream();
+                        while (nextResponse < responses.length && tryReadHttpHeaders(in)) {
+                            out.write(responses[nextResponse++].getBytes(StandardCharsets.US_ASCII));
+                            out.flush();
+                        }
+                    }
+                }
+            } catch (Throwable th) {
+                if (!server.isClosed()) {
+                    serverError.compareAndSet(null, th);
+                }
+            }
+        }, threadName);
+        t.setDaemon(true);
+        t.start();
+        return t;
+    }
+
     private static void readHttpHeaders(InputStream in) throws IOException {
+        if (!tryReadHttpHeaders(in)) {
+            throw new IOException("EOF reading HTTP request headers");
+        }
+    }
+
+    private static boolean tryReadHttpHeaders(InputStream in) throws IOException {
         int matched = 0;
+        boolean sawByte = false;
         while (matched < 4) {
             int b = in.read();
             if (b < 0) {
+                if (!sawByte) {
+                    return false;
+                }
                 throw new IOException("EOF reading HTTP request headers");
             }
+            sawByte = true;
             if ((matched == 0 || matched == 2) && b == '\r') {
                 matched++;
             } else if ((matched == 1 || matched == 3) && b == '\n') {
@@ -568,6 +586,7 @@ public class HttpClientReconnectTest {
                 matched = b == '\r' ? 1 : 0;
             }
         }
+        return true;
     }
 
     private static void readTlsHttpRequest(
