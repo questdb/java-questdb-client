@@ -1232,10 +1232,11 @@ public class CursorWebSocketSendLoopRollbackTest {
     }
 
     // Commit 1, a transaction of frames 2 and 3, 6 rows each, that the producer rolled
-    // back, and commit 5. The first connection OKs them but holds back the durable acks,
-    // and the server restarts with a cap of 10, so the replay of frame 3 is refused. The
-    // loop must discard the transaction rather than halt, and the connection after that
-    // delivers commit 5.
+    // back, and commit 5. With isCommit1Durable, commit 1 is durable before the loop
+    // starts, so no connection sends it. The first connection OKs the frames it sends but
+    // holds back the durable acks, and the server restarts with a cap of 10, so the
+    // replay of frame 3 is refused. The loop must discard the transaction rather than
+    // halt, and the connection after that delivers commit 5.
     private static void assertRefusedReplayOfRolledBackTransactionIsDiscarded(
             boolean isCommit1Durable,
             List<String> received,
