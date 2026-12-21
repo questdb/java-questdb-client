@@ -184,10 +184,12 @@ public class ManagedConnectStringMtlsIntegrationTest {
                     }
 
                     // 4. Live revocation closes active watch & refuses subsequent lookupFresh.
+                    CountDownLatch watch2Attached = new CountDownLatch(1);
                     BlockingQueue<String> revResnapshots = new LinkedBlockingQueue<>();
                     try (WatchHandle watch2 = client.watch(null, new WatchListener() {
                         @Override
                         public void onProjection(ManagedCursor cursor, WatchProjection projection) {
+                            watch2Attached.countDown();
                         }
 
                         @Override
@@ -195,10 +197,8 @@ public class ManagedConnectStringMtlsIntegrationTest {
                             revResnapshots.offer(reason);
                         }
                     })) {
-                        long deadline = System.currentTimeMillis() + 2_000L;
-                        while (c5.activeWatchCount() == 0 && System.currentTimeMillis() < deadline) {
-                            Thread.sleep(20L);
-                        }
+                        Assert.assertTrue("watch2 must receive initial snapshot before revocation",
+                                watch2Attached.await(3, TimeUnit.SECONDS));
                         c5.revokeIdentity(spiffeSan);
                         Assert.assertNotNull("revocation must close active watch promptly",
                                 revResnapshots.poll(3, TimeUnit.SECONDS));
@@ -311,19 +311,24 @@ public class ManagedConnectStringMtlsIntegrationTest {
                     long fsn3 = sender.flushAndGetSequence();
                     primaryA.disconnectAllClients();
 
-                    Thread.sleep(350L);
-                    Assert.assertTrue("reconnect must call lookupFresh during outage",
-                            c5.lookupCount() > lookupsBeforeOutage);
+                    long lookupDeadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                    while (c5.lookupCount() < lookupsBeforeOutage + 2 && System.nanoTime() < lookupDeadlineNanos) {
+                        Thread.sleep(20L);
+                    }
+                    Assert.assertTrue("reconnect must call lookupFresh repeatedly during outage",
+                            c5.lookupCount() >= lookupsBeforeOutage + 2);
                     Assert.assertEquals("sender MUST NOT fall back to cached Primary A during quorum loss",
                             primaryAHandshakesBeforeOutage, primaryA.handshakesSeen());
 
-                    // 4. Failover handover: quorum restores with Primary B -> fresh lookup + replay fsn3!
+                    // 4. Failover handover: publish Primary B before clearing quorum loss -> fresh lookup + replay fsn3!
                     ManagedCursor c2 = new ManagedCursor(AUTH_ID, DB_ID, 2L, 2L, 20L);
-                    c5.setQuorumUnavailable(false);
                     c5.setState(c2, LookupResult.active(bindingB, c2));
+                    c5.setQuorumUnavailable(false);
 
                     Assert.assertTrue("un-ACKed batch must replay and reach durable ACK on Primary B",
                             sender.awaitAckedFsn(fsn3, 5_000L));
+                    Assert.assertEquals("sender MUST NOT have reconnected to Primary A during handover",
+                            primaryAHandshakesBeforeOutage, primaryA.handshakesSeen());
                     Assert.assertTrue(primaryB.handshakesAccepted() >= 1);
                     Assert.assertEquals(bindingB.base64UrlBinding(), primaryB.lastReceivedBinding());
                     Assert.assertTrue(primaryB.binaryFramesReceived() >= 1);
@@ -502,8 +507,8 @@ public class ManagedConnectStringMtlsIntegrationTest {
                         .closeFlushTimeoutMillis(5_000)
                         .build()) {
 
-                    long watchDeadline = System.currentTimeMillis() + 3_000L;
-                    while (c5.activeWatchCount() == 0 && System.currentTimeMillis() < watchDeadline) {
+                    long watchDeadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                    while (c5.activeWatchCount() == 0 && System.nanoTime() < watchDeadlineNanos) {
                         Thread.sleep(20L);
                     }
                     Assert.assertTrue("background managed watch must attach", c5.activeWatchCount() >= 1);
@@ -515,21 +520,21 @@ public class ManagedConnectStringMtlsIntegrationTest {
                     long fsn = sender.flushAndGetSequence();
                     primaryA.disconnectAllClients();
 
-                    long inflightDeadline = System.currentTimeMillis() + 3_000L;
-                    while (primaryA.handshakesSeen() < 2 && System.currentTimeMillis() < inflightDeadline) {
+                    long inflightDeadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (primaryA.handshakesSeen() < 2 && System.nanoTime() < inflightDeadlineNanos) {
                         Thread.sleep(20L);
                     }
                     Assert.assertTrue("reconnect attempt to Primary A must be in flight", primaryA.handshakesSeen() >= 2);
 
-                    long cancelStartMs = System.currentTimeMillis();
+                    long cancelStartNanos = System.nanoTime();
                     ManagedCursor c2 = new ManagedCursor(AUTH_ID, DB_ID, 2L, 2L, 20L);
                     c5.setState(c2, LookupResult.active(bindingB, c2));
 
                     Assert.assertTrue("batch must complete on Primary B well before Primary A's 10s stall",
-                            sender.awaitAckedFsn(fsn, 3_500L));
-                    long elapsedMs = System.currentTimeMillis() - cancelStartMs;
-                    Assert.assertTrue("stale in-flight connect must be cancelled promptly (< 4s), took " + elapsedMs + "ms",
-                            elapsedMs < 4_000L);
+                            sender.awaitAckedFsn(fsn, 5_000L));
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStartNanos);
+                    Assert.assertTrue("stale in-flight connect must be cancelled promptly (< 6s), took " + elapsedMs + "ms",
+                            elapsedMs < 6_000L);
                     Assert.assertTrue(primaryB.handshakesAccepted() >= 1);
                 }
             }

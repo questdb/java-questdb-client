@@ -272,12 +272,23 @@ final class TestManagedQwpServer implements Closeable {
                 resp.append("X-QWP-Durable-Ack: enabled\r\n");
             }
             resp.append("\r\n");
-            out.write(resp.toString().getBytes(StandardCharsets.US_ASCII));
-            out.flush();
-            handshakesAccepted.incrementAndGet();
-
             conn = new ClientConn(socket, out);
-            activeConns.add(conn);
+            synchronized (out) {
+                activeConns.add(conn);
+                if (!running.get() || conn.closed.get()) {
+                    conn.closed.set(true);
+                    return;
+                }
+                handshakesAccepted.incrementAndGet();
+                try {
+                    out.write(resp.toString().getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                } catch (IOException e) {
+                    conn.closed.set(true);
+                    handshakesAccepted.decrementAndGet();
+                    throw e;
+                }
+            }
             socket.setSoTimeout(200);
 
             long wireSeq = 0L;
@@ -435,6 +446,7 @@ final class TestManagedQwpServer implements Closeable {
                 }
                 frame.write(payload);
                 synchronized (out) {
+                    if (closed.get()) return;
                     out.write(frame.toByteArray());
                     out.flush();
                 }

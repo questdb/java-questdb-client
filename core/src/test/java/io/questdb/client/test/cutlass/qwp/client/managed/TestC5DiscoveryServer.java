@@ -87,12 +87,11 @@ final class TestC5DiscoveryServer implements Closeable {
     private final Set<String> revokedSans = Collections.synchronizedSet(new HashSet<>());
     private final AtomicBoolean running = new AtomicBoolean(true);
     private final SSLServerSocket serverSocket;
+    private final Object stateLock = new Object();
     private final Thread acceptThread;
 
-    private volatile ManagedCursor currentCursor;
-    private volatile LookupResult currentState;
+    private volatile DiscoveryState discoveryState = new DiscoveryState(false, null, null);
     private volatile String lastObservedIdentity;
-    private volatile boolean quorumUnavailable;
     private volatile String streamId = "c5-stream-1";
 
     TestC5DiscoveryServer(
@@ -117,7 +116,13 @@ final class TestC5DiscoveryServer implements Closeable {
     }
 
     int activeWatchCount() {
-        return activeWatches.size();
+        int count = 0;
+        for (WatchSession w : activeWatches) {
+            if (!w.closed.get() && w.snapshotSent) {
+                count++;
+            }
+        }
+        return count;
     }
 
     @Override
@@ -172,7 +177,10 @@ final class TestC5DiscoveryServer implements Closeable {
     }
 
     void setQuorumUnavailable(boolean unavailable) {
-        this.quorumUnavailable = unavailable;
+        synchronized (stateLock) {
+            DiscoveryState cur = discoveryState;
+            discoveryState = new DiscoveryState(unavailable, cur.cursor, cur.state);
+        }
         if (unavailable) {
             for (WatchSession w : activeWatches) {
                 w.sendResnapshotAndClose("authority_unavailable");
@@ -181,10 +189,15 @@ final class TestC5DiscoveryServer implements Closeable {
     }
 
     void setState(ManagedCursor cursor, LookupResult state) {
-        ManagedCursor prev = this.currentCursor;
-        this.currentCursor = cursor;
-        this.currentState = state;
-        if (prev != null && !quorumUnavailable) {
+        ManagedCursor prev;
+        boolean unavailable;
+        synchronized (stateLock) {
+            DiscoveryState cur = discoveryState;
+            prev = cur.cursor;
+            unavailable = cur.quorumUnavailable;
+            discoveryState = new DiscoveryState(unavailable, cursor, state);
+        }
+        if (prev != null && !unavailable) {
             for (WatchSession w : activeWatches) {
                 w.sendEvent(streamId, prev, cursor, state);
             }
@@ -395,23 +408,24 @@ final class TestC5DiscoveryServer implements Closeable {
     }
 
     private String encodeLookupReply(String reqId) {
-        if (quorumUnavailable || currentState == null || currentCursor == null) {
+        DiscoveryState snap = discoveryState;
+        if (snap.quorumUnavailable || snap.state == null || snap.cursor == null) {
             return encodeUnavailableReply(reqId, "authority_unavailable");
         }
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("format", StrictMc1Json.FORMAT_MC1);
         m.put("request_id", reqId);
-        if (currentState.isActive()) {
+        if (snap.state.isActive()) {
             m.put("outcome", "active");
-            m.put("cursor", currentCursor.toJsonMap());
-            m.put("binding", currentState.binding().toJsonMap());
+            m.put("cursor", snap.cursor.toJsonMap());
+            m.put("binding", snap.state.binding().toJsonMap());
             m.put("reason", "none");
-        } else if (currentState.isNoActive()) {
+        } else if (snap.state.isNoActive()) {
             m.put("outcome", "no_active");
-            m.put("cursor", currentCursor.toJsonMap());
+            m.put("cursor", snap.cursor.toJsonMap());
             m.put("binding", null);
-            m.put("reason", currentState.reason());
-        } else if (currentState.isRefused()) {
+            m.put("reason", snap.state.reason());
+        } else if (snap.state.isRefused()) {
             m.put("outcome", "refused");
             m.put("cursor", null);
             m.put("binding", null);
@@ -533,19 +547,37 @@ final class TestC5DiscoveryServer implements Closeable {
     }
 
     private void handleWatch(SSLSocket socket, InputStream in, OutputStream out, String provenSan, String reqId) throws IOException {
-        if (quorumUnavailable || currentState == null || currentCursor == null) {
-            String unavail = encodeUnavailableReply(reqId, "authority_unavailable");
-            sendServerFrame(out, 0x1, unavail.getBytes(StandardCharsets.UTF_8));
-            sendClose(out, 1000);
-            socket.close();
-            return;
-        }
-        String snapJson = encodeSnapshotFrame(reqId, currentCursor, currentState);
-        sendServerFrame(out, 0x1, snapJson.getBytes(StandardCharsets.UTF_8));
-
         WatchSession session = new WatchSession(socket, out, provenSan);
-        activeWatches.add(session);
         try {
+            synchronized (session) {
+                if (!running.get() || revokedSans.contains(provenSan)) {
+                    return;
+                }
+                activeWatches.add(session);
+                DiscoveryState snap = discoveryState;
+                if (snap.quorumUnavailable || snap.state == null || snap.cursor == null) {
+                    session.closed.set(true);
+                    String unavail = encodeUnavailableReply(reqId, "authority_unavailable");
+                    sendServerFrame(out, 0x1, unavail.getBytes(StandardCharsets.UTF_8));
+                    sendClose(out, 1000);
+                    return;
+                }
+                String snapJson = encodeSnapshotFrame(reqId, snap.cursor, snap.state);
+                sendServerFrame(out, 0x1, snapJson.getBytes(StandardCharsets.UTF_8));
+                if (!running.get()) {
+                    session.closed.set(true);
+                    return;
+                }
+                if (revokedSans.contains(provenSan)) {
+                    session.closeWithCode(1008);
+                    return;
+                }
+                if (discoveryState.quorumUnavailable) {
+                    session.sendResnapshotAndClose("authority_unavailable");
+                    return;
+                }
+                session.snapshotSent = true;
+            }
             socket.setSoTimeout(200);
             while (running.get() && !session.closed.get()) {
                 try {
@@ -586,11 +618,24 @@ final class TestC5DiscoveryServer implements Closeable {
         }
     }
 
+    private static final class DiscoveryState {
+        final ManagedCursor cursor;
+        final boolean quorumUnavailable;
+        final LookupResult state;
+
+        DiscoveryState(boolean quorumUnavailable, ManagedCursor cursor, LookupResult state) {
+            this.quorumUnavailable = quorumUnavailable;
+            this.cursor = cursor;
+            this.state = state;
+        }
+    }
+
     private static final class WatchSession {
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private final OutputStream out;
         private final String provenSan;
         private final SSLSocket socket;
+        private volatile boolean snapshotSent;
 
         WatchSession(SSLSocket socket, OutputStream out, String provenSan) {
             this.socket = socket;

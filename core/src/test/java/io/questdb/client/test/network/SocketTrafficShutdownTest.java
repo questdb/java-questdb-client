@@ -24,6 +24,9 @@
 
 package io.questdb.client.test.network;
 
+import io.questdb.client.cutlass.http.client.HttpClientException;
+import io.questdb.client.cutlass.http.client.WebSocketClient;
+import io.questdb.client.cutlass.http.client.WebSocketClientFactory;
 import io.questdb.client.network.JavaTlsClientSocket;
 import io.questdb.client.network.JavaTlsClientSocketFactory;
 import io.questdb.client.network.Kqueue;
@@ -39,12 +42,14 @@ import io.questdb.client.network.TlsSessionInitFailedException;
 import io.questdb.client.std.MemoryTag;
 import io.questdb.client.std.Os;
 import io.questdb.client.std.Unsafe;
+import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Test;
 import org.slf4j.LoggerFactory;
 
 import javax.net.ssl.SSLContext;
+import java.io.InputStream;
 import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -714,6 +719,263 @@ public class SocketTrafficShutdownTest {
         } finally {
             if (fd != -1) {
                 NF.close(fd);
+            }
+        }
+    }
+
+    @Test(timeout = 30_000L)
+    public void testWebSocketClientDisconnectAllowsReconnectAfterCloseTraffic() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            CountDownLatch firstRequestReceived = new CountDownLatch(1);
+            CountDownLatch secondRequestReceived = new CountDownLatch(1);
+            CountDownLatch releasePeer1 = new CountDownLatch(1);
+            CountDownLatch releasePeer2 = new CountDownLatch(1);
+
+            Thread serverThread = null;
+            try (ServerSocket listener = new ServerSocket()) {
+                listener.bind(new InetSocketAddress("127.0.0.1", 0));
+                int port = listener.getLocalPort();
+
+                serverThread = new Thread(() -> {
+                    try {
+                        try (java.net.Socket peer1 = listener.accept()) {
+                            readHttpRequestHeaders(peer1.getInputStream());
+                            firstRequestReceived.countDown();
+                            releasePeer1.await(15, TimeUnit.SECONDS);
+                        }
+                        try (java.net.Socket peer2 = listener.accept()) {
+                            readHttpRequestHeaders(peer2.getInputStream());
+                            secondRequestReceived.countDown();
+                            releasePeer2.await(15, TimeUnit.SECONDS);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }, "ws-reconnect-silent-peer");
+                serverThread.setDaemon(true);
+                serverThread.start();
+
+                WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
+                Thread waiter1 = null;
+                Thread waiter2 = null;
+                try {
+                    client.connect("127.0.0.1", port);
+                    AtomicReference<Throwable> fail1 = new AtomicReference<>();
+                    waiter1 = new Thread(() -> {
+                        try {
+                            client.upgrade("/write/v4", 10_000, null);
+                        } catch (Throwable t) {
+                            fail1.set(t);
+                        }
+                    }, "ws-reconnect-waiter-1");
+                    waiter1.setDaemon(true);
+                    waiter1.start();
+
+                    Assert.assertTrue(firstRequestReceived.await(5, TimeUnit.SECONDS));
+                    Thread.sleep(50L);
+                    client.closeTraffic();
+                    waiter1.join(3_000L);
+                    Assert.assertFalse("first closeTraffic() must wake waiter1", waiter1.isAlive());
+                    Assert.assertTrue(fail1.get() instanceof HttpClientException);
+                    Assert.assertFalse(((HttpClientException) fail1.get()).isTimeout());
+                    releasePeer1.countDown();
+
+                    // Disconnect and reconnect the same client instance; cancellation state must reset cleanly.
+                    client.disconnect();
+                    client.connect("127.0.0.1", port);
+                    AtomicReference<Throwable> fail2 = new AtomicReference<>();
+                    waiter2 = new Thread(() -> {
+                        try {
+                            client.upgrade("/write/v4", 10_000, null);
+                        } catch (Throwable t) {
+                            fail2.set(t);
+                        }
+                    }, "ws-reconnect-waiter-2");
+                    waiter2.setDaemon(true);
+                    waiter2.start();
+
+                    Assert.assertTrue("second connection must send upgrade request without stale cancel",
+                            secondRequestReceived.await(5, TimeUnit.SECONDS));
+                    Thread.sleep(50L);
+                    Assert.assertTrue("reconnected upgrade wait must remain parked until cancelled", waiter2.isAlive());
+
+                    long cancelStartNanos = System.nanoTime();
+                    client.closeTraffic();
+                    waiter2.join(3_000L);
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStartNanos);
+                    Assert.assertFalse("second closeTraffic() must wake waiter2", waiter2.isAlive());
+                    Assert.assertTrue("second cancellation took too long: " + elapsedMs + "ms", elapsedMs < 3_000L);
+                    Assert.assertTrue(fail2.get() instanceof HttpClientException);
+                    Assert.assertFalse(((HttpClientException) fail2.get()).isTimeout());
+                } finally {
+                    releasePeer1.countDown();
+                    releasePeer2.countDown();
+                    try {
+                        client.closeTraffic();
+                    } catch (Throwable ignored) {
+                    }
+                    if (waiter1 != null) {
+                        waiter1.join(5_000L);
+                    }
+                    if (waiter2 != null) {
+                        waiter2.join(5_000L);
+                    }
+                    if ((waiter1 == null || !waiter1.isAlive()) && (waiter2 == null || !waiter2.isAlive())) {
+                        client.close();
+                    }
+                }
+            } finally {
+                releasePeer1.countDown();
+                releasePeer2.countDown();
+                if (serverThread != null) {
+                    serverThread.join(5_000L);
+                }
+            }
+        });
+    }
+
+    @Test(timeout = 30_000L)
+    public void testWebSocketClientPreUpgradeCloseTrafficFailsPromptly() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            CountDownLatch accepted = new CountDownLatch(1);
+            CountDownLatch releasePeer = new CountDownLatch(1);
+
+            Thread serverThread = null;
+            try (ServerSocket listener = new ServerSocket()) {
+                listener.bind(new InetSocketAddress("127.0.0.1", 0));
+                int port = listener.getLocalPort();
+
+                serverThread = new Thread(() -> {
+                    try (java.net.Socket peer = listener.accept()) {
+                        accepted.countDown();
+                        releasePeer.await(15, TimeUnit.SECONDS);
+                    } catch (Throwable ignored) {
+                    }
+                }, "ws-pre-upgrade-silent-peer");
+                serverThread.setDaemon(true);
+                serverThread.start();
+
+                try (WebSocketClient client = WebSocketClientFactory.newPlainTextInstance()) {
+                    client.connect("127.0.0.1", port);
+                    Assert.assertTrue(accepted.await(5, TimeUnit.SECONDS));
+
+                    // Shut down traffic BEFORE upgrade() runs.
+                    client.closeTraffic();
+
+                    long startNanos = System.nanoTime();
+                    try {
+                        client.upgrade("/write/v4", 10_000, null);
+                        Assert.fail("upgrade after closeTraffic() must fail");
+                    } catch (HttpClientException expected) {
+                        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                        Assert.assertFalse("pre-upgrade closeTraffic() must not time out", expected.isTimeout());
+                        Assert.assertTrue("pre-upgrade closeTraffic() must fail promptly, took " + elapsedMs + "ms",
+                                elapsedMs < 3_000L);
+                    }
+                }
+            } finally {
+                releasePeer.countDown();
+                if (serverThread != null) {
+                    serverThread.join(5_000L);
+                }
+            }
+        });
+    }
+
+    @Test(timeout = 30_000L)
+    public void testWebSocketClientUpgradeWaitWakesOnCloseTraffic() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            CountDownLatch requestReceived = new CountDownLatch(1);
+            CountDownLatch releasePeer = new CountDownLatch(1);
+            AtomicBoolean upgradeDone = new AtomicBoolean();
+            AtomicReference<Throwable> upgradeFailure = new AtomicReference<>();
+
+            Thread serverThread = null;
+            try (ServerSocket listener = new ServerSocket()) {
+                listener.bind(new InetSocketAddress("127.0.0.1", 0));
+                int port = listener.getLocalPort();
+
+                serverThread = new Thread(() -> {
+                    try (java.net.Socket peer = listener.accept()) {
+                        readHttpRequestHeaders(peer.getInputStream());
+                        requestReceived.countDown();
+                        releasePeer.await(15, TimeUnit.SECONDS);
+                    } catch (Throwable ignored) {
+                    }
+                }, "ws-upgrade-silent-peer");
+                serverThread.setDaemon(true);
+                serverThread.start();
+
+                WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
+                Thread waiter = null;
+                try {
+                    client.connect("127.0.0.1", port);
+                    waiter = new Thread(() -> {
+                        try {
+                            client.upgrade("/write/v4", 10_000, null);
+                        } catch (Throwable t) {
+                            upgradeFailure.set(t);
+                        } finally {
+                            upgradeDone.set(true);
+                        }
+                    }, "ws-upgrade-waiter");
+                    waiter.setDaemon(true);
+                    waiter.start();
+
+                    Assert.assertTrue("silent peer did not receive HTTP upgrade request",
+                            requestReceived.await(5, TimeUnit.SECONDS));
+                    Thread.sleep(50L);
+                    Assert.assertFalse("silent peer unexpectedly finished upgrade", upgradeDone.get());
+
+                    long cancelStartNanos = System.nanoTime();
+                    client.closeTraffic();
+
+                    waiter.join(3_000L);
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStartNanos);
+                    Assert.assertFalse("closeTraffic() did not wake WebSocket upgrade read wait promptly",
+                            waiter.isAlive());
+                    Assert.assertTrue("upgrade cancellation took too long: " + elapsedMs + "ms",
+                            elapsedMs < 3_000L);
+                    Throwable thrown = upgradeFailure.get();
+                    Assert.assertTrue("expected HttpClientException, got: " + thrown,
+                            thrown instanceof HttpClientException);
+                    Assert.assertFalse("upgrade must fail via cancellation, not timeout",
+                            ((HttpClientException) thrown).isTimeout());
+                } finally {
+                    releasePeer.countDown();
+                    try {
+                        client.closeTraffic();
+                    } catch (Throwable ignored) {
+                    }
+                    if (waiter != null) {
+                        waiter.join(5_000L);
+                    }
+                    if (waiter == null || !waiter.isAlive()) {
+                        client.close();
+                    }
+                }
+            } finally {
+                releasePeer.countDown();
+                if (serverThread != null) {
+                    serverThread.join(5_000L);
+                }
+            }
+        });
+    }
+
+    private static void readHttpRequestHeaders(InputStream in) throws Exception {
+        int state = 0;
+        while (state < 4) {
+            int b = in.read();
+            if (b < 0) {
+                return;
+            }
+            if ((state == 0 && b == '\r')
+                    || (state == 1 && b == '\n')
+                    || (state == 2 && b == '\r')
+                    || (state == 3 && b == '\n')) {
+                state++;
+            } else {
+                state = (b == '\r') ? 1 : 0;
             }
         }
     }
