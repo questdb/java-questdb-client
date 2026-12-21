@@ -79,6 +79,7 @@ public class Decimal64 implements Sinkable, Decimal {
             100000000000000000L,    // 10^17
             1000000000000000000L,   // 10^18
     };
+    private int[] ryuE10;
     private int scale;   // Number of decimal places
     private long value;  // The decimal value as an unscaled long
 
@@ -618,6 +619,17 @@ public class Decimal64 implements Sinkable, Decimal {
         this.scale = scale;
     }
 
+    @Override
+    public void ofDigitsAndPower(long digits, int power) {
+        if (power > 0) {
+            this.value = scaleUp(digits, power);
+            this.scale = 0;
+        } else {
+            this.value = digits;
+            this.scale = -power;
+        }
+    }
+
     /**
      * Set this Decimal64 to the null value.
      */
@@ -729,6 +741,14 @@ public class Decimal64 implements Sinkable, Decimal {
         divide(1, 0, targetScale, roundingMode);
     }
 
+    @Override
+    public int[] ryuScratch() {
+        if (ryuE10 == null) {
+            ryuE10 = new int[1];
+        }
+        return ryuE10;
+    }
+
     /**
      * Set the scale forcefully without doing any rescaling operations
      */
@@ -835,7 +855,14 @@ public class Decimal64 implements Sinkable, Decimal {
     }
 
     private static long scaleUp(long value, int scaleDiff) {
-        if (scaleDiff == 0) return value;
+        if (scaleDiff == 0 || value == 0) return value;
+
+        if (scaleDiff >= TEN_POWERS_TABLE.length) {
+            throw NumericException.instance()
+                    .put("Overflow in scale adjustment: multiplying by 10^")
+                    .put(scaleDiff)
+                    .put(" exceeds 64-bit capacity");
+        }
 
         // Check for overflow
         if (value > 0 && value > MAX_SAFE_MULTIPLY[scaleDiff]) {

@@ -38,6 +38,7 @@ import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpConnectionHealthTracker;
 import io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
+import io.questdb.client.cutlass.qwp.client.QwpSchemaMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpVersionMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
@@ -215,6 +216,13 @@ public class ConnectionHealthTest {
         failure = QwpConnectionHealthTracker.classify(protocol, 42L);
         Assert.assertEquals(ConnectionHealth.FailureClass.OTHER, failure.getFailureClass());
         Assert.assertEquals(0, failure.getStatusCode());
+
+        QwpSchemaMismatchException schemaMismatch = new QwpSchemaMismatchException("localhost", 9000);
+        failure = QwpConnectionHealthTracker.classify(schemaMismatch, 42L);
+        Assert.assertEquals(ConnectionHealth.FailureClass.OTHER, failure.getFailureClass());
+        Assert.assertEquals(0, failure.getStatusCode());
+        Assert.assertEquals("localhost", schemaMismatch.getHost());
+        Assert.assertEquals(9000, schemaMismatch.getPort());
     }
 
     @Test(timeout = 60_000)
