@@ -24,6 +24,8 @@
 
 package io.questdb.client.network;
 
+import io.questdb.client.std.MemoryTag;
+import io.questdb.client.std.Unsafe;
 import org.slf4j.Logger;
 
 public class PlainSocket implements Socket {
@@ -61,6 +63,20 @@ public class PlainSocket implements Socket {
     @Override
     public boolean isClosed() {
         return fd == -1;
+    }
+
+    @Override
+    public boolean isPeerClosed() {
+        final int fd = this.fd;
+        if (fd == -1) {
+            return true;
+        }
+        final long probeBuf = Unsafe.malloc(1, MemoryTag.NATIVE_DEFAULT);
+        try {
+            return nf.testConnection(fd, probeBuf, 1);
+        } finally {
+            Unsafe.free(probeBuf, 1, MemoryTag.NATIVE_DEFAULT);
+        }
     }
 
     @Override

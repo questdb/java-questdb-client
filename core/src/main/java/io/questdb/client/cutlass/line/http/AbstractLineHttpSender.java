@@ -616,7 +616,7 @@ public abstract class AbstractLineHttpSender implements Sender {
 
     private static boolean keepAliveDisabled(HttpClient.ResponseHeaders response) {
         DirectUtf8Sequence connectionHeader = response.getHeader(HttpConstants.HEADER_CONNECTION);
-        return HttpKeywords.isClose(connectionHeader);
+        return HttpKeywords.isConnectionClose(connectionHeader);
     }
 
     private void consumeChunkedResponse(HttpClient.ResponseHeaders response, int timeoutMillis) {

@@ -141,6 +141,10 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
         return method;
     }
 
+    public @Nullable DirectUtf8Sequence getProtocol() {
+        return protocol;
+    }
+
     public @Nullable DirectUtf8String getQuery() {
         return query;
     }

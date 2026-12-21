@@ -66,6 +66,9 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
     public AbstractChunkedResponse(long bufLo, long bufHi, int defaultTimeout) {
         this.bufLo = bufLo;
         this.bufHi = bufHi;
+        this.dataLo = bufLo;
+        this.dataHi = bufLo;
+        this.dataAddr = bufLo;
         this.defaultTimeout = defaultTimeout;
     }
 
@@ -78,6 +81,7 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
     public void begin(long lo, long hi) {
         this.dataLo = lo;
         this.dataHi = hi;
+        this.dataAddr = lo;
         this.state = STATE_CHUNK_SIZE;
         this.receive = hi == lo;
         size = 0;
@@ -115,11 +119,14 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
             if (bounded) {
                 callTimeout = timeout - (int) ((System.nanoTime() - startNanos) / 1_000_000L);
                 if (callTimeout <= 0) {
-                    throw new HttpClientException("timed out reading the chunked response body");
+                    throw new HttpClientException("timed out reading the chunked response body").flagAsTimeout();
                 }
             }
             if (receive || dataLo == dataHi) {
                 compactBuffer();
+                if (dataHi == bufHi) {
+                    throw new HttpClientException("malformed chunk size");
+                }
                 dataHi += recvOrDie(dataHi, bufHi, callTimeout);
             }
             long p; // moving data pointer for scanning buffer
@@ -232,6 +239,7 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
                             // we had to consume the tail CRLF after the last chunk
                             // not to leave garbage in the recv buffer
                             if (size == 0) {
+                                onResponseComplete(dataLo < dataHi);
                                 return null;
                             }
                             break;
@@ -288,6 +296,9 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
             i++;
         }
         return n - i > MAX_CHUNK_SIZE_HEX_DIGITS;
+    }
+
+    protected void onResponseComplete(boolean hasTrailingBytes) {
     }
 
     /**
