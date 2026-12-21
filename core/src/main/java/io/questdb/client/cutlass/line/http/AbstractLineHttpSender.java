@@ -619,14 +619,11 @@ public abstract class AbstractLineHttpSender implements Sender {
         return HttpKeywords.isConnectionClose(connectionHeader);
     }
 
-    private void consumeChunkedResponse(HttpClient.ResponseHeaders response, int timeoutMillis) {
-        if (!response.isChunked()) {
-            return;
-        }
-        Response chunkedRsp = response.getResponse();
+    private static void consumeResponseBody(HttpClient.ResponseHeaders response, int timeoutMillis) {
+        Response rsp = response.getResponse();
         //noinspection StatementWithEmptyBody
-        while ((chunkedRsp.recv(timeoutMillis)) != null) {
-            // we don't care about the response, just consume it, so it won't stay in the socket receive buffer
+        while (rsp.recv(timeoutMillis) != null) {
+            // Drain any response body so the connection is marked complete and reusable.
         }
     }
 
@@ -690,7 +687,7 @@ public abstract class AbstractLineHttpSender implements Sender {
                 // Bounded on ELAPSED time, not per socket read - see HttpClient.ResponseHeaders.await(int).
                 // That makes a head which dribbles but keeps making progress abort here, where base ran on
                 // with it, and this is the third body-read-shaped change on this path that an existing
-                // non-OIDC sender can observe (the other two are consumeChunkedResponse below and
+                // non-OIDC sender can observe (the other two are consumeResponseBody below and
                 // throwOnHttpErrorResponse).
                 //
                 // It differs from both in what it can conclude: NO STATUS HAS BEEN READ yet, so unlike the
@@ -720,7 +717,7 @@ public abstract class AbstractLineHttpSender implements Sender {
                     // connection, so drop the connection and report the flush as what it was: a success.
                     boolean drained = true;
                     try {
-                        consumeChunkedResponse(response, actualTimeoutMillis); // if any
+                        consumeResponseBody(response, actualTimeoutMillis); // if any
                     } catch (HttpClientException e) {
                         // The flush already SUCCEEDED - a 2xx IS the commit - so this changes no outcome,
                         // only the connection: unconsumed bytes would mis-frame the next response on it, so
@@ -948,7 +945,7 @@ public abstract class AbstractLineHttpSender implements Sender {
     private void throwOnHttpErrorResponse0(DirectUtf8Sequence statusCode, HttpClient.ResponseHeaders response, boolean retryable, int timeoutMillis) {
         CharSequence statusAscii = statusCode.asAsciiCharSequence();
         if (Chars.equals("405", statusAscii)) {
-            consumeChunkedResponse(response, timeoutMillis);
+            consumeResponseBody(response, timeoutMillis);
             client.disconnect();
             throw new LineSenderException("Could not flush buffer: HTTP endpoint does not support ILP. [http-status=405]", retryable);
         }
