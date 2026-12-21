@@ -1029,6 +1029,62 @@ public class JavaTlsClientSocketTest {
         });
     }
 
+    @Test(timeout = 30_000)
+    public void testRecvAndSendReturnMinusOneWhenNotInTlsState() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            long buf = Unsafe.malloc(16, MemoryTag.NATIVE_DEFAULT);
+            try {
+                NetworkFacade closeOnlyFacade = new NetworkFacadeImpl() {
+                    @Override
+                    public int close(int fd) {
+                        return 0;
+                    }
+                };
+                try (JavaTlsClientSocket socket = newSocket(closeOnlyFacade)) {
+                    Assert.assertEquals(-1, socket.recv(buf, 16));
+                    Assert.assertEquals(-1, socket.send(buf, 16));
+
+                    socket.of(42);
+                    Assert.assertEquals(-1, socket.recv(buf, 16));
+                    Assert.assertEquals(-1, socket.send(buf, 16));
+                }
+
+                final CountDownLatch clientDone = new CountDownLatch(1);
+                final AtomicReference<Throwable> serverError = new AtomicReference<>();
+                try (ServerSocket server = TestTls.serverSocketFactory().createServerSocket()) {
+                    server.setReuseAddress(true);
+                    server.bind(new InetSocketAddress("127.0.0.1", 0));
+                    int port = server.getLocalPort();
+                    Thread t = new Thread(() -> {
+                        try (javax.net.ssl.SSLSocket raw = (javax.net.ssl.SSLSocket) server.accept()) {
+                            raw.startHandshake();
+                            clientDone.await(10, TimeUnit.SECONDS);
+                        } catch (Throwable th) {
+                            serverError.compareAndSet(null, th);
+                        }
+                    }, "tls-closed-recv-send-server");
+                    t.setDaemon(true);
+                    t.start();
+
+                    try (Socket rawTls = connectRawTlsSocket(port, NetworkFacadeImpl.INSTANCE)) {
+                        rawTls.close();
+                        Assert.assertEquals(-1, rawTls.recv(buf, 16));
+                        Assert.assertEquals(-1, rawTls.send(buf, 16));
+                    } finally {
+                        clientDone.countDown();
+                        server.close();
+                        t.join(5_000);
+                    }
+                    if (serverError.get() != null) {
+                        throw new AssertionError("TLS server failed", serverError.get());
+                    }
+                }
+            } finally {
+                Unsafe.free(buf, 16, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
     private static void awaitPeerClosed(Socket socket) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (!socket.isPeerClosed()) {

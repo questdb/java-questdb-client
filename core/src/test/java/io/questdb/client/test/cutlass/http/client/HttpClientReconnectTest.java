@@ -439,6 +439,135 @@ public class HttpClientReconnectTest {
         });
     }
 
+    @Test(timeout = 30_000)
+    public void testTlsChunkedResponseSecondRecvAfterCloseDoesNotCrash() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            assertTlsChunkedSecondRecvReturnsNullAndReconnects(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"
+            );
+            assertTlsChunkedSecondRecvReturnsNullAndReconnects(
+                    "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"
+            );
+            assertTlsChunkedSecondRecvReturnsNullAndReconnects(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\nEXTRA"
+            );
+        });
+    }
+
+    @Test(timeout = 30_000)
+    public void testTlsRecvAfterExplicitDisconnectThrowsHttpClientException() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final CountDownLatch testDone = new CountDownLatch(1);
+            final AtomicReference<Throwable> serverError = new AtomicReference<>();
+
+            try (ServerSocket server = TestTls.serverSocketFactory().createServerSocket()) {
+                server.setReuseAddress(true);
+                server.bind(new InetSocketAddress("127.0.0.1", 0));
+                int port = server.getLocalPort();
+                Thread t = new Thread(() -> {
+                    try (Socket conn = server.accept()) {
+                        readHttpHeaders(conn.getInputStream());
+                        conn.getOutputStream().write(
+                                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe".getBytes(StandardCharsets.US_ASCII)
+                        );
+                        conn.getOutputStream().flush();
+                        testDone.await(10, TimeUnit.SECONDS);
+                    } catch (Throwable th) {
+                        serverError.compareAndSet(null, th);
+                    }
+                }, "tls-disconnect-mid-response-server");
+                t.setDaemon(true);
+                t.start();
+
+                try (HttpClient client = HttpClientFactory.newTlsInstance(
+                        DefaultHttpClientConfiguration.INSTANCE,
+                        ClientTlsConfiguration.INSECURE_NO_VALIDATION
+                )) {
+                    HttpClient.ResponseHeaders h = client.newRequest("127.0.0.1", port).GET().url("/partial").send(5_000);
+                    h.await(5_000);
+                    Response rsp = h.getResponse();
+                    Assert.assertNotNull(rsp.recv(5_000));
+
+                    client.disconnect();
+                    try {
+                        rsp.recv(5_000);
+                        Assert.fail("expected HttpClientException on closed TLS socket");
+                    } catch (HttpClientException expected) {
+                        TestUtils.assertContains(expected.getMessage(), "peer disconnect");
+                    }
+                } finally {
+                    testDone.countDown();
+                    server.close();
+                    t.join(5_000);
+                }
+                if (serverError.get() != null) {
+                    throw new AssertionError("TLS server failed", serverError.get());
+                }
+            }
+        });
+    }
+
+    private static void assertTlsChunkedSecondRecvReturnsNullAndReconnects(String firstResponse) throws Exception {
+        final AtomicInteger accepted = new AtomicInteger();
+        final CountDownLatch testDone = new CountDownLatch(1);
+        final AtomicReference<Throwable> serverError = new AtomicReference<>();
+
+        try (ServerSocket server = TestTls.serverSocketFactory().createServerSocket()) {
+            server.setReuseAddress(true);
+            server.bind(new InetSocketAddress("127.0.0.1", 0));
+            int port = server.getLocalPort();
+            Thread t = new Thread(() -> {
+                try {
+                    // Keep conn1 open so only the client's disconnect closes the TLS socket.
+                    try (Socket conn1 = server.accept()) {
+                        accepted.incrementAndGet();
+                        readHttpHeaders(conn1.getInputStream());
+                        conn1.getOutputStream().write(firstResponse.getBytes(StandardCharsets.US_ASCII));
+                        conn1.getOutputStream().flush();
+
+                        try (Socket conn2 = server.accept()) {
+                            accepted.incrementAndGet();
+                            readHttpHeaders(conn2.getInputStream());
+                            conn2.getOutputStream().write(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond".getBytes(StandardCharsets.US_ASCII)
+                            );
+                            conn2.getOutputStream().flush();
+                            testDone.await(10, TimeUnit.SECONDS);
+                        }
+                    }
+                } catch (Throwable th) {
+                    serverError.compareAndSet(null, th);
+                }
+            }, "tls-chunked-second-recv-server");
+            t.setDaemon(true);
+            t.start();
+
+            try (HttpClient client = HttpClientFactory.newTlsInstance(
+                    DefaultHttpClientConfiguration.INSTANCE,
+                    ClientTlsConfiguration.INSECURE_NO_VALIDATION
+            )) {
+                HttpClient.ResponseHeaders h1 = client.newRequest("127.0.0.1", port).GET().url("/1").send(5_000);
+                h1.await(5_000);
+                Response rsp = h1.getResponse();
+                Assert.assertEquals("ok", drainBody(rsp, 5_000));
+                Assert.assertNull(rsp.recv(5_000));
+                Assert.assertNull(rsp.recv());
+
+                HttpClient.ResponseHeaders h2 = client.newRequest("127.0.0.1", port).GET().url("/2").send(5_000);
+                h2.await(5_000);
+                Assert.assertEquals("second", drainBody(h2.getResponse(), 5_000));
+            } finally {
+                testDone.countDown();
+                server.close();
+                t.join(5_000);
+            }
+            if (serverError.get() != null) {
+                throw new AssertionError("TLS server failed for response: " + firstResponse, serverError.get());
+            }
+            Assert.assertEquals("expected fresh connection for: " + firstResponse, 2, accepted.get());
+        }
+    }
+
     private static void assertResponseForcesNewConnection(
             String firstResponse,
             String expectedFirstBody,

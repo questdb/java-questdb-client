@@ -205,6 +205,9 @@ public final class JavaTlsClientSocket implements Socket {
 
     @Override
     public int recv(long bufferPtr, int bufferLen) {
+        if (state != STATE_TLS) {
+            return -1;
+        }
         assert sslEngine != null;
 
         try {
@@ -298,9 +301,10 @@ public final class JavaTlsClientSocket implements Socket {
 
     @Override
     public int send(long bufferPtr, int bufferLen) {
-        if (isTlsSessionBroken) {
+        if (state != STATE_TLS || isTlsSessionBroken) {
             return -1;
         }
+        assert sslEngine != null;
         try {
             resetBufferToPointer(wrapInputBuffer, bufferPtr, bufferLen);
             wrapInputBuffer.position(0);
