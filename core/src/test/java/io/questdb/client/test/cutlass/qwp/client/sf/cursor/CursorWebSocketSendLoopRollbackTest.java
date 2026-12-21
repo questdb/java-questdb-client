@@ -608,7 +608,7 @@ public class CursorWebSocketSendLoopRollbackTest {
         // A connection with no backlog to catch up on OKs commit 1 but holds back its
         // durable ack, then refuses frame 3. The transaction starts after commit 1, which
         // the connection OKed though it is not durable yet. Once the producer rolls the
-        // transaction back, the loop discards it as soon as commit 1 is durable.
+        // transaction back and commit 1 is durable, the loop discards it.
         TestUtils.assertMemoryLeak(() -> {
             try (CursorSendEngine engine = newEngine()) {
                 ServerModel server = new ServerModel();
@@ -690,31 +690,77 @@ public class CursorWebSocketSendLoopRollbackTest {
     }
 
     @Test
-    public void testRefusedReplayOfCommittedTransactionHaltsOverIt() throws Exception {
-        // The first connection OKed the committed transaction, commit 4 included, but
-        // its durable acks are held back, so the reconnect replays it to a server that
-        // restarted with a cap of 10 and refuses frame 3. Only this connection's OKs
-        // place the transaction's start: the walk reaches commit 4, and the loop halts
-        // with the refusal over the whole transaction.
+    public void testRefusedReplayAfterCatchUpStartsAtTheReplayStart() throws Exception {
+        // The first connection acks commit 0 but not frames 1 to 3 of the open
+        // transaction, and the server restarts. The next connection registers the
+        // symbols of all four frames with a dictionary catch-up on a wire sequence below
+        // the replay start, replays the transaction and refuses frame 3 before it acks
+        // anything: the transaction starts at the replay start, frame 1. Once the
+        // producer rolls it back, the walk discards it.
         TestUtils.assertMemoryLeak(() -> {
             try (CursorSendEngine engine = newEngine()) {
+                appendStrictDelta(engine, false, 0, 'a');
+                appendStrictDelta(engine, true, 1, 'b');
+                appendStrictDelta(engine, true, 2, 'c');
+                appendStrictDelta(engine, true, 3, 'd');
+                RecordingClient first = new RecordingClient();
+                List<RecordingClient> next = new ArrayList<>();
+                CursorWebSocketSendLoop loop = newManualLoop(engine, first, next, DurableAckTiers.NONE);
+                try {
+                    loop.setRunningForTest(true);
+                    loop.positionCursorForStartForTest();
+                    Assert.assertTrue(loop.trySendBatchForTest());
+                    deliverOk(loop, 0L);
+                    loop.deliverCloseForTest(WebSocketCloseCode.GOING_AWAY, "server restarts");
+                    Assert.assertEquals(1, next.size());
+                    Assert.assertTrue(loop.trySendBatchForTest());
+                    Assert.assertEquals(Arrays.asList("catch-up 0: a b c d", "D delta 1: b", "D delta 2: c", "D delta 3: d"),
+                            next.get(0).log);
+                    deliverRefusal(loop, 3L);
+                    Assert.assertEquals(1L, loop.getRefusedTransactionFsn());
+
+                    appendRollback(engine);
+                    Assert.assertFalse("the walk discards the transaction", loop.trySendBatchForTest());
+                    Assert.assertEquals(4L, engine.ackedFsn());
+                    Assert.assertEquals(-1L, loop.getRefusedTransactionFsn());
+                    Assert.assertEquals(2, next.size());
+                    loop.checkError();
+                } finally {
+                    loop.close();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testRefusedReplayOfCommittedTransactionHaltsOverIt() throws Exception {
+        // Commit 0 is durable already, so connections replay from commit 1. The first
+        // connection OKed the committed transaction, commit 4 included, but holds back
+        // the durable acks, so the reconnect replays it to a server that restarted
+        // with a cap of 10 and refuses frame 3. Only this connection's OKs place the
+        // transaction's start: the walk reaches commit 4, and the loop halts with the
+        // refusal over the whole transaction.
+        TestUtils.assertMemoryLeak(() -> {
+            try (CursorSendEngine engine = newEngine()) {
+                appendStrict(engine, false, 0, 1);
                 appendStrict(engine, false, 1, 1);
                 appendStrict(engine, true, 2, 6);
                 appendStrict(engine, true, 3, 6);
                 appendStrict(engine, false, 4, 1);
+                Assert.assertTrue(engine.acknowledge(0L));
                 ServerModel server = new ServerModel();
                 List<ModelClient> clients = new ArrayList<>();
                 CursorWebSocketSendLoop loop = newDurableLoopHoldingFirstAcks(engine, server, clients);
                 try {
                     loop.start();
-                    restartServerAfterOkOf(loop, server, clients, 3L);
+                    restartServerAfterOkOf(loop, server, clients, 4L);
                     awaitTrue("the loop halts", () -> loop.getTerminalError() != null);
-                    assertRefusalHalted(loop, 1L, 3L, 2L);
+                    assertRefusalHalted(loop, 2L, 4L, 2L);
                     Assert.assertEquals(-1L, loop.getRefusedTransactionFsn());
                 } finally {
                     loop.close();
                 }
-                Assert.assertTrue("the transaction stays in the log", engine.ackedFsn() < 1L);
+                Assert.assertTrue("the transaction stays in the log", engine.ackedFsn() < 2L);
                 Assert.assertEquals(Arrays.asList("0:C1", "0:D2", "0:D3", "0:C4", "1:C1", "1:D2", "1:D3", "1:C4"),
                         server.received());
                 Assert.assertEquals(Collections.singletonList("1:D3"), server.refused());
@@ -726,78 +772,25 @@ public class CursorWebSocketSendLoopRollbackTest {
 
     @Test
     public void testRefusedReplayOfRolledBackTransactionIsDiscarded() throws Exception {
-        // The first connection OKed the rolled-back transaction's rollback frame and
-        // commit 5, but its durable acks are held back, so the reconnect replays them to
-        // a server that restarted with a cap of 10 and refuses frame 3. Only this
-        // connection's OKs place the transaction's start: the loop discards the
-        // transaction once commit 1 is durable, and the next connection delivers commit 5.
-        TestUtils.assertMemoryLeak(() -> {
-            try (CursorSendEngine engine = newEngine()) {
-                appendStrict(engine, false, 1, 1);
-                appendStrict(engine, true, 2, 6);
-                appendStrict(engine, true, 3, 6);
-                appendRollback(engine);
-                appendStrict(engine, false, 5, 1);
-                ServerModel server = new ServerModel();
-                List<ModelClient> clients = new ArrayList<>();
-                CursorWebSocketSendLoop loop = newDurableLoopHoldingFirstAcks(engine, server, clients);
-                try {
-                    loop.start();
-                    restartServerAfterOkOf(loop, server, clients, 4L);
-                    awaitTrue("commit 5 becomes durable or the loop halts",
-                            () -> engine.ackedFsn() == 4L || loop.getTerminalError() != null);
-                    loop.checkError();
-                    Assert.assertEquals(4L, engine.ackedFsn());
-                    Assert.assertEquals(-1L, loop.getRefusedTransactionFsn());
-                } finally {
-                    loop.close();
-                }
-                Assert.assertEquals(Arrays.asList("0:C1", "0:D2", "0:D3", "0:R", "0:C5",
-                        "1:C1", "1:D2", "1:D3", "1:R", "1:C5", "2:C5"), server.received());
-                Assert.assertEquals(Collections.singletonList("1:D3"), server.refused());
-                Assert.assertEquals(Arrays.asList("C1", "C5", "C1", "C5"), server.committed());
-                Assert.assertEquals(3, clientCount(clients));
-            }
-        });
+        // The reconnect replays commit 1 ahead of the transaction, and the server OKs it
+        // before it refuses frame 3: the transaction starts right after commit 1.
+        assertRefusedReplayOfRolledBackTransactionIsDiscarded(
+                false,
+                Arrays.asList("0:C1", "0:D2", "0:D3", "0:R", "0:C5", "1:C1", "1:D2", "1:D3", "1:R", "1:C5", "2:C5"),
+                Arrays.asList("C1", "C5", "C1", "C5")
+        );
     }
 
     @Test
     public void testRefusedReplayStartingWithTheTransactionIsDiscarded() throws Exception {
-        // Commit 1 is durable already, so every connection replays from frame 2. The first
-        // connection OKed the rolled-back transaction's rollback frame and commit 5, but
-        // holds back their durable acks; the server restarts with a cap of 10, and the
-        // next connection refuses frame 3 before it acks anything. The transaction starts
-        // at the replay start, not past what the first connection OKed: the loop discards
-        // it, and the connection after that delivers commit 5.
-        TestUtils.assertMemoryLeak(() -> {
-            try (CursorSendEngine engine = newEngine()) {
-                appendStrict(engine, false, 1, 1);
-                appendStrict(engine, true, 2, 6);
-                appendStrict(engine, true, 3, 6);
-                appendRollback(engine);
-                appendStrict(engine, false, 5, 1);
-                Assert.assertTrue(engine.acknowledge(0L));
-                ServerModel server = new ServerModel();
-                List<ModelClient> clients = new ArrayList<>();
-                CursorWebSocketSendLoop loop = newDurableLoopHoldingFirstAcks(engine, server, clients);
-                try {
-                    loop.start();
-                    restartServerAfterOkOf(loop, server, clients, 4L);
-                    awaitTrue("commit 5 becomes durable or the loop halts",
-                            () -> engine.ackedFsn() == 4L || loop.getTerminalError() != null);
-                    loop.checkError();
-                    Assert.assertEquals(4L, engine.ackedFsn());
-                    Assert.assertEquals(-1L, loop.getRefusedTransactionFsn());
-                } finally {
-                    loop.close();
-                }
-                Assert.assertEquals(Arrays.asList("0:D2", "0:D3", "0:R", "0:C5",
-                        "1:D2", "1:D3", "1:R", "1:C5", "2:C5"), server.received());
-                Assert.assertEquals(Collections.singletonList("1:D3"), server.refused());
-                Assert.assertEquals(Arrays.asList("C5", "C5"), server.committed());
-                Assert.assertEquals(3, clientCount(clients));
-            }
-        });
+        // Commit 1 is durable already, so the reconnect replays from frame 2, and the
+        // server refuses frame 3 before it acks anything on that connection: the
+        // transaction starts at the replay start.
+        assertRefusedReplayOfRolledBackTransactionIsDiscarded(
+                true,
+                Arrays.asList("0:D2", "0:D3", "0:R", "0:C5", "1:D2", "1:D3", "1:R", "1:C5", "2:C5"),
+                Arrays.asList("C5", "C5")
+        );
     }
 
     @Test
@@ -1236,6 +1229,48 @@ public class CursorWebSocketSendLoopRollbackTest {
 
     private static byte strictFlags(boolean isDeferred) {
         return (byte) (QwpConstants.FLAG_STRICT | (isDeferred ? QwpConstants.FLAG_DEFER_COMMIT : 0));
+    }
+
+    // Commit 1, a transaction of frames 2 and 3, 6 rows each, that the producer rolled
+    // back, and commit 5. The first connection OKs them but holds back the durable acks,
+    // and the server restarts with a cap of 10, so the replay of frame 3 is refused. The
+    // loop must discard the transaction rather than halt, and the connection after that
+    // delivers commit 5.
+    private static void assertRefusedReplayOfRolledBackTransactionIsDiscarded(
+            boolean isCommit1Durable,
+            List<String> received,
+            List<String> committed
+    ) throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (CursorSendEngine engine = newEngine()) {
+                appendStrict(engine, false, 1, 1);
+                appendStrict(engine, true, 2, 6);
+                appendStrict(engine, true, 3, 6);
+                appendRollback(engine);
+                appendStrict(engine, false, 5, 1);
+                if (isCommit1Durable) {
+                    Assert.assertTrue(engine.acknowledge(0L));
+                }
+                ServerModel server = new ServerModel();
+                List<ModelClient> clients = new ArrayList<>();
+                CursorWebSocketSendLoop loop = newDurableLoopHoldingFirstAcks(engine, server, clients);
+                try {
+                    loop.start();
+                    restartServerAfterOkOf(loop, server, clients, 4L);
+                    awaitTrue("commit 5 becomes durable or the loop halts",
+                            () -> engine.ackedFsn() == 4L || loop.getTerminalError() != null);
+                    loop.checkError();
+                    Assert.assertEquals(4L, engine.ackedFsn());
+                    Assert.assertEquals(-1L, loop.getRefusedTransactionFsn());
+                } finally {
+                    loop.close();
+                }
+                Assert.assertEquals(received, server.received());
+                Assert.assertEquals(Collections.singletonList("1:D3"), server.refused());
+                Assert.assertEquals(committed, server.committed());
+                Assert.assertEquals(3, clientCount(clients));
+            }
+        });
     }
 
     // The frame appendAhead writes is the only commit-bearing frame ahead of the rolled-back
