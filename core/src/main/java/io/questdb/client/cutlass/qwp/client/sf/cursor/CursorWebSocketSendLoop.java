@@ -523,6 +523,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     // Catch-up progress on the current connection (I/O thread only).
     private long catchUpAckTargetFsn = -1L;
     private boolean isCatchUpSendDrained;
+    // Highest FSN the current connection's server OKed, or -1: highestOkFsn without the
+    // OKs of earlier connections. Besides catch-up, it places the first frame of a
+    // transaction the server refuses, see refuseTransaction.
     private long connectionHighestOkFsn = -1L;
     private boolean hasStartupBacklog;
     // Cause of the outage the reconnect loop is currently riding out, or null once a
@@ -4672,16 +4675,19 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * where the server commits on its own, because the producer accepted the rows before
      * it learned that limit. The server rolled back every row the connection held
      * uncommitted, which are the transaction's, and processes no later frame of this
-     * connection. The transaction's first frame follows the last one the server acked:
-     * the server acks everything ahead of a refused frame before it refuses it, and
-     * acks none of a transaction's frames before the transaction commits.
+     * connection. The transaction's first frame follows the last one the server acked on
+     * this connection, or starts the connection's replay when it acked none: the server
+     * acks everything ahead of a refused frame before it refuses it, and acks none of a
+     * transaction's frames before the transaction commits. Acks of earlier connections
+     * do not count: in durable-ack mode a reconnect replays from the durable watermark,
+     * so the OK level an earlier connection reached can lie past the refused frame.
      * <p>
      * None of the transaction's frames goes out again. The producer learns that its open
      * transaction can no longer commit, and the cursor goes back to the transaction's
      * first frame to walk it, see {@link #tryResolveRefusedTransaction}.
      */
     private void refuseTransaction(long fsn, SenderError err) {
-        long startFsn = Math.max(engine.ackedFsn(), highestOkFsn) + 1L;
+        long startFsn = Math.max(engine.ackedFsn(), connectionHighestOkFsn) + 1L;
         if (startFsn > fsn) {
             // The server acked the frame it now refuses: no transaction to walk. Halt
             // rather than guess which frames the refusal covers.
