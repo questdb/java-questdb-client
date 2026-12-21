@@ -52,11 +52,13 @@ import javax.net.ssl.SSLSession;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.Buffer;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -347,30 +349,64 @@ public class JavaTlsClientSocketTest {
 
         long addressOffset = Unsafe.getUnsafe().objectFieldOffset(Buffer.class.getDeclaredField("address"));
         long markOffset = Unsafe.getUnsafe().objectFieldOffset(Buffer.class.getDeclaredField("mark"));
+        long positionOffset = Unsafe.getUnsafe().objectFieldOffset(Buffer.class.getDeclaredField("position"));
+        long limitOffset = Unsafe.getUnsafe().objectFieldOffset(Buffer.class.getDeclaredField("limit"));
+        long capacityOffset = Unsafe.getUnsafe().objectFieldOffset(Buffer.class.getDeclaredField("capacity"));
 
         ByteBuffer buf = ByteBuffer.allocateDirect(64);
         long mem = Unsafe.malloc(128, MemoryTag.NATIVE_DEFAULT);
         try {
-            buf.position(12);
-            buf.mark();
-            buf.position(24);
+            // Seed non-zero sentinels in the 4-byte slots immediately after `limit` and `capacity`
+            // (skipping fields that resetBufferToPointer itself writes). If `putInt` is reverted to
+            // `putLong` on little-endian JVMs, the upper 4 zero bytes overwrite the adjacent slot
+            // (e.g. ByteBuffer.offset on JDK 8 or Buffer.segment on JDK 25).
+            List<AdjacentSlotGuard> guards = new ArrayList<>();
+            for (long tailOffset : new long[]{limitOffset + 4, capacityOffset + 4}) {
+                if (tailOffset == limitOffset
+                        || tailOffset == capacityOffset
+                        || tailOffset == positionOffset
+                        || tailOffset == markOffset
+                        || (tailOffset >= addressOffset && tailOffset < addressOffset + 8)) {
+                    continue;
+                }
+                guards.add(AdjacentSlotGuard.install(buf, tailOffset));
+            }
+            Assert.assertFalse("expected at least one guarded slot adjacent to limit/capacity", guards.isEmpty());
+
+            try {
+                buf.position(12);
+                buf.mark();
+                buf.position(24);
+                reset.invoke(null, buf, mem, 128);
+                Assert.assertEquals(0, buf.position());
+                Assert.assertEquals(128, buf.limit());
+                Assert.assertEquals(128, buf.capacity());
+                Assert.assertEquals(mem, Unsafe.getUnsafe().getLong(buf, addressOffset));
+                Assert.assertEquals(-1, Unsafe.getUnsafe().getInt(buf, markOffset));
+                for (AdjacentSlotGuard guard : guards) {
+                    guard.assertIntact(buf);
+                }
+
+                buf.position(0);
+                buf.mark();
+                reset.invoke(null, buf, mem, 0x0001_0000);
+                Assert.assertEquals(0, buf.position());
+                Assert.assertEquals(0x0001_0000, buf.limit());
+                Assert.assertEquals(0x0001_0000, buf.capacity());
+                Assert.assertEquals(mem, Unsafe.getUnsafe().getLong(buf, addressOffset));
+                Assert.assertEquals(0, Unsafe.getUnsafe().getInt(buf, markOffset));
+                for (AdjacentSlotGuard guard : guards) {
+                    guard.assertIntact(buf);
+                }
+            } finally {
+                for (AdjacentSlotGuard guard : guards) {
+                    guard.restore(buf);
+                }
+            }
+
             reset.invoke(null, buf, mem, 128);
-            Assert.assertEquals(0, buf.position());
-            Assert.assertEquals(128, buf.limit());
-            Assert.assertEquals(128, buf.capacity());
-            Assert.assertEquals(mem, Unsafe.getUnsafe().getLong(buf, addressOffset));
-            Assert.assertEquals(-1, Unsafe.getUnsafe().getInt(buf, markOffset));
             buf.put(0, (byte) 0x5A);
             Assert.assertEquals((byte) 0x5A, Unsafe.getUnsafe().getByte(mem));
-
-            buf.position(0);
-            buf.mark();
-            reset.invoke(null, buf, mem, 0x0001_0000);
-            Assert.assertEquals(0, buf.position());
-            Assert.assertEquals(0x0001_0000, buf.limit());
-            Assert.assertEquals(0x0001_0000, buf.capacity());
-            Assert.assertEquals(mem, Unsafe.getUnsafe().getLong(buf, addressOffset));
-            Assert.assertEquals(0, Unsafe.getUnsafe().getInt(buf, markOffset));
         } finally {
             reset.invoke(null, buf, 0L, 0);
             Unsafe.free(mem, 128, MemoryTag.NATIVE_DEFAULT);
@@ -381,21 +417,25 @@ public class JavaTlsClientSocketTest {
     public void testRecvCompactionPreservesOverlappingRemainder() throws Exception {
         String previous = System.getProperty(TLS_BUFFER_SIZE_PROP);
         try {
-            System.setProperty(TLS_BUFFER_SIZE_PROP, "256");
+            System.setProperty(TLS_BUFFER_SIZE_PROP, "8192");
             TestUtils.assertMemoryLeak(() -> {
+                final int total = 5000;
+                final int step = 13;
+                final byte[] expected = new byte[total];
+                for (int i = 0; i < total; i++) {
+                    expected[i] = (byte) ((i * 37 + 11) & 0xFF);
+                }
+
+                // Overlapping compaction in unwrapAndCompact() with remainder > 4096 bytes
+                // (crosses Vect.memcpy's native threshold and overlapping-copy assertion).
                 try (JavaTlsClientSocket socket = newSocket()) {
                     invoke(socket, "prepareInternalBuffers");
-                    // Consume 3 bytes per unwrap out of 120 bytes so bytesRemaining (117) >> bytesConsumed (3),
-                    // forcing an overlapping compaction that corrupts data under Vect.memcpy.
-                    setField(socket, "sslEngine", new SmallStepCopySslEngine(3));
+                    setField(socket, "sslEngine", new SmallStepCopySslEngine(step));
                     setIntField(socket, "state", 2);
 
-                    int total = 120;
-                    byte[] expected = new byte[total];
                     ByteBuffer unwrapInputBuffer = getField(socket, "unwrapInputBuffer");
                     long unwrapInputBufferPtr = getLongField(socket, "unwrapInputBufferPtr");
                     for (int i = 0; i < total; i++) {
-                        expected[i] = (byte) ((i * 37 + 11) & 0xFF);
                         Unsafe.getUnsafe().putByte(unwrapInputBufferPtr + i, expected[i]);
                     }
                     unwrapInputBuffer.position(0);
@@ -406,10 +446,39 @@ public class JavaTlsClientSocketTest {
                         int n = socket.recv(out, total);
                         Assert.assertEquals(total, n);
                         for (int i = 0; i < total; i++) {
-                            Assert.assertEquals("byte mismatch at " + i, expected[i], Unsafe.getUnsafe().getByte(out + i));
+                            Assert.assertEquals("unwrapInputBuffer byte mismatch at " + i, expected[i], Unsafe.getUnsafe().getByte(out + i));
                         }
                     } finally {
                         Unsafe.free(out, total, MemoryTag.NATIVE_DEFAULT);
+                    }
+                }
+
+                // Overlapping compaction in drainUnwrapOutputBuffer() with remainder > 4096 bytes.
+                try (JavaTlsClientSocket socket = newSocket()) {
+                    invoke(socket, "prepareInternalBuffers");
+                    setField(socket, "sslEngine", new RealisticOverflowSslEngine(expected));
+                    setIntField(socket, "state", 2);
+
+                    ByteBuffer unwrapInputBuffer = getField(socket, "unwrapInputBuffer");
+                    long unwrapInputBufferPtr = getLongField(socket, "unwrapInputBufferPtr");
+                    Unsafe.getUnsafe().putByte(unwrapInputBufferPtr, (byte) 0x17);
+                    unwrapInputBuffer.position(0);
+                    unwrapInputBuffer.limit(1);
+
+                    long out = Unsafe.malloc(step, MemoryTag.NATIVE_DEFAULT);
+                    try {
+                        int offset = 0;
+                        while (offset < total) {
+                            int n = socket.recv(out, step);
+                            Assert.assertTrue("expected positive read at offset " + offset, n > 0);
+                            for (int i = 0; i < n; i++) {
+                                Assert.assertEquals("unwrapOutputBuffer byte mismatch at " + (offset + i), expected[offset + i], Unsafe.getUnsafe().getByte(out + i));
+                            }
+                            offset += n;
+                        }
+                        Assert.assertEquals(total, offset);
+                    } finally {
+                        Unsafe.free(out, step, MemoryTag.NATIVE_DEFAULT);
                     }
                 }
             });
@@ -433,6 +502,11 @@ public class JavaTlsClientSocketTest {
                     try (java.net.Socket raw = server.accept()) {
                         SSLEngine engine = serverSsl.createSSLEngine();
                         engine.setUseClientMode(false);
+                        // Pin TLSv1.2 so Server Finished is the final handshake flight and
+                        // earlyPayload is coalesced into the same TCP write. Under TLSv1.3,
+                        // client startTlsSession() returns after Client Finished before the
+                        // server sends earlyPayload, so the handshake buffer never holds it.
+                        engine.setEnabledProtocols(new String[]{"TLSv1.2"});
                         ByteBuffer netIn = ByteBuffer.allocate(32 * 1024);
                         ByteBuffer appIn = ByteBuffer.allocate(32 * 1024);
                         ByteBuffer netOut = ByteBuffer.allocate(64 * 1024);
@@ -454,6 +528,10 @@ public class JavaTlsClientSocketTest {
                 serverThread.start();
 
                 try (Socket rawTls = connectRawTlsSocket(port, NetworkFacadeImpl.INSTANCE)) {
+                    Assert.assertTrue(
+                            "coalesced post-handshake bytes must remain buffered after startTlsSession",
+                            rawTls.hasBufferedInput()
+                    );
                     byte[] received = readExact(rawTls, earlyPayload.length());
                     Assert.assertEquals(earlyPayload, new String(received, StandardCharsets.US_ASCII));
                 } finally {
@@ -1416,6 +1494,94 @@ public class JavaTlsClientSocketTest {
         @Override
         public SSLEngineResult wrap(ByteBuffer[] srcs, int offset, int length, ByteBuffer dst) {
             throw new RuntimeException("injected wrap failure");
+        }
+    }
+
+    private static final class AdjacentSlotGuard {
+        private static final byte PRIMITIVE_SENTINEL = 1;
+        private final boolean isReference;
+        private final String label;
+        private final long offset;
+        private final byte originalByte;
+        private final Object originalObject;
+        private final Object sentinelObject;
+
+        private AdjacentSlotGuard(
+                String label,
+                long offset,
+                boolean isReference,
+                byte originalByte,
+                Object originalObject,
+                Object sentinelObject
+        ) {
+            this.label = label;
+            this.offset = offset;
+            this.isReference = isReference;
+            this.originalByte = originalByte;
+            this.originalObject = originalObject;
+            this.sentinelObject = sentinelObject;
+        }
+
+        static AdjacentSlotGuard install(ByteBuffer buf, long tailOffset) throws Exception {
+            Field overlapping = null;
+            long overlappingOffset = -1;
+            for (Class<?> c = buf.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                for (Field f : c.getDeclaredFields()) {
+                    if (Modifier.isStatic(f.getModifiers())) {
+                        continue;
+                    }
+                    long off = Unsafe.getUnsafe().objectFieldOffset(f);
+                    if (off >= tailOffset && off < tailOffset + 4 && (overlapping == null || off < overlappingOffset)) {
+                        overlapping = f;
+                        overlappingOffset = off;
+                    }
+                }
+            }
+
+            if (overlapping == null || overlapping.getType().isPrimitive()) {
+                long off = overlapping == null ? tailOffset : overlappingOffset;
+                String label = overlapping == null
+                        ? "padding@" + off
+                        : overlapping.getDeclaringClass().getSimpleName() + "." + overlapping.getName() + "@" + off;
+                byte orig = Unsafe.getUnsafe().getByte(buf, off);
+                Unsafe.getUnsafe().putByte(buf, off, PRIMITIVE_SENTINEL);
+                return new AdjacentSlotGuard(label, off, false, orig, null, null);
+            }
+
+            Class<?> type = overlapping.getType();
+            String label = overlapping.getDeclaringClass().getSimpleName() + "." + overlapping.getName() + "@" + overlappingOffset;
+            Object orig = Unsafe.getUnsafe().getObject(buf, overlappingOffset);
+            Object sentinel = orig != null ? orig : createReferenceSentinel(type);
+            if (orig == null) {
+                Unsafe.getUnsafe().putObject(buf, overlappingOffset, sentinel);
+            }
+            return new AdjacentSlotGuard(label, overlappingOffset, true, (byte) 0, orig, sentinel);
+        }
+
+        private static Object createReferenceSentinel(Class<?> type) throws Exception {
+            if (type == byte[].class) {
+                return new byte[1];
+            }
+            if ("java.lang.foreign.MemorySegment".equals(type.getName())) {
+                return type.getMethod("ofArray", byte[].class).invoke(null, new Object[]{new byte[1]});
+            }
+            return new Object();
+        }
+
+        void assertIntact(ByteBuffer buf) {
+            if (isReference) {
+                Assert.assertSame("adjacent slot " + label + " was corrupted", sentinelObject, Unsafe.getUnsafe().getObject(buf, offset));
+            } else {
+                Assert.assertEquals("adjacent slot " + label + " was corrupted", PRIMITIVE_SENTINEL, Unsafe.getUnsafe().getByte(buf, offset));
+            }
+        }
+
+        void restore(ByteBuffer buf) {
+            if (isReference) {
+                Unsafe.getUnsafe().putObject(buf, offset, originalObject);
+            } else {
+                Unsafe.getUnsafe().putByte(buf, offset, originalByte);
+            }
         }
     }
 }
