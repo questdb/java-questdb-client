@@ -34,6 +34,7 @@ import io.questdb.client.cutlass.qwp.client.sf.cursor.AckWatermark;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorWebSocketSendLoop;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.PersistedSymbolDict;
+import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.network.PlainSocketFactory;
 import io.questdb.client.std.Files;
 import io.questdb.client.std.MemoryTag;
@@ -48,6 +49,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -128,6 +130,66 @@ public class CursorWebSocketSendLoopOrphanTailTest {
                 assertTrue(engine.wasRecoveredFromDisk());
                 assertEquals("last commit-bearing frame", 0L, engine.recoveredCommitBoundaryFsn());
                 assertEquals("orphan tail tip", 2L, engine.recoveredOrphanTipFsn());
+                assertTrue("unprotected orphan tail needs rollback barrier",
+                        engine.isRecoveredOrphanTailBarrierPending());
+            }
+        });
+    }
+
+    @Test
+    public void testRecoveryOrphanTailRollbackBarrierDetection() throws Exception {
+        // 1) [C0, D1, R]: trailing 12-byte rollback frame satisfies barrier.
+        TestUtils.assertMemoryLeak(() -> {
+            try (CursorSendEngine engine = newEngine()) {
+                appendFrame(engine, false);
+                appendFrame(engine, true);
+                appendRawFrame(engine, HEADER_SIZE, QwpConstants.ROLLBACK_FRAME_FLAGS);
+            }
+            try (CursorSendEngine engine = newEngine()) {
+                assertEquals(0L, engine.recoveredCommitBoundaryFsn());
+                assertEquals(2L, engine.recoveredOrphanTipFsn());
+                assertFalse("trailing [R] already provides rollback barrier",
+                        engine.isRecoveredOrphanTailBarrierPending());
+            }
+        });
+
+        // 2) [C0, D1, R, D2]: deferred frame after [R] leaves an unprotected tail.
+        TestUtils.assertMemoryLeak(() -> {
+            String dir = TestUtils.createTmpDir("qdb-orphan-after-rb-");
+            try {
+                try (CursorSendEngine engine = new CursorSendEngine(dir, 16_384)) {
+                    appendFrame(engine, false);
+                    appendFrame(engine, true);
+                    appendRawFrame(engine, HEADER_SIZE, QwpConstants.ROLLBACK_FRAME_FLAGS);
+                    appendFrame(engine, true);
+                }
+                try (CursorSendEngine engine = new CursorSendEngine(dir, 16_384)) {
+                    assertEquals(0L, engine.recoveredCommitBoundaryFsn());
+                    assertEquals(3L, engine.recoveredOrphanTipFsn());
+                    assertTrue("deferred frame after [R] still needs rollback barrier",
+                            engine.isRecoveredOrphanTailBarrierPending());
+                }
+            } finally {
+                TestUtils.removeTmpDirRec(dir);
+            }
+        });
+
+        // 3) [C0, 16-byte frame with ROLLBACK_FRAME_FLAGS]: wrong length is not [R].
+        TestUtils.assertMemoryLeak(() -> {
+            String dir = TestUtils.createTmpDir("qdb-orphan-non12-rb-");
+            try {
+                try (CursorSendEngine engine = new CursorSendEngine(dir, 16_384)) {
+                    appendFrame(engine, false);
+                    appendRawFrame(engine, HEADER_SIZE + 4, QwpConstants.ROLLBACK_FRAME_FLAGS);
+                }
+                try (CursorSendEngine engine = new CursorSendEngine(dir, 16_384)) {
+                    assertEquals(0L, engine.recoveredCommitBoundaryFsn());
+                    assertEquals(1L, engine.recoveredOrphanTipFsn());
+                    assertTrue("non-12-byte frame with rollback flags is not a valid [R] barrier",
+                            engine.isRecoveredOrphanTailBarrierPending());
+                }
+            } finally {
+                TestUtils.removeTmpDirRec(dir);
             }
         });
     }
@@ -794,6 +856,18 @@ public class CursorWebSocketSendLoopOrphanTailTest {
             p = NativeBufferWriter.writeVarint(p, 1);
             p = NativeBufferWriter.writeVarint(p, symbolLen);
             Unsafe.getUnsafe().setMemory(p, symbolLen, (byte) 'z');
+            engine.appendBlocking(buf, size);
+        } finally {
+            Unsafe.free(buf, size, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    private static void appendRawFrame(CursorSendEngine engine, int size, byte flags) {
+        long buf = Unsafe.malloc(size, MemoryTag.NATIVE_DEFAULT);
+        try {
+            Unsafe.getUnsafe().setMemory(buf, size, (byte) 0);
+            Unsafe.getUnsafe().putInt(buf, MAGIC_MESSAGE);
+            Unsafe.getUnsafe().putByte(buf + HEADER_OFFSET_FLAGS, flags);
             engine.appendBlocking(buf, size);
         } finally {
             Unsafe.free(buf, size, MemoryTag.NATIVE_DEFAULT);

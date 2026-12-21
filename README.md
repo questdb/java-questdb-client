@@ -767,6 +767,25 @@ the schema-aware keys `schema_mode` (`auto`, `strict`, `off`, documented on `Sen
 `sf_max_total_bytes` caps the unacknowledged data all pooled senders buffer together — 128 MiB of memory by default,
 10 GiB of disk with `sf_dir` — so a larger `sender_pool_max` adds connections, not buffer memory. The only overshoot
 is the minimum working set every live sender keeps: two segments (`2 × sf_max_segment_bytes`, 8 MiB by default).
+A strict transaction (`transaction=strict`, or no auto-flush trigger) stays in that buffer until the server commits it,
+together with room for the commit that ends it: up to three frames of the server's batch size limit, or of a whole
+segment while the sender does not know that limit, which take up to three segments with the defaults. The buffer keeps
+whole frames in whole segments, and a frame that does not fit the rest of a segment starts the next one, so how full
+each segment gets depends on the frame size. Every pooled sender may hold a strict transaction at once, so one that
+spans more than one segment counts only on its sender's share: `sf_max_total_bytes / sender_pool_max` in whole
+segments, and with `sf_dir` one segment less, after the symbol-dictionary files that also count against
+`sf_max_total_bytes`. For rows of up to a few kilobytes, the defaults leave a pooled sender's strict transaction about
+15 to 22 MiB of its 32 MiB share, and that of a sender of its own about 79 to 118 MiB of 128 MiB, depending on the
+frame size and on how full an earlier transaction left the last segment. A larger transaction fails with
+`TransactionTooLargeException`, whose message names the least `sf_max_total_bytes` it needs as the buffer stands; with
+`sf_dir`, leave room on top for the symbol-dictionary files, which grow as senders start and new symbols arrive. The
+same exception ends one that holds more rows of a table than the server's
+`qwp.max.uncommitted.rows` when the sender learns that limit only after accepting them, as before its first connection:
+the server refuses such a transaction rather than commit it in parts, and `rollback()` discards it. Explicit
+`transaction=strict` requires a server that advertises `X-QWP-Max-Uncommitted-Rows`; against older servers the sender
+fails at connect with `QwpStrictTransactionMismatchException` rather than commit in parts (use `transaction=on` there).
+A sender that is strict only because it has no auto-flush trigger still connects to older servers with a warning and
+client-side limits (assuming 1,000,000 uncommitted rows per table).
 `sf_durability=periodic` checkpoints mmap-published data in the background; `sf_sync_interval_millis` defaults to `5000`
 in that mode. The interval is a target cadence: JVM scheduling and storage-sync latency add to the actual loss window.
 Use `request_durable_ack=on` when end-to-end server durability is also required. `owned_by=<group>` names the owner

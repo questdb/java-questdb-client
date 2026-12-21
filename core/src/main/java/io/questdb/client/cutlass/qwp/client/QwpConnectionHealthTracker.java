@@ -76,7 +76,7 @@ public final class QwpConnectionHealthTracker {
                         : failure(ConnectionHealth.FailureClass.OTHER, Math.max(0, e.getStatusCode()), t, nowMillis);
             }
             if (t instanceof QwpVersionMismatchException
-                    || t instanceof QwpDurableAckMismatchException
+                    || t instanceof QwpCapabilityMismatchException
                     || t instanceof QwpSchemaMismatchException) {
                 return failure(ConnectionHealth.FailureClass.OTHER, 0, t, nowMillis);
             }

@@ -90,7 +90,12 @@ public abstract class WebSocketClient implements QuietCloseable {
     private static final String QWP_CONTENT_ENCODING_HEADER_NAME = "X-QWP-Content-Encoding:";
     private static final String QWP_DURABLE_ACK_HEADER_NAME = "X-QWP-Durable-Ack:";
     private static final String QWP_MAX_BATCH_SIZE_HEADER_NAME = "X-QWP-Max-Batch-Size:";
+    private static final String QWP_MAX_UNCOMMITTED_ROWS_HEADER_NAME = "X-QWP-Max-Uncommitted-Rows:";
     private static final String QWP_OWNED_BY_HEADER_NAME = "X-QWP-Owned-By:";
+    private static final String QWP_ROLLBACK_HEADER_NAME = "X-QWP-Rollback:";
+    // Token the server echoes in X-QWP-Rollback when it accepts the rollback
+    // control frame on this connection.
+    private static final String QWP_ROLLBACK_TOKEN_ENABLED = "enabled";
     private static final String QWP_SCHEMA_ENABLED_VALUE = "enabled";
     private static final String QWP_SCHEMA_HEADER_NAME = "X-QWP-Schema:";
     private static final String QWP_VERSION_HEADER_NAME = "X-QWP-Version:";
@@ -161,6 +166,9 @@ public abstract class WebSocketClient implements QuietCloseable {
     // Requested durable-ack tier set (DurableAckTiers bitmask), sent as
     // X-QWP-Request-Durable-Ack: <DurableAckTiers.requestHeaderValue>
     private int qwpDurableAckTiers = DurableAckTiers.NONE;
+    // When true, the upgrade request carries X-QWP-Request-Rollback: true, asking
+    // the server to confirm that it accepts the rollback control frame.
+    private boolean qwpRequestRollback;
     // Sent as X-QWP-Request-Schema: true. Off by default; QwpWebSocketSender
     // turns it on unless schema_mode=off.
     private boolean isQwpRequestSchema;
@@ -187,6 +195,11 @@ public abstract class WebSocketClient implements QuietCloseable {
     // not advertise the header (older builds), in which case the sender falls
     // back to its locally configured budget.
     private int serverMaxBatchSize;
+    // Server's per-table cap on rows a deferred-commit group may hold before the
+    // server commits them on its own (qwp.max.uncommitted.rows), extracted from
+    // X-QWP-Max-Uncommitted-Rows on the 101 upgrade response. 0 when the server
+    // did not advertise it (older builds).
+    private long serverMaxUncommittedRows;
     // Zstd compression level the server actually applied for this connection,
     // extracted from the echoed X-QWP-Content-Encoding response header.
     // 0 means "no zstd" -- either the server picked raw, the header was absent
@@ -195,6 +208,11 @@ public abstract class WebSocketClient implements QuietCloseable {
     // the wire said without re-clamping so a misconfigured server is observable.
     private int serverNegotiatedZstdLevel;
     private int serverQwpVersion = 1;
+    // Set during upgrade response validation when the client asked for rollback
+    // (qwpRequestRollback) and the server confirmed it with X-QWP-Rollback:
+    // enabled. A server that does not confirm treats the rollback control frame
+    // as an empty deferred frame, so the client must never send it there.
+    private boolean serverRollbackEnabled;
     // Plain-text body of the most recent rejected upgrade, sanitized for display, or null when the response
     // carried none or it had not fully arrived with the headers. QuestDB explains some refusals there, such
     // as a refused owned_by. Reset to null on every upgrade() invocation.
@@ -456,6 +474,16 @@ public abstract class WebSocketClient implements QuietCloseable {
     }
 
     /**
+     * Server's per-table limit on rows a deferred-commit group may hold before
+     * the server commits them on its own ({@code qwp.max.uncommitted.rows}), taken
+     * from the {@code X-QWP-Max-Uncommitted-Rows} response header on the 101
+     * upgrade. Returns {@code 0} when the server did not advertise the header.
+     */
+    public long getServerMaxUncommittedRows() {
+        return serverMaxUncommittedRows;
+    }
+
+    /**
      * Zstd level the server actually applied for this connection, parsed
      * from the echoed {@code X-QWP-Content-Encoding} response header.
      * <p>
@@ -549,6 +577,16 @@ public abstract class WebSocketClient implements QuietCloseable {
     /** Returns whether a requested schema extension was confirmed by this connection. */
     public boolean isQwpSchemaEnabled() {
         return isServerQwpSchemaEnabled;
+    }
+
+    /**
+     * Returns true when the client asked for rollback support via
+     * {@link #setQwpRequestRollback} and the 101 upgrade response confirmed it
+     * with {@code X-QWP-Rollback: enabled}. Meaningful only after
+     * {@link #upgrade} returns.
+     */
+    public boolean isServerRollbackEnabled() {
+        return serverRollbackEnabled;
     }
 
     /**
@@ -755,6 +793,16 @@ public abstract class WebSocketClient implements QuietCloseable {
     }
 
     /**
+     * When {@code true}, the upgrade request carries
+     * {@code X-QWP-Request-Rollback: true}. A server that accepts the rollback
+     * control frame confirms it with {@code X-QWP-Rollback: enabled}; see
+     * {@link #isServerRollbackEnabled()}.
+     */
+    public void setQwpRequestRollback(boolean requestRollback) {
+        this.qwpRequestRollback = requestRollback;
+    }
+
+    /**
      * Sets the requested durable-ack tier set ({@link DurableAckTiers}
      * bitmask) for the opt-in X-QWP-Request-Durable-Ack upgrade header. When
      * granted, the server emits STATUS_DURABLE_ACK frames (replicated tier)
@@ -888,6 +936,9 @@ public abstract class WebSocketClient implements QuietCloseable {
             sendBuffer.putAscii("X-QWP-Request-Durable-Ack: ");
             sendBuffer.putAscii(DurableAckTiers.requestHeaderValue(qwpDurableAckTiers));
             sendBuffer.putAscii("\r\n");
+        }
+        if (qwpRequestRollback) {
+            sendBuffer.putAscii("X-QWP-Request-Rollback: true\r\n");
         }
         if (isQwpRequestSchema) {
             sendBuffer.putAscii("X-QWP-Request-Schema: true\r\n");
@@ -1036,6 +1087,22 @@ public abstract class WebSocketClient implements QuietCloseable {
         return null;
     }
 
+    private static String extractHeaderValue(String response, String headerName) {
+        int headerLen = headerName.length();
+        int responseLen = response.length();
+        for (int i = 0; i <= responseLen - headerLen; i++) {
+            if (response.regionMatches(true, i, headerName, 0, headerLen)) {
+                int valueStart = i + headerLen;
+                int lineEnd = response.indexOf('\r', valueStart);
+                if (lineEnd < 0) {
+                    lineEnd = responseLen;
+                }
+                return response.substring(valueStart, lineEnd).trim();
+            }
+        }
+        return null;
+    }
+
     private static int extractMaxBatchSize(String response) {
         int headerLen = QWP_MAX_BATCH_SIZE_HEADER_NAME.length();
         int responseLen = response.length();
@@ -1056,6 +1123,18 @@ public abstract class WebSocketClient implements QuietCloseable {
             }
         }
         return 0;
+    }
+
+    private static long extractMaxUncommittedRows(String response) {
+        String value = extractHeaderValue(response, QWP_MAX_UNCOMMITTED_ROWS_HEADER_NAME);
+        if (value == null) {
+            return 0;
+        }
+        try {
+            return Math.max(Long.parseLong(value), 0);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 
     private static int extractQwpVersion(String response) {
@@ -1713,6 +1792,17 @@ public abstract class WebSocketClient implements QuietCloseable {
         // Extract X-QWP-Max-Batch-Size (optional). Older servers omit it; the
         // sender falls back to its locally configured byte budget in that case.
         serverMaxBatchSize = extractMaxBatchSize(response);
+
+        // Extract X-QWP-Max-Uncommitted-Rows (optional). Older servers omit it;
+        // strict transactional senders reject such servers at connect rather than
+        // risk silent partial commits, while non-strict senders ignore the cap.
+        serverMaxUncommittedRows = extractMaxUncommittedRows(response);
+
+        // Extract the X-QWP-Rollback confirmation (optional). Only a client that
+        // asked for rollback may treat it as granted: the server echoes it only
+        // on request, and an older server never sends it.
+        serverRollbackEnabled = qwpRequestRollback
+                && QWP_ROLLBACK_TOKEN_ENABLED.equalsIgnoreCase(extractHeaderValue(response, QWP_ROLLBACK_HEADER_NAME));
 
         // Extract X-QWP-Content-Encoding (optional). Surfaces what level the
         // server actually applied -- which may differ from what this client

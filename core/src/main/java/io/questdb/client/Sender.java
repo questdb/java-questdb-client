@@ -794,12 +794,54 @@ public interface Sender extends Closeable, ArraySender<Sender> {
      * data format) and want to continue sending new data without retrying the problematic data.
      * After calling this method, you can start building a new row by calling {@link #table(CharSequence)}.
      * <br>
-     * Note: This method is only available for HTTP transport. TCP transport doesn't support
-     * this operation.
+     * In WebSocket transactional mode ({@code transaction=on} or {@code strict}) it also
+     * discards the rows of the open transaction already sent, by auto-flush or by a
+     * {@link #flush()} that failed partway, as {@link #rollback()} does. The exception is a {@code transaction=on} sender that last
+     * connected to a server without QWP rollback support: it keeps those rows, and the next
+     * flush or close commits them, as before rollback existed; call {@link #rollback()} to
+     * discard them. If publishing the rollback request fails (for example because the
+     * store-and-forward buffer is full), buffered rows have already been discarded and the
+     * rollback remains pending until completed ahead of the next operation, so the
+     * discarded rows are never committed.
+     * <br>
+     * Note: the ILP TCP and UDP transports don't support this operation.
      *
      * @see #flush()
      */
     void reset();
+
+    /**
+     * Discard the open transaction: the rows buffered since the last flush and, in
+     * WebSocket transactional mode ({@code transaction=on} or {@code strict}), the
+     * rows of the transaction already sent to the server, by auto-flush or by a
+     * {@link #flush()} that failed partway, which the server discards on request.
+     * <br>
+     * Like {@link #flush()}, this returns without waiting for the server, so a
+     * server outage makes it fail only when the store-and-forward buffer is full,
+     * as it would a flush. If this call fails, buffered rows have already been
+     * discarded and the rollback remains pending: retrying {@code rollback()}, or
+     * the next {@link #table(CharSequence)}, {@link #flush()}, {@link #drain(long)},
+     * {@link #reset()}, or {@link #close()} call, publishes the rollback request
+     * ahead of any later work (or throws again while the buffer stays full). The
+     * request goes out ahead of anything sent later, so later rows never commit
+     * the discarded ones, even across reconnects. Call {@link #drain(long)} to wait
+     * until the server confirms.
+     * <br>
+     * A {@code transaction=on} transaction that already committed in parts (see
+     * {@link LineSenderBuilder#transactional(boolean)}) keeps the parts it committed;
+     * this discards only the rest.
+     * <br>
+     * A server without QWP rollback support cannot discard rows already sent on request,
+     * so the sender closes the connection that holds them instead, which makes the server
+     * roll them back, and reconnects.
+     * <br>
+     * Only the WebSocket transport supports this method.
+     *
+     * @throws LineSenderException if the transport does not support rollback
+     */
+    default void rollback() {
+        throw new LineSenderException("rollback is only supported for WebSocket transport");
+    }
 
     /**
      * Add a column with a 16-bit signed integer value.
@@ -1211,7 +1253,10 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         private static final int DEFAULT_TCP_PORT = 9009;
         private static final int DEFAULT_UDP_PORT = 9007;
         private static final int DEFAULT_WEBSOCKET_PORT = 9000;
-        private static final int DEFAULT_WS_AUTO_FLUSH_BYTES = 0;
+        // Unset auto_flush_bytes on WebSocket sizes the byte trigger from what one
+        // frame can carry, so no batch outgrows a frame; see
+        // QwpWebSocketSender.AUTO_FLUSH_BYTES_AUTO.
+        private static final int DEFAULT_WS_AUTO_FLUSH_BYTES = QwpWebSocketSender.AUTO_FLUSH_BYTES_AUTO;
         private static final long DEFAULT_WS_AUTO_FLUSH_INTERVAL_NANOS = 100_000_000L; // 100ms
         private static final int DEFAULT_WS_AUTO_FLUSH_ROWS = 1_000;
         // Cadence at which the SF cursor I/O loop sends a keepalive PING
@@ -1254,10 +1299,12 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         private final IntList ports = new IntList();
         private long authTimeoutMillis = QwpWebSocketSender.DEFAULT_AUTH_TIMEOUT_MS;
         private int autoFlushBytes = PARAMETER_NOT_SET_EXPLICITLY;
-        // Set by disableAutoFlush(). auto_flush_interval=off also stores the interval as
-        // Integer.MAX_VALUE, so the WebSocket validation keys on this flag to reject only the
-        // full disable and accept the interval-only opt-out.
-        private boolean autoFlushDisabled;
+        // disableAutoFlush() (auto_flush=off) sets it. That call turns off every
+        // auto-flush trigger, so a positive auto_flush_bytes contradicts it, and only
+        // that conflict check reads this flag. auto_flush_rows=off with
+        // auto_flush_interval=off reaches the same trigger state, which is what
+        // hasAutoFlushTrigger() reads to pick the sender's mode.
+        private boolean isAutoFlushDisabled;
         private int autoFlushIntervalMillis = PARAMETER_NOT_SET_EXPLICITLY;
         private int autoFlushRows = PARAMETER_NOT_SET_EXPLICITLY;
         private int bufferCapacity = PARAMETER_NOT_SET_EXPLICITLY;
@@ -1383,7 +1430,16 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         // pending, plus one DESCRIBE round trip. Reconnects consume the same
         // budget.
         private long schemaWaitMillis = PARAMETER_NOT_SET_EXPLICITLY;
+        private boolean strictTransactional;
         private boolean transactional;
+        // True once transactional(boolean) or transaction=on/off set
+        // transactional mode explicitly, to distinguish it from
+        // strictTransactional(false) with transactional left at its default.
+        private boolean transactionalSet;
+        // True once transaction=... (or transactional()/strictTransactional())
+        // set the mode explicitly, so a sender with no auto-flush trigger does
+        // not override it with implicit strict mode.
+        private boolean transactionModeSet;
         private String senderId = DEFAULT_SENDER_ID;
         // Per-append deadline for SF appendBlocking spin-then-throw. Used to
         // be a hardcoded 30s constant; expose so tight-SLA users can lower
@@ -1534,7 +1590,13 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * <br>
          * This is only used when communicating over WebSocket transport.
          * <br>
-         * Default value is 0, which disables byte-based auto-flush.
+         * By default the byte trigger fires at 90% of the largest frame the connection can carry: the server's
+         * advertised maximum batch size, or the store-and-forward segment when that is smaller. A positive value sets
+         * the trigger, capped at that size, and counts as an auto-flush trigger: unless the sender is transactional,
+         * every batch it sends commits. 0 turns the byte trigger off, and then every batch must fit one frame per
+         * table.
+         * <br>
+         * You cannot set a positive value when auto-flush is disabled. See {@link #disableAutoFlush()}.
          *
          * @param bytes maximum bytes per batch
          * @return this instance for method chaining
@@ -1546,6 +1608,8 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             if (this.autoFlushBytes != PARAMETER_NOT_SET_EXPLICITLY) {
                 throw new LineSenderException("auto flush bytes was already configured")
                         .put("[bytes=").put(this.autoFlushBytes).put("]");
+            } else if (isAutoFlushDisabled && bytes > 0) {
+                throw new LineSenderException("cannot set auto flush bytes when auto-flush is already disabled");
             }
             if (bytes < 0) {
                 throw new LineSenderException("auto flush bytes cannot be negative")
@@ -1604,7 +1668,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * Setting this to 1 means that the Sender will send each row to a server immediately after it is added. This
          * effectively disables batching and may lead to a significant performance degradation.
          * <br>
-         * Setting this to 0 disables row-based auto-flush. Interval-based auto-flush remains enabled.
+         * Setting this to 0 disables row-based auto-flush. Interval-based auto-flush remains enabled. On WebSocket, a
+         * sender whose interval trigger is off too, and that has no positive {@link #autoFlushBytes(int)}, has no
+         * auto-flush trigger left and works like one built with {@link #disableAutoFlush()}.
          * <p>
          * You cannot set this value when auto-flush is disabled. See {@link #disableAutoFlush()}.
          *
@@ -2017,9 +2083,20 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * <p>
          * It is essential to ensure the maximum buffer capacity is sufficient to accommodate all locally buffered data.
          * <p>
-         * This method should only be used when communicating via the HTTP protocol. Calling this method is illegal when
-         * communicating over the TCP or WebSocket protocol. On WebSocket, {@code auto_flush_interval=off} turns off
-         * only the time-based trigger.
+         * This method can be used with the HTTP and WebSocket protocols; calling it is illegal when communicating over
+         * the TCP protocol. Turning off both the row and the interval trigger ({@code auto_flush_rows=off} and
+         * {@code auto_flush_interval=off}) has the same effect.
+         * <p>
+         * On WebSocket, a sender with no auto-flush trigger is in strict transactional mode (see
+         * {@link #strictTransactional(boolean)}) unless {@link #transactional(boolean)} or
+         * {@code strictTransactional(false)} selects the mode: rows still go
+         * to the server in frames sized for the connection, so a batch can outgrow a frame, up to the limits
+         * {@link #strictTransactional(boolean)} describes, but only {@code flush()} commits them, and closing the
+         * sender or returning a pooled sender without a flush discards them.
+         * {@code transactional(true)} keeps such a sender non-strict, so closing it commits;
+         * {@code transactional(false)} (or {@code strictTransactional(false)} without {@code transactional(true)})
+         * cannot be combined with it. Nor can a positive {@link #autoFlushBytes(int)},
+         * which is an auto-flush trigger.
          *
          * @return this instance for method chaining
          * @see #autoFlushRows(int)
@@ -2034,10 +2111,14 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 throw new LineSenderException("auto flush interval was already configured ")
                         .put("[autoFlushIntervalMillis=").put(this.autoFlushIntervalMillis).put("]");
             }
+            if (this.autoFlushBytes > 0) {
+                throw new LineSenderException("auto flush bytes was already configured ")
+                        .put("[autoFlushBytes=").put(this.autoFlushBytes).put("]");
+            }
 
             this.autoFlushRows = AUTO_FLUSH_DISABLED;
             this.autoFlushIntervalMillis = Integer.MAX_VALUE;
-            this.autoFlushDisabled = true;
+            this.isAutoFlushDisabled = true;
             return this;
         }
 
@@ -2940,11 +3021,93 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         }
 
         /**
+         * Enables strict transactional mode, the builder form of
+         * {@code transaction=strict}. Like {@link #transactional(boolean)}, auto-flush
+         * sends rows to the server without committing them and {@code flush()}
+         * commits, so a transaction can outgrow a frame. In addition the transaction
+         * never commits in parts: a row that would take a table past the server's
+         * {@code qwp.max.uncommitted.rows}, which counts the rows sent under every name
+         * that differs from the table's only in letter case, or the transaction past
+         * what {@code sf_max_total_bytes} holds, throws
+         * {@link io.questdb.client.cutlass.qwp.client.TransactionTooLargeException}
+         * and is not added, and {@code close()} without {@code flush()} discards the
+         * transaction instead of committing it.
+         * The sender may learn the server's {@code qwp.max.uncommitted.rows} only after it
+         * accepted rows past it: before its first connection, or on a reconnect to a
+         * server that restarted with a lower setting or to another endpoint. The server
+         * refuses such a transaction instead of committing it in parts, so every row and
+         * {@code flush()} of the transaction throws
+         * {@link io.questdb.client.cutlass.qwp.client.TransactionTooLargeException} until
+         * {@code rollback()}, {@code reset()} or {@code close()} discards it. If
+         * {@code flush()} had already committed it, the sender halts with a
+         * {@link io.questdb.client.SenderError.Category#TRANSACTION_TOO_LARGE} error and
+         * keeps the transaction in its store-and-forward buffer.
+         * The client buffer holds the transaction until the server commits it,
+         * together with room for the commit that ends it: up to three frames of the
+         * server's batch size limit, or of a whole segment while the sender does not
+         * know that limit. It keeps whole frames in whole segments, so how
+         * much of {@code sf_max_total_bytes} a transaction can use depends on its frame
+         * size. The senders of a pool share {@code sf_max_total_bytes}
+         * and may all hold strict transactions at once, so there a transaction that
+         * spans more than one segment counts only on its sender's share:
+         * {@code sf_max_total_bytes} divided by {@code sender_pool_max} in whole
+         * segments, and with {@code sf_dir} one segment less, after the
+         * symbol-dictionary files. The exception names the least
+         * {@code sf_max_total_bytes} the transaction needs as the buffer stands; with
+         * {@code sf_dir}, leave room on top for the symbol-dictionary files, which grow
+         * as senders start and new symbols arrive.
+         * A sender with no auto-flush trigger (see {@link #disableAutoFlush()}) is
+         * in this mode unless {@link #transactional(boolean)} or
+         * {@code strictTransactional(false)} selects the mode.
+         * Explicit {@code transaction=strict} (or {@code strictTransactional(true)})
+         * requires a server that advertises {@code X-QWP-Max-Uncommitted-Rows} (and
+         * honours {@code FLAG_STRICT}); against an older server the sender fails at
+         * connect with {@link io.questdb.client.cutlass.qwp.client.QwpStrictTransactionMismatchException}
+         * rather than risk a silent partial commit (use {@link #transactional(boolean)
+         * transaction=on} against older servers). A sender that is strict only
+         * because it has no auto-flush trigger connects to older servers with a
+         * warning and client-side limits (assuming 1,000,000 uncommitted rows per
+         * table).
+         * WebSocket transport only.
+         *
+         * @param enabled true to enable strict transactional mode; false disables
+         *                strict mode and suppresses the no-auto-flush-trigger
+         *                default to strict mode while leaving
+         *                {@link #transactional(boolean) transactional} mode as set
+         *                (default {@code false}, which cannot be combined with no
+         *                auto-flush trigger unless {@code transactional(true)} is
+         *                also set)
+         * @return this instance for method chaining
+         */
+        public LineSenderBuilder strictTransactional(boolean enabled) {
+            if (protocol != PARAMETER_NOT_SET_EXPLICITLY && protocol != PROTOCOL_WEBSOCKET) {
+                throw new LineSenderException("transactional is only supported for WebSocket transport");
+            }
+            this.strictTransactional = enabled;
+            if (enabled) {
+                this.transactional = true;
+            }
+            this.transactionModeSet = true;
+            return this;
+        }
+
+        /**
          * Enables transactional mode. Auto-flush sends data to the server
          * with {@code FLAG_DEFER_COMMIT}; only an explicit {@code flush()}
-         * triggers the server-side WAL commit. This allows accumulating
-         * datasets larger than the server's recv buffer while committing
-         * atomically per table.
+         * (or {@code close()}) triggers the server-side WAL commit. This allows
+         * accumulating datasets larger than the server's recv buffer while
+         * committing atomically per table. A transaction too large for either side
+         * commits in parts: the server commits a table on its own once
+         * {@code qwp.max.uncommitted.rows} of its rows are uncommitted, and the
+         * sender, which holds the transaction in {@code sf_max_total_bytes} until
+         * the server commits it, commits the rows it already sent once the
+         * transaction outgrows that buffer, and logs a warning. Use
+         * {@link #strictTransactional(boolean)} to fail instead.
+         * <p>
+         * A sender with no auto-flush trigger (see {@link #disableAutoFlush()}) is
+         * in strict transactional mode unless this method (or
+         * {@code strictTransactional(false)}) selects the mode: {@code true} keeps
+         * it in this non-strict mode, and {@code false} cannot be combined with it.
          *
          * @param enabled true to enable transactional mode
          * @return this instance for method chaining
@@ -2954,6 +3117,11 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 throw new LineSenderException("transactional is only supported for WebSocket transport");
             }
             this.transactional = enabled;
+            if (!enabled) {
+                this.strictTransactional = false;
+            }
+            this.transactionalSet = true;
+            this.transactionModeSet = true;
             return this;
         }
 
@@ -3272,7 +3440,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * {@link #storeAndForwardSharedBudget(SegmentBudget)}. The connection
          * pool behind {@link QuestDB} does that for every sender it builds,
          * so in a pool the cap bounds all pooled senders together, not each
-         * of them.
+         * of them, and a strict transaction that spans more than one segment
+         * counts only on its sender's share of the cap (see
+         * {@link #strictTransactional(boolean)}).
          */
         public LineSenderBuilder storeAndForwardMaxTotalBytes(long maxTotalBytes) {
             if (protocol != PARAMETER_NOT_SET_EXPLICITLY && protocol != PROTOCOL_WEBSOCKET) {
@@ -3293,9 +3463,18 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * minimum working set: the active segment plus the one it rotates
          * into. This
          * sender's own {@code sf_max_total_bytes} then caps only the
-         * background orphan drainers it starts. The connection pool behind
-         * {@link QuestDB} builds every sender this way. WebSocket transport
-         * only.
+         * background orphan drainers it starts. A strict transaction that
+         * spans more than one segment counts only on this sender's share of
+         * the budget: its capacity, less the symbol-dictionary files with
+         * {@code sf_dir}, divided by the larger of the senders it was built for
+         * ({@link SegmentBudget#SegmentBudget(long, int)}) and the senders
+         * currently charging it, in whole segments and one segment less with
+         * {@code sf_dir}; {@link #strictTransactional(boolean)} describes the room
+         * such a transaction also keeps for its commit. Where this sender's
+         * refusals name {@code sf_max_total_bytes}, read the budget's capacity.
+         * The connection pool
+         * behind {@link QuestDB} builds every sender this way, on a budget
+         * built for its maximum size. WebSocket transport only.
          *
          * @param budget the shared budget, or {@code null} for a private one
          *               (the default)
@@ -3991,6 +4170,14 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 for (int i = 0, n = hosts.size(); i < n; i++) {
                     wsEndpoints.add(new QwpWebSocketSender.Endpoint(hosts.getQuick(i), ports.getQuick(i)));
                 }
+                // With no auto-flush trigger only flush() commits: a strict transaction that
+                // can outgrow a frame, unless transaction= chose the mode. Only an explicit
+                // transaction=strict (or strictTransactional(true)) refuses servers that
+                // omit X-QWP-Max-Uncommitted-Rows; an implicit no-trigger sender connects
+                // to older servers with a warning and client-side limits.
+                boolean effectiveStrict = strictTransactional || (!transactionModeSet && !hasAutoFlushTrigger());
+                boolean effectiveTransactional = transactional || effectiveStrict;
+                boolean requireStrictServer = strictTransactional;
                 // The recovery seed inside connect() is the authority on whether a recovered
                 // slot can be replayed: it rebuilds the dictionary from its intact prefix and
                 // then from the surviving frames' own delta sections, and throws
@@ -4028,6 +4215,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                                 actualSymbolDictResetMaxWaitMillis,
                                 keepaliveIntervalMillis,
                                 ownedBy,
+                                effectiveTransactional,
+                                effectiveStrict,
+                                requireStrictServer,
                                 actualSchemaMode,
                                 actualSchemaWaitMillis,
                                 actualSchemaTtlMillis
@@ -4082,7 +4272,6 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             // closing the engine alone would leak the I/O thread,
             // dispatcher daemon, drainer pool, microbatch buffers and
             // WebSocketClient inside the abandoned `connected`.
-            connected.setTransactional(transactional);
             try {
                 final String rebuildSfDir = sfDir;
                 final String rebuildSenderId = senderId;
@@ -4494,8 +4683,10 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                         transactional(true);
                     } else if (Chars.equalsIgnoreCase("off", sink)) {
                         transactional(false);
+                    } else if (Chars.equalsIgnoreCase("strict", sink)) {
+                        strictTransactional(true);
                     } else {
-                        throw new LineSenderException("invalid transaction [value=").put(sink).put(", allowed-values=[on, off]]");
+                        throw new LineSenderException("invalid transaction [value=").put(sink).put(", allowed-values=[on, off, strict]]");
                     }
                 } else if (Chars.equals("sf_dir", sink)) {
                     if (protocol != PROTOCOL_WEBSOCKET) {
@@ -4972,8 +5163,10 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                         transactional(true);
                     } else if (s.equalsIgnoreCase("off")) {
                         transactional(false);
+                    } else if (s.equalsIgnoreCase("strict")) {
+                        strictTransactional(true);
                     } else {
-                        throw new LineSenderException("invalid transaction [value=").put(s).put(", allowed-values=[on, off]]");
+                        throw new LineSenderException("invalid transaction [value=").put(s).put(", allowed-values=[on, off, strict]]");
                     }
                 }
                 s = view.getStr("owned_by");
@@ -5129,7 +5322,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             m.put("auto_flush_bytes", autoFlushBytes);
             m.put("auto_flush_interval", autoFlushIntervalMillis);
             m.put("max_name_len", maxNameLength);
-            m.put("transaction", transactional);
+            m.put("transaction", strictTransactional ? "strict" : transactional ? "on" : "off");
             m.put("request_durable_ack", DurableAckTiers.configValue(durableAckTiers));
             m.put("owned_by", ownedBy);
             m.put("sender_id", senderId);
@@ -5175,6 +5368,16 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             m.put("azure_credential", tokenProviderSpec == null ? null
                     : tokenProviderSpec.params().get(TokenProviderSpec.KEY_AZURE_CREDENTIAL));
             return m;
+        }
+
+        // True when a configured trigger flushes rows on its own: the row or interval
+        // trigger, or a positive auto_flush_bytes. auto_flush=off, and
+        // auto_flush_rows=off with auto_flush_interval=off, leave none. The WebSocket
+        // default byte trigger does not count: it only sizes frames.
+        private boolean hasAutoFlushTrigger() {
+            return autoFlushRows != AUTO_FLUSH_DISABLED
+                    || autoFlushIntervalMillis != Integer.MAX_VALUE
+                    || autoFlushBytes > 0;
         }
 
         /**
@@ -5383,8 +5586,19 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 if (protocolVersion != PARAMETER_NOT_SET_EXPLICITLY) {
                     throw new LineSenderException("protocol version is not supported for WebSocket protocol");
                 }
-                if (autoFlushDisabled) {
-                    throw new LineSenderException("disabling auto-flush is not supported for WebSocket protocol");
+                if (transactionModeSet && !transactional && !hasAutoFlushTrigger()) {
+                    // Only flush() can commit this sender's rows, and a non-transactional
+                    // flush has to fit one frame per table.
+                    if (transactionalSet) {
+                        throw new LineSenderException("auto-flush is off (auto_flush=off, or auto_flush_rows=off and "
+                                + "auto_flush_interval=off), which on WebSocket selects strict transactional mode and "
+                                + "cannot be combined with transaction=off; set transaction=on or turn on an auto-flush "
+                                + "trigger");
+                    }
+                    throw new LineSenderException("auto-flush is off (auto_flush=off, or auto_flush_rows=off and "
+                            + "auto_flush_interval=off), which on WebSocket selects strict transactional mode and "
+                            + "cannot be combined with strictTransactional(false) without transactional(true); call "
+                            + "transactional(true) or turn on an auto-flush trigger");
                 }
                 if ((sfDurability == SfDurability.FLUSH || sfDurability == SfDurability.APPEND)) {
                     throw new LineSenderException(

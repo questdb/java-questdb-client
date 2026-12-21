@@ -55,6 +55,7 @@ final class RecoveredFrameAnalysis implements QuietCloseable {
     // checkpoint. Still set at finish() => the committed snapshot's bytes were
     // overwritten by an uncommitted tail and must not be published. See finish().
     private boolean hasRewoundSinceCommit;
+    private boolean isLastFrameRollback;
     private boolean runningGap;
     private boolean runningUnackedGap;
     private long runningMaxDeltaEnd;
@@ -84,6 +85,10 @@ final class RecoveredFrameAnalysis implements QuietCloseable {
         if (isQwp && (flags & QwpConstants.FLAG_DELTA_SYMBOL_DICT) != 0) {
             foldDelta(fsn, payload + QwpConstants.HEADER_SIZE, payload + payloadLen);
         }
+
+        isLastFrameRollback = isQwp
+                && payloadLen == QwpConstants.HEADER_SIZE
+                && flags == QwpConstants.ROLLBACK_FRAME_FLAGS;
 
         // Only a positively identified deferred QWP frame can belong to an
         // uncommitted tail. Short, foreign or otherwise non-QWP payloads remain
@@ -179,6 +184,10 @@ final class RecoveredFrameAnalysis implements QuietCloseable {
                 committedRawLen,
                 MemoryTag.NATIVE_DEFAULT);
         rawCapacity = committedRawLen;
+    }
+
+    boolean isLastFrameRollback() {
+        return isLastFrameRollback;
     }
 
     long maxDeltaEnd() {

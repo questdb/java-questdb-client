@@ -97,6 +97,7 @@ public final class SegmentProvisioner implements SegmentSource {
     private final DirectUtf8Sink pathScratch;
     private final SegmentRing ring;
     private final long segmentSizeBytes;
+    private volatile boolean isPrefetchInFlight;
     private long lastLogNs;
     // Worker-thread only.
     private long lastPrefetchLogNs;
@@ -182,6 +183,11 @@ public final class SegmentProvisioner implements SegmentSource {
             held += ((MmapSegment) p).sizeBytes();
         }
         return held;
+    }
+
+    @Override
+    public boolean isProvisionInFlight() {
+        return isPrefetchInFlight || prefetched instanceof MmapSegment;
     }
 
     @Override
@@ -298,11 +304,15 @@ public final class SegmentProvisioner implements SegmentSource {
      * mapping and file.
      */
     void abandonPrefetch(MmapSegment segment) {
-        budget.release(segmentSizeBytes);
         try {
-            segment.close();
+            budget.release(segmentSizeBytes);
+            try {
+                segment.close();
+            } finally {
+                ff.remove(segment.path());
+            }
         } finally {
-            ff.remove(segment.path());
+            isPrefetchInFlight = false;
         }
     }
 
@@ -316,19 +326,24 @@ public final class SegmentProvisioner implements SegmentSource {
      * rotation.
      */
     MmapSegment createPrefetch(long provisionalBase) {
-        if (!budget.tryCharge(segmentSizeBytes)) {
-            return null;
-        }
-        prefetchRequested = false;
-        long generation = nextGeneration.getAndIncrement();
-        // Allocating is fine here: this is the worker, once per segment.
-        StringSink pathSink = new StringSink();
-        pathSink.put(dir).put("/sf-");
-        Numbers.appendHex(pathSink, generation, true);
-        pathSink.put(".sfa");
-        String path = pathSink.toString();
+        isPrefetchInFlight = true;
+        boolean isCharged = false;
+        String path = null;
         MmapSegment segment = null;
         try {
+            if (!budget.tryCharge(segmentSizeBytes)) {
+                isPrefetchInFlight = false;
+                return null;
+            }
+            isCharged = true;
+            prefetchRequested = false;
+            long generation = nextGeneration.getAndIncrement();
+            // Allocating is fine here: this is the worker, once per segment.
+            StringSink pathSink = new StringSink();
+            pathSink.put(dir).put("/sf-");
+            Numbers.appendHex(pathSink, generation, true);
+            pathSink.put(".sfa");
+            path = pathSink.toString();
             long pathPtr = ff.allocNativePath(path);
             try {
                 segment = MmapSegment.createGenerated(ff, pathPtr, dir, generation, provisionalBase, segmentSizeBytes);
@@ -341,13 +356,19 @@ public final class SegmentProvisioner implements SegmentSource {
             }
             return segment;
         } catch (Throwable t) {
-            budget.release(segmentSizeBytes);
-            if (segment != null) {
-                try {
-                    segment.close();
-                } catch (Throwable ignored) {
+            try {
+                if (isCharged) {
+                    budget.release(segmentSizeBytes);
                 }
-                ff.remove(path);
+                if (segment != null) {
+                    try {
+                        segment.close();
+                    } catch (Throwable ignored) {
+                    }
+                    ff.remove(path);
+                }
+            } finally {
+                isPrefetchInFlight = false;
             }
             long now = System.nanoTime();
             if (now - lastPrefetchLogNs >= LOG_THROTTLE_NANOS) {
@@ -364,7 +385,11 @@ public final class SegmentProvisioner implements SegmentSource {
      * slot is taken or the provisioner is closed.
      */
     boolean installPrefetch(MmapSegment segment) {
-        return PREFETCHED.compareAndSet(this, null, segment);
+        boolean isInstalled = PREFETCHED.compareAndSet(this, null, segment);
+        if (isInstalled) {
+            isPrefetchInFlight = false;
+        }
+        return isInstalled;
     }
 
     /**
