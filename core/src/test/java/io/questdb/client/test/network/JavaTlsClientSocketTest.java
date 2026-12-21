@@ -236,6 +236,52 @@ public class JavaTlsClientSocketTest {
     }
 
     @Test
+    public void testProbeTlsPeerClosedClearsBufferedPlaintextWhenBroken() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            NetworkFacade openFacade = new NetworkFacadeImpl() {
+                @Override
+                public int close(int fd) {
+                    return 0;
+                }
+
+                @Override
+                public int recvRaw(int fd, long buffer, int bufferLen) {
+                    return 0;
+                }
+
+                @Override
+                public boolean testConnection(int fd, long buffer, int bufferSize) {
+                    return false;
+                }
+            };
+            try (JavaTlsClientSocket socket = newSocket(openFacade)) {
+                socket.of(42);
+                invoke(socket, "prepareInternalBuffers");
+                // Record 1 unwraps plaintext into unwrapOutputBuffer; record 2 signals unsupported
+                // renegotiation (NEED_WRAP with 0/0), marking the TLS session broken without SSLException.
+                setField(socket, "sslEngine", new ZeroProgressOkSslEngine("AB".getBytes(StandardCharsets.US_ASCII)));
+                setIntField(socket, "state", 2);
+
+                ByteBuffer unwrapInputBuffer = getField(socket, "unwrapInputBuffer");
+                long unwrapInputBufferPtr = getLongField(socket, "unwrapInputBufferPtr");
+                Unsafe.getUnsafe().putByte(unwrapInputBufferPtr, (byte) 0x17);
+                Unsafe.getUnsafe().putByte(unwrapInputBufferPtr + 1, (byte) 0x16);
+                unwrapInputBuffer.position(0);
+                unwrapInputBuffer.limit(2);
+
+                Assert.assertTrue(socket.isPeerClosed());
+                Assert.assertFalse("broken TLS socket must not retain probed plaintext", socket.hasBufferedInput());
+                long out = Unsafe.malloc(4, MemoryTag.NATIVE_DEFAULT);
+                try {
+                    Assert.assertEquals(-1, socket.recv(out, 4));
+                } finally {
+                    Unsafe.free(out, 4, MemoryTag.NATIVE_DEFAULT);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testRecvProcessesBufferedRecordAfterEmptyOkUnwrap() throws Exception {
         String previous = System.getProperty(TLS_BUFFER_SIZE_PROP);
         try {

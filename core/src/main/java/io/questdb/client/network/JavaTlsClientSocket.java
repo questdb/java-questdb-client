@@ -464,12 +464,16 @@ public final class JavaTlsClientSocket implements Socket {
         return session != null && "TLSv1.3".equals(session.getProtocol());
     }
 
-    private void markTlsUnwrapError(SSLException e) {
+    private void markTlsSessionBroken() {
         isTlsSessionBroken = true;
         unprocessedRecordPending = false;
         unwrapInputBuffer.position(0);
         unwrapInputBuffer.limit(0);
         unwrapOutputBuffer.clear();
+    }
+
+    private void markTlsUnwrapError(SSLException e) {
+        markTlsSessionBroken();
         log.error("could not unwrap SSL packet", e);
     }
 
@@ -508,8 +512,7 @@ public final class JavaTlsClientSocket implements Socket {
                         return true;
                     case BUFFER_UNDERFLOW:
                         if (isDelegateEof) {
-                            isTlsSessionBroken = true;
-                            unprocessedRecordPending = false;
+                            markTlsSessionBroken();
                             return true;
                         }
                         if (n == 0) {
@@ -528,28 +531,24 @@ public final class JavaTlsClientSocket implements Socket {
                         }
                         if (hs == SSLEngineResult.HandshakeStatus.NEED_WRAP) {
                             if (!isTls13() || !tryFlushPostHandshakeWrap()) {
-                                isTlsSessionBroken = true;
-                                unprocessedRecordPending = false;
+                                markTlsSessionBroken();
                                 return true;
                             }
                             continue;
                         }
                         if (hs == SSLEngineResult.HandshakeStatus.NEED_UNWRAP && !isTls13()) {
-                            isTlsSessionBroken = true;
-                            unprocessedRecordPending = false;
+                            markTlsSessionBroken();
                             return true;
                         }
                         if (result.bytesConsumed() == 0 && result.bytesProduced() == 0) {
-                            isTlsSessionBroken = true;
-                            unprocessedRecordPending = false;
+                            markTlsSessionBroken();
                             return true;
                         }
                         break;
                 }
             }
             if (isDelegateEof || unwrapOutputBuffer.position() == 0) {
-                isTlsSessionBroken = true;
-                unprocessedRecordPending = false;
+                markTlsSessionBroken();
                 return true;
             }
             unprocessedRecordPending = unwrapInputBuffer.limit() > 0;
