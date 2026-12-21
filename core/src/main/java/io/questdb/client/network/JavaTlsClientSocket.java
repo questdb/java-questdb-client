@@ -469,6 +469,7 @@ public final class JavaTlsClientSocket implements Socket {
         unprocessedRecordPending = false;
         unwrapInputBuffer.position(0);
         unwrapInputBuffer.limit(0);
+        unwrapOutputBuffer.clear();
         log.error("could not unwrap SSL packet", e);
     }
 

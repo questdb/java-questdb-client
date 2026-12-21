@@ -47,6 +47,7 @@ import org.slf4j.LoggerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLEngineResult;
+import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSession;
 import java.lang.reflect.Field;
@@ -167,6 +168,70 @@ public class JavaTlsClientSocketTest {
             } else {
                 System.setProperty(TLS_BUFFER_SIZE_PROP, previous);
             }
+        }
+    }
+
+    @Test
+    public void testRecvClearsSpillBufferOnUnwrapError() throws Exception {
+        String previous = System.getProperty(TLS_BUFFER_SIZE_PROP);
+        try {
+            System.setProperty(TLS_BUFFER_SIZE_PROP, "16");
+            TestUtils.assertMemoryLeak(() -> {
+                try (JavaTlsClientSocket socket = newSocket()) {
+                    invoke(socket, "prepareInternalBuffers");
+                    // Two records arrive together: the first does not fit in the caller's 4-byte
+                    // buffer (spilling 6 bytes into unwrapOutputBuffer), and the second fails unwrap.
+                    byte[] record1 = "abcdef".getBytes(StandardCharsets.US_ASCII);
+                    setField(socket, "sslEngine", new StubSslEngine() {
+                        private boolean producedFirst;
+
+                        @Override
+                        public SSLEngineResult unwrap(ByteBuffer src, ByteBuffer[] dsts, int offset, int length) throws SSLException {
+                            ByteBuffer dst = dsts[offset];
+                            if (!producedFirst) {
+                                if (dst.remaining() < record1.length) {
+                                    return new SSLEngineResult(
+                                            SSLEngineResult.Status.BUFFER_OVERFLOW,
+                                            SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING,
+                                            0,
+                                            0
+                                    );
+                                }
+                                producedFirst = true;
+                                src.position(src.position() + 4);
+                                dst.put(record1);
+                                return new SSLEngineResult(
+                                        SSLEngineResult.Status.OK,
+                                        SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING,
+                                        4,
+                                        record1.length
+                                );
+                            }
+                            throw new SSLException("corrupt second record");
+                        }
+                    });
+                    setIntField(socket, "state", 2);
+
+                    ByteBuffer unwrapInputBuffer = getField(socket, "unwrapInputBuffer");
+                    long unwrapInputBufferPtr = getLongField(socket, "unwrapInputBufferPtr");
+                    for (int i = 0; i < 8; i++) {
+                        Unsafe.getUnsafe().putByte(unwrapInputBufferPtr + i, (byte) i);
+                    }
+                    unwrapInputBuffer.position(0);
+                    unwrapInputBuffer.limit(8);
+
+                    long out = Unsafe.malloc(4, MemoryTag.NATIVE_DEFAULT);
+                    try {
+                        Assert.assertEquals(-1, socket.recv(out, 4));
+                        Assert.assertFalse("broken TLS socket must not report buffered spill bytes", socket.hasBufferedInput());
+                        Assert.assertEquals(-1, socket.recv(out, 4));
+                    } finally {
+                        Unsafe.free(out, 4, MemoryTag.NATIVE_DEFAULT);
+                    }
+                }
+            });
+        } finally {
+            restoreProp(TLS_BUFFER_SIZE_PROP, previous);
         }
     }
 
