@@ -682,6 +682,47 @@ public class CursorWebSocketSendLoopRollbackTest {
     }
 
     @Test
+    public void testRefusedReplayOfOpenTransactionWaitsForItsEnd() throws Exception {
+        // The first connection acks commit 1 and holds frames 2 and 3 of the open
+        // transaction uncommitted. The server restarts with a cap of 10, and the next
+        // connection refuses frame 3 before it acks anything: the transaction starts at
+        // the replay start, right after commit 1. Once the producer rolls it back, the
+        // loop discards it, and the connection after that delivers commit 4.
+        TestUtils.assertMemoryLeak(() -> {
+            try (CursorSendEngine engine = newEngine()) {
+                appendStrict(engine, false, 1, 1);
+                appendStrict(engine, true, 2, 6);
+                appendStrict(engine, true, 3, 6);
+                ServerModel server = new ServerModel();
+                List<ModelClient> clients = new ArrayList<>();
+                CursorWebSocketSendLoop loop = newLoop(engine, server, clients, true);
+                try {
+                    loop.start();
+                    awaitAckedFsn(engine, 0L);
+                    server.setCap(10);
+                    client(clients, 0).closeFromServer();
+                    awaitTrue("the next connection refuses frame 3 or the loop halts",
+                            () -> loop.getRefusedTransactionFsn() >= 0 || loop.getTerminalError() != null);
+                    loop.checkError();
+                    Assert.assertEquals(1L, loop.getRefusedTransactionFsn());
+                    Assert.assertEquals(REFUSAL, loop.getRefusedTransactionMessage());
+
+                    appendRollback(engine);
+                    appendStrict(engine, false, 4, 1);
+                    awaitAckedFsn(engine, 4L);
+                    Assert.assertEquals(-1L, loop.getRefusedTransactionFsn());
+                } finally {
+                    loop.close();
+                }
+                Assert.assertEquals(Arrays.asList("0:C1", "0:D2", "0:D3", "1:D2", "1:D3", "2:C4"), server.received());
+                Assert.assertEquals(Collections.singletonList("1:D3"), server.refused());
+                Assert.assertEquals(Arrays.asList("C1", "C4"), server.committed());
+                Assert.assertEquals(3, clientCount(clients));
+            }
+        });
+    }
+
+    @Test
     public void testRefusedReplayOfRolledBackTransactionIsDiscarded() throws Exception {
         // The first connection OKed the rolled-back transaction's rollback frame and
         // commit 5, but its durable acks are held back, so the reconnect replays them to
