@@ -25,6 +25,9 @@
 package io.questdb.client.cutlass.qwp.client.managed;
 
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryConfigException.ErrorKind;
+import io.questdb.client.impl.ConfStringParser;
+import io.questdb.client.std.Chars;
+import io.questdb.client.std.str.StringSink;
 
 import java.net.Inet6Address;
 import java.net.InetAddress;
@@ -94,62 +97,31 @@ public final class DiscoveryConnectConfig {
     }
 
     /**
-     * Heuristic check used by {@code Sender.fromConfig} / {@code Sender.builder(CharSequence)}
-     * to distinguish a symmetric managed discovery connect string from a direct QWP or legacy
-     * ILP connect string without weakening unknown-key diagnostics on unmanaged configs.
+     * Tells a managed discovery connect string from a direct one. A string is managed when it
+     * has {@code cluster} or {@code authority} and at least two different discovery-only keys,
+     * whatever its scheme. With fewer it is an ordinary string with a stray key, and the
+     * ordinary parser names that key.
      */
     public static boolean looksLikeDiscoveryConnectString(CharSequence raw) {
         if (raw == null) {
             return false;
         }
-        String s = raw.toString();
-        int sep = s.indexOf("::");
-        if (sep <= 0) {
-            return false;
-        }
-        String scheme = s.substring(0, sep);
-        if (!"wss".equals(scheme) && !"ws".equals(scheme)
-                && !"https".equals(scheme) && !"http".equals(scheme)) {
-            return false;
-        }
-        String body = s.substring(sep + 2);
-        int i = 0;
-        int len = body.length();
-        while (i < len) {
-            int keyStart = i;
-            while (i < len && body.charAt(i) != '=' && body.charAt(i) != ';') {
-                i++;
-            }
-            if (i >= len || body.charAt(i) != '=') {
-                // Skip past ';' or abort on malformed tail.
-                if (i < len && body.charAt(i) == ';') {
-                    i++;
-                    continue;
-                }
-                break;
-            }
-            String key = body.substring(keyStart, i);
+        boolean hasClusterOrAuthority = false;
+        int seenKeys = 0;
+        StringSink sink = new StringSink();
+        int pos = ConfStringParser.of(raw, sink);
+        while (ConfStringParser.hasNext(raw, pos)) {
+            // At the first malformed pair the parser returns -1, which ends the loop.
+            pos = ConfStringParser.nextKey(raw, pos, sink);
             for (int k = 0; k < DISCOVERY_EXCLUSIVE_KEYS.length; k++) {
-                if (DISCOVERY_EXCLUSIVE_KEYS[k].equals(key)) {
-                    return true;
+                if (Chars.equals(DISCOVERY_EXCLUSIVE_KEYS[k], sink)) {
+                    seenKeys |= 1 << k;
+                    hasClusterOrAuthority |= Chars.equals("cluster", sink) || Chars.equals("authority", sink);
                 }
             }
-            i++; // skip '='
-            // Advance past value respecting ';;' escaping.
-            while (i < len) {
-                if (body.charAt(i) == ';') {
-                    if (i + 1 < len && body.charAt(i + 1) == ';') {
-                        i += 2;
-                    } else {
-                        i++;
-                        break;
-                    }
-                } else {
-                    i++;
-                }
-            }
+            pos = ConfStringParser.value(raw, pos, sink);
         }
-        return false;
+        return hasClusterOrAuthority && Integer.bitCount(seenKeys) >= 2;
     }
 
     /**

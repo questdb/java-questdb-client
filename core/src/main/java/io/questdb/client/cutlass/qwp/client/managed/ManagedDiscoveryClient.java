@@ -93,6 +93,9 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
         private final ManagedBinding binding;
         private final ManagedCursor cursor;
         private final String errorCode;
+        private final String failure;
+        private final Throwable failureCause;
+        private final boolean isQuorumUnavailable;
         private final Outcome outcome;
         private final String reason;
 
@@ -101,27 +104,33 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
                 ManagedBinding binding,
                 ManagedCursor cursor,
                 String reason,
-                String errorCode
+                String errorCode,
+                boolean isQuorumUnavailable,
+                String failure,
+                Throwable failureCause
         ) {
             this.outcome = outcome;
             this.binding = binding;
             this.cursor = cursor;
             this.reason = reason;
             this.errorCode = errorCode;
+            this.isQuorumUnavailable = isQuorumUnavailable;
+            this.failure = failure;
+            this.failureCause = failureCause;
         }
 
         public static LookupResult active(ManagedBinding binding, ManagedCursor cursor) {
             if (binding == null || cursor == null) {
                 throw new IllegalArgumentException("Active lookup requires non-null binding and cursor");
             }
-            return new LookupResult(Outcome.ACTIVE, binding, cursor, "none", null);
+            return new LookupResult(Outcome.ACTIVE, binding, cursor, "none", null, false, null, null);
         }
 
         public static LookupResult noActive(String reason, ManagedCursor cursor) {
             if (cursor == null) {
                 throw new IllegalArgumentException("NoActive lookup requires non-null cursor");
             }
-            return new LookupResult(Outcome.NO_ACTIVE, null, cursor, reason == null ? "none" : reason, null);
+            return new LookupResult(Outcome.NO_ACTIVE, null, cursor, reason == null ? "none" : reason, null, false, null, null);
         }
 
         public static LookupResult refused(String errorCode) {
@@ -129,17 +138,46 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
         }
 
         public static LookupResult refused(String errorCode, String reason) {
-            String code = (errorCode == null || errorCode.isEmpty()) ? "not_authorized" : errorCode;
-            return new LookupResult(Outcome.REFUSED, null, null, reason == null ? code : reason, code);
+            return refused(errorCode, reason, null, null);
         }
 
+        /**
+         * @param failure what happened and at which coordinator, for error messages
+         * @param cause   the error behind it, or {@code null} when the coordinator replied
+         */
+        public static LookupResult refused(String errorCode, String reason, String failure, Throwable cause) {
+            String code = (errorCode == null || errorCode.isEmpty()) ? "not_authorized" : errorCode;
+            return new LookupResult(Outcome.REFUSED, null, null, reason == null ? code : reason, code, false, failure, cause);
+        }
+
+        /**
+         * An answer without further detail: {@code authority_unavailable} means the coordinator has no quorum.
+         */
         public static LookupResult unavailable(String reason) {
+            boolean isQuorumUnavailable = reason == null || reason.isEmpty() || "authority_unavailable".equals(reason);
+            return unavailable(reason, isQuorumUnavailable, null, null);
+        }
+
+        /**
+         * @param isQuorumUnavailable {@code true} only when a coordinator said it has no quorum
+         * @param failure             what happened and at which coordinator, for error messages
+         * @param cause               the error behind it, or {@code null} when the coordinator replied
+         */
+        public static LookupResult unavailable(
+                String reason,
+                boolean isQuorumUnavailable,
+                String failure,
+                Throwable cause
+        ) {
             return new LookupResult(
                     Outcome.UNAVAILABLE,
                     null,
                     null,
                     (reason == null || reason.isEmpty()) ? "authority_unavailable" : reason,
-                    "authority_unavailable"
+                    "authority_unavailable",
+                    isQuorumUnavailable,
+                    failure,
+                    cause
             );
         }
 
@@ -151,6 +189,9 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
             return cursor;
         }
 
+        /**
+         * Leaves out {@link #failure()} and {@link #failureCause()}, which describe one attempt.
+         */
         @Override
         public boolean equals(Object o) {
             if (this == o) {
@@ -161,6 +202,7 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
             }
             LookupResult that = (LookupResult) o;
             return outcome == that.outcome
+                    && isQuorumUnavailable == that.isQuorumUnavailable
                     && Objects.equals(binding, that.binding)
                     && Objects.equals(cursor, that.cursor)
                     && Objects.equals(reason, that.reason)
@@ -171,9 +213,23 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
             return errorCode;
         }
 
+        /**
+         * What happened and at which coordinator, or {@code null} when not known.
+         */
+        public String failure() {
+            return failure;
+        }
+
+        /**
+         * The error behind {@link #failure()}, or {@code null} when a coordinator replied or none was tried.
+         */
+        public Throwable failureCause() {
+            return failureCause;
+        }
+
         @Override
         public int hashCode() {
-            return Objects.hash(outcome, binding, cursor, reason, errorCode);
+            return Objects.hash(outcome, binding, cursor, reason, errorCode, isQuorumUnavailable);
         }
 
         public boolean isActive() {
@@ -182,6 +238,13 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
 
         public boolean isNoActive() {
             return outcome == Outcome.NO_ACTIVE;
+        }
+
+        /**
+         * Whether a coordinator said it has no quorum, as opposed to the client getting no usable answer.
+         */
+        public boolean isQuorumUnavailable() {
+            return isQuorumUnavailable;
         }
 
         public boolean isRefused() {
@@ -206,7 +269,8 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
                     + ", cursor=" + cursor
                     + ", binding=" + binding
                     + ", reason='" + reason
-                    + "', errorCode='" + errorCode + "'}";
+                    + "', errorCode='" + errorCode
+                    + "', failure='" + failure + "'}";
         }
 
         public enum Outcome {

@@ -29,6 +29,7 @@ import io.questdb.client.test.tools.TestWebSocketClient;
 import io.questdb.client.DefaultHttpClientConfiguration;
 import io.questdb.client.SenderError;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
+import io.questdb.client.cutlass.http.client.WebSocketClientFactory;
 import io.questdb.client.cutlass.http.client.WebSocketUpgradeException;
 import io.questdb.client.network.PlainSocketFactory;
 import io.questdb.client.cutlass.line.LineSenderException;
@@ -42,9 +43,13 @@ import io.questdb.client.cutlass.qwp.client.QwpOwnedByMismatchException;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedProtocolException;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainer;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainerListener;
+import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorWebSocketSendLoop;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.OrphanScanner;
 import io.questdb.client.std.Files;
+import io.questdb.client.std.MemoryTag;
+import io.questdb.client.std.Unsafe;
+import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 import io.questdb.client.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -53,10 +58,16 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -231,6 +242,96 @@ public class BackgroundDrainerDurableAckRetryTest {
             assertNull(out);
             assertEquals(BackgroundDrainer.DrainOutcome.FAILED, drainer.outcome());
             assertTrue(Files.exists(slotPath + "/" + OrphanScanner.FAILED_SENTINEL_NAME));
+        });
+    }
+
+    @Test(timeout = 60_000)
+    public void testManagedDiscoveryOutageMidDrainDoesNotQuarantineSlot() throws Exception {
+        assertMemoryLeak(() -> {
+            List<SenderError> captured = Collections.synchronizedList(new ArrayList<SenderError>());
+            // Attempt 1 drains until the server drops the wire, 2-4 meet the outage, 5 finishes the slot.
+            MidDrainFactory factory = new MidDrainFactory(4, () -> new QwpManagedDiscoveryUnavailableException(
+                    QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
+                    "authority_unavailable",
+                    "coordinator quorum unavailable"
+            ));
+            BackgroundDrainer drainer = drainWithWireDrop(factory, captured);
+            assertEquals("lastError=" + drainer.getLastErrorMessage(),
+                    BackgroundDrainer.DrainOutcome.SUCCESS, drainer.outcome());
+            assertEquals(5, factory.attempts.get());
+            assertFalse(Files.exists(slotPath + "/" + OrphanScanner.FAILED_SENTINEL_NAME));
+            assertTrue("a transient outage must not be reported as an error: " + captured, captured.isEmpty());
+        });
+    }
+
+    @Test(timeout = 60_000)
+    public void testManagedDiscoveryOutageOutlastsTheSettleBudgetWithoutQuarantine() throws Exception {
+        assertMemoryLeak(() -> {
+            int failures = BackgroundDrainer.DEFAULT_MAX_DURABLE_ACK_MISMATCH_ATTEMPTS + 4;
+            for (QwpManagedDiscoveryUnavailableException.Reason reason
+                    : QwpManagedDiscoveryUnavailableException.Reason.values()) {
+                if (reason == QwpManagedDiscoveryUnavailableException.Reason.REFUSED) {
+                    continue;
+                }
+                ScriptedFactory factory = ScriptedFactory.failingTimes(failures,
+                        () -> new QwpManagedDiscoveryUnavailableException(
+                                reason, "authority_unavailable", "transient: " + reason));
+                BackgroundDrainer drainer = newDrainer(factory);
+                assertSame(reason.name(), factory.successSentinel(), drainer.connectWithDurableAckRetry());
+                assertEquals(reason.name(), failures + 1, factory.attempts());
+                assertEquals(reason.name(), BackgroundDrainer.DrainOutcome.PENDING, drainer.outcome());
+                assertFalse(reason.name(), Files.exists(slotPath + "/" + OrphanScanner.FAILED_SENTINEL_NAME));
+            }
+        });
+    }
+
+    @Test(timeout = 60_000)
+    public void testManagedDiscoveryRefusedMidDrainQuarantinesSlot() throws Exception {
+        assertMemoryLeak(() -> {
+            List<SenderError> captured = Collections.synchronizedList(new ArrayList<SenderError>());
+            MidDrainFactory factory = new MidDrainFactory(
+                    Integer.MAX_VALUE, () -> new QwpManagedDiscoveryUnavailableException(
+                    QwpManagedDiscoveryUnavailableException.Reason.REFUSED,
+                    "not_authorized",
+                    "coordinator refused client"
+            ));
+            BackgroundDrainer drainer = drainWithWireDrop(factory, captured);
+            assertEquals(BackgroundDrainer.DrainOutcome.FAILED, drainer.outcome());
+            assertEquals("a refusal must quarantine on the first reconnect", 2, factory.attempts.get());
+            assertTrue(Files.exists(slotPath + "/" + OrphanScanner.FAILED_SENTINEL_NAME));
+            assertEquals("exactly one abandonment report: " + captured, 1, captured.size());
+            SenderError err = captured.get(0);
+            assertEquals(SenderError.Category.DATA_LOSS, err.getCategory());
+            assertEquals(slotPath, err.getQuarantinedPath());
+            assertTrue("reason must name the refusal [msg=" + err.getServerMessage() + ']',
+                    err.getServerMessage().contains("managed-discovery-refused: coordinator refused client"));
+        });
+    }
+
+    @Test(timeout = 60_000)
+    public void testManagedRetryWarningsCarryTheFailureMessage() throws Exception {
+        assertMemoryLeak(() -> {
+            ScriptedFactory unavailable = ScriptedFactory.failingTimes(1,
+                    () -> new QwpManagedDiscoveryUnavailableException(
+                            QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
+                            "authority_unavailable",
+                            "coord-1:9012 refused the connection"
+                    ));
+            assertAnyContains(
+                    captureWarnings(() -> newDrainer(unavailable).connectWithDurableAckRetry()),
+                    "managed discovery unavailable", "coord-1:9012 refused the connection");
+
+            ScriptedFactory refused = ScriptedFactory.failingTimes(1,
+                    () -> new QwpManagedHandshakeRefusedException(
+                            409,
+                            "superseded",
+                            "grant",
+                            true,
+                            "node-7 no longer holds the grant"
+                    ));
+            assertAnyContains(
+                    captureWarnings(() -> newDrainer(refused).connectWithDurableAckRetry()),
+                    "managed handshake refused", "node-7 no longer holds the grant");
         });
     }
 
@@ -1743,6 +1844,78 @@ public class BackgroundDrainerDurableAckRetryTest {
         }
     }
 
+    private static void assertAnyContains(List<String> messages, String... fragments) {
+        for (String message : messages) {
+            boolean isMatch = true;
+            for (String fragment : fragments) {
+                isMatch &= message.contains(fragment);
+            }
+            if (isMatch) {
+                return;
+            }
+        }
+        Assert.fail("no warning contains " + Arrays.toString(fragments) + ": " + messages);
+    }
+
+    private static List<String> captureWarnings(TestUtils.LeakProneCode code) throws Exception {
+        ch.qos.logback.classic.Logger logger = (ch.qos.logback.classic.Logger)
+                org.slf4j.LoggerFactory.getLogger(BackgroundDrainer.class);
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                new ch.qos.logback.core.read.ListAppender<>();
+        appender.start();
+        ch.qos.logback.classic.Level savedLevel = logger.getLevel();
+        logger.setLevel(ch.qos.logback.classic.Level.WARN);
+        logger.addAppender(appender);
+        try {
+            code.run();
+        } finally {
+            logger.detachAppender(appender);
+            logger.setLevel(savedLevel);
+            appender.stop();
+        }
+        List<String> messages = new ArrayList<>();
+        for (ch.qos.logback.classic.spi.ILoggingEvent event : appender.list) {
+            messages.add(event.getFormattedMessage());
+        }
+        return messages;
+    }
+
+    /**
+     * Runs a drainer over a seeded slot against a server that drops the first connection after one
+     * durable ack, so every later connect attempt is a mid-drain reconnect.
+     */
+    private BackgroundDrainer drainWithWireDrop(MidDrainFactory factory, List<SenderError> captured) throws Exception {
+        try (CursorSendEngine engine = new CursorSendEngine(slotPath, SEGMENT_SIZE_BYTES)) {
+            long frame = Unsafe.malloc(16, MemoryTag.NATIVE_DEFAULT);
+            try {
+                Unsafe.getUnsafe().setMemory(frame, 16, (byte) 1);
+                for (int i = 0; i < 5; i++) {
+                    engine.appendBlocking(frame, 16);
+                }
+            } finally {
+                Unsafe.free(frame, 16, MemoryTag.NATIVE_DEFAULT);
+            }
+        }
+        try (TestWebSocketServer server = new TestWebSocketServer(new DropFirstConnectionHandler(), true)) {
+            server.start();
+            assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
+            factory.port = server.getPort();
+            BackgroundDrainer drainer = newDrainerWithBudgets(
+                    factory, FAST_RECONNECT_MAX_DURATION_MILLIS, FAST_BACKOFF_MILLIS, FAST_BACKOFF_MAX_MILLIS);
+            drainer.setErrorSink(captured::add);
+            Thread runner = new Thread(drainer, "test-managed-mid-drain");
+            runner.setDaemon(true);
+            runner.start();
+            runner.join(20_000L);
+            if (runner.isAlive()) {
+                drainer.requestStop();
+                runner.join(5_000L);
+                Assert.fail("the drainer did not finish, attempts=" + factory.attempts.get());
+            }
+            return drainer;
+        }
+    }
+
     private BackgroundDrainer newDrainer(ScriptedFactory factory) {
         return newDrainerWithBudgets(
                 factory, FAST_RECONNECT_MAX_DURATION_MILLIS,
@@ -1827,6 +2000,83 @@ public class BackgroundDrainerDurableAckRetryTest {
         public synchronized void onPrimaryUnavailable(String slotPath, int attemptNumber) {
             primaryUnavailableSlotPaths.add(slotPath);
             primaryUnavailableAttempts.add(attemptNumber);
+        }
+    }
+
+    /**
+     * Durably acks the first frame of the first connection and closes it on the second. Later
+     * connections get every frame acked.
+     */
+    private static final class DropFirstConnectionHandler implements TestWebSocketServer.WebSocketServerHandler {
+        private static final byte[] TABLE = "trades".getBytes(StandardCharsets.UTF_8);
+        private final Map<TestWebSocketServer.ClientHandler, long[]> nextSeqByConnection = new IdentityHashMap<>();
+        private TestWebSocketServer.ClientHandler firstConnection;
+
+        @Override
+        public synchronized void onBinaryMessage(TestWebSocketServer.ClientHandler client, byte[] data) {
+            if (firstConnection == null) {
+                firstConnection = client;
+            }
+            long seq = nextSeqByConnection.computeIfAbsent(client, k -> new long[1])[0]++;
+            if (client == firstConnection && seq > 0) {
+                if (seq == 1) {
+                    client.close();
+                }
+                return;
+            }
+            try {
+                ByteBuffer ok = ByteBuffer.allocate(1 + 8 + 2 + 2 + TABLE.length + 8).order(ByteOrder.LITTLE_ENDIAN);
+                ok.put((byte) 0x00).putLong(seq); // STATUS_OK
+                client.sendBinary(putTableWatermark(ok, seq));
+                ByteBuffer durable = ByteBuffer.allocate(1 + 2 + 2 + TABLE.length + 8).order(ByteOrder.LITTLE_ENDIAN);
+                durable.put((byte) 0x02); // STATUS_DURABLE_ACK
+                client.sendBinary(putTableWatermark(durable, seq));
+            } catch (IOException ignored) {
+                // The connection closed under the ack; the client replays on the next one.
+            }
+        }
+
+        private static byte[] putTableWatermark(ByteBuffer frame, long seqTxn) {
+            frame.putShort((short) 1);
+            frame.putShort((short) TABLE.length);
+            frame.put(TABLE);
+            frame.putLong(seqTxn);
+            return frame.array();
+        }
+    }
+
+    /**
+     * Connects to a real server on attempt 1 and after attempt {@code lastFailure}; fails in between.
+     */
+    private static final class MidDrainFactory implements CursorWebSocketSendLoop.ReconnectFactory {
+        private final AtomicInteger attempts = new AtomicInteger();
+        private final java.util.function.Supplier<RuntimeException> failure;
+        private final int lastFailure;
+        private volatile int port;
+
+        MidDrainFactory(int lastFailure, java.util.function.Supplier<RuntimeException> failure) {
+            this.lastFailure = lastFailure;
+            this.failure = failure;
+        }
+
+        @Override
+        public WebSocketClient reconnect() {
+            int attempt = attempts.incrementAndGet();
+            if (attempt > 1 && attempt <= lastFailure) {
+                throw failure.get();
+            }
+            WebSocketClient client = WebSocketClientFactory.newPlainTextInstance();
+            try {
+                client.setQwpMaxVersion(1);
+                client.setQwpDurableAckTiers(DurableAckTiers.REPLICATED | DurableAckTiers.LEGACY_TRUE);
+                client.setConnectTimeout(5_000);
+                client.connect("localhost", port);
+                client.upgrade("/write/v4", 5_000, null);
+                return client;
+            } catch (Throwable t) {
+                client.close();
+                throw t;
+            }
         }
     }
 

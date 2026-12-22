@@ -108,7 +108,17 @@ public final class ManagedTestPki {
             String[] ipSans,
             boolean useRsaKey
     ) throws GeneralSecurityException {
-        KeyPair leafKp = useRsaKey ? generateRsaKeyPair() : generateEcKeyPair();
+        return issueLeaf(ca, commonName, dnsSans, uriSans, ipSans, useRsaKey ? generateRsaKeyPair() : generateEcKeyPair());
+    }
+
+    public static CertAndKey issueLeaf(
+            CertAndKey ca,
+            String commonName,
+            String[] dnsSans,
+            String[] uriSans,
+            String[] ipSans,
+            KeyPair leafKp
+    ) throws GeneralSecurityException {
         byte[] issuerName = ca.cert.getSubjectX500Principal().getEncoded();
         byte[] subjectName = derName(commonName);
 

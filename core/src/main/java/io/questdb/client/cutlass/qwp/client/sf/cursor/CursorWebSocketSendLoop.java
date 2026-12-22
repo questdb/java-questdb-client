@@ -1215,8 +1215,8 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 lastError = e;
                 long now = System.nanoTime();
                 if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
-                    LOG.warn("{} attempt {}: managed handshake refused [status={}, code={}]; retrying with fresh discovery",
-                            contextLabel, attempts, e.getStatusCode(), e.getErrorCode());
+                    LOG.warn("{} attempt {}: managed handshake refused [status={}, code={}]; retrying with fresh discovery: {}",
+                            contextLabel, attempts, e.getStatusCode(), e.getErrorCode(), e.getMessage());
                     lastLogNanos = now;
                 }
             } catch (QwpManagedDiscoveryUnavailableException e) {
@@ -1228,8 +1228,8 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 lastError = e;
                 long now = System.nanoTime();
                 if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
-                    LOG.warn("{} attempt {}: managed discovery unavailable [reason={}, code={}]; retrying within connect budget",
-                            contextLabel, attempts, e.getReason(), e.getCode());
+                    LOG.warn("{} attempt {}: managed discovery unavailable [reason={}, code={}]; retrying within connect budget: {}",
+                            contextLabel, attempts, e.getReason(), e.getCode(), e.getMessage());
                     lastLogNanos = now;
                 }
             } catch (ManagedProtocolException e) {
@@ -2620,8 +2620,8 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 }
                 long now = System.nanoTime();
                 if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
-                    LOG.warn("{} attempt {}: managed handshake refused [status={}, code={}]; retrying with fresh discovery",
-                            phase, attempts, e.getStatusCode(), e.getErrorCode());
+                    LOG.warn("{} attempt {}: managed handshake refused [status={}, code={}]; retrying with fresh discovery: {}",
+                            phase, attempts, e.getStatusCode(), e.getErrorCode(), e.getMessage());
                     lastLogNanos = now;
                 }
             } catch (QwpManagedDiscoveryUnavailableException e) {
@@ -2660,8 +2660,8 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 }
                 long now = System.nanoTime();
                 if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
-                    LOG.warn("{} attempt {}: managed discovery unavailable [reason={}, code={}]; retaining SF backlog and retrying without cached route",
-                            phase, attempts, e.getReason(), e.getCode());
+                    LOG.warn("{} attempt {}: managed discovery unavailable [reason={}, code={}]; retaining SF backlog and retrying without cached route: {}",
+                            phase, attempts, e.getReason(), e.getCode(), e.getMessage());
                     lastLogNanos = now;
                 }
             } catch (ManagedProtocolException e) {
@@ -2694,8 +2694,8 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 );
                 long now = System.nanoTime();
                 if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
-                    LOG.warn("{} attempt {}: managed protocol violation [kind={}]; retaining SF backlog and retrying with fresh discovery",
-                            phase, attempts, e.getKind());
+                    LOG.warn("{} attempt {}: managed protocol violation [kind={}]; retaining SF backlog and retrying with fresh discovery: {}",
+                            phase, attempts, e.getKind(), e.getMessage());
                     lastLogNanos = now;
                 }
             } catch (QwpRoleMismatchException | QwpIngressRoleRejectedException e) {

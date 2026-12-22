@@ -36,9 +36,16 @@ public final class QwpManagedDiscoveryUnavailableException extends HttpClientExc
     private final Reason reason;
 
     public QwpManagedDiscoveryUnavailableException(Reason reason, String code, String message) {
+        this(reason, code, message, null);
+    }
+
+    public QwpManagedDiscoveryUnavailableException(Reason reason, String code, String message, Throwable cause) {
         super(message);
         this.reason = reason;
         this.code = code;
+        if (cause != null) {
+            initCause(cause);
+        }
     }
 
     public String getCode() {
@@ -55,7 +62,15 @@ public final class QwpManagedDiscoveryUnavailableException extends HttpClientExc
 
     public enum Reason {
         CANCELLED,
+        /**
+         * No coordinator gave a usable answer: none could be reached, or the last one tried failed the TLS
+         * handshake, timed out, broke the protocol or was too busy.
+         */
+        LOOKUP_FAILED,
         NO_ACTIVE_PRIMARY,
+        /**
+         * A coordinator answered that it has no quorum.
+         */
         QUORUM_UNAVAILABLE,
         REFUSED,
         SUPERSEDED_BY_NEWER_OBSERVATION

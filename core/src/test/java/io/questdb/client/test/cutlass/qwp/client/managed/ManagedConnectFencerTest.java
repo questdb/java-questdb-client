@@ -38,6 +38,7 @@ import io.questdb.client.cutlass.qwp.client.managed.ManagedScope;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.io.IOException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -133,6 +134,61 @@ public class ManagedConnectFencerTest {
         } catch (ManagedProtocolException e) {
             Assert.assertEquals(ManagedProtocolException.Kind.TERM_REGRESSION, e.getKind());
         }
+    }
+
+    @Test
+    public void testLookupFailureIsNamedForWhatItIs() {
+        IOException refusedSocket = new IOException("Connection refused");
+        Object[][] cases = {
+                // lookup, reason, code, message, cause
+                {ManagedDiscoveryClient.LookupResult.unavailable("authority_unavailable"),
+                        QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE, "authority_unavailable",
+                        "managed discovery quorum unavailable (authority_unavailable); refusing cached fallback", null},
+                {ManagedDiscoveryClient.LookupResult.unavailable(null),
+                        QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE, "authority_unavailable",
+                        "managed discovery quorum unavailable (authority_unavailable); refusing cached fallback", null},
+                {ManagedDiscoveryClient.LookupResult.unavailable("authority_unavailable", true, "coordinator c1:9012 replied authority_unavailable", null),
+                        QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE, "authority_unavailable",
+                        "managed discovery quorum unavailable (authority_unavailable): coordinator c1:9012 replied authority_unavailable;"
+                                + " refusing cached fallback", null},
+                {ManagedDiscoveryClient.LookupResult.unavailable("authority_unavailable", false, "coordinator c1:9012 could not be reached", refusedSocket),
+                        QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED, "authority_unavailable",
+                        "managed discovery failed: coordinator c1:9012 could not be reached; refusing cached fallback", refusedSocket},
+                {ManagedDiscoveryClient.LookupResult.unavailable("capacity_exhausted"),
+                        QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED, "capacity_exhausted",
+                        "managed discovery unavailable (capacity_exhausted); refusing cached fallback", null},
+                {null,
+                        QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED, "authority_unavailable",
+                        "managed discovery lookup returned null", null},
+                {ManagedDiscoveryClient.LookupResult.refused("not_authorized"),
+                        QwpManagedDiscoveryUnavailableException.Reason.REFUSED, "not_authorized",
+                        "managed discovery refused (not_authorized)", null},
+                {ManagedDiscoveryClient.LookupResult.refused("not_authorized", "binding_unverified"),
+                        QwpManagedDiscoveryUnavailableException.Reason.REFUSED, "not_authorized",
+                        "managed discovery refused (not_authorized): binding_unverified", null},
+                {ManagedDiscoveryClient.LookupResult.refused("not_authorized", "binding_unverified", "coordinator c1:9012 replied binding_unverified", refusedSocket),
+                        QwpManagedDiscoveryUnavailableException.Reason.REFUSED, "not_authorized",
+                        "managed discovery refused (not_authorized): coordinator c1:9012 replied binding_unverified", refusedSocket},
+        };
+        for (int i = 0; i < cases.length; i++) {
+            try {
+                new ManagedConnectFencer().beginConnect((ManagedDiscoveryClient.LookupResult) cases[i][0]);
+                Assert.fail("case " + i + " must not authorize a connect");
+            } catch (QwpManagedDiscoveryUnavailableException e) {
+                Assert.assertEquals("case " + i, cases[i][1], e.getReason());
+                Assert.assertEquals("case " + i, cases[i][2], e.getCode());
+                Assert.assertEquals("case " + i, cases[i][3], e.getMessage());
+                Assert.assertSame("case " + i, cases[i][4], e.getCause());
+            }
+        }
+
+        // The attempt's detail does not change which answer it is, but who said "unavailable" does.
+        ManagedDiscoveryClient.LookupResult quorumLoss = ManagedDiscoveryClient.LookupResult.unavailable("authority_unavailable");
+        ManagedDiscoveryClient.LookupResult quorumLossAtC1 =
+                ManagedDiscoveryClient.LookupResult.unavailable("authority_unavailable", true, "c1", refusedSocket);
+        Assert.assertEquals(quorumLoss, quorumLossAtC1);
+        Assert.assertEquals(quorumLoss.hashCode(), quorumLossAtC1.hashCode());
+        Assert.assertNotEquals(quorumLoss, ManagedDiscoveryClient.LookupResult.unavailable("authority_unavailable", false, "c1", refusedSocket));
     }
 
     @Test

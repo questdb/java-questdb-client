@@ -46,6 +46,7 @@ import io.questdb.client.test.tools.TestUtils;
 import io.questdb.client.SenderError;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.SenderErrorDispatcher;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import org.junit.Assert;
@@ -289,6 +290,71 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
                 }
             }
         });
+    }
+
+    @Test
+    public void testManagedRetryWarningsCarryTheFailureMessage() throws Exception {
+        QwpManagedDiscoveryUnavailableException unavailable = new QwpManagedDiscoveryUnavailableException(
+                QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
+                "authority_unavailable",
+                "coord-1:9012 refused the connection"
+        );
+        QwpManagedHandshakeRefusedException refused = new QwpManagedHandshakeRefusedException(
+                409,
+                "superseded",
+                "grant",
+                true,
+                "node-7 no longer holds the grant"
+        );
+        ManagedProtocolException violation = new ManagedProtocolException(
+                ManagedProtocolException.Kind.TERM_REGRESSION,
+                "term went from 9 to 8"
+        );
+
+        // The blocking initial connect.
+        for (RuntimeException failure : Arrays.asList(unavailable, refused)) {
+            AtomicInteger attempts = new AtomicInteger();
+            List<String> warnings = captureWarnings(() -> {
+                try {
+                    CursorWebSocketSendLoop.connectWithRetry(() -> {
+                        attempts.incrementAndGet();
+                        throw failure;
+                    }, 200L, 1L, 4L, "initial connect");
+                    Assert.fail("the connect budget must run out");
+                } catch (LineSenderException expected) {
+                    Assert.assertSame(failure, expected.getCause());
+                }
+            });
+            Assert.assertTrue(attempts.get() >= 1);
+            assertAnyContains(warnings, "initial connect attempt 1: managed", failure.getMessage());
+        }
+
+        // The I/O loop's reconnect.
+        assertAnyContains(
+                captureWarnings(() -> assertForegroundRecovers(true, () -> unavailable, null)),
+                "reconnect attempt 1: managed discovery unavailable", unavailable.getMessage());
+        assertAnyContains(
+                captureWarnings(() -> assertForegroundRecovers(true, () -> refused, null)),
+                "reconnect attempt 1: managed handshake refused", refused.getMessage());
+        assertAnyContains(
+                captureWarnings(() -> assertForegroundRecovers(
+                        true, () -> violation, SenderError.Category.PROTOCOL_VIOLATION)),
+                "reconnect attempt 1: managed protocol violation", violation.getMessage());
+    }
+
+    @Test
+    public void testOrphanManagedDiscoveryOutageRetriesUntilDiscoveryRecovers() throws Exception {
+        for (QwpManagedDiscoveryUnavailableException.Reason reason
+                : QwpManagedDiscoveryUnavailableException.Reason.values()) {
+            if (reason != QwpManagedDiscoveryUnavailableException.Reason.REFUSED) {
+                assertReconnectRecovers(
+                        CursorWebSocketSendLoop.ReconnectPolicy.ORPHAN,
+                        true,
+                        () -> new QwpManagedDiscoveryUnavailableException(
+                                reason, "authority_unavailable", "transient: " + reason),
+                        null);
+            }
+        }
     }
 
     @Test
@@ -638,6 +704,16 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
             FailureSupplier failureSupplier,
             SenderError.Category expectedErrorCategory
     ) throws Exception {
+        assertReconnectRecovers(CursorWebSocketSendLoop.ReconnectPolicy.FOREGROUND,
+                durableAck, failureSupplier, expectedErrorCategory);
+    }
+
+    private void assertReconnectRecovers(
+            CursorWebSocketSendLoop.ReconnectPolicy reconnectPolicy,
+            boolean durableAck,
+            FailureSupplier failureSupplier,
+            SenderError.Category expectedErrorCategory
+    ) throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             DropFirstConnectionHandler handler = new DropFirstConnectionHandler(durableAck, true);
             try (TestWebSocketServer server = new TestWebSocketServer(handler, true);
@@ -661,7 +737,7 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
                         CursorWebSocketSendLoop.DEFAULT_MAX_HEAD_FRAME_REJECTIONS,
                         0L,
                         0L,
-                        CursorWebSocketSendLoop.ReconnectPolicy.FOREGROUND,
+                        reconnectPolicy,
                         0L);
                 // Wire an error sink. Retrying is what the store-and-forward contract
                 // demands, but until dispatchRetriedEndpointPolicyFailure existed the retry
@@ -680,7 +756,7 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
 
                     await(() -> loop.getTotalReconnects() >= 1L
                                     || loop.getTerminalError() != null,
-                            "foreground reconnect did not complete");
+                            reconnectPolicy + " reconnect did not complete");
                     Assert.assertNull("post-start endpoint-policy failures must not stop the producer",
                             loop.getTerminalError());
                     if (expectedErrorCategory != null) {
@@ -724,6 +800,19 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
         }
     }
 
+    private static void assertAnyContains(List<String> messages, String... fragments) {
+        for (String message : messages) {
+            boolean isMatch = true;
+            for (String fragment : fragments) {
+                isMatch &= message.contains(fragment);
+            }
+            if (isMatch) {
+                return;
+            }
+        }
+        Assert.fail("no warning contains " + Arrays.toString(fragments) + ": " + messages);
+    }
+
     private static void await(Condition condition, String failureMessage) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (!condition.isTrue()) {
@@ -732,6 +821,29 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
             }
             Thread.sleep(1L);
         }
+    }
+
+    private static List<String> captureWarnings(TestUtils.LeakProneCode code) throws Exception {
+        ch.qos.logback.classic.Logger logger = (ch.qos.logback.classic.Logger)
+                org.slf4j.LoggerFactory.getLogger(CursorWebSocketSendLoop.class);
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                new ch.qos.logback.core.read.ListAppender<>();
+        appender.start();
+        ch.qos.logback.classic.Level savedLevel = logger.getLevel();
+        logger.setLevel(ch.qos.logback.classic.Level.WARN);
+        logger.addAppender(appender);
+        try {
+            code.run();
+        } finally {
+            logger.detachAppender(appender);
+            logger.setLevel(savedLevel);
+            appender.stop();
+        }
+        List<String> messages = new ArrayList<>();
+        for (ch.qos.logback.classic.spi.ILoggingEvent event : appender.list) {
+            messages.add(event.getFormattedMessage());
+        }
+        return messages;
     }
 
     private static WebSocketClient connect(int port, boolean durableAck) throws Exception {

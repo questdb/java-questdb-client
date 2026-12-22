@@ -40,6 +40,7 @@ import java.security.KeyFactory;
 import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.SecureRandom;
+import java.security.Signature;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
@@ -50,7 +51,6 @@ import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
-import java.util.Locale;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -60,12 +60,14 @@ import java.util.TreeSet;
  * <p>
  * Rules ({@code docs/tasks/R2-CLIENT.md} §2):
  * <ul>
- *   <li>Extracts DNS ({@code type 2}, lowercased) and URI ({@code type 6}, exact ASCII) SANs
- *       from the leaf {@link X509Certificate}.</li>
+ *   <li>Extracts DNS ({@code type 2}) and URI ({@code type 6}) SANs from the leaf
+ *       {@link X509Certificate}, spelled as in the certificate: the coordinator compares
+ *       {@code X-QuestDB-Identity} with them byte for byte.</li>
  *   <li>When {@code identity} is omitted, auto-selects the sole valid DNS/URI SAN if and only
  *       if the leaf certificate contains <strong>exactly one</strong>; fails closed on 0 or &gt;1 SANs.</li>
  *   <li>When {@code identity} is explicit, verifies it matches one of the leaf certificate's
- *       SANs before any socket is opened.</li>
+ *       SANs before any socket is opened. A DNS name may differ in letter case; the identity
+ *       is then the certificate's spelling.</li>
  * </ul>
  */
 public final class LeafCertificateIdentity {
@@ -144,6 +146,7 @@ public final class LeafCertificateIdentity {
                     "missing private key"
             );
         }
+        checkKeyMatchesCertificate(clientChain.get(0), clientKey);
         try {
             KeyStore trustStore = KeyStore.getInstance(KeyStore.getDefaultType());
             trustStore.load(null, null);
@@ -174,7 +177,7 @@ public final class LeafCertificateIdentity {
     }
 
     /**
-     * Extract validated DNS (type 2, lowercased) and URI (type 6, exact ASCII) SANs from {@code leaf}.
+     * Extract validated DNS (type 2) and URI (type 6) SANs from {@code leaf}, spelled as in the certificate.
      */
     public static LeafCertificateIdentity extractFromCertificate(X509Certificate leaf) {
         if (leaf == null) {
@@ -211,7 +214,7 @@ public final class LeafCertificateIdentity {
                 String rawVal = (String) valObj;
                 if (type == GENERAL_NAME_DNS) {
                     if (isValidSanAscii(rawVal)) {
-                        dns.add(rawVal.toLowerCase(Locale.ROOT));
+                        dns.add(rawVal);
                     }
                 } else if (type == GENERAL_NAME_URI) {
                     if (isValidSanAscii(rawVal)) {
@@ -251,6 +254,14 @@ public final class LeafCertificateIdentity {
                     "empty PEM certificate file [" + sourceDesc + "]"
             );
         }
+        if (isLastPemBlockTruncated(pemBytes)) {
+            // Newer JDKs drop an unfinished last block without an error.
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.CERT_LOAD_FAILED,
+                    keyName,
+                    "truncated PEM certificate file [" + sourceDesc + "]"
+            );
+        }
         try {
             CertificateFactory cf = CertificateFactory.getInstance("X.509");
             Collection<? extends Certificate> certs = cf.generateCertificates(new ByteArrayInputStream(pemBytes));
@@ -279,7 +290,8 @@ public final class LeafCertificateIdentity {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.CERT_LOAD_FAILED,
                     keyName,
-                    "failed to parse X.509 certificate PEM [" + sourceDesc + "]: " + e.getMessage(),
+                    // The JDK's message can quote the file, which may hold a private key by mistake.
+                    "failed to parse X.509 certificate PEM [" + sourceDesc + "]",
                     e
             );
         }
@@ -367,17 +379,30 @@ public final class LeafCertificateIdentity {
      * Resolves {@code X-QuestDB-Identity} from this leaf certificate's SANs.
      *
      * @param explicitIdentity explicit {@code identity=...} selector from the connect string, or {@code null} when omitted
-     * @return the validated {@code X-QuestDB-Identity} value to present on {@code WSS /v1/discovery}
+     * @return the {@code X-QuestDB-Identity} value to present on {@code WSS /v1/discovery}, spelled as in the certificate
      * @throws ManagedDiscoveryConfigException if the identity cannot be unambiguously resolved or is absent from the cert SANs
      */
     public String resolveIdentity(String explicitIdentity) {
         if (explicitIdentity != null) {
-            if (uriSans.contains(explicitIdentity)) {
+            if (uriSans.contains(explicitIdentity) || dnsSans.contains(explicitIdentity)) {
                 return explicitIdentity;
             }
-            String lower = explicitIdentity.toLowerCase(Locale.ROOT);
-            if (dnsSans.contains(lower)) {
-                return lower;
+            String match = null;
+            for (String san : dnsSans) {
+                if (san.equalsIgnoreCase(explicitIdentity)) {
+                    if (match != null) {
+                        throw new ManagedDiscoveryConfigException(
+                                ErrorKind.AMBIGUOUS_SAN,
+                                "identity",
+                                "explicit identity '" + explicitIdentity + "' matches several DNS SANs that differ only in letter case;"
+                                        + " spell it as in the leaf certificate"
+                        );
+                    }
+                    match = san;
+                }
+            }
+            if (match != null) {
+                return match;
             }
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.IDENTITY_NOT_IN_CERT_SANS,
@@ -409,6 +434,52 @@ public final class LeafCertificateIdentity {
 
     public Set<String> uriSans() {
         return uriSans;
+    }
+
+    static byte[] readFileBytes(String path, String keyName, ErrorKind errorKind) {
+        try {
+            return Files.readAllBytes(Paths.get(path));
+        } catch (IOException | RuntimeException e) {
+            throw new ManagedDiscoveryConfigException(
+                    errorKind,
+                    keyName,
+                    "failed to read " + keyName + " from '" + path + "': " + e.getMessage(),
+                    e
+            );
+        }
+    }
+
+    /**
+     * The JDK accepts any pair and only the TLS peer notices a mismatch, so sign and verify a probe here.
+     */
+    private static void checkKeyMatchesCertificate(X509Certificate leaf, PrivateKey key) {
+        boolean isMatch = false;
+        GeneralSecurityException cause = null;
+        try {
+            String keyAlgorithm = key.getAlgorithm();
+            Signature signature = Signature.getInstance(
+                    "EC".equals(keyAlgorithm) ? "SHA256withECDSA"
+                            : "RSA".equals(keyAlgorithm) ? "SHA256withRSA"
+                            : keyAlgorithm
+            );
+            byte[] probe = new byte[]{1};
+            signature.initSign(key);
+            signature.update(probe);
+            byte[] signed = signature.sign();
+            signature.initVerify(leaf.getPublicKey());
+            signature.update(probe);
+            isMatch = signature.verify(signed);
+        } catch (GeneralSecurityException e) {
+            cause = e;
+        }
+        if (!isMatch) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.KEY_LOAD_FAILED,
+                    "tls_key",
+                    "the private key in tls_key does not match the certificate in tls_cert",
+                    cause
+            );
+        }
     }
 
     private static String detectPkcs8KeyAlgorithm(byte[] pkcs8Der) {
@@ -491,6 +562,16 @@ public final class LeafCertificateIdentity {
         return null;
     }
 
+    private static boolean isLastPemBlockTruncated(byte[] pemBytes) {
+        String pem = new String(pemBytes, StandardCharsets.US_ASCII);
+        int begin = pem.lastIndexOf("-----BEGIN ");
+        if (begin < 0) {
+            return false;
+        }
+        int end = pem.indexOf("-----END ", begin);
+        return end < 0 || pem.indexOf("-----", end + 9) < 0;
+    }
+
     private static boolean isValidSanAscii(String raw) {
         if (raw == null || raw.isEmpty() || raw.length() > MAX_SAN_LENGTH) {
             return false;
@@ -539,19 +620,6 @@ public final class LeafCertificateIdentity {
             throw new IllegalArgumentException("unexpected DER tag: 0x" + Integer.toHexString(slice.tag));
         }
         return slice;
-    }
-
-    private static byte[] readFileBytes(String path, String keyName, ErrorKind errorKind) {
-        try {
-            return Files.readAllBytes(Paths.get(path));
-        } catch (IOException | RuntimeException e) {
-            throw new ManagedDiscoveryConfigException(
-                    errorKind,
-                    keyName,
-                    "failed to read " + keyName + " from '" + path + "': " + e.getMessage(),
-                    e
-            );
-        }
     }
 
     private static byte[] wrapPkcs1RsaInPkcs8(byte[] pkcs1Der) {

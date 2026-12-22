@@ -648,8 +648,8 @@ public final class BackgroundDrainer implements Runnable {
                 firstDynamicCredentialAuthFailureNanos = 0L;
                 long nowWarn = System.nanoTime();
                 if (nowWarn - lastReplicaWarnNanos >= 5_000_000_000L) {
-                    LOG.warn("drainer slot {}: managed handshake refused [status={}, code={}]; retrying with fresh discovery",
-                            slotPath, e.getStatusCode(), e.getErrorCode());
+                    LOG.warn("drainer slot {}: managed handshake refused [status={}, code={}]; retrying with fresh discovery: {}",
+                            slotPath, e.getStatusCode(), e.getErrorCode(), e.getMessage());
                     lastReplicaWarnNanos = nowWarn;
                 }
             } catch (QwpManagedDiscoveryUnavailableException e) {
@@ -671,8 +671,8 @@ public final class BackgroundDrainer implements Runnable {
                 firstDynamicCredentialAuthFailureNanos = 0L;
                 long nowWarn = System.nanoTime();
                 if (nowWarn - lastTransportWarnNanos >= 5_000_000_000L) {
-                    LOG.warn("drainer slot {}: managed discovery unavailable [reason={}, code={}]; retrying after backoff",
-                            slotPath, e.getReason(), e.getCode());
+                    LOG.warn("drainer slot {}: managed discovery unavailable [reason={}, code={}]; retrying after backoff: {}",
+                            slotPath, e.getReason(), e.getCode(), e.getMessage());
                     lastTransportWarnNanos = nowWarn;
                 }
             } catch (ManagedProtocolException e) {

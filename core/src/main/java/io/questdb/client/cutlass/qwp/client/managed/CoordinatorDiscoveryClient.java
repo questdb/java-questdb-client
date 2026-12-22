@@ -31,7 +31,6 @@ import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSession;
 import javax.net.ssl.SSLSocket;
-import javax.net.ssl.SSLSocketFactory;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
@@ -40,6 +39,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -72,6 +72,9 @@ import java.util.concurrent.atomic.AtomicReference;
  *   <li>Connects ONLY to configured {@code wss://} coordinator endpoints with mutual TLS,
  *       explicit server SAN verification, zero HTTP 3xx redirect following, and 16 KiB HTTP
  *       header / JSON frame caps.</li>
+ *   <li>With a config from a connect string, reads {@code tls_roots}, {@code tls_cert} and
+ *       {@code tls_key} again before every coordinator connection, so rotated files take effect without
+ *       a restart. While they are incomplete or do not belong together, it keeps the last good set.</li>
  *   <li>{@link #lookupFresh(long)} ALWAYS queries the coordinator quorum within the supplied
  *       deadline and NEVER returns a cached binding when quorum is unavailable.</li>
  *   <li>{@link #watch(ManagedCursor, WatchListener)} validates snapshot/event cursor monotonicity,
@@ -102,15 +105,16 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final CoordinatorDiscoveryConfig config;
     private final SecureRandom rng = new SecureRandom();
-    private final SSLSocketFactory socketFactory;
+    private final Object tlsMaterialLock = new Object();
     private final Object watchLifecycleLock = new Object();
+    private volatile CoordinatorDiscoveryConfig.TlsMaterial tlsMaterial;
 
     public CoordinatorDiscoveryClient(CoordinatorDiscoveryConfig config) {
         if (config == null) {
             throw new IllegalArgumentException("config cannot be null");
         }
         this.config = config;
-        this.socketFactory = config.sslContext().getSocketFactory();
+        this.tlsMaterial = config.tlsMaterial();
     }
 
     /**
@@ -159,9 +163,12 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         return config;
     }
 
+    /**
+     * The identity of the client certificate loaded last; it can change when the certificate rotates.
+     */
     @Override
     public String resolvedIdentity() {
-        return config.clientIdentity();
+        return tlsMaterial.clientIdentity;
     }
 
     @Override
@@ -196,7 +203,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         long effectiveTimeoutMs = Math.max(1L, timeoutMs);
         long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effectiveTimeoutMs);
         List<CoordinatorDiscoveryConfig.CoordinatorEndpoint> endpoints = config.endpoints();
-        String lastUnavailableReason = "authority_unavailable";
+        LookupResult lastFailure = lookupFailed(
+                endpoints.get(0), "request_timeout", "was not tried, the lookup ran out of time first", null);
 
         for (int i = 0, n = endpoints.size(); i < n; i++) {
             if (closed.get() || Thread.currentThread().isInterrupted()) {
@@ -204,7 +212,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             }
             long remainingMs = remainingMillis(deadlineNanos);
             if (remainingMs <= 0L) {
-                return LookupResult.unavailable("request_timeout");
+                return lastFailure;
             }
             // Slice remaining budget fairly across remaining endpoints so a dead voter
             // cannot consume the entire lookup budget before healthy peers are tried.
@@ -226,17 +234,13 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     }
                     long readLeftMs = remainingMillis(attemptDeadlineNanos);
                     if (readLeftMs <= 0L) {
-                        lastUnavailableReason = "request_timeout";
+                        lastFailure = lookupFailed(endpoint, "request_timeout", "did not answer the lookup in time", null);
                         break;
                     }
                     WsFrame frame;
                     try {
                         frame = conn.readFrame((int) Math.min(250L, Math.min(readLeftMs, Integer.MAX_VALUE)));
                     } catch (SocketTimeoutException timeout) {
-                        if (remainingMillis(attemptDeadlineNanos) <= 0L) {
-                            lastUnavailableReason = "request_timeout";
-                            break;
-                        }
                         continue;
                     }
                     if (frame.kind == WsFrame.Kind.PING) {
@@ -247,13 +251,27 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                         continue;
                     }
                     if (frame.kind == WsFrame.Kind.CLOSE) {
-                        lastUnavailableReason = "authority_unavailable";
+                        lastFailure = lookupFailed(
+                                endpoint, "authority_unavailable", "closed the connection before answering" + closeCodeSuffix(frame.bytes), null);
                         break;
                     }
                     LookupResult result = decodeLookupResponse(frame.bytes, requestId);
                     if (result.outcome() == LookupResult.Outcome.UNAVAILABLE) {
-                        lastUnavailableReason = result.reason();
+                        lastFailure = LookupResult.unavailable(
+                                result.reason(),
+                                result.isQuorumUnavailable(),
+                                describe(endpoint, "replied " + result.reason()),
+                                null
+                        );
                         break;
+                    }
+                    if (result.outcome() == LookupResult.Outcome.REFUSED) {
+                        return LookupResult.refused(
+                                result.errorCode(),
+                                result.reason(),
+                                describe(endpoint, "replied " + result.reason()),
+                                null
+                        );
                     }
                     return result;
                 }
@@ -261,22 +279,25 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 if (isDefinitiveUpgradeRefusalStatus(e.status)) {
                     return LookupResult.refused(
                             e.errorCode != null ? e.errorCode : defaultUpgradeRefusalCode(e.status),
-                            e.getMessage()
+                            e.getMessage(),
+                            describe(endpoint, "answered: " + e.getMessage()),
+                            e
                     );
                 }
-                if (e.status == 429) {
-                    lastUnavailableReason = e.errorCode != null ? e.errorCode : "capacity_exhausted";
-                } else {
-                    lastUnavailableReason = e.errorCode != null ? e.errorCode : "authority_unavailable";
-                }
+                lastFailure = LookupResult.unavailable(
+                        e.errorCode != null ? e.errorCode : e.status == 429 ? "capacity_exhausted" : "authority_unavailable",
+                        "authority_unavailable".equals(e.errorCode),
+                        describe(endpoint, "answered: " + e.getMessage()),
+                        e
+                );
             } catch (ManagedProtocolException e) {
                 if (e.getKind() == ManagedProtocolException.Kind.REDIRECT_REFUSED) {
-                    return LookupResult.refused("not_authorized", e.getMessage());
+                    return LookupResult.refused("not_authorized", e.getMessage(), describe(endpoint, "redirected: " + e.getMessage()), e);
                 }
                 LOG.warn("managed discovery protocol violation from {}: {}", endpoint, e.getMessage());
-                lastUnavailableReason = "authority_unavailable";
+                lastFailure = lookupFailed(endpoint, "authority_unavailable", "broke the discovery protocol: " + e.getMessage(), e);
             } catch (SocketTimeoutException e) {
-                lastUnavailableReason = "request_timeout";
+                lastFailure = lookupFailed(endpoint, "request_timeout", "timed out: " + e.getMessage(), e);
             } catch (IOException e) {
                 if (closed.get()) {
                     return LookupResult.unavailable("client_closed");
@@ -285,7 +306,14 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     return LookupResult.unavailable("request_cancelled");
                 }
                 LOG.debug("managed discovery transport error from {}: {}", endpoint, e.getMessage());
-                lastUnavailableReason = "authority_unavailable";
+                lastFailure = lookupFailed(
+                        endpoint,
+                        "authority_unavailable",
+                        e instanceof ConnectFailedException
+                                ? e.getMessage()
+                                : "dropped the connection before answering: " + e.getMessage(),
+                        e
+                );
             } finally {
                 if (conn != null) {
                     activeLookupSockets.remove(conn.socket);
@@ -294,7 +322,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 }
             }
         }
-        return LookupResult.unavailable(lastUnavailableReason);
+        return lastFailure;
     }
 
     @Override
@@ -364,6 +392,10 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         throw new IOException("server certificate SAN did not match expected identity '" + expectedSan + '\'');
     }
 
+    private static String closeCodeSuffix(byte[] payload) {
+        return payload.length < 2 ? "" : " (close code " + (((payload[0] & 0xFF) << 8) | (payload[1] & 0xFF)) + ')';
+    }
+
     private static String defaultUpgradeRefusalCode(int status) {
         switch (status) {
             case 401:
@@ -375,6 +407,10 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             default:
                 return "invalid_message";
         }
+    }
+
+    private static String describe(CoordinatorDiscoveryConfig.CoordinatorEndpoint endpoint, String what) {
+        return "coordinator " + endpoint.hostHeader() + ' ' + what;
     }
 
     private static boolean isDefinitiveUpgradeRefusalStatus(int status) {
@@ -415,6 +451,15 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             }
         }
         return labelLen > 0 && host.charAt(host.length() - 1) != '-';
+    }
+
+    private static LookupResult lookupFailed(
+            CoordinatorDiscoveryConfig.CoordinatorEndpoint endpoint,
+            String reason,
+            String what,
+            Throwable cause
+    ) {
+        return LookupResult.unavailable(reason, false, describe(endpoint, what), cause);
     }
 
     private static boolean matchesIpSan(String target, byte[] targetIp, String san) {
@@ -617,11 +662,14 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             AtomicBoolean watchRunning,
             Set<SSLSocket> trackedSockets
     ) throws IOException {
+        // Take the material once: the certificate and the identity header of one connection must match.
+        final CoordinatorDiscoveryConfig.TlsMaterial tls = refreshTlsMaterial();
         long remainingMs = remainingMillis(deadlineNanos);
         if (remainingMs <= 0L) {
             throw new SocketTimeoutException("discovery connect timed out before dial");
         }
-        SSLSocket socket = (SSLSocket) socketFactory.createSocket();
+        SSLSocket socket = (SSLSocket) tls.sslContext.getSocketFactory().createSocket();
+        ConnectStep step = ConnectStep.DIAL;
         final Thread currentThread = Thread.currentThread();
         final boolean isLookup = watchRunning == null;
         try {
@@ -641,6 +689,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             }
             socket.setTcpNoDelay(true);
             socket.connect(new InetSocketAddress(stripIpBrackets(endpoint.host()), endpoint.port()), (int) Math.min(remainingMs, Integer.MAX_VALUE));
+            step = ConnectStep.TLS;
             long hsLeftMs = remainingMillis(deadlineNanos);
             if (hsLeftMs <= 0L) {
                 throw new SocketTimeoutException("discovery TLS handshake budget exhausted");
@@ -657,6 +706,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             socket.startHandshake();
             verifyServerSan(socket.getSession(), endpoint.expectedTlsSan());
 
+            step = ConnectStep.UPGRADE;
             byte[] keyRaw = new byte[16];
             rng.nextBytes(keyRaw);
             String secKey = Base64.getEncoder().encodeToString(keyRaw);
@@ -672,8 +722,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     .append("Sec-WebSocket-Key: ").append(secKey).append("\r\n")
                     .append("Sec-WebSocket-Version: 13\r\n")
                     .append("X-QuestDB-Authority: ").append(expectedAuthority).append("\r\n");
-            if (config.clientIdentity() != null) {
-                req.append("X-QuestDB-Identity: ").append(config.clientIdentity()).append("\r\n");
+            if (tls.clientIdentity != null) {
+                req.append("X-QuestDB-Identity: ").append(tls.clientIdentity).append("\r\n");
             }
             req.append("X-Request-ID: ").append(reqId).append("\r\n\r\n");
 
@@ -708,8 +758,15 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             } catch (IOException ignored) {
                 // ignore
             }
-            if (e instanceof IOException) {
+            if (e instanceof SocketTimeoutException || e instanceof UpgradeRefusedException) {
                 throw (IOException) e;
+            }
+            if (e.getCause() instanceof SocketTimeoutException) {
+                // Older JDKs report a handshake timeout as an SSLException.
+                throw (SocketTimeoutException) e.getCause();
+            }
+            if (e instanceof IOException) {
+                throw new ConnectFailedException(step, (IOException) e);
             }
             if (e instanceof RuntimeException) {
                 throw (RuntimeException) e;
@@ -865,6 +922,29 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             );
         }
         return json;
+    }
+
+    /**
+     * Returns what the next coordinator connection must present. Reads the PEM files again and keeps the last
+     * good set while they are unusable, for example in the middle of a rotation.
+     */
+    private CoordinatorDiscoveryConfig.TlsMaterial refreshTlsMaterial() {
+        DiscoveryConnectConfig files = config.connectConfig();
+        if (files == null) {
+            return tlsMaterial;
+        }
+        synchronized (tlsMaterialLock) {
+            CoordinatorDiscoveryConfig.TlsMaterial current = tlsMaterial;
+            try {
+                tlsMaterial = CoordinatorDiscoveryConfig.TlsMaterial.load(files, current);
+                if (tlsMaterial != current) {
+                    LOG.info("managed discovery loaded rotated TLS files [tls_cert={}]", files.tlsCert());
+                }
+            } catch (RuntimeException e) {
+                LOG.warn("managed discovery cannot use the TLS files on disk, keeping the last good set: {}", e.getMessage());
+            }
+            return tlsMaterial;
+        }
     }
 
     private void validateActiveCoherence(ManagedCursor cursor, ManagedBinding binding) {
@@ -1201,6 +1281,37 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     ManagedProtocolException.Kind.UNSUPPORTED_FORMAT,
                     "unsupported mc/1 format: " + fmt
             );
+        }
+    }
+
+    private enum ConnectStep {
+        DIAL,
+        TLS,
+        UPGRADE
+    }
+
+    /**
+     * A coordinator connection that failed before it was usable; the message names the step.
+     */
+    private static final class ConnectFailedException extends IOException {
+        private ConnectFailedException(ConnectStep step, IOException cause) {
+            super(describe(step, cause), cause);
+        }
+
+        private static String describe(ConnectStep step, IOException cause) {
+            String message = cause.getMessage();
+            switch (step) {
+                case DIAL:
+                    return "could not be reached: " + (cause instanceof UnknownHostException ? "unknown host " : "") + message;
+                case TLS:
+                    return "failed the TLS handshake: " + message;
+                default:
+                    // In TLS 1.3 the client finishes the handshake before the coordinator checks its certificate,
+                    // so a rejection arrives here, as an alert or as a bare disconnect.
+                    return message != null && message.contains("Received fatal alert")
+                            ? "rejected the client certificate: " + message
+                            : "closed the connection without an answer, it may have rejected the client certificate: " + message;
+            }
         }
     }
 

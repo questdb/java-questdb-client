@@ -36,7 +36,9 @@ import io.questdb.client.cutlass.qwp.client.QwpManagedHandshakeRefusedException;
 import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryClient;
 import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryConfig;
 import io.questdb.client.cutlass.qwp.client.managed.CoordinatorWatchStateMachine;
+import io.questdb.client.cutlass.qwp.client.managed.LeafCertificateIdentity;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedBinding;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedConnectFencer;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedCursor;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedGrantRef;
@@ -45,30 +47,40 @@ import io.questdb.client.cutlass.qwp.client.managed.ManagedIntentRef;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedProtocolException;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedScope;
 import io.questdb.client.cutlass.qwp.client.managed.StrictMc1Json;
+import io.questdb.client.test.cutlass.qwp.client.managed.ManagedTestPki.CertAndKey;
 import io.questdb.client.test.tools.TestUtils;
 import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.BeforeClass;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManagerFactory;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
+import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -77,19 +89,24 @@ import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Real mutual-TLS RFC 6455 WebSocket integration tests for {@link CoordinatorDiscoveryClient}
@@ -105,6 +122,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
     private static final String NODE_A = "01960000-0000-7000-8000-00000000000a";
     private static final String NODE_B = "01960000-0000-7000-8000-00000000000b";
     private static final char[] PASS = "changeit".toCharArray();
+    private static final Pattern REQUEST_ID = Pattern.compile("\"request_id\":\"([0-9a-f-]{36})\"");
     private static final ManagedScope SCOPE = new ManagedScope(AUTHORITY_ID, "prod", "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     private static final String WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -113,6 +131,9 @@ public class CoordinatorDiscoveryClientMtlsTest {
     private static File pkiDir;
     private static SSLContext serverMtlsContext;
     private static SSLContext untrustedServerContext;
+
+    @Rule
+    public final TemporaryFolder tmp = new TemporaryFolder();
 
     @BeforeClass
     public static void generateEphemeralMtlsPki() throws Exception {
@@ -419,6 +440,631 @@ public class CoordinatorDiscoveryClientMtlsTest {
                     for (int i = 0; i < watchConns.size(); i++) {
                         watchConns.get(i).release();
                     }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testConnectionInFlightKeepsItsCertificateAndIdentityTogether() throws Exception {
+        final RotationPki pki = new RotationPki();
+        final Path dir = tmp.newFolder("in-flight").toPath();
+        pki.write(dir, pki.first);
+        final CountDownLatch firstAccepted = new CountDownLatch(1);
+        final CountDownLatch releaseFirst = new CountDownLatch(1);
+        final AtomicInteger accepted = new AtomicInteger();
+        final RecordingHandler handler = new RecordingHandler();
+        ExecutorService exec = Executors.newSingleThreadExecutor();
+        try (MockDiscoveryServer server = new MockDiscoveryServer(pki.serverContext(), true, handler) {
+            @Override
+            protected void beforeHandshake(SSLSocket sock) {
+                if (accepted.getAndIncrement() == 0) {
+                    firstAccepted.countDown();
+                    try {
+                        releaseFirst.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                    }
+                }
+            }
+        }; final CoordinatorDiscoveryClient client = CoordinatorDiscoveryClient.fromConnectString(connectString(dir, server.port()))) {
+            Future<ManagedDiscoveryClient.LookupResult> inFlight = exec.submit(new Callable<ManagedDiscoveryClient.LookupResult>() {
+                @Override
+                public ManagedDiscoveryClient.LookupResult call() {
+                    return client.lookupFresh(20_000L);
+                }
+            });
+            Assert.assertTrue(firstAccepted.await(5, TimeUnit.SECONDS));
+
+            pki.write(dir, pki.otherIdentity);
+            Assert.assertTrue(client.lookupFresh(5_000L).isActive());
+
+            releaseFirst.countDown();
+            ManagedDiscoveryClient.LookupResult first = inFlight.get(20, TimeUnit.SECONDS);
+            Assert.assertTrue("got " + first, first.isActive());
+            Assert.assertEquals(Arrays.asList("CN=cert-3 Other.test", "CN=cert-1 sender.test"), handler.presented);
+        } finally {
+            releaseFirst.countDown();
+            exec.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testConcurrentConnectionsNeverMixCertificatesDuringRotation() throws Exception {
+        final RotationPki pki = new RotationPki();
+        final Path dir = tmp.newFolder("concurrent-rotation").toPath();
+        pki.write(dir, pki.first);
+        final int threads = 4;
+        final RecordingHandler handler = new RecordingHandler();
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try (MockDiscoveryServer server = new MockDiscoveryServer(pki.serverContext(), true, handler);
+             final CoordinatorDiscoveryClient client = CoordinatorDiscoveryClient.fromConnectString(connectString(dir, server.port()))) {
+            final AtomicBoolean isRotating = new AtomicBoolean(true);
+            List<Future<Void>> lookups = new ArrayList<Future<Void>>();
+            // The server closes each watch after its snapshot, so the watch thread keeps reconnecting too.
+            try (ManagedDiscoveryClient.WatchHandle ignored = client.watch(null, new RecordingWatchListener())) {
+                for (int t = 0; t < threads; t++) {
+                    lookups.add(pool.submit(new Callable<Void>() {
+                        @Override
+                        public Void call() {
+                            do {
+                                // A half-written or mismatched set must never fail a lookup.
+                                ManagedDiscoveryClient.LookupResult res = client.lookupFresh(20_000L);
+                                Assert.assertTrue("got " + res, res.isActive());
+                            } while (isRotating.get());
+                            return null;
+                        }
+                    }));
+                }
+                for (int i = 0; i < 40; i++) {
+                    pki.write(dir, i % 2 == 0 ? pki.otherIdentity : pki.first);
+                    Assert.assertTrue(client.lookupFresh(20_000L).isActive());
+                }
+                isRotating.set(false);
+                for (int i = 0; i < lookups.size(); i++) {
+                    lookups.get(i).get(30, TimeUnit.SECONDS);
+                }
+            }
+            List<String> presented = new ArrayList<String>(handler.presented);
+            Assert.assertTrue(presented.contains("CN=cert-1 sender.test"));
+            Assert.assertTrue(presented.contains("CN=cert-3 Other.test"));
+            presented.removeAll(Arrays.asList("CN=cert-1 sender.test", "CN=cert-3 Other.test"));
+            Assert.assertEquals("a connection mixed two certificates", new ArrayList<String>(), presented);
+
+            pki.write(dir, pki.second);
+            Assert.assertTrue(client.lookupFresh(5_000L).isActive());
+            Assert.assertTrue(handler.presented.contains("CN=cert-2 sender.test"));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testDecodesMessagesAsTheCoordinatorSendsThem() throws Exception {
+        // Copied from the coordinator's docs/fixtures/managed-control/examples.json (the "value" of each record,
+        // which is the wire message), so that the client's own encoder cannot hide a difference.
+        final String requestId = "55555555-5555-4555-8555-555555555555";
+        final String active = "{\"format\":\"mc/1\",\"request_id\":\"55555555-5555-4555-8555-555555555555\",\"outcome\":\"active\","
+                + "\"cursor\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"term\":\"1\",\"leader_id\":\"1\",\"index\":\"20\"},"
+                + "\"binding\":{\"scope\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"cluster\":\"review-only\",\"storage_namespace\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},"
+                + "\"database_id\":\"44444444-4444-4444-8444-444444444444\","
+                + "\"active_intent\":{\"operation_id\":\"initialize-1\",\"intent_digest\":\"ca78ca3562ad8fc91572a6fe6a7b1718591edf8293d8e0b39a682f80a32db06d\"},"
+                + "\"epoch\":\"1\",\"grant\":{\"operation_id\":\"initialize-1\",\"order\":\"1\",\"owner\":{\"node_id\":\"22222222-2222-4222-8222-222222222222\",\"generation\":\"1\"}},"
+                + "\"endpoint_revision\":\"2\",\"qwp_origin\":\"https://node-a.example:9000\",\"tls_identity\":\"node-a.example\"},\"reason\":\"none\"}";
+        final String noActive = "{\"format\":\"mc/1\",\"request_id\":\"55555555-5555-4555-8555-555555555555\",\"outcome\":\"no_active\","
+                + "\"cursor\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"term\":\"1\",\"leader_id\":\"1\",\"index\":\"20\"},"
+                + "\"binding\":null,\"reason\":\"boot_pending\"}";
+        final String unavailable = "{\"format\":\"mc/1\",\"request_id\":\"55555555-5555-4555-8555-555555555555\",\"outcome\":\"unavailable\",\"cursor\":null,\"binding\":null,\"reason\":\"authority_unavailable\"}";
+        final String refused = "{\"format\":\"mc/1\",\"request_id\":\"55555555-5555-4555-8555-555555555555\",\"outcome\":\"refused\",\"cursor\":null,\"binding\":null,\"reason\":\"binding_unverified\"}";
+        final String error = "{\"format\":\"mc/1\",\"request_id\":\"55555555-5555-4555-8555-555555555555\",\"error\":{\"code\":\"authority_unavailable\",\"operation_id\":null,\"retry_after_ms\":1000}}";
+
+        final AtomicReference<String> reply = new AtomicReference<String>();
+        final AtomicReference<String> request = new AtomicReference<String>();
+        ManagedScope scope = new ManagedScope(
+                "11111111-1111-4111-8111-111111111111",
+                "review-only",
+                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        try (MockDiscoveryServer server = new CoordinatorUpgradeServer("", new ServerHandler() {
+            @Override
+            public void handle(ServerSession session) throws IOException {
+                String text = session.readClientTextFrame();
+                String clientRequestId = requestIdOf(text);
+                request.set(text.replace(clientRequestId, requestId));
+                session.sendText(reply.get().replace(requestId, clientRequestId));
+            }
+        }); CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                CoordinatorDiscoveryConfig.builder(scope, clientMtlsContext)
+                        .expectedDatabaseId("44444444-4444-4444-8444-444444444444")
+                        .addEndpoint("wss://127.0.0.1:" + server.port() + "/v1/discovery", "coord-1.internal")
+                        .build())) {
+            reply.set(active);
+            ManagedDiscoveryClient.LookupResult res = client.lookupFresh(5_000L);
+            Assert.assertTrue("got " + res, res.isActive());
+            // The fixture's lookup-request with its keys sorted.
+            Assert.assertEquals(
+                    "{\"format\":\"mc/1\",\"payload\":{\"database_id\":\"44444444-4444-4444-8444-444444444444\","
+                            + "\"scope\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"cluster\":\"review-only\","
+                            + "\"storage_namespace\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}},"
+                            + "\"request_id\":\"55555555-5555-4555-8555-555555555555\"}",
+                    request.get()
+            );
+            assertFixtureCursor(res.cursor(), 20L);
+            ManagedBinding binding = res.binding();
+            Assert.assertEquals(scope, binding.scope());
+            Assert.assertEquals("44444444-4444-4444-8444-444444444444", binding.databaseId());
+            Assert.assertEquals(
+                    new ManagedIntentRef("initialize-1", "ca78ca3562ad8fc91572a6fe6a7b1718591edf8293d8e0b39a682f80a32db06d"),
+                    binding.activeIntent()
+            );
+            Assert.assertEquals(1L, binding.epoch());
+            Assert.assertEquals(
+                    new ManagedGrantRef("initialize-1", 1L, new ManagedIncarnation("22222222-2222-4222-8222-222222222222", 1L)),
+                    binding.grant()
+            );
+            Assert.assertEquals(2L, binding.endpointRevision());
+            Assert.assertEquals("https://node-a.example:9000", binding.qwpOrigin());
+            Assert.assertEquals("node-a.example", binding.parsedHost());
+            Assert.assertEquals(9000, binding.parsedPort());
+            Assert.assertEquals("node-a.example", binding.tlsIdentity());
+
+            reply.set(noActive);
+            res = client.lookupFresh(5_000L);
+            Assert.assertTrue("got " + res, res.isNoActive());
+            Assert.assertEquals("boot_pending", res.reason());
+            assertFixtureCursor(res.cursor(), 20L);
+
+            String[] quorumLoss = {unavailable, error};
+            for (int i = 0; i < quorumLoss.length; i++) {
+                reply.set(quorumLoss[i]);
+                res = client.lookupFresh(5_000L);
+                Assert.assertTrue("got " + res, res.isUnavailable());
+                Assert.assertEquals("authority_unavailable", res.reason());
+                Assert.assertTrue(res.isQuorumUnavailable());
+            }
+
+            reply.set(refused);
+            res = client.lookupFresh(5_000L);
+            Assert.assertTrue("got " + res, res.isRefused());
+            Assert.assertEquals("not_authorized", res.errorCode());
+            Assert.assertEquals("binding_unverified", res.reason());
+        }
+
+        // The fixtures hold no snapshot frame; this one follows DiscoveryWatchSnapshotFrame in managed-ingress/src/dto.rs.
+        final String snapshot = "{\"format\":\"mc/1\",\"request_id\":\"55555555-5555-4555-8555-555555555555\",\"kind\":\"snapshot\","
+                + "\"cursor\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"term\":\"1\",\"leader_id\":\"1\",\"index\":\"19\"},"
+                + "\"projection\":{\"outcome\":\"no_active\",\"reason\":\"boot_pending\"}}";
+        final String[] stream = {
+                // watch-active
+                "{\"kind\":\"event\",\"stream_id\":\"66666666-6666-4666-8666-666666666666\","
+                        + "\"previous_cursor\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"term\":\"1\",\"leader_id\":\"1\",\"index\":\"19\"},"
+                        + "\"cursor\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"term\":\"1\",\"leader_id\":\"1\",\"index\":\"20\"},"
+                        + "\"payload\":{\"outcome\":\"active\",\"binding\":{\"scope\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"cluster\":\"review-only\",\"storage_namespace\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},"
+                        + "\"database_id\":\"44444444-4444-4444-8444-444444444444\","
+                        + "\"active_intent\":{\"operation_id\":\"initialize-1\",\"intent_digest\":\"ca78ca3562ad8fc91572a6fe6a7b1718591edf8293d8e0b39a682f80a32db06d\"},"
+                        + "\"epoch\":\"1\",\"grant\":{\"operation_id\":\"initialize-1\",\"order\":\"1\",\"owner\":{\"node_id\":\"22222222-2222-4222-8222-222222222222\",\"generation\":\"1\"}},"
+                        + "\"endpoint_revision\":\"2\",\"qwp_origin\":\"wss://node-a.example:9000/write/v4\",\"tls_identity\":\"node-a.example\"}}}",
+                // watch-withdrawal
+                "{\"kind\":\"event\",\"stream_id\":\"66666666-6666-4666-8666-666666666666\","
+                        + "\"previous_cursor\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"term\":\"1\",\"leader_id\":\"1\",\"index\":\"20\"},"
+                        + "\"cursor\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"term\":\"1\",\"leader_id\":\"1\",\"index\":\"22\"},"
+                        + "\"payload\":{\"outcome\":\"no_active\",\"reason\":\"stale_incarnation\"}}",
+                // watch-binding-refused
+                "{\"kind\":\"event\",\"stream_id\":\"66666666-6666-4666-8666-666666666666\","
+                        + "\"previous_cursor\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"term\":\"1\",\"leader_id\":\"1\",\"index\":\"22\"},"
+                        + "\"cursor\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"term\":\"1\",\"leader_id\":\"1\",\"index\":\"23\"},"
+                        + "\"payload\":{\"outcome\":\"binding_refused\",\"reason\":\"binding_unverified\"}}",
+                // WatchFrame::ResnapshotRequired in managed-types/src/control.rs
+                "{\"kind\":\"resnapshot_required\",\"reason\":\"authority_unavailable\"}"
+        };
+        final AtomicInteger watchConnections = new AtomicInteger();
+        request.set(null);
+        try (MockDiscoveryServer server = new CoordinatorUpgradeServer("", new ServerHandler() {
+            @Override
+            public void handle(ServerSession session) throws IOException {
+                if (watchConnections.getAndIncrement() > 0) {
+                    return;
+                }
+                String text = session.readClientTextFrame();
+                String clientRequestId = requestIdOf(text);
+                request.set(text.replace(clientRequestId, requestId));
+                session.sendText(snapshot.replace(requestId, clientRequestId));
+                for (int i = 0; i < stream.length; i++) {
+                    session.sendText(stream[i]);
+                }
+            }
+        }); CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                CoordinatorDiscoveryConfig.builder(scope, clientMtlsContext)
+                        .expectedDatabaseId("44444444-4444-4444-8444-444444444444")
+                        .addEndpoint("wss://127.0.0.1:" + server.port() + "/v1/discovery", "coord-1.internal")
+                        .build())) {
+            RecordingWatchListener listener = new RecordingWatchListener();
+            try (ManagedDiscoveryClient.WatchHandle ignored = client.watch(null, listener)) {
+                String[] expected = {
+                        "19 NO_ACTIVE boot_pending",
+                        "20 ACTIVE wss://node-a.example:9000/write/v4",
+                        "22 NO_ACTIVE stale_incarnation",
+                        "23 BINDING_REFUSED binding_unverified",
+                        "resnapshot authority_unavailable"
+                };
+                for (int i = 0; i < expected.length; i++) {
+                    Assert.assertEquals(expected[i], listener.events.poll(10, TimeUnit.SECONDS));
+                }
+            }
+            // WatchSubscribePayload in managed-ingress/src/dto.rs: a lookup plus resume_after.
+            Assert.assertEquals(
+                    "{\"format\":\"mc/1\",\"payload\":{\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"resume_after\":null,"
+                            + "\"scope\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"cluster\":\"review-only\","
+                            + "\"storage_namespace\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}},"
+                            + "\"request_id\":\"55555555-5555-4555-8555-555555555555\"}",
+                    request.get()
+            );
+        }
+    }
+
+    @Test
+    public void testForeignOrDuplicateAuthorityHeaderIsRefused() throws Exception {
+        String own = "X-QuestDB-Authority: " + AUTHORITY_ID + "\r\n";
+        String foreign = "X-QuestDB-Authority: 01960000-0000-7000-8000-ffffffffffff\r\n";
+        String[] refused = {foreign, "x-questdb-authority: \r\n", own + own, own + foreign, foreign + own};
+        // The coordinator sends no such header, so its absence must be accepted.
+        String[] accepted = {"", own};
+
+        for (int i = 0; i < refused.length + accepted.length; i++) {
+            boolean isRefused = i < refused.length;
+            String headers = isRefused ? refused[i] : accepted[i - refused.length];
+            final AtomicInteger requests = new AtomicInteger();
+            final CountDownLatch thirdConnection = new CountDownLatch(3);
+            // Answers every request it gets with an active primary: only the header check can stop the client.
+            try (MockDiscoveryServer server = new CoordinatorUpgradeServer(headers, new ServerHandler() {
+                @Override
+                public void handle(ServerSession session) throws IOException {
+                    thirdConnection.countDown();
+                    String text = session.readClientTextFrame();
+                    requests.incrementAndGet();
+                    ManagedBinding binding = bindingFor(NODE_A, 1L, 1L, 9443);
+                    if (text.contains("resume_after")) {
+                        session.sendText(snapshotFrameJson(requestIdOf(text), cursor(1L, 5L), activeProjectionMap(binding)));
+                    } else {
+                        session.sendText(lookupReplyJson(requestIdOf(text), "active", cursor(1L, 5L), binding, "none"));
+                    }
+                }
+            }); CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                    singleEndpointConfig(server.port(), "coord-1.internal", 5_000L))) {
+                ManagedDiscoveryClient.LookupResult res = client.lookupFresh(5_000L);
+                if (isRefused) {
+                    Assert.assertTrue(headers + " got " + res, res.isUnavailable());
+                    Assert.assertEquals(
+                            "coordinator 127.0.0.1:" + server.port() + " broke the discovery protocol: X-QuestDB-Authority header mismatch",
+                            res.failure()
+                    );
+                    Assert.assertEquals(
+                            ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
+                            ((ManagedProtocolException) res.failureCause()).getKind()
+                    );
+                } else {
+                    Assert.assertTrue(headers + " got " + res, res.isActive());
+                }
+
+                RecordingWatchListener listener = new RecordingWatchListener();
+                try (ManagedDiscoveryClient.WatchHandle ignored = client.watch(null, listener)) {
+                    if (isRefused) {
+                        // The lookup used one connection; the watch's second one means it gave up on its first.
+                        Assert.assertTrue(thirdConnection.await(10, TimeUnit.SECONDS));
+                        Assert.assertEquals(headers, 0, requests.get());
+                        Assert.assertNull(headers, listener.events.peek());
+                    } else {
+                        Assert.assertEquals("5 ACTIVE wss://127.0.0.1:9443", listener.events.poll(10, TimeUnit.SECONDS));
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testLookupFailureNamesCoordinatorAndCause() throws Exception {
+        final QwpManagedDiscoveryUnavailableException.Reason failed = QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED;
+        final QwpManagedDiscoveryUnavailableException.Reason quorum = QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE;
+        final QwpManagedDiscoveryUnavailableException.Reason refused = QwpManagedDiscoveryUnavailableException.Reason.REFUSED;
+        final String noFallback = "; refusing cached fallback";
+
+        // Closed port.
+        int closedPort;
+        try (ServerSocket ss = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            closedPort = ss.getLocalPort();
+        }
+        assertLookupFails(singleEndpointConfig(closedPort, "coord-1.internal", 5_000L), 5_000L, failed, "authority_unavailable",
+                "managed discovery failed: coordinator 127.0.0.1:" + closedPort + " could not be reached: ", ConnectException.class);
+
+        // Mistyped host name.
+        assertLookupFails(
+                CoordinatorDiscoveryConfig.builder(SCOPE, clientMtlsContext)
+                        .addEndpoint("wss://no-such-host.invalid:9012/v1/discovery").build(),
+                5_000L, failed, "authority_unavailable",
+                "managed discovery failed: coordinator no-such-host.invalid:9012 could not be reached: unknown host no-such-host.invalid"
+                        + noFallback, UnknownHostException.class);
+
+        // Coordinator certificate from a CA that tls_roots does not hold.
+        try (MockDiscoveryServer rogue = new MockDiscoveryServer(untrustedServerContext, false, null)) {
+            assertLookupFails(singleEndpointConfig(rogue.port(), "coord-1.internal", 5_000L), 5_000L, failed, "authority_unavailable",
+                    "managed discovery failed: coordinator 127.0.0.1:" + rogue.port() + " failed the TLS handshake: ", SSLException.class);
+        }
+
+        try (MockDiscoveryServer server = new MockDiscoveryServer(serverMtlsContext, true, null)) {
+            // Coordinator certificate for another host.
+            assertLookupFails(singleEndpointConfig(server.port(), "wrong-coord.internal", 5_000L), 5_000L, failed, "authority_unavailable",
+                    "managed discovery failed: coordinator 127.0.0.1:" + server.port()
+                            + " failed the TLS handshake: server certificate SAN did not match expected identity 'wrong-coord.internal'"
+                            + noFallback, IOException.class);
+        }
+
+        // Client certificate from a CA the coordinator does not trust. The rejection arrives as an alert, or as a
+        // bare disconnect when the coordinator's socket is gone before the client has read it.
+        RotationPki pki = new RotationPki();
+        CertAndKey alien = ManagedTestPki.issueLeaf(
+                ManagedTestPki.createCa("other-ca"), "alien", new String[]{"sender.test"}, null, null);
+        SSLContext alienContext = LeafCertificateIdentity.buildMtlsSslContext(
+                Collections.singletonList(pki.ca.cert), Collections.singletonList(alien.cert), alien.privateKey);
+        try (MockDiscoveryServer server = new MockDiscoveryServer(pki.serverContext(), true, null)) {
+            QwpManagedDiscoveryUnavailableException e = assertLookupFails(
+                    CoordinatorDiscoveryConfig.builder(SCOPE, alienContext)
+                            .addEndpoint("wss://127.0.0.1:" + server.port() + "/v1/discovery").build(),
+                    5_000L, failed, "authority_unavailable",
+                    "managed discovery failed: coordinator 127.0.0.1:" + server.port() + ' ', IOException.class);
+            Assert.assertTrue(e.getMessage(), e.getMessage().contains(
+                    e.getMessage().contains("Received fatal alert")
+                            ? " rejected the client certificate: "
+                            : " closed the connection without an answer, it may have rejected the client certificate: "));
+        }
+
+        // Disconnect instead of an upgrade response.
+        assertLookupFails("", null, 5_000L, failed, "authority_unavailable",
+                "managed discovery failed: coordinator {} closed the connection without an answer, it may have rejected the client"
+                        + " certificate: EOF before end of HTTP upgrade response headers" + noFallback, EOFException.class);
+
+        // HTTP refusals. Only an authority_unavailable code says the quorum is gone.
+        assertLookupFails("HTTP/1.1 503 X\r\nContent-Length: 0\r\n\r\n", null, 5_000L, failed, "authority_unavailable",
+                "managed discovery failed: coordinator {} answered: HTTP upgrade refused with status 503" + noFallback, IOException.class);
+        assertLookupFails(httpError(503, "authority_unavailable"), null, 5_000L, quorum, "authority_unavailable",
+                "managed discovery quorum unavailable (authority_unavailable): coordinator {} answered: HTTP upgrade refused with"
+                        + " status 503 (authority_unavailable)" + noFallback, IOException.class);
+        assertLookupFails(httpError(503, "persistence_uncertain"), null, 5_000L, failed, "persistence_uncertain",
+                "managed discovery failed: coordinator {} answered: HTTP upgrade refused with status 503 (persistence_uncertain)"
+                        + noFallback, IOException.class);
+        assertLookupFails("HTTP/1.1 429 X\r\nContent-Length: 0\r\n\r\n", null, 5_000L, failed, "capacity_exhausted",
+                "managed discovery failed: coordinator {} answered: HTTP upgrade refused with status 429" + noFallback, IOException.class);
+        assertLookupFails(httpError(403, "not_authorized"), null, 5_000L, refused, "not_authorized",
+                "managed discovery refused (not_authorized): coordinator {} answered: HTTP upgrade refused with status 403"
+                        + " (not_authorized)", IOException.class);
+        assertLookupFails("HTTP/1.1 302 X\r\nLocation: wss://other.test/\r\nContent-Length: 0\r\n\r\n", null, 5_000L, refused, "not_authorized",
+                "managed discovery refused (not_authorized): coordinator {} redirected: coordinator discovery endpoint attempted"
+                        + " HTTP redirect (302)", ManagedProtocolException.class);
+
+        // Answers and disconnects after the upgrade; "$ID" stands for the client's request id.
+        assertLookupFails(null, replyWith(null), 5_000L, failed, "authority_unavailable",
+                "managed discovery failed: coordinator {} dropped the connection before answering: EOF reading WebSocket frame"
+                        + noFallback, EOFException.class);
+        assertLookupFails(null, replyWith("{}"), 5_000L, failed, "authority_unavailable",
+                "managed discovery failed: coordinator {} broke the discovery protocol: ", ManagedProtocolException.class);
+        assertLookupFails(null, replyWith(lookupReplyJson("$ID", "unavailable", null, null, "authority_unavailable")), 5_000L,
+                quorum, "authority_unavailable",
+                "managed discovery quorum unavailable (authority_unavailable): coordinator {} replied authority_unavailable" + noFallback, null);
+        assertLookupFails(null, replyWith(wireErrorReplyJson("$ID", "capacity_exhausted")), 5_000L, failed, "capacity_exhausted",
+                "managed discovery failed: coordinator {} replied capacity_exhausted" + noFallback, null);
+        assertLookupFails(null, replyWith(lookupReplyJson("$ID", "refused", null, null, "binding_unverified")), 5_000L,
+                refused, "not_authorized",
+                "managed discovery refused (not_authorized): coordinator {} replied binding_unverified", null);
+        final byte[][] closePayloads = {{0x03, (byte) 0xF0}, {}};
+        String[] closeSuffixes = {" (close code 1008)", ""};
+        for (int i = 0; i < closePayloads.length; i++) {
+            final byte[] payload = closePayloads[i];
+            assertLookupFails(null, new ServerHandler() {
+                @Override
+                public void handle(ServerSession session) throws IOException {
+                    session.readClientTextFrame();
+                    session.sendFrame(0x8, payload);
+                }
+            }, 5_000L, failed, "authority_unavailable",
+                    "managed discovery failed: coordinator {} closed the connection before answering" + closeSuffixes[i] + noFallback, null);
+        }
+
+        // Silence instead of the TLS handshake, of the upgrade response and of the reply.
+        try (ServerSocket silent = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
+            assertLookupFails(singleEndpointConfig(silent.getLocalPort(), "coord-1.internal", 5_000L), 300L, failed, "request_timeout",
+                    "managed discovery failed: coordinator 127.0.0.1:" + silent.getLocalPort() + " timed out: ",
+                    SocketTimeoutException.class);
+        }
+        final CountDownLatch release = new CountDownLatch(1);
+        try (MockDiscoveryServer silent = new MockDiscoveryServer(serverMtlsContext, true, null) {
+            @Override
+            protected void writeRawUpgradeResponse(OutputStream out, String accept) {
+                awaitQuietly(release);
+            }
+        }) {
+            assertLookupFails(singleEndpointConfig(silent.port(), "coord-1.internal", 5_000L), 1_500L, failed, "request_timeout",
+                    "managed discovery failed: coordinator 127.0.0.1:" + silent.port() + " timed out: ", SocketTimeoutException.class);
+            assertLookupFails(null, new ServerHandler() {
+                @Override
+                public void handle(ServerSession session) {
+                    awaitQuietly(release);
+                }
+            }, 1_500L, failed, "request_timeout",
+                    "managed discovery failed: coordinator {} did not answer the lookup in time" + noFallback, null);
+        } finally {
+            release.countDown();
+        }
+
+        // The message names the last coordinator tried.
+        try (MockDiscoveryServer noQuorum = new MockDiscoveryServer(serverMtlsContext, true,
+                replyWith(lookupReplyJson("$ID", "unavailable", null, null, "authority_unavailable")))) {
+            assertLookupFails(
+                    CoordinatorDiscoveryConfig.builder(SCOPE, clientMtlsContext)
+                            .addEndpoint("wss://127.0.0.1:" + noQuorum.port() + "/v1/discovery", "coord-1.internal")
+                            .addEndpoint("wss://127.0.0.1:" + closedPort + "/v1/discovery", "coord-1.internal").build(),
+                    5_000L, failed, "authority_unavailable",
+                    "managed discovery failed: coordinator 127.0.0.1:" + closedPort + " could not be reached: ", ConnectException.class);
+            assertLookupFails(
+                    CoordinatorDiscoveryConfig.builder(SCOPE, clientMtlsContext)
+                            .addEndpoint("wss://127.0.0.1:" + closedPort + "/v1/discovery", "coord-1.internal")
+                            .addEndpoint("wss://127.0.0.1:" + noQuorum.port() + "/v1/discovery", "coord-1.internal").build(),
+                    5_000L, quorum, "authority_unavailable",
+                    "managed discovery quorum unavailable (authority_unavailable): coordinator 127.0.0.1:" + noQuorum.port()
+                            + " replied authority_unavailable" + noFallback, null);
+        }
+
+        // A budget that the first coordinator uses up still names it.
+        try (ServerSocket silent = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
+             MockDiscoveryServer untouched = new MockDiscoveryServer(serverMtlsContext, true, null)) {
+            assertLookupFails(
+                    CoordinatorDiscoveryConfig.builder(SCOPE, clientMtlsContext)
+                            .addEndpoint("wss://127.0.0.1:" + silent.getLocalPort() + "/v1/discovery", "coord-1.internal")
+                            .addEndpoint("wss://127.0.0.1:" + untouched.port() + "/v1/discovery", "coord-1.internal").build(),
+                    1L, failed, "request_timeout",
+                    "managed discovery failed: coordinator 127.0.0.1:" + silent.getLocalPort() + ' ', null, false);
+        }
+
+        // A closed client.
+        CoordinatorDiscoveryClient closedClient = new CoordinatorDiscoveryClient(
+                singleEndpointConfig(closedPort, "coord-1.internal", 5_000L));
+        closedClient.close();
+        assertUnavailable(closedClient.lookupFresh(5_000L), failed, "client_closed",
+                "managed discovery unavailable (client_closed)" + noFallback, null, true);
+    }
+
+    @Test
+    public void testRotatedCertificateIsPresentedWithoutRestart() throws Exception {
+        RotationPki pki = new RotationPki();
+        Path dir = tmp.newFolder("rotation").toPath();
+        pki.write(dir, pki.first);
+        RecordingHandler handler = new RecordingHandler();
+        try (MockDiscoveryServer server = new MockDiscoveryServer(pki.serverContext(), true, handler);
+             CoordinatorDiscoveryClient client = CoordinatorDiscoveryClient.fromConnectString(connectString(dir, server.port()));
+             CoordinatorDiscoveryClient pinned = CoordinatorDiscoveryClient.fromConnectString(
+                     connectString(dir, server.port()) + "identity=sender.test;")) {
+            Assert.assertEquals("CN=cert-1 sender.test", lookupAndGetPresented(client, handler));
+
+            // The same bytes, even in new files, keep the TLS session: a resumed session keeps its creation time.
+            pki.write(dir, pki.first);
+            Assert.assertEquals("CN=cert-1 sender.test", lookupAndGetPresented(client, handler));
+            Assert.assertEquals(handler.sessionCreationTimes.get(0), handler.sessionCreationTimes.get(1));
+
+            pki.write(dir, pki.second);
+            Assert.assertEquals("CN=cert-2 sender.test", lookupAndGetPresented(client, handler));
+            Assert.assertEquals("CN=cert-2 sender.test", lookupAndGetPresented(pinned, handler));
+            Assert.assertEquals("sender.test", client.resolvedIdentity());
+
+            // A certificate for another identity: followed, unless the connect string names the identity.
+            pki.write(dir, pki.otherIdentity);
+            Assert.assertEquals("CN=cert-3 Other.test", lookupAndGetPresented(client, handler));
+            Assert.assertEquals("Other.test", client.resolvedIdentity());
+            Assert.assertEquals("CN=cert-2 sender.test", lookupAndGetPresented(pinned, handler));
+            Assert.assertEquals("sender.test", pinned.resolvedIdentity());
+            pki.write(dir, pki.first);
+            Assert.assertEquals("CN=cert-1 sender.test", lookupAndGetPresented(pinned, handler));
+        }
+    }
+
+    @Test
+    public void testRotatedCertificateIsPresentedWhenWatchReattaches() throws Exception {
+        RotationPki pki = new RotationPki();
+        Path dir = tmp.newFolder("watch-rotation").toPath();
+        pki.write(dir, pki.first);
+        final RecordingHandler handler = new RecordingHandler();
+        final CountDownLatch dropFirst = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final AtomicInteger connections = new AtomicInteger();
+        try (MockDiscoveryServer server = new MockDiscoveryServer(pki.serverContext(), true, new ServerHandler() {
+            @Override
+            public void handle(ServerSession session) throws IOException {
+                boolean isFirst = connections.getAndIncrement() == 0;
+                handler.handle(session);
+                awaitQuietly(isFirst ? dropFirst : release);
+            }
+        }); CoordinatorDiscoveryClient client = CoordinatorDiscoveryClient.fromConnectString(connectString(dir, server.port()))) {
+            RecordingWatchListener listener = new RecordingWatchListener();
+            try (ManagedDiscoveryClient.WatchHandle ignored = client.watch(null, listener)) {
+                Assert.assertEquals("5 ACTIVE wss://127.0.0.1:9443", listener.events.poll(10, TimeUnit.SECONDS));
+                pki.write(dir, pki.otherIdentity);
+                dropFirst.countDown();
+                Assert.assertEquals("resnapshot watch_disconnected", listener.events.poll(10, TimeUnit.SECONDS));
+                Assert.assertEquals("5 ACTIVE wss://127.0.0.1:9443", listener.events.poll(10, TimeUnit.SECONDS));
+                Assert.assertEquals(Arrays.asList("CN=cert-1 sender.test", "CN=cert-3 Other.test"), handler.presented);
+            }
+        } finally {
+            dropFirst.countDown();
+            release.countDown();
+        }
+    }
+
+    @Test
+    public void testRotatedRootsAreTrustedWithoutRestart() throws Exception {
+        RotationPki pki = new RotationPki();
+        Path dir = tmp.newFolder("roots-rotation").toPath();
+        pki.write(dir, pki.first);
+        CertAndKey newCa = ManagedTestPki.createCa("new-coordinator-ca");
+        CertAndKey newServerLeaf = ManagedTestPki.issueLeaf(newCa, "coord", null, null, new String[]{"127.0.0.1"});
+        RecordingHandler handler = new RecordingHandler();
+        try (MockDiscoveryServer server = new MockDiscoveryServer(
+                TestC5DiscoveryServer.buildServerSslContext(newServerLeaf, pki.ca), true, handler);
+             CoordinatorDiscoveryClient client = CoordinatorDiscoveryClient.fromConnectString(connectString(dir, server.port()))) {
+            ManagedDiscoveryClient.LookupResult untrusted = client.lookupFresh(5_000L);
+            Assert.assertTrue("got " + untrusted, untrusted.isUnavailable());
+            Assert.assertTrue(untrusted.failure(), untrusted.failure().contains(" failed the TLS handshake: "));
+
+            newCa.writeCert(dir, "ca.pem");
+            Assert.assertEquals("CN=cert-1 sender.test", lookupAndGetPresented(client, handler));
+        }
+    }
+
+    @Test
+    public void testUnusableFilesKeepTheLastGoodCertificateUntilFixed() throws Exception {
+        final RotationPki pki = new RotationPki();
+        final CertAndKey next = pki.second;
+        final CertAndKey noSan = ManagedTestPki.issueLeaf(pki.ca, "no-san", null, null, null);
+        final CertAndKey twoSans = ManagedTestPki.issueLeaf(pki.ca, "two-sans", new String[]{"a.test", "b.test"}, null, null);
+        final String nextChain = next.certPem() + pki.ca.certPem();
+
+        // Columns: what is wrong, then the new content of ca.pem, client.pem and client.key.
+        // "" empties a file, null deletes it, and KEEP leaves it as it was.
+        final String keep = "KEEP";
+        String[][] cases = {
+                {"certificate rotated before its key", keep, next.certPem(), keep},
+                {"key rotated before its certificate", keep, keep, next.keyPem()},
+                {"certificate missing", keep, null, next.keyPem()},
+                {"certificate empty", keep, "", next.keyPem()},
+                {"certificate truncated", keep, half(next.certPem()), next.keyPem()},
+                {"chain truncated in its second certificate", keep,
+                        nextChain.substring(0, next.certPem().length() + pki.ca.certPem().length() / 2), next.keyPem()},
+                {"chain truncated in its last line", keep, nextChain.trim().substring(0, nextChain.trim().length() - 9), next.keyPem()},
+                {"key missing", keep, next.certPem(), null},
+                {"key empty", keep, next.certPem(), ""},
+                {"key truncated", keep, next.certPem(), half(next.keyPem())},
+                {"roots missing", null, next.certPem(), next.keyPem()},
+                {"roots empty", "", next.certPem(), next.keyPem()},
+                {"roots truncated", half(pki.ca.certPem()), next.certPem(), next.keyPem()},
+                {"certificate without an identity", keep, noSan.certPem(), noSan.keyPem()},
+                {"certificate with two identities", keep, twoSans.certPem(), twoSans.keyPem()},
+        };
+        RecordingHandler handler = new RecordingHandler();
+        try (MockDiscoveryServer server = new MockDiscoveryServer(pki.serverContext(), true, handler)) {
+            for (int i = 0; i < cases.length; i++) {
+                String name = cases[i][0];
+                Path dir = tmp.newFolder("unusable-" + i).toPath();
+                pki.write(dir, pki.first);
+                try (CoordinatorDiscoveryClient client = CoordinatorDiscoveryClient.fromConnectString(connectString(dir, server.port()))) {
+                    String[] files = {"ca.pem", "client.pem", "client.key"};
+                    for (int f = 0; f < files.length; f++) {
+                        String content = cases[i][f + 1];
+                        if (content == null) {
+                            Files.delete(dir.resolve(files[f]));
+                        } else if (!keep.equals(content)) {
+                            ManagedTestPki.writePem(dir, files[f], content);
+                        }
+                    }
+                    Assert.assertEquals(name, "CN=cert-1 sender.test", lookupAndGetPresented(client, handler));
+                    Assert.assertEquals(name, "sender.test", client.resolvedIdentity());
+
+                    pki.write(dir, next);
+                    Assert.assertEquals(name, "CN=cert-2 sender.test", lookupAndGetPresented(client, handler));
                 }
             }
         }
@@ -2322,6 +2968,157 @@ public class CoordinatorDiscoveryClientMtlsTest {
         return StrictMc1Json.encodeCanonical(env);
     }
 
+    private static void assertFixtureCursor(ManagedCursor cursor, long index) {
+        Assert.assertEquals("11111111-1111-4111-8111-111111111111", cursor.authorityId());
+        Assert.assertEquals("44444444-4444-4444-8444-444444444444", cursor.databaseId());
+        Assert.assertEquals(1L, cursor.term());
+        Assert.assertEquals(1L, cursor.leaderId());
+        Assert.assertEquals(index, cursor.index());
+    }
+
+    /**
+     * Runs a lookup against a server that answers with {@code upgradeResponse}, or, when that is {@code null},
+     * upgrades and runs {@code handler}. {@code {}} in {@code expectedMessage} stands for the server's address.
+     */
+    private static void assertLookupFails(
+            final String upgradeResponse,
+            ServerHandler handler,
+            long timeoutMs,
+            QwpManagedDiscoveryUnavailableException.Reason reason,
+            String code,
+            String expectedMessage,
+            Class<? extends Throwable> cause
+    ) throws Exception {
+        try (MockDiscoveryServer server = new MockDiscoveryServer(serverMtlsContext, true, handler) {
+            @Override
+            protected void writeRawUpgradeResponse(OutputStream out, String accept) throws IOException {
+                if (upgradeResponse == null) {
+                    super.writeRawUpgradeResponse(out, accept);
+                } else {
+                    out.write(upgradeResponse.getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                }
+            }
+        }) {
+            assertLookupFails(singleEndpointConfig(server.port(), "coord-1.internal", 5_000L), timeoutMs, reason, code,
+                    expectedMessage.replace("{}", "127.0.0.1:" + server.port()), cause);
+        }
+    }
+
+    private static QwpManagedDiscoveryUnavailableException assertLookupFails(
+            CoordinatorDiscoveryConfig config,
+            long timeoutMs,
+            QwpManagedDiscoveryUnavailableException.Reason reason,
+            String code,
+            String expectedMessage,
+            Class<? extends Throwable> cause
+    ) {
+        return assertLookupFails(config, timeoutMs, reason, code, expectedMessage, cause, true);
+    }
+
+    private static QwpManagedDiscoveryUnavailableException assertLookupFails(
+            CoordinatorDiscoveryConfig config,
+            long timeoutMs,
+            QwpManagedDiscoveryUnavailableException.Reason reason,
+            String code,
+            String expectedMessage,
+            Class<? extends Throwable> cause,
+            boolean isCauseChecked
+    ) {
+        try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(config)) {
+            return assertUnavailable(client.lookupFresh(timeoutMs), reason, code, expectedMessage, cause, isCauseChecked);
+        }
+    }
+
+    private static QwpManagedDiscoveryUnavailableException assertUnavailable(
+            ManagedDiscoveryClient.LookupResult lookup,
+            QwpManagedDiscoveryUnavailableException.Reason reason,
+            String code,
+            String expectedMessage,
+            Class<? extends Throwable> cause,
+            boolean isCauseChecked
+    ) {
+        try {
+            new ManagedConnectFencer().beginConnect(lookup);
+        } catch (QwpManagedDiscoveryUnavailableException e) {
+            // Messages that end in the JDK's own text are given up to that point.
+            Assert.assertTrue("expected: " + expectedMessage + ", got: " + e.getMessage(), e.getMessage().startsWith(expectedMessage));
+            Assert.assertEquals(e.getMessage(), reason, e.getReason());
+            Assert.assertEquals(e.getMessage(), code, e.getCode());
+            boolean isRefused = reason == QwpManagedDiscoveryUnavailableException.Reason.REFUSED;
+            Assert.assertEquals(e.getMessage(), isRefused, e.isRefused());
+            Assert.assertEquals(
+                    e.getMessage(),
+                    isRefused ? ConnectionHealth.FailureClass.AUTH_REJECTED : ConnectionHealth.FailureClass.TRANSPORT,
+                    QwpConnectionHealthTracker.classify(e, 1_000L).getFailureClass()
+            );
+            if (isCauseChecked) {
+                Throwable t = e.getCause();
+                if (cause == null) {
+                    Assert.assertNull(e.getMessage(), t);
+                } else {
+                    while (t != null && !cause.isInstance(t)) {
+                        t = t.getCause();
+                    }
+                    Assert.assertNotNull("no " + cause + " behind: " + e, t);
+                }
+            }
+            return e;
+        }
+        Assert.fail("lookup must not authorize a connect: " + lookup);
+        return null;
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            latch.await(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static String connectString(Path dir, int port) {
+        return "wss::addr=127.0.0.1:" + port + ";cluster=prod;authority=" + AUTHORITY_ID
+                + ";tls_roots=" + dir.resolve("ca.pem")
+                + ";tls_cert=" + dir.resolve("client.pem")
+                + ";tls_key=" + dir.resolve("client.key") + ";";
+    }
+
+    private static String half(String text) {
+        return text.substring(0, text.length() / 2);
+    }
+
+    private static String httpError(int status, String code) {
+        String body = wireErrorReplyJson(null, code);
+        return "HTTP/1.1 " + status + " X\r\nContent-Length: " + body.length() + "\r\n\r\n" + body;
+    }
+
+    private static String lookupAndGetPresented(CoordinatorDiscoveryClient client, RecordingHandler handler) {
+        int before = handler.presented.size();
+        ManagedDiscoveryClient.LookupResult res = client.lookupFresh(5_000L);
+        Assert.assertTrue("got " + res, res.isActive());
+        Assert.assertEquals(before + 1, handler.presented.size());
+        return handler.presented.get(before);
+    }
+
+    private static ServerHandler replyWith(final String reply) {
+        return new ServerHandler() {
+            @Override
+            public void handle(ServerSession session) throws IOException {
+                String requestId = requestIdOf(session.readClientTextFrame());
+                if (reply != null) {
+                    session.sendText(reply.replace("$ID", requestId));
+                }
+            }
+        };
+    }
+
+    private static String requestIdOf(String request) {
+        Matcher m = REQUEST_ID.matcher(request);
+        Assert.assertTrue(request, m.find());
+        return m.group(1);
+    }
+
     private static void assertUpgradeStatusOutcome(
             final int status,
             final String errorCode,
@@ -2511,6 +3308,31 @@ public class CoordinatorDiscoveryClientMtlsTest {
         return StrictMc1Json.encodeCanonical(m);
     }
 
+    /**
+     * Upgrades with the headers the coordinator sends (write_ws_upgrade_response in managed-ingress/src/http.rs)
+     * plus {@code extraHeaders}.
+     */
+    private static final class CoordinatorUpgradeServer extends MockDiscoveryServer {
+        private final String extraHeaders;
+
+        private CoordinatorUpgradeServer(String extraHeaders, ServerHandler handler) throws IOException {
+            super(serverMtlsContext, true, handler);
+            this.extraHeaders = extraHeaders;
+        }
+
+        @Override
+        protected void writeRawUpgradeResponse(OutputStream out, String accept) throws IOException {
+            String resp = "HTTP/1.1 101 Switching Protocols\r\n"
+                    + "Upgrade: websocket\r\n"
+                    + "Connection: Upgrade\r\n"
+                    + "Sec-WebSocket-Accept: " + accept + "\r\n"
+                    + extraHeaders
+                    + "Cache-Control: no-store\r\n\r\n";
+            out.write(resp.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+        }
+    }
+
     private interface ServerHandler {
         void handle(ServerSession session) throws IOException;
     }
@@ -2651,6 +3473,68 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 }
             }
             return map;
+        }
+    }
+
+    /**
+     * Answers every lookup and watch with the same primary and records what each connection presented.
+     */
+    private static final class RecordingHandler implements ServerHandler {
+        private final List<String> presented = new CopyOnWriteArrayList<String>();
+        private final List<Long> sessionCreationTimes = new CopyOnWriteArrayList<Long>();
+
+        @Override
+        public void handle(ServerSession session) throws IOException {
+            String request = session.readClientTextFrame();
+            sessionCreationTimes.add(session.socket.getSession().getCreationTime());
+            presented.add(session.peerClientDn + ' ' + session.headers.get("x-questdb-identity"));
+            ManagedBinding binding = bindingFor(NODE_A, 1L, 1L, 9443);
+            session.sendText(request.contains("resume_after")
+                    ? snapshotFrameJson(requestIdOf(request), cursor(1L, 5L), activeProjectionMap(binding))
+                    : lookupReplyJson(requestIdOf(request), "active", cursor(1L, 5L), binding, "none"));
+        }
+    }
+
+    private static final class RecordingWatchListener implements ManagedDiscoveryClient.WatchListener {
+        private final BlockingQueue<String> events = new LinkedBlockingQueue<String>();
+
+        @Override
+        public void onProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
+            events.add(cursor.index() + " " + projection.kind() + ' '
+                    + (projection.binding() != null ? projection.binding().qwpOrigin() : projection.reason()));
+        }
+
+        @Override
+        public void onResnapshotRequired(String reason) {
+            events.add("resnapshot " + reason);
+        }
+    }
+
+    /**
+     * One CA for both sides, a coordinator certificate and three client certificates to rotate between.
+     */
+    private static final class RotationPki {
+        private final CertAndKey ca = ManagedTestPki.createCa("rotation-ca");
+        private final CertAndKey first = client("cert-1", "sender.test");
+        private final CertAndKey otherIdentity = client("cert-3", "Other.test");
+        private final CertAndKey second = client("cert-2", "sender.test");
+        private final CertAndKey server = ManagedTestPki.issueLeaf(ca, "coord", null, null, new String[]{"127.0.0.1"});
+
+        private RotationPki() throws GeneralSecurityException {
+        }
+
+        private CertAndKey client(String commonName, String dnsSan) throws GeneralSecurityException {
+            return ManagedTestPki.issueLeaf(ca, commonName, new String[]{dnsSan}, null, null);
+        }
+
+        private SSLContext serverContext() throws Exception {
+            return TestC5DiscoveryServer.buildServerSslContext(server, ca);
+        }
+
+        private void write(Path dir, CertAndKey client) throws IOException {
+            ca.writeCert(dir, "ca.pem");
+            client.writeCert(dir, "client.pem");
+            client.writeKey(dir, "client.key");
         }
     }
 

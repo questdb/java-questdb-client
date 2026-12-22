@@ -1678,10 +1678,19 @@ public class QwpWebSocketSender implements Sender {
             ManagedDiscoveryClient discoveryClient,
             long lookupTimeoutMs
     ) {
+        return createManagedForTesting(discoveryClient, lookupTimeoutMs, null);
+    }
+
+    @TestOnly
+    public static QwpWebSocketSender createManagedForTesting(
+            ManagedDiscoveryClient discoveryClient,
+            long lookupTimeoutMs,
+            @Nullable Supplier<String> authorizationHeaderSupplier
+    ) {
         QwpWebSocketSender sender = new QwpWebSocketSender(
                 Collections.emptyList(), null,
                 DEFAULT_AUTO_FLUSH_ROWS, DEFAULT_AUTO_FLUSH_BYTES, DEFAULT_AUTO_FLUSH_INTERVAL_NANOS,
-                null,
+                authorizationHeaderSupplier,
                 true
         );
         sender.managedDiscoveryClient = discoveryClient;
@@ -4770,27 +4779,33 @@ public class QwpWebSocketSender implements Sender {
                 throw new LineSenderException(ctx.abortMessage());
             }
         }
-        ManagedDiscoveryClient.LookupResult lookup;
+        // No endpoint until a lookup names the primary.
+        String host = null;
+        int port = SenderConnectionEvent.NO_PORT;
+        long attemptNumber = SenderConnectionEvent.NO_ATTEMPT_NUMBER;
+        boolean isEndpointAttempted = false;
+        ManagedConnectFencer.ConnectAttempt attempt = null;
         try {
-            lookup = managedDiscoveryClient.lookupFresh(managedLookupTimeoutMs);
-        } finally {
-            if (cancellation != null) {
-                cancellation.clearCancelAction();
-                cancellation.clearCredentialPull();
+            ManagedDiscoveryClient.LookupResult lookup;
+            try {
+                lookup = managedDiscoveryClient.lookupFresh(managedLookupTimeoutMs);
+            } finally {
+                if (cancellation != null) {
+                    cancellation.clearCancelAction();
+                    cancellation.clearCredentialPull();
+                }
             }
-        }
 
-        ManagedConnectFencer.ConnectAttempt attempt = managedConnectFencer.beginConnect(lookup);
-        ManagedBinding binding = attempt.binding();
-        String host = binding.parsedHost();
-        int port = binding.parsedPort();
-        String path = binding.parsedPath();
-        long attemptNumber = background
-                ? SenderConnectionEvent.NO_ATTEMPT_NUMBER
-                : ++roundConnectAttemptSeq;
-        boolean isAuthRetryAvailable = hasDynamicCredential();
+            attempt = managedConnectFencer.beginConnect(lookup);
+            ManagedBinding binding = attempt.binding();
+            host = binding.parsedHost();
+            port = binding.parsedPort();
+            String path = binding.parsedPath();
+            if (!background) {
+                attemptNumber = ++roundConnectAttemptSeq;
+            }
+            boolean isAuthRetryAvailable = hasDynamicCredential();
 
-        try {
             while (true) {
                 if (ctx.isAborted()) {
                     throw new LineSenderException(ctx.abortMessage());
@@ -4804,6 +4819,7 @@ public class QwpWebSocketSender implements Sender {
                 }
 
                 WebSocketClient newClient = newWebSocketClient();
+                isEndpointAttempted = true;
                 try {
                     newClient.setQwpMaxVersion(QwpConstants.VERSION);
                     newClient.setQwpClientId(QwpConstants.CLIENT_ID);
@@ -4853,21 +4869,10 @@ public class QwpWebSocketSender implements Sender {
                         );
                     }
                     clearInFlight(cancellation);
-                } catch (QwpManagedDiscoveryUnavailableException e) {
+                } catch (QwpManagedDiscoveryUnavailableException | QwpManagedHandshakeRefusedException e) {
                     attempt.clearCancelCallback();
                     newClient.close();
                     clearInFlight(cancellation);
-                    throw e;
-                } catch (QwpManagedHandshakeRefusedException e) {
-                    attempt.clearCancelCallback();
-                    newClient.close();
-                    clearInFlight(cancellation);
-                    if (!background) {
-                        dispatchConnectionEvent(
-                                SenderConnectionEvent.Kind.ENDPOINT_ATTEMPT_FAILED,
-                                host, port, null, SenderConnectionEvent.NO_PORT,
-                                attemptNumber, roundSeq, e);
-                    }
                     throw e;
                 } catch (HttpClientException e) {
                     attempt.clearCancelCallback();
@@ -4885,6 +4890,8 @@ public class QwpWebSocketSender implements Sender {
                         QwpAuthFailedException rejection = (QwpAuthFailedException) classified;
                         if (isAuthRetryAvailable && rejection.isTokenRefreshable() && !attempt.isCancelled()) {
                             isAuthRetryAvailable = false;
+                            // A 401 that earns a retry is not an endpoint failure, see connectWalk().
+                            isEndpointAttempted = false;
                             String refreshed = refreshCredentialAfterRejection(authHeader, rejection, ctx, cancellation);
                             if (refreshed != null && !refreshed.equals(authHeader)) {
                                 authHeader = refreshed;
@@ -4897,13 +4904,6 @@ public class QwpWebSocketSender implements Sender {
                                     host, port, null, SenderConnectionEvent.NO_PORT,
                                     attemptNumber, roundSeq, classified);
                         }
-                        throw classified;
-                    }
-                    if (!background) {
-                        dispatchConnectionEvent(
-                                SenderConnectionEvent.Kind.ENDPOINT_ATTEMPT_FAILED,
-                                host, port, null, SenderConnectionEvent.NO_PORT,
-                                attemptNumber, roundSeq, classified);
                     }
                     throw classified;
                 } catch (Exception e) {
@@ -4916,12 +4916,6 @@ public class QwpWebSocketSender implements Sender {
                                 "superseded",
                                 "in-flight managed connect aborted after newer withdrawal"
                         );
-                    }
-                    if (!background) {
-                        dispatchConnectionEvent(
-                                SenderConnectionEvent.Kind.ENDPOINT_ATTEMPT_FAILED,
-                                host, port, null, SenderConnectionEvent.NO_PORT,
-                                attemptNumber, roundSeq, e);
                     }
                     throw e;
                 } catch (Error e) {
@@ -4944,12 +4938,7 @@ public class QwpWebSocketSender implements Sender {
                     }
                     if (!background && schemaMode == Sender.SchemaMode.STRICT && !newClient.isQwpSchemaEnabled()) {
                         newClient.close();
-                        QwpSchemaMismatchException schemaErr = new QwpSchemaMismatchException(host, port);
-                        dispatchConnectionEvent(
-                                SenderConnectionEvent.Kind.ENDPOINT_ATTEMPT_FAILED,
-                                host, port, null, SenderConnectionEvent.NO_PORT,
-                                attemptNumber, roundSeq, schemaErr);
-                        throw schemaErr;
+                        throw new QwpSchemaMismatchException(host, port);
                     }
                     ctx.hadConnectedManaged = true;
                     if (background) {
@@ -4963,8 +4952,10 @@ public class QwpWebSocketSender implements Sender {
                     if (!hasEverConnected) {
                         successKind = SenderConnectionEvent.Kind.CONNECTED;
                         hasEverConnected = true;
-                    } else if (prevBinding != null && prevBinding.qwpOrigin().equals(binding.qwpOrigin())
-                            && prevBinding.grant().owner().equals(binding.grant().owner())) {
+                    } else if (prevBinding != null && prevBinding.parsedHost().equals(host)
+                            && prevBinding.parsedPort() == port) {
+                        // The events describe endpoints: a restarted primary has a new grant owner
+                        // but the same address.
                         successKind = SenderConnectionEvent.Kind.RECONNECTED;
                     } else {
                         successKind = SenderConnectionEvent.Kind.FAILED_OVER;
@@ -4983,6 +4974,24 @@ public class QwpWebSocketSender implements Sender {
                     throw e;
                 }
             }
+        } catch (RuntimeException e) {
+            // The one place a failed round reports its events, matching connectWalk(): a rejected
+            // credential has already sent AUTH_FAILED, and an aborted round is not a failed sweep.
+            if (!background && !(e instanceof QwpAuthFailedException)) {
+                if (isEndpointAttempted) {
+                    dispatchConnectionEvent(
+                            SenderConnectionEvent.Kind.ENDPOINT_ATTEMPT_FAILED,
+                            host, port, null, SenderConnectionEvent.NO_PORT,
+                            attemptNumber, roundSeq, e);
+                }
+                if (!ctx.isAborted()) {
+                    dispatchConnectionEvent(
+                            SenderConnectionEvent.Kind.ALL_ENDPOINTS_UNREACHABLE,
+                            host, port, null, SenderConnectionEvent.NO_PORT,
+                            SenderConnectionEvent.NO_ATTEMPT_NUMBER, roundSeq, e);
+                }
+            }
+            throw e;
         } finally {
             managedConnectFencer.finishAttempt(attempt);
         }

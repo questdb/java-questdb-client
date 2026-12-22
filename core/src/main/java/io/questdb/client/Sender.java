@@ -3944,6 +3944,16 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 );
             }
 
+            // Reads the PEM files and validates the pins, so it can fail. Load it before
+            // sf_dir, the slot lock or the engine exist: a failure then leaves nothing to release.
+            final CoordinatorDiscoveryConfig managedDiscoveryConfig = managedDiscoveryConnectConfig == null
+                    ? null
+                    : CoordinatorDiscoveryConfig.fromConnectString(
+                    managedDiscoveryConnectConfig,
+                    managedStorageNamespace,
+                    managedDatabaseId
+            );
+
             // Setting sfDir enables store-and-forward (mmap'd, recoverable
             // across sender restarts); omitting it gives memory-only mode
             // (same lock-free architecture, no disk involvement).
@@ -4102,21 +4112,6 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 // Quarantining on anything weaker would set aside slots that recovery can
                 // still rescue, so build() waits for that verdict rather than pre-judging it.
                 while (connected == null) {
-                    final ManagedDiscoveryClient effectiveManagedClient;
-                    final boolean ownsManagedClient;
-                    if (managedDiscoveryConnectConfig != null) {
-                        effectiveManagedClient = new CoordinatorDiscoveryClient(
-                                CoordinatorDiscoveryConfig.fromConnectString(
-                                        managedDiscoveryConnectConfig,
-                                        managedStorageNamespace,
-                                        managedDatabaseId
-                                )
-                        );
-                        ownsManagedClient = true;
-                    } else {
-                        effectiveManagedClient = managedDiscoveryClient;
-                        ownsManagedClient = false;
-                    }
                     try {
                         connected = QwpWebSocketSender.connectWithCredentialSupplier(
                                 wsEndpoints,
@@ -4150,9 +4145,12 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                                 actualSchemaMode,
                                 actualSchemaWaitMillis,
                                 actualSchemaTtlMillis,
-                                effectiveManagedClient,
+                                // A failed connect closes the client it owns, so each pass needs its own.
+                                managedDiscoveryConfig != null
+                                        ? new CoordinatorDiscoveryClient(managedDiscoveryConfig)
+                                        : managedDiscoveryClient,
                                 managedLookupTimeoutMillis,
-                                ownsManagedClient
+                                managedDiscoveryConfig != null
                         );
                     } catch (UnreplayableSlotException e) {
                         // The one failure build() recovers from. The slot's frames reference ids

@@ -25,6 +25,7 @@
 package io.questdb.client.test.cutlass.qwp.client.managed;
 
 import io.questdb.client.Sender;
+import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.qwp.client.managed.DiscoveryConnectConfig;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryConfigException;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryConfigException.ErrorKind;
@@ -336,6 +337,100 @@ public class DiscoveryConnectConfigTest {
     }
 
     @Test
+    public void testStringWithTwoDiscoveryKeysGetsManagedError() {
+        String[] requiredKeys = {"addr", "cluster", "authority", "tls_roots", "tls_cert", "tls_key"};
+        String[] requiredPairs = {
+                "addr=c1:9012;",
+                "cluster=prod;",
+                "authority=" + AUTH_UUID + ";",
+                "tls_roots=/ca;",
+                "tls_cert=/c;",
+                "tls_key=/k;"
+        };
+        String complete = "";
+        for (int i = 0; i < requiredPairs.length; i++) {
+            complete += requiredPairs[i];
+        }
+
+        for (int i = 0; i < requiredPairs.length; i++) {
+            String raw = "wss::" + complete.replace(requiredPairs[i], "");
+            Assert.assertEquals(raw, requiredKeys[i],
+                    assertSenderFails(raw, ErrorKind.MISSING_REQUIRED_KEY).getDetailKey());
+        }
+
+        String[] wrongSchemes = {"ws", "http", "https", "tcp", "tcps", "udp", "s3"};
+        for (int i = 0; i < wrongSchemes.length; i++) {
+            Assert.assertEquals(wrongSchemes[i],
+                    assertSenderFails(wrongSchemes[i] + "::" + complete, ErrorKind.UNSUPPORTED_SCHEME).getDetailKey());
+        }
+        assertSenderFails("WSS::" + complete, ErrorKind.INVALID_SCHEME);
+
+        // One of cluster and authority plus any second discovery-only key is enough.
+        // Columns: the two keys, and the first required key that is missing.
+        String[][] pairs = {
+                {"cluster=prod;authority=" + AUTH_UUID + ";", "tls_roots"},
+                {"cluster=prod;identity=a.test;", "authority"},
+                {"cluster=prod;stale_after_ms=1;", "authority"},
+                {"cluster=prod;tls_cert=/c;", "authority"},
+                {"tls_key=/k;cluster=prod;", "authority"},
+                {"authority=" + AUTH_UUID + ";identity=a.test;", "cluster"},
+                {"authority=" + AUTH_UUID + ";stale_after_ms=1;", "cluster"},
+                {"authority=" + AUTH_UUID + ";tls_cert=/c;", "cluster"},
+                {"tls_key=/k;authority=" + AUTH_UUID + ";", "cluster"},
+                // The value is "/ca;": an escaped semicolon, then the separator.
+                {"tls_roots=/ca;;;cluster=prod;authority=" + AUTH_UUID + ";", "tls_cert"},
+        };
+        for (int i = 0; i < pairs.length; i++) {
+            String raw = "wss::addr=c1:9012;" + pairs[i][0];
+            Assert.assertEquals(raw, pairs[i][1],
+                    assertSenderFails(raw, ErrorKind.MISSING_REQUIRED_KEY).getDetailKey());
+        }
+    }
+
+    @Test
+    public void testStringWithoutTwoDiscoveryKeysGetsOrdinaryParserError() {
+        // Expected messages are what the ordinary parser says about a key it does not know.
+        String[][] cases = {
+                {"http::addr=localhost:9000;cluster=x;", "unknown configuration key [key=cluster]"},
+                {"https::addr=localhost:9000;authority=x;", "unknown configuration key [key=authority]"},
+                {"tcp::addr=localhost:9009;identity=x;", "unknown configuration key [key=identity]"},
+                {"tcps::addr=localhost:9009;stale_after_ms=1;", "unknown configuration key [key=stale_after_ms]"},
+                {"udp::addr=localhost:9007;tls_cert=/c;", "unknown configuration key [key=tls_cert]"},
+                {"http::addr=localhost:9000;tls_cert=/c;tls_key=/k;", "unknown configuration key [key=tls_cert]"},
+                {"ws::addr=localhost:9000;cluster=x;", "unknown configuration key: cluster"},
+                {"wss::addr=localhost:9000;cluster=x;", "unknown configuration key: cluster"},
+                {"wss::addr=localhost:9000;authority=x;", "unknown configuration key: authority"},
+                {"wss::addr=localhost:9000;identity=x;", "unknown configuration key: identity"},
+                {"wss::addr=localhost:9000;stale_after_ms=1;", "unknown configuration key: stale_after_ms"},
+                {"wss::addr=localhost:9000;tls_cert=/c;", "unknown configuration key: tls_cert"},
+                {"wss::addr=localhost:9000;tls_key=/k;", "unknown configuration key: tls_key"},
+                {"wss::addr=localhost:9000;tls_roots=/ca;tls_cert=/c;tls_key=/k;", "unknown configuration key: tls_cert"},
+                {"wss::addr=localhost:9000;identity=x;stale_after_ms=1;tls_cert=/c;tls_key=/k;",
+                        "unknown configuration key: identity"},
+                // A repeated key is still one key.
+                {"wss::addr=localhost:9000;cluster=x;cluster=y;", "unknown configuration key: cluster"},
+                // Key text inside a value is not a key, also after an escaped semicolon.
+                {"wss::addr=localhost:9000;token=authority=x,tls_cert=y;cluster=z;", "unknown configuration key: cluster"},
+                {"wss::addr=localhost:9000;username=u;password=p;;authority=x;;tls_cert=/c;;;cluster=z;",
+                        "unknown configuration key: cluster"},
+                {"wss::addr=localhost:9000; cluster=x;authority=y;",
+                        "invalid configuration string: key must be consist of alpha-numerical ascii characters "
+                                + "and underscore, not ' ' at position 25"},
+                {"cluster=x;authority=y;",
+                        "invalid configuration string: bad separator, expected ':' got '=' at position 7"},
+        };
+        for (int i = 0; i < cases.length; i++) {
+            try {
+                Sender.builder(cases[i][0]);
+                Assert.fail("expected Sender.builder to fail for: " + cases[i][0]);
+            } catch (LineSenderException e) {
+                Assert.assertEquals(cases[i][0], cases[i][1], e.getMessage());
+            }
+        }
+        Assert.assertFalse(DiscoveryConnectConfig.looksLikeDiscoveryConnectString(null));
+    }
+
+    @Test
     public void testRandomMalformedInputsNeverThrowUnexpectedExceptions() {
         Random rnd = new Random(0x5EED_C0FFEEL);
         String alphabet = "wss::addr=c1:9012;,[]0123456789abcdef-\t\n\r\0 /?@#";
@@ -368,12 +463,14 @@ public class DiscoveryConnectConfigTest {
         }
     }
 
-    private static void assertSenderFails(String raw, ErrorKind expectedKind) {
+    private static ManagedDiscoveryConfigException assertSenderFails(String raw, ErrorKind expectedKind) {
         try {
             Sender.builder(raw);
             Assert.fail("expected Sender.builder to fail with " + expectedKind + " for: " + raw);
+            return null;
         } catch (ManagedDiscoveryConfigException e) {
-            Assert.assertEquals(expectedKind, e.getErrorKind());
+            Assert.assertEquals(raw, expectedKind, e.getErrorKind());
+            return e;
         }
     }
 

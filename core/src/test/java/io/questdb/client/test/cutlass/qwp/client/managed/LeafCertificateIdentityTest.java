@@ -37,8 +37,11 @@ import org.junit.rules.TemporaryFolder;
 
 import javax.net.ssl.SSLContext;
 import java.nio.file.Path;
+import java.security.KeyPairGenerator;
+import java.security.NoSuchAlgorithmException;
 import java.security.PrivateKey;
 import java.security.interfaces.RSAPrivateCrtKey;
+import java.util.Collections;
 
 /**
  * Certificate SAN extraction, single-SAN auto-identity, explicit identity matching,
@@ -52,7 +55,101 @@ public class LeafCertificateIdentityTest {
     public TemporaryFolder tmp = new TemporaryFolder();
 
     @Test
-    public void testSingleDnsSanAutoSelectedAndLowercased() throws Exception {
+    public void testDnsSanIsSentAsSpelledInCertificate() throws Exception {
+        String san = "QWP-Client-1.Prod.Internal";
+        Path dir = tmp.newFolder("dns-spelling").toPath();
+        CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
+        CertAndKey server = ManagedTestPki.issueLeaf(ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+        CertAndKey leaf = ManagedTestPki.issueLeaf(ca, "client-mixed", new String[]{san}, null, null);
+        Path caPath = ca.writeCert(dir, "ca.pem");
+        Path certPath = leaf.writeCert(dir, "client.pem");
+        Path keyPath = leaf.writeKey(dir, "client.key");
+
+        String[] selectors = {
+                "",
+                "identity=QWP-Client-1.Prod.Internal;",
+                "identity=qwp-client-1.prod.internal;",
+                "identity=QWP-CLIENT-1.PROD.INTERNAL;"
+        };
+        // The server compares the identity byte for byte and allows only the certificate's spelling.
+        try (TestC5DiscoveryServer coordinator = new TestC5DiscoveryServer(server, ca, AUTH_UUID, san)) {
+            for (int i = 0; i < selectors.length; i++) {
+                String connectStr = "wss::addr=127.0.0.1:" + coordinator.getPort() + ";cluster=prod;authority=" + AUTH_UUID
+                        + ";tls_roots=" + caPath + ";tls_cert=" + certPath + ";tls_key=" + keyPath + ";" + selectors[i];
+                try (ManagedDiscoveryClient client = ManagedDiscoveryClient.fromConfig(connectStr)) {
+                    Assert.assertEquals(selectors[i], san, client.resolvedIdentity());
+                    ManagedDiscoveryClient.LookupResult res = client.lookupFresh(5_000L);
+                    // The server has no state yet, so an accepted client gets its "no quorum" reply, not a refusal.
+                    Assert.assertTrue(selectors[i] + " got " + res, res.isQuorumUnavailable());
+                    Assert.assertEquals(i + 1, coordinator.lookupCount());
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testDnsSansThatDifferOnlyInCaseNeedTheExactSpelling() throws Exception {
+        CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
+        CertAndKey leaf = ManagedTestPki.issueLeaf(ca, "twins", new String[]{"Sender-A.test", "sender-a.test"}, null, null);
+        LeafCertificateIdentity id = LeafCertificateIdentity.extractFromCertificate(leaf.cert);
+
+        Assert.assertEquals("Sender-A.test", id.resolveIdentity("Sender-A.test"));
+        Assert.assertEquals("sender-a.test", id.resolveIdentity("sender-a.test"));
+        assertConfigFails(() -> id.resolveIdentity("SENDER-A.test"), ErrorKind.AMBIGUOUS_SAN);
+        assertConfigFails(() -> id.resolveIdentity(null), ErrorKind.AMBIGUOUS_SAN);
+        assertConfigFails(() -> id.resolveIdentity("sender-b.test"), ErrorKind.IDENTITY_NOT_IN_CERT_SANS);
+    }
+
+    @Test
+    public void testPrivateKeyMustMatchCertificate() throws Exception {
+        CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
+        String[] san = {"client.test"};
+        CertAndKey ec = ManagedTestPki.issueLeaf(ca, "ec", san, null, null);
+        CertAndKey ec2 = ManagedTestPki.issueLeaf(ca, "ec2", san, null, null);
+        CertAndKey rsa = ManagedTestPki.issueLeaf(ca, "rsa", san, null, null, true);
+        CertAndKey rsa2 = ManagedTestPki.issueLeaf(ca, "rsa2", san, null, null, true);
+
+        CertAndKey[][] mismatches = {{ec, ec2}, {rsa, rsa2}, {ec, rsa}, {rsa, ec}};
+        for (int i = 0; i < mismatches.length; i++) {
+            CertAndKey cert = mismatches[i][0];
+            CertAndKey key = mismatches[i][1];
+            ManagedDiscoveryConfigException e = assertConfigFails(() -> buildContext(ca, cert, key), ErrorKind.KEY_LOAD_FAILED);
+            Assert.assertEquals("tls_key", e.getDetailKey());
+            Assert.assertEquals("the private key in tls_key does not match the certificate in tls_cert", e.getMessage());
+        }
+        Assert.assertNotNull(buildContext(ca, ec, ec));
+        Assert.assertNotNull(buildContext(ca, rsa, rsa));
+
+        KeyPairGenerator ed25519;
+        try {
+            ed25519 = KeyPairGenerator.getInstance("Ed25519");
+        } catch (NoSuchAlgorithmException e) {
+            return; // Java 8 to 14 cannot load such keys at all.
+        }
+        CertAndKey ed = ManagedTestPki.issueLeaf(ca, "ed", san, null, null, ed25519.generateKeyPair());
+        CertAndKey ed2 = ManagedTestPki.issueLeaf(ca, "ed2", san, null, null, ed25519.generateKeyPair());
+        Assert.assertNotNull(buildContext(ca, ed, ed));
+        assertConfigFails(() -> buildContext(ca, ed, ed2), ErrorKind.KEY_LOAD_FAILED);
+    }
+
+    @Test
+    public void testUnparsableCertificateMessageDoesNotQuoteTheFile() throws Exception {
+        CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
+        CertAndKey leaf = ManagedTestPki.issueLeaf(ca, "client", new String[]{"client.test"}, null, null);
+        // The whole key on one line: JDKs that report the header line report the key with it.
+        String[] files = {leaf.keyPem(), leaf.keyPem().replace("\n", "") + "\n"};
+        for (int i = 0; i < files.length; i++) {
+            Path path = ManagedTestPki.writePem(tmp.newFolder("key-as-cert-" + i).toPath(), "client.pem", files[i]);
+            ManagedDiscoveryConfigException e = assertConfigFails(
+                    () -> LeafCertificateIdentity.loadCertificateChain(path.toString(), "tls_cert"),
+                    ErrorKind.CERT_LOAD_FAILED
+            );
+            Assert.assertEquals("failed to parse X.509 certificate PEM [" + path + "]", e.getMessage());
+        }
+    }
+
+    @Test
+    public void testSingleDnsSanAutoSelectedWithCertificateSpelling() throws Exception {
         Path dir = tmp.newFolder("single-dns").toPath();
         CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
         CertAndKey leaf = ManagedTestPki.issueLeaf(
@@ -68,13 +165,13 @@ public class LeafCertificateIdentityTest {
         Path keyPath = leaf.writeKey(dir, "client.key");
 
         LeafCertificateIdentity id = LeafCertificateIdentity.extractFromCertificate(leaf.cert);
-        Assert.assertEquals("qwp-client-1.prod.internal", id.resolveIdentity(null));
-        Assert.assertEquals("qwp-client-1.prod.internal", LeafCertificateIdentity.resolveFromPemFile(certPath.toString(), null));
+        Assert.assertEquals("QWP-Client-1.Prod.Internal", id.resolveIdentity(null));
+        Assert.assertEquals("QWP-Client-1.Prod.Internal", LeafCertificateIdentity.resolveFromPemFile(certPath.toString(), null));
 
         String connectStr = "wss::addr=127.0.0.1:9012;cluster=prod;authority=" + AUTH_UUID
                 + ";tls_roots=" + caPath + ";tls_cert=" + certPath + ";tls_key=" + keyPath + ";";
         try (ManagedDiscoveryClient client = ManagedDiscoveryClient.fromConfig(connectStr)) {
-            Assert.assertEquals("qwp-client-1.prod.internal", client.resolvedIdentity());
+            Assert.assertEquals("QWP-Client-1.Prod.Internal", client.resolvedIdentity());
         }
         // Sender.builder also succeeds at config time without opening any socket.
         Assert.assertNotNull(Sender.builder(connectStr));
@@ -226,5 +323,13 @@ public class LeafCertificateIdentityTest {
             Assert.assertEquals("unexpected error kind: " + e.getMessage(), expected, e.getErrorKind());
             return e;
         }
+    }
+
+    private static SSLContext buildContext(CertAndKey ca, CertAndKey cert, CertAndKey key) {
+        return LeafCertificateIdentity.buildMtlsSslContext(
+                Collections.singletonList(ca.cert),
+                Collections.singletonList(cert.cert),
+                key.privateKey
+        );
     }
 }

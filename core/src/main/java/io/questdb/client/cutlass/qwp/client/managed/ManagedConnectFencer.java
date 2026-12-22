@@ -65,7 +65,7 @@ public final class ManagedConnectFencer {
     public ConnectAttempt beginConnect(ManagedDiscoveryClient.LookupResult lookup) {
         if (lookup == null) {
             throw new QwpManagedDiscoveryUnavailableException(
-                    QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
+                    QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED,
                     "authority_unavailable",
                     "managed discovery lookup returned null"
             );
@@ -77,18 +77,10 @@ public final class ManagedConnectFencer {
         synchronized (lock) {
             switch (lookup.outcome()) {
                 case UNAVAILABLE:
-                    toThrow = new QwpManagedDiscoveryUnavailableException(
-                            QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
-                            lookup.reason(),
-                            "managed discovery quorum unavailable (" + lookup.reason() + "); refusing cached fallback"
-                    );
+                    toThrow = lookupUnavailable(lookup);
                     break;
                 case REFUSED:
-                    toThrow = new QwpManagedDiscoveryUnavailableException(
-                            QwpManagedDiscoveryUnavailableException.Reason.REFUSED,
-                            lookup.errorCode(),
-                            "managed discovery refused (" + lookup.errorCode() + ')'
-                    );
+                    toThrow = lookupRefused(lookup);
                     break;
                 case NO_ACTIVE: {
                     ManagedCursor cursor = lookup.cursor();
@@ -295,6 +287,39 @@ public final class ManagedConnectFencer {
         for (int i = 0, n = attempts.size(); i < n; i++) {
             attempts.get(i).cancel();
         }
+    }
+
+    private static QwpManagedDiscoveryUnavailableException lookupRefused(ManagedDiscoveryClient.LookupResult lookup) {
+        String detail = lookup.failure();
+        if (detail == null && !lookup.reason().equals(lookup.errorCode())) {
+            detail = lookup.reason();
+        }
+        return new QwpManagedDiscoveryUnavailableException(
+                QwpManagedDiscoveryUnavailableException.Reason.REFUSED,
+                lookup.errorCode(),
+                "managed discovery refused (" + lookup.errorCode() + ')' + (detail != null ? ": " + detail : ""),
+                lookup.failureCause()
+        );
+    }
+
+    private static QwpManagedDiscoveryUnavailableException lookupUnavailable(ManagedDiscoveryClient.LookupResult lookup) {
+        String failure = lookup.failure();
+        String message;
+        if (lookup.isQuorumUnavailable()) {
+            message = "managed discovery quorum unavailable (" + lookup.reason() + ')';
+        } else if (failure != null) {
+            message = "managed discovery failed";
+        } else {
+            message = "managed discovery unavailable (" + lookup.reason() + ')';
+        }
+        return new QwpManagedDiscoveryUnavailableException(
+                lookup.isQuorumUnavailable()
+                        ? QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE
+                        : QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED,
+                lookup.reason(),
+                message + (failure != null ? ": " + failure : "") + "; refusing cached fallback",
+                lookup.failureCause()
+        );
     }
 
     private static void verifyHistoricalPrefix(ManagedCursor older, ManagedCursor newer) {

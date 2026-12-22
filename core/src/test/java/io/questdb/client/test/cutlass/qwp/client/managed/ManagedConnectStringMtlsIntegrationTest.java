@@ -25,6 +25,7 @@
 package io.questdb.client.test.cutlass.qwp.client.managed;
 
 import io.questdb.client.Sender;
+import io.questdb.client.cutlass.qwp.client.QwpManagedDiscoveryUnavailableException;
 import io.questdb.client.cutlass.qwp.client.QwpManagedHandshakeRefusedException;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryClient;
@@ -35,6 +36,7 @@ import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient.Looku
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient.WatchHandle;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient.WatchListener;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient.WatchProjection;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryConfigException;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedGrantRef;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedIncarnation;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedIntentRef;
@@ -46,9 +48,12 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.io.Closeable;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.temporal.ChronoUnit;
+import java.util.Arrays;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -80,10 +85,100 @@ public class ManagedConnectStringMtlsIntegrationTest {
     private static final String DIGEST = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     private static final String NODE_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     private static final String NODE_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    private static final String PRIMARY_NAME = "qdb-a.managed.test";
     private static final String STORAGE_NS = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 
     @Rule
     public final TemporaryFolder tmp = new TemporaryFolder();
+
+    @Test
+    public void testBuilderClosesOnlyDiscoveryClientItCreated() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (Cluster cluster = new Cluster(tmp.newFolder("client-ownership").toPath());
+                 TestManagedQwpServer primary = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t")) {
+                cluster.publish(primary);
+
+                ManagedDiscoveryClient created;
+                try (Sender sender = cluster.senderBuilder(null).build()) {
+                    created = ((QwpWebSocketSender) sender).getManagedDiscoveryClient();
+                    Assert.assertTrue(created.lookupFresh(3_000L).isActive());
+                }
+                int lookupsBefore = cluster.c5.lookupCount();
+                Assert.assertTrue("closed with its sender", created.lookupFresh(3_000L).isUnavailable());
+                Assert.assertEquals("a closed client must not dial", lookupsBefore, cluster.c5.lookupCount());
+
+                try (ManagedDiscoveryClient supplied = ManagedDiscoveryClient.fromConfig(cluster.connectString())) {
+                    cluster.c5.setQuorumUnavailable(true);
+                    try {
+                        Sender.builder(Sender.Transport.WEBSOCKET).managedDiscovery(supplied).build().close();
+                        Assert.fail("build() must fail without a coordinator quorum");
+                    } catch (QwpManagedDiscoveryUnavailableException expected) {
+                        // expected
+                    }
+                    cluster.c5.setQuorumUnavailable(false);
+                    Assert.assertTrue("the caller's client must stay open", supplied.lookupFresh(3_000L).isActive());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFailedBuildReleasesSlotAndMemoryForCorrectedRetry() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (Cluster cluster = new Cluster(tmp.newFolder("failed-build").toPath());
+                 TestManagedQwpServer primary = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t")) {
+                cluster.publish(primary);
+
+                String[] defects = {"tls_roots", "tls_cert", "tls_key", "database_id", "storage_namespace"};
+                for (boolean isStoreAndForward : new boolean[]{true, false}) {
+                    for (String defect : defects) {
+                        String message = defect + ", store and forward: " + isStoreAndForward;
+                        Path sfDir = isStoreAndForward ? cluster.dir.resolve("sf-" + defect) : null;
+                        Path pem = cluster.dir.resolve(defect + ".pem");
+                        byte[] pemBytes = Files.exists(pem) ? Files.readAllBytes(pem) : null;
+
+                        Sender.LineSenderBuilder broken = cluster.senderBuilder(sfDir);
+                        if ("database_id".equals(defect)) {
+                            broken.managedDatabaseId("not-a-uuid");
+                        } else if ("storage_namespace".equals(defect)) {
+                            broken.managedStorageNamespace("sha256:short");
+                        } else {
+                            Files.delete(pem);
+                        }
+
+                        try {
+                            broken.build().close();
+                            Assert.fail("build() must fail: " + message);
+                        } catch (RuntimeException e) {
+                            if ("database_id".equals(defect)) {
+                                Assert.assertEquals(
+                                        "expectedDatabaseId must be a 36-char lowercase hyphenated UUID", e.getMessage());
+                            } else if ("storage_namespace".equals(defect)) {
+                                Assert.assertEquals(
+                                        "scope.storage_namespace must have format sha256:<64 lowercase hex>", e.getMessage());
+                            } else {
+                                Assert.assertTrue(message + ": " + e, e instanceof ManagedDiscoveryConfigException);
+                                Assert.assertEquals(message, defect, ((ManagedDiscoveryConfigException) e).getDetailKey());
+                            }
+                        }
+                        if (isStoreAndForward) {
+                            Assert.assertFalse("a failed build() must not create sf_dir: " + message, Files.exists(sfDir));
+                        }
+
+                        if (pemBytes != null) {
+                            Files.write(pem, pemBytes);
+                        }
+                        try (Sender sender = cluster.senderBuilder(sfDir)
+                                .managedDatabaseId(DB_ID)
+                                .managedStorageNamespace(STORAGE_NS)
+                                .build()) {
+                            assertRowDelivered(sender, "t");
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     @Test
     public void testManagedDiscoveryFromConfigLookupWatchStalenessPingPongAndRevocation() throws Exception {
@@ -207,6 +302,83 @@ public class ManagedConnectStringMtlsIntegrationTest {
                     Assert.assertTrue("revoked client must be Refused, got " + afterRevoke,
                             afterRevoke.isRefused());
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testPrimaryCertificateMustMatchPublishedTlsIdentity() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (Cluster cluster = new Cluster(tmp.newFolder("tls-identity").toPath());
+                 // Valid for the address the client dials, but it names another node.
+                 TestManagedQwpServer otherNode = cluster.newPrimary(new String[]{"qdb-b.managed.test"}, "t", "127.0.0.1");
+                 // Names the published node, but is not valid for the address.
+                 TestManagedQwpServer publishedNode = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t")) {
+
+                cluster.publish(otherNode);
+                try {
+                    cluster.senderBuilder(null).build().close();
+                    Assert.fail("a certificate without the published tls_identity must be refused");
+                } catch (RuntimeException e) {
+                    Throwable cause = e;
+                    while (cause != null && !String.valueOf(cause.getMessage()).contains("could not start TLS session")) {
+                        cause = cause.getCause();
+                    }
+                    Assert.assertNotNull("expected a TLS failure, got: " + e, cause);
+                }
+                Assert.assertEquals("no request may be sent to the wrong node", 0, otherNode.handshakesSeen());
+
+                cluster.publish(publishedNode);
+                try (Sender sender = cluster.senderBuilder(null).build()) {
+                    assertRowDelivered(sender, "t");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testQuarantinedSlotReconnectsWithOpenDiscoveryClient() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (Cluster cluster = new Cluster(tmp.newFolder("quarantine").toPath());
+                 TestManagedQwpServer primary = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t")) {
+                cluster.publish(primary);
+                Path sfDir = cluster.dir.resolve("sf");
+                Path slot = sfDir.resolve("s1");
+
+                // Acknowledge and trim the frames that registered the first symbols, keep one
+                // frame unacknowledged, then drop the dictionary. Nothing holds the first
+                // symbols any more, so the slot cannot be replayed.
+                try (Sender sender = cluster.senderBuilder(sfDir)
+                        .storeAndForwardMaxSegmentBytes(256)
+                        .closeFlushTimeoutMillis(0)
+                        .build()) {
+                    long fsn = -1;
+                    for (int i = 0; i < 11; i++) {
+                        sender.table("t").symbol("s", "sym-" + i).longColumn("v", i).atNow();
+                        fsn = sender.flushAndGetSequence();
+                    }
+                    Assert.assertTrue(sender.awaitAckedFsn(fsn, 10_000L));
+                    primary.setHoldDurableAcks(true);
+                    sender.table("t").symbol("s", "sym-11").longColumn("v", 11).atNow();
+                    sender.flush();
+
+                    Path headSegment = slot.resolve("sf-initial.sfa");
+                    long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                    while (Files.exists(headSegment) && System.nanoTime() < deadlineNanos) {
+                        Thread.sleep(5L);
+                    }
+                    Assert.assertFalse("acknowledged head segment must be trimmed", Files.exists(headSegment));
+                }
+                Path dict = slot.resolve(".symbol-dict");
+                Files.write(dict, Arrays.copyOf(Files.readAllBytes(dict), 8));
+                primary.setHoldDurableAcks(false);
+
+                // The first connect closes its discovery client together with the slot it gives up.
+                try (Sender sender = cluster.senderBuilder(sfDir).build()) {
+                    assertRowDelivered(sender, "t");
+                }
+                Assert.assertTrue("the slot must have been set aside",
+                        Files.isDirectory(sfDir.resolve("s1.unreplayable-0")));
             }
         });
     }
@@ -384,6 +556,48 @@ public class ManagedConnectStringMtlsIntegrationTest {
     }
 
     @Test
+    public void testSenderRefusesPrimaryOutsidePinnedDatabaseOrStorageNamespace() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (Cluster cluster = new Cluster(tmp.newFolder("pins").toPath());
+                 TestManagedQwpServer primary = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t")) {
+                cluster.publish(primary);
+
+                // Columns: database id, storage namespace.
+                String[][] wrongPins = {
+                        {"33333333-3333-4333-8333-333333333333", null},
+                        {null, "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"},
+                };
+                for (String[] pins : wrongPins) {
+                    int lookupsBefore = cluster.c5.lookupCount();
+                    try {
+                        cluster.senderBuilder(null)
+                                .managedDatabaseId(pins[0])
+                                .managedStorageNamespace(pins[1])
+                                .build()
+                                .close();
+                        Assert.fail("primary outside the pins must be refused: " + Arrays.toString(pins));
+                    } catch (RuntimeException e) {
+                        Throwable cause = e;
+                        while (cause != null && !(cause instanceof QwpManagedDiscoveryUnavailableException)) {
+                            cause = cause.getCause();
+                        }
+                        Assert.assertNotNull("expected QwpManagedDiscoveryUnavailableException, got: " + e, cause);
+                    }
+                    Assert.assertTrue("the coordinator must have answered", cluster.c5.lookupCount() > lookupsBefore);
+                    Assert.assertEquals("the primary must not be dialed", 0, primary.handshakesSeen());
+                }
+
+                try (Sender sender = cluster.senderBuilder(null)
+                        .managedDatabaseId(DB_ID)
+                        .managedStorageNamespace(STORAGE_NS)
+                        .build()) {
+                    assertRowDelivered(sender, "t");
+                }
+            }
+        });
+    }
+
+    @Test
     public void testSilentDowngradeAndEndpointReuseRefusedBeforeAnyApplicationBytes() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             Path dir = tmp.newFolder("handshake-refuse").toPath();
@@ -553,6 +767,12 @@ public class ManagedConnectStringMtlsIntegrationTest {
         Assert.fail("expected QwpManagedHandshakeRefusedException(" + expectedErrorCode + "), got: " + thrown);
     }
 
+    private static void assertRowDelivered(Sender sender, String table) {
+        sender.table(table).longColumn("v", 1).at(1_000_000L, ChronoUnit.MICROS);
+        long fsn = sender.flushAndGetSequence();
+        Assert.assertTrue("row must be acknowledged as durable", sender.awaitAckedFsn(fsn, 5_000L));
+    }
+
     private static ManagedBinding bindingFor(
             long epoch,
             long grantOrder,
@@ -572,5 +792,59 @@ public class ManagedConnectStringMtlsIntegrationTest {
                 origin,
                 tlsIdentity
         );
+    }
+
+    /**
+     * A coordinator, a CA and one sender's PEM files, named after their connect string keys.
+     */
+    private static final class Cluster implements Closeable {
+        private static final String CLIENT_NAME = "sender.managed.test";
+        private final TestC5DiscoveryServer c5;
+        private final CertAndKey ca;
+        private final Path dir;
+        private long epoch;
+
+        private Cluster(Path dir) throws Exception {
+            this.dir = dir;
+            ca = ManagedTestPki.createCa("ca");
+            CertAndKey client = ManagedTestPki.issueLeaf(ca, "sender", new String[]{CLIENT_NAME}, null, null);
+            ca.writeCert(dir, "tls_roots.pem");
+            client.writeCert(dir, "tls_cert.pem");
+            client.writeKey(dir, "tls_key.pem");
+            c5 = new TestC5DiscoveryServer(
+                    ManagedTestPki.issueLeaf(ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"}),
+                    ca, AUTH_ID, CLIENT_NAME);
+        }
+
+        @Override
+        public void close() {
+            c5.close();
+        }
+
+        private String connectString() {
+            return "wss::addr=127.0.0.1:" + c5.getPort()
+                    + ";cluster=prod;authority=" + AUTH_ID
+                    + ";tls_roots=" + dir.resolve("tls_roots.pem")
+                    + ";tls_cert=" + dir.resolve("tls_cert.pem")
+                    + ";tls_key=" + dir.resolve("tls_key.pem") + ";";
+        }
+
+        private TestManagedQwpServer newPrimary(String[] dnsNames, String table, String... ips) throws Exception {
+            return new TestManagedQwpServer(ManagedTestPki.issueLeaf(ca, "primary", dnsNames, null, ips), table);
+        }
+
+        private void publish(TestManagedQwpServer primary) {
+            epoch++;
+            ManagedBinding binding = bindingFor(epoch, epoch, NODE_A, epoch, epoch,
+                    "wss://127.0.0.1:" + primary.getPort() + "/write/v4", PRIMARY_NAME);
+            primary.setExpectedBinding(binding.base64UrlBinding());
+            ManagedCursor cursor = new ManagedCursor(AUTH_ID, DB_ID, epoch, epoch, 10L * epoch);
+            c5.setState(cursor, LookupResult.active(binding, cursor));
+        }
+
+        private Sender.LineSenderBuilder senderBuilder(Path sfDir) {
+            Sender.LineSenderBuilder builder = Sender.builder(connectString());
+            return sfDir == null ? builder : builder.storeAndForwardDir(sfDir.toString()).senderId("s1");
+        }
     }
 }

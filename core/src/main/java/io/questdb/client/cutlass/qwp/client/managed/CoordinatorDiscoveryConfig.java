@@ -30,6 +30,7 @@ import java.net.URISyntaxException;
 import java.security.PrivateKey;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -59,16 +60,15 @@ public final class CoordinatorDiscoveryConfig {
     public static final String UNBOUND_STORAGE_NAMESPACE =
             "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
-    private final String clientIdentity;
     private final DiscoveryConnectConfig connectConfig;
     private final List<CoordinatorEndpoint> endpoints;
     private final String expectedDatabaseId;
     private final int maxFrameBytes;
     private final int maxHttpHeaderBytes;
     private final ManagedScope scope;
-    private final SSLContext sslContext;
     private final long staleThresholdMillis;
     private final boolean storageNamespacePinned;
+    private final TlsMaterial tlsMaterial;
     private final String tlsRootsPath;
 
     private CoordinatorDiscoveryConfig(Builder builder) {
@@ -97,14 +97,15 @@ public final class CoordinatorDiscoveryConfig {
                 ? null
                 : StrictMc1Json.validateDataId(builder.expectedDatabaseId, "expectedDatabaseId");
         this.endpoints = Collections.unmodifiableList(new ArrayList<CoordinatorEndpoint>(builder.endpoints));
-        this.sslContext = builder.sslContext;
         if (builder.clientIdentity != null) {
             if (builder.clientIdentity.isEmpty() || !StrictMc1Json.isPrintableAsciiNoWs(builder.clientIdentity)) {
                 throw new IllegalArgumentException("clientIdentity must be non-empty printable ASCII without whitespace");
             }
         }
-        this.clientIdentity = builder.clientIdentity;
         this.connectConfig = builder.connectConfig;
+        this.tlsMaterial = builder.tlsMaterial != null
+                ? builder.tlsMaterial
+                : new TlsMaterial(builder.sslContext, builder.clientIdentity, null, null, null);
         this.tlsRootsPath = builder.tlsRootsPath;
         this.storageNamespacePinned = builder.storageNamespacePinned;
         this.maxHttpHeaderBytes = builder.maxHttpHeaderBytes;
@@ -112,6 +113,12 @@ public final class CoordinatorDiscoveryConfig {
         this.staleThresholdMillis = builder.staleThresholdMillis;
     }
 
+    /**
+     * Starts a config around a caller-supplied {@code sslContext}. The client cannot see the files behind
+     * such a context, so it never picks up a rotated certificate: build a new client before the certificate
+     * expires, or use {@link #fromConnectString(CharSequence)}, which reads the PEM files again for every
+     * coordinator connection.
+     */
     public static Builder builder(ManagedScope scope, SSLContext sslContext) {
         return new Builder(scope, sslContext);
     }
@@ -123,6 +130,8 @@ public final class CoordinatorDiscoveryConfig {
      * single DNS/URI SAN as {@code X-QuestDB-Identity} (failing closed on 0 SANs, &gt; 1 SANs
      * without explicit {@code identity=<san>;}, or mismatched explicit {@code identity}), and
      * builds a verified TLS 1.3 mTLS {@link CoordinatorDiscoveryConfig}.
+     * {@link CoordinatorDiscoveryClient} reads the three files again before each coordinator
+     * connection, so certificates can rotate under a running client.
      */
     public static CoordinatorDiscoveryConfig fromConnectString(CharSequence connectString) {
         return fromConnectString(DiscoveryConnectConfig.parse(connectString), null, null);
@@ -155,19 +164,15 @@ public final class CoordinatorDiscoveryConfig {
                     "discovery connect config cannot be null"
             );
         }
-        List<X509Certificate> roots = LeafCertificateIdentity.loadCertificateChain(parsed.tlsRoots(), "tls_roots");
-        List<X509Certificate> clientChain = LeafCertificateIdentity.loadCertificateChain(parsed.tlsCert(), "tls_cert");
-        LeafCertificateIdentity leafIdentity = LeafCertificateIdentity.extractFromCertificate(clientChain.get(0));
-        String resolvedIdentity = leafIdentity.resolveIdentity(parsed.identity());
-        PrivateKey privateKey = LeafCertificateIdentity.loadPrivateKey(parsed.tlsKey());
-        SSLContext sslContext = LeafCertificateIdentity.buildMtlsSslContext(roots, clientChain, privateKey);
+        TlsMaterial tlsMaterial = TlsMaterial.load(parsed, null);
 
         boolean pinned = storageNamespace != null;
         String effectiveNs = pinned ? storageNamespace : UNBOUND_STORAGE_NAMESPACE;
         ManagedScope scope = new ManagedScope(parsed.authority(), parsed.cluster(), effectiveNs);
 
-        Builder b = builder(scope, sslContext)
-                .clientIdentity(resolvedIdentity)
+        Builder b = builder(scope, tlsMaterial.sslContext)
+                .clientIdentity(tlsMaterial.clientIdentity)
+                .tlsMaterial(tlsMaterial)
                 .staleThresholdMillis(parsed.effectiveStaleAfterMs())
                 .connectConfig(parsed)
                 .tlsRootsPath(parsed.tlsRoots())
@@ -185,8 +190,12 @@ public final class CoordinatorDiscoveryConfig {
         return b.build();
     }
 
+    /**
+     * The identity this config was built with. {@link CoordinatorDiscoveryClient#resolvedIdentity()}
+     * follows certificate rotation.
+     */
     public String clientIdentity() {
-        return clientIdentity;
+        return tlsMaterial.clientIdentity;
     }
 
     public DiscoveryConnectConfig connectConfig() {
@@ -221,12 +230,19 @@ public final class CoordinatorDiscoveryConfig {
         return scope;
     }
 
+    /**
+     * The TLS context this config was built with; see {@link #clientIdentity()}.
+     */
     public SSLContext sslContext() {
-        return sslContext;
+        return tlsMaterial.sslContext;
     }
 
     public long staleThresholdMillis() {
         return staleThresholdMillis;
+    }
+
+    TlsMaterial tlsMaterial() {
+        return tlsMaterial;
     }
 
     public static final class Builder {
@@ -240,6 +256,7 @@ public final class CoordinatorDiscoveryConfig {
         private int maxHttpHeaderBytes = MIN_HTTP_HEADER_BYTES;
         private long staleThresholdMillis = DEFAULT_STALE_THRESHOLD_MILLIS;
         private boolean storageNamespacePinned = true;
+        private TlsMaterial tlsMaterial;
         private String tlsRootsPath;
 
         private Builder(ManagedScope scope, SSLContext sslContext) {
@@ -299,6 +316,11 @@ public final class CoordinatorDiscoveryConfig {
 
         Builder storageNamespacePinned(boolean storageNamespacePinned) {
             this.storageNamespacePinned = storageNamespacePinned;
+            return this;
+        }
+
+        Builder tlsMaterial(TlsMaterial tlsMaterial) {
+            this.tlsMaterial = tlsMaterial;
             return this;
         }
 
@@ -420,6 +442,60 @@ public final class CoordinatorDiscoveryConfig {
         @Override
         public String toString() {
             return "wss://" + hostHeader + path + " (san=" + expectedTlsSan + ')';
+        }
+    }
+
+    /**
+     * TLS context and the identity its client certificate proves. Both come from one read of the PEM
+     * files, so a connection that takes its material once never mixes two certificates.
+     */
+    static final class TlsMaterial {
+        final String clientIdentity;
+        final SSLContext sslContext;
+        private final byte[] certPem;
+        private final byte[] keyPem;
+        private final byte[] rootsPem;
+
+        private TlsMaterial(SSLContext sslContext, String clientIdentity, byte[] rootsPem, byte[] certPem, byte[] keyPem) {
+            this.sslContext = sslContext;
+            this.clientIdentity = clientIdentity;
+            this.rootsPem = rootsPem;
+            this.certPem = certPem;
+            this.keyPem = keyPem;
+        }
+
+        /**
+         * Reads the PEM files {@code files} names. Returns {@code current} when they have not changed,
+         * which keeps its TLS sessions resumable.
+         *
+         * @throws ManagedDiscoveryConfigException if a file is unreadable or incomplete, the key does not
+         *                                         match the certificate, or no identity can be resolved
+         */
+        static TlsMaterial load(DiscoveryConnectConfig files, TlsMaterial current) {
+            byte[] rootsPem = LeafCertificateIdentity.readFileBytes(
+                    files.tlsRoots(), "tls_roots", ManagedDiscoveryConfigException.ErrorKind.CERT_LOAD_FAILED);
+            byte[] certPem = LeafCertificateIdentity.readFileBytes(
+                    files.tlsCert(), "tls_cert", ManagedDiscoveryConfigException.ErrorKind.CERT_LOAD_FAILED);
+            byte[] keyPem = LeafCertificateIdentity.readFileBytes(
+                    files.tlsKey(), "tls_key", ManagedDiscoveryConfigException.ErrorKind.KEY_LOAD_FAILED);
+            if (current != null
+                    && Arrays.equals(current.rootsPem, rootsPem)
+                    && Arrays.equals(current.certPem, certPem)
+                    && Arrays.equals(current.keyPem, keyPem)) {
+                return current;
+            }
+            List<X509Certificate> roots = LeafCertificateIdentity.parsePemCertificates(rootsPem, files.tlsRoots(), "tls_roots");
+            List<X509Certificate> clientChain = LeafCertificateIdentity.parsePemCertificates(certPem, files.tlsCert(), "tls_cert");
+            String clientIdentity = LeafCertificateIdentity.extractFromCertificate(clientChain.get(0))
+                    .resolveIdentity(files.identity());
+            PrivateKey privateKey = LeafCertificateIdentity.parsePemPrivateKey(keyPem, files.tlsKey());
+            return new TlsMaterial(
+                    LeafCertificateIdentity.buildMtlsSslContext(roots, clientChain, privateKey),
+                    clientIdentity,
+                    rootsPem,
+                    certPem,
+                    keyPem
+            );
         }
     }
 }

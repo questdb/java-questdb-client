@@ -24,7 +24,6 @@
 
 package io.questdb.client.test.cutlass.qwp.client.managed;
 
-import io.questdb.client.cutlass.qwp.client.managed.LeafCertificateIdentity;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedCursor;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient.LookupResult;
 import io.questdb.client.cutlass.qwp.client.managed.StrictMc1Json;
@@ -49,9 +48,11 @@ import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.cert.Certificate;
+import java.security.cert.CertificateParsingException;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -204,7 +205,7 @@ final class TestC5DiscoveryServer implements Closeable {
         }
     }
 
-    private static SSLContext buildServerSslContext(CertAndKey serverCert, CertAndKey clientCa) throws Exception {
+    static SSLContext buildServerSslContext(CertAndKey serverCert, CertAndKey clientCa) throws Exception {
         KeyStore ks = KeyStore.getInstance("PKCS12");
         ks.load(null, null);
         ks.setKeyEntry("server", serverCert.privateKey, new char[0], new Certificate[]{serverCert.cert});
@@ -266,6 +267,27 @@ final class TestC5DiscoveryServer implements Closeable {
         m.put("binding", null);
         m.put("reason", reason);
         return StrictMc1Json.encodeCanonical(m);
+    }
+
+    /**
+     * Returns the identity the certificate proves, or {@code null}. Like the coordinator, compares the header
+     * with the certificate's DNS and URI SANs byte for byte, and without a header needs a single SAN.
+     */
+    private static String provenSan(X509Certificate leaf, String identityHeader) throws CertificateParsingException {
+        Set<String> sans = new HashSet<>();
+        Collection<List<?>> names = leaf.getSubjectAlternativeNames();
+        if (names != null) {
+            for (List<?> name : names) {
+                int type = (Integer) name.get(0);
+                if (type == 2 || type == 6) {
+                    sans.add((String) name.get(1));
+                }
+            }
+        }
+        if (identityHeader != null) {
+            return sans.contains(identityHeader) ? identityHeader : null;
+        }
+        return sans.size() == 1 ? sans.iterator().next() : null;
     }
 
     private static byte[] readExact(InputStream in, int len) throws IOException {
@@ -442,7 +464,6 @@ final class TestC5DiscoveryServer implements Closeable {
             socket.startHandshake();
             Certificate[] peerCerts = socket.getSession().getPeerCertificates();
             X509Certificate leaf = (X509Certificate) peerCerts[0];
-            LeafCertificateIdentity leafId = LeafCertificateIdentity.extractFromCertificate(leaf);
 
             BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), 8192);
             OutputStream out = socket.getOutputStream();
@@ -482,11 +503,8 @@ final class TestC5DiscoveryServer implements Closeable {
                 return;
             }
 
-            String identityHeader = headers.get("x-questdb-identity");
-            String provenSan;
-            try {
-                provenSan = leafId.resolveIdentity(identityHeader);
-            } catch (Exception e) {
+            String provenSan = provenSan(leaf, headers.get("x-questdb-identity"));
+            if (provenSan == null) {
                 writeHttpError(out, 403, "not_authorized");
                 socket.close();
                 return;
@@ -506,11 +524,11 @@ final class TestC5DiscoveryServer implements Closeable {
                 return;
             }
             String accept = computeAccept(secKey);
+            // The coordinator does not send X-QuestDB-Authority on its 101.
             String resp = "HTTP/1.1 101 Switching Protocols\r\n"
                     + "Upgrade: websocket\r\n"
                     + "Connection: Upgrade\r\n"
                     + "Sec-WebSocket-Accept: " + accept + "\r\n"
-                    + "X-QuestDB-Authority: " + authorityId + "\r\n"
                     + "Cache-Control: no-store\r\n\r\n";
             out.write(resp.getBytes(StandardCharsets.US_ASCII));
             out.flush();
