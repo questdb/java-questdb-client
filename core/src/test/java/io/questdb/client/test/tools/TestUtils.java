@@ -24,6 +24,9 @@
 
 package io.questdb.client.test.tools;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import io.questdb.client.std.Files;
 import io.questdb.client.std.MemoryTag;
 import io.questdb.client.std.QuietCloseable;
@@ -36,6 +39,7 @@ import io.questdb.client.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.net.URISyntaxException;
@@ -46,7 +50,9 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 import static org.junit.Assert.assertNotNull;
 
@@ -54,6 +60,22 @@ public final class TestUtils {
     private static final ThreadLocal<StringSink> tlSink = new ThreadLocal<>(StringSink::new);
 
     private TestUtils() {
+    }
+
+    /**
+     * Asserts that at least one of {@code messages} contains every one of {@code fragments}.
+     */
+    public static void assertAnyContains(List<String> messages, String... fragments) {
+        for (String message : messages) {
+            boolean isMatch = true;
+            for (String fragment : fragments) {
+                isMatch &= message.contains(fragment);
+            }
+            if (isMatch) {
+                return;
+            }
+        }
+        Assert.fail("no message contains " + Arrays.toString(fragments) + ": " + messages);
     }
 
     public static void assertContains(String message, CharSequence sequence, CharSequence term) {
@@ -144,6 +166,31 @@ public final class TestUtils {
     @SuppressWarnings("unused")
     public static long beHexToLong(String hex) {
         return Long.parseLong(reverseBeHex(hex), 16);
+    }
+
+    /**
+     * Runs {@code code} and returns the messages that {@code loggerClass} logged at WARN or above meanwhile.
+     */
+    public static List<String> captureWarnings(Class<?> loggerClass, LeakProneCode code) throws Exception {
+        ch.qos.logback.classic.Logger logger =
+                (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(loggerClass);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        Level savedLevel = logger.getLevel();
+        logger.setLevel(Level.WARN);
+        logger.addAppender(appender);
+        try {
+            code.run();
+        } finally {
+            logger.detachAppender(appender);
+            logger.setLevel(savedLevel);
+            appender.stop();
+        }
+        List<String> messages = new ArrayList<>();
+        for (ILoggingEvent event : appender.list) {
+            messages.add(event.getFormattedMessage());
+        }
+        return messages;
     }
 
     /**

@@ -317,8 +317,8 @@ public class BackgroundDrainerDurableAckRetryTest {
                             "authority_unavailable",
                             "coord-1:9012 refused the connection"
                     ));
-            assertAnyContains(
-                    captureWarnings(() -> newDrainer(unavailable).connectWithDurableAckRetry()),
+            TestUtils.assertAnyContains(
+                    TestUtils.captureWarnings(BackgroundDrainer.class, () -> newDrainer(unavailable).connectWithDurableAckRetry()),
                     "managed discovery unavailable", "coord-1:9012 refused the connection");
 
             ScriptedFactory refused = ScriptedFactory.failingTimes(1,
@@ -329,8 +329,8 @@ public class BackgroundDrainerDurableAckRetryTest {
                             true,
                             "node-7 no longer holds the grant"
                     ));
-            assertAnyContains(
-                    captureWarnings(() -> newDrainer(refused).connectWithDurableAckRetry()),
+            TestUtils.assertAnyContains(
+                    TestUtils.captureWarnings(BackgroundDrainer.class, () -> newDrainer(refused).connectWithDurableAckRetry()),
                     "managed handshake refused", "node-7 no longer holds the grant");
         });
     }
@@ -1842,42 +1842,6 @@ public class BackgroundDrainerDurableAckRetryTest {
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         }
-    }
-
-    private static void assertAnyContains(List<String> messages, String... fragments) {
-        for (String message : messages) {
-            boolean isMatch = true;
-            for (String fragment : fragments) {
-                isMatch &= message.contains(fragment);
-            }
-            if (isMatch) {
-                return;
-            }
-        }
-        Assert.fail("no warning contains " + Arrays.toString(fragments) + ": " + messages);
-    }
-
-    private static List<String> captureWarnings(TestUtils.LeakProneCode code) throws Exception {
-        ch.qos.logback.classic.Logger logger = (ch.qos.logback.classic.Logger)
-                org.slf4j.LoggerFactory.getLogger(BackgroundDrainer.class);
-        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
-                new ch.qos.logback.core.read.ListAppender<>();
-        appender.start();
-        ch.qos.logback.classic.Level savedLevel = logger.getLevel();
-        logger.setLevel(ch.qos.logback.classic.Level.WARN);
-        logger.addAppender(appender);
-        try {
-            code.run();
-        } finally {
-            logger.detachAppender(appender);
-            logger.setLevel(savedLevel);
-            appender.stop();
-        }
-        List<String> messages = new ArrayList<>();
-        for (ch.qos.logback.classic.spi.ILoggingEvent event : appender.list) {
-            messages.add(event.getFormattedMessage());
-        }
-        return messages;
     }
 
     /**

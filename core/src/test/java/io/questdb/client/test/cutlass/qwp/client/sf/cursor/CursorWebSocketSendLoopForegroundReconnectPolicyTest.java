@@ -314,7 +314,7 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
         // The blocking initial connect.
         for (RuntimeException failure : Arrays.asList(unavailable, refused)) {
             AtomicInteger attempts = new AtomicInteger();
-            List<String> warnings = captureWarnings(() -> {
+            List<String> warnings = TestUtils.captureWarnings(CursorWebSocketSendLoop.class, () -> {
                 try {
                     CursorWebSocketSendLoop.connectWithRetry(() -> {
                         attempts.incrementAndGet();
@@ -326,18 +326,18 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
                 }
             });
             Assert.assertTrue(attempts.get() >= 1);
-            assertAnyContains(warnings, "initial connect attempt 1: managed", failure.getMessage());
+            TestUtils.assertAnyContains(warnings, "initial connect attempt 1: managed", failure.getMessage());
         }
 
         // The I/O loop's reconnect.
-        assertAnyContains(
-                captureWarnings(() -> assertForegroundRecovers(true, () -> unavailable, null)),
+        TestUtils.assertAnyContains(
+                TestUtils.captureWarnings(CursorWebSocketSendLoop.class, () -> assertForegroundRecovers(true, () -> unavailable, null)),
                 "reconnect attempt 1: managed discovery unavailable", unavailable.getMessage());
-        assertAnyContains(
-                captureWarnings(() -> assertForegroundRecovers(true, () -> refused, null)),
+        TestUtils.assertAnyContains(
+                TestUtils.captureWarnings(CursorWebSocketSendLoop.class, () -> assertForegroundRecovers(true, () -> refused, null)),
                 "reconnect attempt 1: managed handshake refused", refused.getMessage());
-        assertAnyContains(
-                captureWarnings(() -> assertForegroundRecovers(
+        TestUtils.assertAnyContains(
+                TestUtils.captureWarnings(CursorWebSocketSendLoop.class, () -> assertForegroundRecovers(
                         true, () -> violation, SenderError.Category.PROTOCOL_VIOLATION)),
                 "reconnect attempt 1: managed protocol violation", violation.getMessage());
     }
@@ -800,19 +800,6 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
         }
     }
 
-    private static void assertAnyContains(List<String> messages, String... fragments) {
-        for (String message : messages) {
-            boolean isMatch = true;
-            for (String fragment : fragments) {
-                isMatch &= message.contains(fragment);
-            }
-            if (isMatch) {
-                return;
-            }
-        }
-        Assert.fail("no warning contains " + Arrays.toString(fragments) + ": " + messages);
-    }
-
     private static void await(Condition condition, String failureMessage) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (!condition.isTrue()) {
@@ -821,29 +808,6 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
             }
             Thread.sleep(1L);
         }
-    }
-
-    private static List<String> captureWarnings(TestUtils.LeakProneCode code) throws Exception {
-        ch.qos.logback.classic.Logger logger = (ch.qos.logback.classic.Logger)
-                org.slf4j.LoggerFactory.getLogger(CursorWebSocketSendLoop.class);
-        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
-                new ch.qos.logback.core.read.ListAppender<>();
-        appender.start();
-        ch.qos.logback.classic.Level savedLevel = logger.getLevel();
-        logger.setLevel(ch.qos.logback.classic.Level.WARN);
-        logger.addAppender(appender);
-        try {
-            code.run();
-        } finally {
-            logger.detachAppender(appender);
-            logger.setLevel(savedLevel);
-            appender.stop();
-        }
-        List<String> messages = new ArrayList<>();
-        for (ch.qos.logback.classic.spi.ILoggingEvent event : appender.list) {
-            messages.add(event.getFormattedMessage());
-        }
-        return messages;
     }
 
     private static WebSocketClient connect(int port, boolean durableAck) throws Exception {

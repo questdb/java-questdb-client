@@ -69,6 +69,9 @@ import java.util.TreeSet;
  *       SANs before any socket is opened. A DNS name may differ in letter case; the identity
  *       is then the certificate's spelling.</li>
  * </ul>
+ * A PEM file may hold a private key, also one that should hold only certificates, and the JDK's parse
+ * errors can quote its lines. The exceptions here say what is wrong with a file and never quote or
+ * attach a JDK parse error.
  */
 public final class LeafCertificateIdentity {
 
@@ -196,8 +199,7 @@ public final class LeafCertificateIdentity {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.CERT_LOAD_FAILED,
                     "tls_cert",
-                    "failed to parse certificate Subject Alternative Names: " + e.getMessage(),
-                    e
+                    "failed to parse certificate Subject Alternative Names"
             );
         }
         if (altNames != null) {
@@ -262,39 +264,32 @@ public final class LeafCertificateIdentity {
                     "truncated PEM certificate file [" + sourceDesc + "]"
             );
         }
+        Collection<? extends Certificate> certs;
         try {
-            CertificateFactory cf = CertificateFactory.getInstance("X.509");
-            Collection<? extends Certificate> certs = cf.generateCertificates(new ByteArrayInputStream(pemBytes));
-            if (certs == null || certs.isEmpty()) {
-                throw new ManagedDiscoveryConfigException(
-                        ErrorKind.CERT_LOAD_FAILED,
-                        keyName,
-                        "no X.509 certificates found in PEM [" + sourceDesc + "]"
-                );
-            }
-            List<X509Certificate> out = new ArrayList<>(certs.size());
-            for (Certificate c : certs) {
-                if (!(c instanceof X509Certificate)) {
-                    throw new ManagedDiscoveryConfigException(
-                            ErrorKind.CERT_LOAD_FAILED,
-                            keyName,
-                            "non-X.509 certificate in PEM [" + sourceDesc + "]"
-                    );
-                }
-                out.add((X509Certificate) c);
-            }
-            return out;
-        } catch (ManagedDiscoveryConfigException e) {
-            throw e;
-        } catch (Exception e) {
+            certs = CertificateFactory.getInstance("X.509").generateCertificates(new ByteArrayInputStream(pemBytes));
+        } catch (Exception ignored) {
+            // Its message can quote a private key in the file.
+            certs = null;
+        }
+        if (certs == null || certs.isEmpty()) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.CERT_LOAD_FAILED,
                     keyName,
-                    // The JDK's message can quote the file, which may hold a private key by mistake.
-                    "failed to parse X.509 certificate PEM [" + sourceDesc + "]",
-                    e
+                    "failed to parse X.509 certificate PEM [" + sourceDesc + "]: " + describeCertificateDefect(pemBytes)
             );
         }
+        List<X509Certificate> out = new ArrayList<>(certs.size());
+        for (Certificate c : certs) {
+            if (!(c instanceof X509Certificate)) {
+                throw new ManagedDiscoveryConfigException(
+                        ErrorKind.CERT_LOAD_FAILED,
+                        keyName,
+                        "non-X.509 certificate in PEM [" + sourceDesc + "]"
+                );
+            }
+            out.add((X509Certificate) c);
+        }
+        return out;
     }
 
     /**
@@ -309,7 +304,7 @@ public final class LeafCertificateIdentity {
             );
         }
         String pem = new String(pemBytes, StandardCharsets.US_ASCII);
-        PemBlock block = extractFirstPrivateKeyBlock(pem);
+        PemBlock block = extractFirstPrivateKeyBlock(pem, sourceDesc);
         if (block == null) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.KEY_LOAD_FAILED,
@@ -346,19 +341,17 @@ public final class LeafCertificateIdentity {
             }
         }
         PKCS8EncodedKeySpec spec = new PKCS8EncodedKeySpec(pkcs8Der);
-        Exception lastErr = null;
         for (int i = 0; i < candidates.size(); i++) {
             try {
                 return KeyFactory.getInstance(candidates.get(i)).generatePrivate(spec);
-            } catch (Exception e) {
-                lastErr = e;
+            } catch (Exception ignored) {
+                // Try the next algorithm.
             }
         }
         throw new ManagedDiscoveryConfigException(
                 ErrorKind.KEY_LOAD_FAILED,
                 "tls_key",
-                "failed to decode private key [" + sourceDesc + "]: " + (lastErr != null ? lastErr.getMessage() : "unknown error"),
-                lastErr
+                "failed to decode private key [" + sourceDesc + "]: it is damaged or this JVM does not support its algorithm"
         );
     }
 
@@ -482,6 +475,17 @@ public final class LeafCertificateIdentity {
         }
     }
 
+    private static String describeCertificateDefect(byte[] pemBytes) {
+        String pem = new String(pemBytes, StandardCharsets.US_ASCII);
+        if (pem.contains("PRIVATE KEY-----")) {
+            return "it holds a private key; keep only certificates in this file";
+        }
+        if (!pem.contains("CERTIFICATE-----")) {
+            return "it holds no PEM certificate block";
+        }
+        return "a certificate in it is damaged";
+    }
+
     private static String detectPkcs8KeyAlgorithm(byte[] pkcs8Der) {
         // PrivateKeyInfo ::= SEQUENCE { version INTEGER, privateKeyAlgorithm AlgorithmIdentifier, ... }
         try {
@@ -531,7 +535,7 @@ public final class LeafCertificateIdentity {
         return out.toByteArray();
     }
 
-    private static PemBlock extractFirstPrivateKeyBlock(String pem) {
+    private static PemBlock extractFirstPrivateKeyBlock(String pem, String sourceDesc) {
         String[] labels = {"PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"};
         for (int i = 0; i < labels.length; i++) {
             String label = labels[i];
@@ -554,8 +558,7 @@ public final class LeafCertificateIdentity {
                 throw new ManagedDiscoveryConfigException(
                         ErrorKind.KEY_LOAD_FAILED,
                         "tls_key",
-                        "invalid base64 in PEM private key",
-                        e
+                        "invalid base64 in PEM private key [" + sourceDesc + "]"
                 );
             }
         }
@@ -680,8 +683,7 @@ public final class LeafCertificateIdentity {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.KEY_LOAD_FAILED,
                     "tls_key",
-                    "failed to wrap SEC1 EC private key [" + sourceDesc + "]: " + e.getMessage(),
-                    e
+                    "failed to wrap SEC1 EC private key [" + sourceDesc + "]: it is damaged or not in SEC1 format"
             );
         }
     }
