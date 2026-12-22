@@ -334,7 +334,8 @@ public class QwpQueryClientQueryDetailsTest {
                         + ";auth_timeout_ms=2000;failover_backoff_initial_ms=0;";
                 try (QwpQueryClient client = QwpQueryClient.fromConfig(config)) {
                     client.connect();
-                    QwpQueryOptions options = new QwpQueryOptions().skipRows(4).maxRows(3).countRows(true).stats(true);
+                    QwpQueryOptions options = new QwpQueryOptions().skipRows(4).maxRows(3).countRows(true).stats(true)
+                            .variables("@lo := 10");
                     RecordingQueryHandler handler = new RecordingQueryHandler() {
                         @Override
                         public void onFailoverReset(long requestId, QwpServerInfo newNode) {
@@ -351,6 +352,7 @@ public class QwpQueryClientQueryDetailsTest {
                     QwpEgressFrames.QueryRequest replay = healthy.getRequests().get(0);
                     Assert.assertEquals(4, replay.skipRows);
                     Assert.assertEquals(3, replay.maxRows);
+                    Assert.assertEquals("@lo := 10", replay.variables);
                 }
                 dying.assertNoFailure();
                 healthy.assertNoFailure();

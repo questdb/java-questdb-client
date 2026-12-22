@@ -26,9 +26,11 @@ package io.questdb.client.test.cutlass.qwp.client;
 
 import io.questdb.client.Query;
 import io.questdb.client.QuestDB;
+import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.client.cutlass.qwp.client.QwpQueryDetails;
+import io.questdb.client.cutlass.qwp.client.QwpServerInfo;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.test.tools.TestUtils;
@@ -45,12 +47,13 @@ import java.util.List;
  * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}: every query on a
  * version 3 connection names it, the account the server reports with the
  * query's last frame replaces it, before the handler hears how the query
- * ended, and it holds across failover reconnects. A connection whose server
- * does not read it never runs a query while the client runs as a service
- * account. The mock server reports what each test tells it to, as the server
- * reports what {@code ASSUME SERVICE ACCOUNT}, {@code EXIT SERVICE ACCOUNT} and
- * a revoked grant leave the connection running as. The questdb repo checks
- * the same against a live server.
+ * ended, and it holds across failover reconnects. An account set while a query
+ * runs is for the next query. A connection whose server does not read it never
+ * runs a query while the client runs as a service account. The mock server
+ * reports what each test tells it to, as the server reports what
+ * {@code ASSUME SERVICE ACCOUNT}, {@code EXIT SERVICE ACCOUNT} and a revoked
+ * grant leave the connection running as. The questdb repo checks the same
+ * against a live server.
  */
 public class QwpQueryClientServiceAccountTest {
     private static final String ASSUME = "ASSUME SERVICE ACCOUNT sa";
@@ -115,6 +118,39 @@ public class QwpQueryClientServiceAccountTest {
                 Assert.assertEquals(1, healthy.getRequests().size());
                 Assert.assertEquals(SELECT, healthy.getRequests().get(0).sql);
                 Assert.assertEquals("sa", healthy.getRequests().get(0).serviceAccount);
+                dying.assertNoFailure();
+                healthy.assertNoFailure();
+            }
+        });
+    }
+
+    @Test
+    public void testFailoverReplaysWithTheAccountTheQueryStartedWith() throws Exception {
+        // an account set between the attempts is for the next query, not for the
+        // replay of this one
+        TestUtils.assertMemoryLeak(() -> {
+            try (QwpEgressMockServer dying = newServer(CAPABILITIES, r -> null);
+                 QwpEgressMockServer healthy = newServer(CAPABILITIES, QwpQueryClientServiceAccountTest::execDone)) {
+                String config = "ws::addr=" + dying.getAddress() + ',' + healthy.getAddress()
+                        + ";auth_timeout_ms=2000;failover_backoff_initial_ms=0;";
+                try (QwpQueryClient client = QwpQueryClient.fromConfig(config)) {
+                    client.setServiceAccount("sa");
+                    client.connect();
+                    AccountRecorder replayed = new AccountRecorder(client) {
+                        @Override
+                        public void onFailoverReset(long requestId, QwpServerInfo newNode) {
+                            super.onFailoverReset(requestId, newNode);
+                            client.setServiceAccount("other");
+                        }
+                    };
+                    client.execute(SELECT, replayed);
+                    Assert.assertEquals(1, replayed.failoverResetCount);
+                    Assert.assertEquals(1, replayed.execDoneCount);
+                    Assert.assertEquals("other", client.getServiceAccount());
+                    client.execute(SELECT, new AccountRecorder(client));
+                }
+                Assert.assertEquals("sa", dying.getRequests().get(0).serviceAccount);
+                Assert.assertEquals(Arrays.asList("sa", "other"), namedAccounts(healthy));
                 dying.assertNoFailure();
                 healthy.assertNoFailure();
             }
@@ -188,11 +224,7 @@ public class QwpQueryClientServiceAccountTest {
                         Assert.assertEquals(1, handler.execDoneCount);
                     }
                 }
-                List<String> accounts = new ArrayList<>();
-                for (QwpEgressFrames.QueryRequest r : server.getRequests()) {
-                    accounts.add(r.serviceAccount);
-                }
-                Assert.assertEquals(Arrays.asList("", "sa", ""), accounts);
+                Assert.assertEquals(Arrays.asList("", "sa", ""), namedAccounts(server));
                 server.assertNoFailure();
             }
         });
@@ -239,7 +271,7 @@ public class QwpQueryClientServiceAccountTest {
         // as ASSUME and EXIT without SQL: the next query names the account, and
         // the server's report replaces it
         TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = newServer(CAPABILITIES, QwpQueryClientServiceAccountTest::execDone);
+            try (QwpEgressMockServer server = newServer(CAPABILITIES, r -> "nope".equals(r.serviceAccount) ? refuse(r) : execDone(r));
                  QwpQueryClient client = newClient(server)) {
                 // before the client connects, and a name the server looks up verbatim
                 client.setServiceAccount("s\u00e9rvice \u20ac\uD834\uDD1E");
@@ -259,15 +291,77 @@ public class QwpQueryClientServiceAccountTest {
                 client.setServiceAccount("nope");
                 AccountRecorder refused = new AccountRecorder(client);
                 client.execute(SELECT, refused);
+                refused.assertOnlyError();
+                Assert.assertEquals(WebSocketResponse.STATUS_SECURITY_ERROR, refused.errorStatus);
+                Assert.assertEquals("[-1] User cannot assume service account [user=admin, service account=nope]", refused.errorMessage);
                 Assert.assertEquals(Arrays.asList((String) null), refused.accounts);
                 Assert.assertNull(client.getServiceAccount());
 
-                List<String> named = new ArrayList<>();
-                for (QwpEgressFrames.QueryRequest r : server.getRequests()) {
-                    named.add(r.serviceAccount);
-                }
-                Assert.assertEquals(Arrays.asList("s\u00e9rvice \u20ac\uD834\uDD1E", "", "", "nope"), named);
+                Assert.assertEquals(Arrays.asList("s\u00e9rvice \u20ac\uD834\uDD1E", "", "", "nope"), namedAccounts(server));
                 server.assertNoFailure();
+            }
+        });
+    }
+
+    @Test
+    public void testSetServiceAccountFromOnBatch() throws Exception {
+        // the running query keeps the account it named, and its report does not
+        // undo the one set for the next query, in either direction
+        TestUtils.assertMemoryLeak(() -> {
+            try (QwpEgressMockServer server = newServer(CAPABILITIES, r -> new byte[][]{
+                    QwpEgressFrames.resultBatchOfLongs(r.requestId, 0, 1),
+                    QwpEgressFrames.resultEnd(r.requestId, 0, 1).toFrame()
+            });
+                 QwpQueryClient client = newClient(server)) {
+                client.connect();
+                for (String next : new String[]{"sa", "other", null}) {
+                    AccountRecorder handler = new AccountRecorder(client) {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                            super.onBatch(batch);
+                            client.setServiceAccount(next);
+                        }
+                    };
+                    client.execute(SELECT, handler);
+                    Assert.assertEquals(1, handler.endCount);
+                    Assert.assertEquals(Arrays.asList(next), handler.accounts);
+                    Assert.assertEquals(next, client.getServiceAccount());
+                }
+                client.execute(SELECT, new AccountRecorder(client));
+                Assert.assertEquals(Arrays.asList("", "sa", "other", ""), namedAccounts(server));
+                server.assertNoFailure();
+            }
+        });
+    }
+
+    @Test
+    public void testSetServiceAccountWhileTheQueryChangesTheAccount() throws Exception {
+        // another thread sets the account while the client waits for a query that
+        // itself changes it, ASSUME, EXIT or one that finds the grant revoked: the
+        // reported account replaces the one the query named, not the one set since.
+        // The mock server builds the report before it sends the query's last frame,
+        // so the account is always set while the query runs.
+        TestUtils.assertMemoryLeak(() -> {
+            for (String sql : new String[]{ASSUME, EXIT, REVOKED}) {
+                try (QwpEgressMockServer server = newServer(CAPABILITIES, r -> r.sql.equals(REVOKED) ? refuse(r) : execDone(r));
+                     QwpQueryClient client = newClient(server)) {
+                    final String runAs = sql.equals(ASSUME) ? null : "sa";
+                    client.setServiceAccount(runAs);
+                    client.connect();
+                    server.setServiceAccountReporter(r -> {
+                        client.setServiceAccount("other");
+                        return assumeAndExit(r);
+                    });
+                    AccountRecorder handler = new AccountRecorder(client);
+                    client.execute(sql, handler);
+                    Assert.assertEquals(sql, Arrays.asList("other"), handler.accounts);
+                    Assert.assertEquals(sql, "other", client.getServiceAccount());
+
+                    server.setServiceAccountReporter(r -> r.serviceAccount);
+                    client.execute(SELECT, new AccountRecorder(client));
+                    Assert.assertEquals(sql, Arrays.asList(runAs == null ? "" : runAs, "other"), namedAccounts(server));
+                    server.assertNoFailure();
+                }
             }
         });
     }
@@ -293,6 +387,17 @@ public class QwpQueryClientServiceAccountTest {
         return new byte[][]{QwpEgressFrames.execDone(r.requestId, 2, 0).toFrame()};
     }
 
+    /**
+     * The service account each request the server received names, "" for the user.
+     */
+    private static List<String> namedAccounts(QwpEgressMockServer server) {
+        List<String> named = new ArrayList<>();
+        for (QwpEgressFrames.QueryRequest r : server.getRequests()) {
+            named.add(r.serviceAccount);
+        }
+        return named;
+    }
+
     private static QwpQueryClient newClient(QwpEgressMockServer server) {
         return QwpQueryClient.fromConfig("ws::addr=" + server.getAddress() + ";auth_timeout_ms=2000;failover=off;");
     }
@@ -307,10 +412,19 @@ public class QwpQueryClientServiceAccountTest {
     }
 
     /**
+     * Fails {@code r} as the server does when the user may not assume the service
+     * account it names.
+     */
+    private static byte[][] refuse(QwpEgressFrames.QueryRequest r) {
+        return new byte[][]{QwpEgressFrames.queryError(r.requestId, WebSocketResponse.STATUS_SECURITY_ERROR,
+                "[-1] User cannot assume service account [user=admin, service account=" + r.serviceAccount + ']').toFrame()};
+    }
+
+    /**
      * Records the account the client runs as when each query ends, as its
      * handler sees it.
      */
-    private static final class AccountRecorder extends RecordingQueryHandler {
+    private static class AccountRecorder extends RecordingQueryHandler {
         final List<String> accounts = new ArrayList<>();
         private final QwpQueryClient client;
 
