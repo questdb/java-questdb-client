@@ -401,6 +401,28 @@ public class SocketTrafficShutdownTest {
         }
     }
 
+    @Test
+    public void testNetShutdownRejectsNonSocketThatReusesClosedSocketDescriptor() {
+        // The OS soon gives the value of a closed descriptor to a new one. On Windows, a socket
+        // that close() did not take through closesocket() leaves Winsock state behind for it.
+        boolean isReused = false;
+        for (int i = 0; i < 100; i++) {
+            int fd = NF.socketTcp(true);
+            Assert.assertTrue("could not allocate socket", fd >= 0);
+            Assert.assertEquals(0, NF.close(fd));
+
+            int doorbell = Net.doorbellCreate();
+            Assert.assertTrue("could not allocate doorbell", doorbell >= 0);
+            try {
+                isReused |= doorbell == fd;
+                Assert.assertEquals("i=" + i + ", isReused=" + isReused, -1, Net.shutdown(doorbell));
+            } finally {
+                Net.doorbellClose(doorbell);
+            }
+        }
+        Assume.assumeTrue("the OS never reused a socket descriptor", isReused);
+    }
+
     @Test(timeout = 30_000L)
     public void testPlainSocketShutdownWakesMacOsKqueueAndRetainsFd() throws Exception {
         assertShutdownWakesMacOsKqueue(new PlainSocket(NF, LoggerFactory.getLogger(SocketTrafficShutdownTest.class)));

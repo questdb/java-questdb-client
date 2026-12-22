@@ -73,8 +73,12 @@ public final class Net {
                 .put(ip & 0xff);
     }
 
+    /**
+     * Closes a socket. Windows needs closesocket() for that, so {@link io.questdb.client.std.Files#close}
+     * must not close sockets, and this method must not close anything else on Windows.
+     */
     public static int close(int fd) {
-        return Files.close(fd);
+        return fd >= 0 ? close0(fd) : -1;
     }
 
     public static void configureKeepAlive(int fd) {
@@ -188,6 +192,8 @@ public final class Net {
      * every return.
      */
     public static native int awaitReadableOrRing(int socketFd, int doorbell, int timeoutMillis);
+
+    private static native int close0(int fd);
 
     private static native void freeAddrInfo0(long pAddrInfo);
 
