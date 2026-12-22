@@ -36,6 +36,7 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import javax.net.ssl.SSLContext;
+import java.io.InputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.math.BigInteger;
@@ -46,7 +47,12 @@ import java.security.KeyPairGenerator;
 import java.security.NoSuchAlgorithmException;
 import java.security.Principal;
 import java.security.PrivateKey;
+import java.security.Provider;
 import java.security.PublicKey;
+import java.security.Security;
+import java.security.cert.CRL;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactorySpi;
 import java.security.cert.CertificateParsingException;
 import java.security.cert.X509Certificate;
 import java.security.interfaces.RSAPrivateCrtKey;
@@ -159,6 +165,26 @@ public class LeafCertificateIdentityTest {
     }
 
     @Test
+    public void testNonX509CertificateIsRefused() throws Exception {
+        CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
+        String path = ca.writeCert(tmp.newFolder("non-x509").toPath(), "client.pem").toString();
+        Provider foreign = new ForeignCertificateProvider();
+        Security.insertProviderAt(foreign, 1);
+        try {
+            ManagedDiscoveryConfigException e = assertConfigFails(
+                    () -> LeafCertificateIdentity.loadCertificateChain(path, "tls_cert"),
+                    ErrorKind.CERT_LOAD_FAILED
+            );
+            Assert.assertEquals("tls_cert", e.getDetailKey());
+            Assert.assertEquals("non-X.509 certificate in PEM [" + path + "]", e.getMessage());
+            Assert.assertNull(e.getCause());
+        } finally {
+            Security.removeProvider(foreign.getName());
+        }
+        Assert.assertEquals(Collections.singletonList(ca.cert), LeafCertificateIdentity.loadCertificateChain(path, "tls_cert"));
+    }
+
+    @Test
     public void testPrivateKeyInCertificateFileIsNotExposed() throws Exception {
         Path dir = tmp.newFolder("key-in-cert").toPath();
         CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
@@ -172,13 +198,13 @@ public class LeafCertificateIdentityTest {
             String keyFound = "failed to parse X.509 certificate PEM [%s]: it holds a private key; keep only certificates in this file";
             String truncated = "truncated PEM certificate file [%s]";
             String[][] layouts = {
+                    {"key with the first line break lost", key.replaceFirst("\n", ""), keyFound},
                     {"key", key, keyFound},
                     {"key, certificate", key + cert, keyFound},
                     {"certificate, key", cert + key, keyFound},
                     {"key on one line", onOneLine(key, ""), keyFound},
                     {"key on one line with spaces", onOneLine(key, " "), keyFound},
                     {"key with line breaks written as \\n", key.replace("\n", "\\n"), keyFound},
-                    {"key with the first line break lost", key.replaceFirst("\n", ""), keyFound},
                     {"key with only its END line on a new line", onOneLine(key, "").replace("-----END", "\n-----END"), keyFound},
                     {"key without BEGIN line", key.substring(key.indexOf('\n') + 1), keyFound},
                     {"key without END line", withoutEndLine(key), truncated},
@@ -528,6 +554,73 @@ public class LeafCertificateIdentityTest {
     private static String withoutLastBase64Line(String pem) {
         int end = pem.indexOf("\n-----END");
         return pem.substring(0, pem.lastIndexOf('\n', end - 1)) + pem.substring(end);
+    }
+
+    private static class ForeignCertificate extends Certificate {
+        private ForeignCertificate() {
+            super("foreign");
+        }
+
+        @Override
+        public byte[] getEncoded() {
+            return new byte[0];
+        }
+
+        @Override
+        public PublicKey getPublicKey() {
+            return null;
+        }
+
+        @Override
+        public String toString() {
+            return "foreign certificate";
+        }
+
+        @Override
+        public void verify(PublicKey key) {
+        }
+
+        @Override
+        public void verify(PublicKey key, String sigProvider) {
+        }
+    }
+
+    private static class ForeignCertificateFactory extends CertificateFactorySpi {
+        @Override
+        public CRL engineGenerateCRL(InputStream inStream) {
+            return null;
+        }
+
+        @Override
+        public Collection<? extends CRL> engineGenerateCRLs(InputStream inStream) {
+            return Collections.emptyList();
+        }
+
+        @Override
+        public Certificate engineGenerateCertificate(InputStream inStream) {
+            return new ForeignCertificate();
+        }
+
+        @Override
+        public Collection<? extends Certificate> engineGenerateCertificates(InputStream inStream) {
+            return Collections.singletonList(new ForeignCertificate());
+        }
+    }
+
+    /**
+     * A security provider whose X.509 factory returns certificates of another type; the JDK's own never does.
+     */
+    private static class ForeignCertificateProvider extends Provider {
+        @SuppressWarnings("deprecation")
+        private ForeignCertificateProvider() {
+            super("ForeignCertificate", 1.0, "test");
+            putService(new Service(this, "CertificateFactory", "X.509", ForeignCertificateFactory.class.getName(), null, null) {
+                @Override
+                public Object newInstance(Object constructorParameter) {
+                    return new ForeignCertificateFactory();
+                }
+            });
+        }
     }
 
     /**
