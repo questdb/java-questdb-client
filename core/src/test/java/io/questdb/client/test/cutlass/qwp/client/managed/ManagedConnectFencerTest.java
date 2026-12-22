@@ -139,21 +139,22 @@ public class ManagedConnectFencerTest {
     @Test
     public void testLookupFailureIsNamedForWhatItIs() {
         IOException refusedSocket = new IOException("Connection refused");
+        String noPrimary = "managed discovery failed: no listed coordinator can name the primary (is the cluster initialized with a policy,"
+                + " its quorum up and its leader listed?)";
         Object[][] cases = {
                 // lookup, reason, code, message, cause
                 {ManagedDiscoveryClient.LookupResult.unavailable("authority_unavailable"),
                         QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE, "authority_unavailable",
-                        "managed discovery quorum unavailable (authority_unavailable); refusing cached fallback", null},
+                        noPrimary + "; refusing cached fallback", null},
                 {ManagedDiscoveryClient.LookupResult.unavailable(null),
                         QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE, "authority_unavailable",
-                        "managed discovery quorum unavailable (authority_unavailable); refusing cached fallback", null},
+                        noPrimary + "; refusing cached fallback", null},
                 {ManagedDiscoveryClient.LookupResult.unavailable(""),
                         QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE, "authority_unavailable",
-                        "managed discovery quorum unavailable (authority_unavailable); refusing cached fallback", null},
+                        noPrimary + "; refusing cached fallback", null},
                 {ManagedDiscoveryClient.LookupResult.unavailable("authority_unavailable", true, "coordinator c1:9012 replied authority_unavailable", null),
                         QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE, "authority_unavailable",
-                        "managed discovery quorum unavailable (authority_unavailable): coordinator c1:9012 replied authority_unavailable;"
-                                + " refusing cached fallback", null},
+                        noPrimary + ": coordinator c1:9012 replied authority_unavailable; refusing cached fallback", null},
                 {ManagedDiscoveryClient.LookupResult.unavailable("authority_unavailable", false, "coordinator c1:9012 could not be reached", refusedSocket),
                         QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED, "authority_unavailable",
                         "managed discovery failed: coordinator c1:9012 could not be reached; refusing cached fallback", refusedSocket},

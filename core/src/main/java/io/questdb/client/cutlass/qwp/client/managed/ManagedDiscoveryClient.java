@@ -151,7 +151,8 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
         }
 
         /**
-         * An answer without further detail: {@code authority_unavailable} means the coordinator has no quorum.
+         * An answer without further detail: {@code authority_unavailable} is what a coordinator replies when it
+         * cannot name the primary, see {@link #isQuorumUnavailable()}.
          */
         public static LookupResult unavailable(String reason) {
             boolean isQuorumUnavailable = reason == null || reason.isEmpty() || "authority_unavailable".equals(reason);
@@ -159,9 +160,9 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
         }
 
         /**
-         * @param isQuorumUnavailable {@code true} only when a coordinator said it has no quorum
-         * @param failure             what happened and at which coordinator, for error messages
-         * @param cause               the error behind it, or {@code null} when the coordinator replied
+         * @param isQuorumUnavailable see {@link #isQuorumUnavailable()}
+         * @param failure             what happened and at which coordinators, for error messages
+         * @param cause               the first error behind it, or {@code null} when there was none
          */
         public static LookupResult unavailable(
                 String reason,
@@ -214,14 +215,15 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
         }
 
         /**
-         * What happened and at which coordinator, or {@code null} when not known.
+         * What happened and at which coordinators, or {@code null} when not known.
          */
         public String failure() {
             return failure;
         }
 
         /**
-         * The error behind {@link #failure()}, or {@code null} when a coordinator replied or none was tried.
+         * The error behind {@link #failure()}, or {@code null} when there was none, for example because the
+         * coordinator replied. When several coordinators failed, the first error, with the others suppressed on it.
          */
         public Throwable failureCause() {
             return failureCause;
@@ -241,7 +243,8 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
         }
 
         /**
-         * Whether a coordinator said it has no quorum, as opposed to the client getting no usable answer.
+         * Whether every listed coordinator replied {@code authority_unavailable}, as opposed to the client getting no
+         * usable answer from at least one. A coordinator without a quorum replies that, but so does a healthy follower.
          */
         public boolean isQuorumUnavailable() {
             return isQuorumUnavailable;

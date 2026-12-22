@@ -306,7 +306,8 @@ public final class ManagedConnectFencer {
         String failure = lookup.failure();
         String message;
         if (lookup.isQuorumUnavailable()) {
-            message = "managed discovery quorum unavailable (" + lookup.reason() + ')';
+            message = "managed discovery failed: no listed coordinator can name the primary (is the cluster initialized"
+                    + " with a policy, its quorum up and its leader listed?)";
         } else if (failure != null) {
             message = "managed discovery failed";
         } else {

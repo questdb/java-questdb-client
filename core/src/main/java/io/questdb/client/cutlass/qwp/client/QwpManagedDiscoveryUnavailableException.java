@@ -63,13 +63,15 @@ public final class QwpManagedDiscoveryUnavailableException extends HttpClientExc
     public enum Reason {
         CANCELLED,
         /**
-         * No coordinator gave a usable answer: none could be reached, or the last one tried failed the TLS
-         * handshake, timed out, broke the protocol or was too busy.
+         * No coordinator named the primary, and at least one gave no usable answer: it could not be reached, failed
+         * the TLS handshake, timed out, broke the protocol, was too busy or was not tried in time. The message names
+         * each of them.
          */
         LOOKUP_FAILED,
         NO_ACTIVE_PRIMARY,
         /**
-         * A coordinator answered that it has no quorum.
+         * Every listed coordinator answered that it cannot name the primary: the quorum is lost, the cluster is not
+         * set up yet, or only followers are listed.
          */
         QUORUM_UNAVAILABLE,
         REFUSED,
