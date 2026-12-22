@@ -24,7 +24,6 @@
 
 package io.questdb.client.network;
 
-import io.questdb.client.std.Files;
 import io.questdb.client.std.Os;
 import io.questdb.client.std.str.CharSink;
 import io.questdb.client.std.str.DirectUtf8Sequence;
@@ -74,8 +73,8 @@ public final class Net {
     }
 
     /**
-     * Closes a socket. Windows needs closesocket() for that, so {@link io.questdb.client.std.Files#close}
-     * must not close sockets, and this method must not close anything else on Windows.
+     * Closes a socket. On Windows this calls closesocket(), so do not pass a file or another
+     * handle here, and do not close a socket through {@link io.questdb.client.std.Files#close}.
      */
     public static int close(int fd) {
         return fd >= 0 ? close0(fd) : -1;

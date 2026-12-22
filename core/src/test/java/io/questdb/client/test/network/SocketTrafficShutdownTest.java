@@ -403,8 +403,8 @@ public class SocketTrafficShutdownTest {
 
     @Test
     public void testNetShutdownRejectsNonSocketThatReusesClosedSocketDescriptor() {
-        // The OS soon gives the value of a closed descriptor to a new one. On Windows, a socket
-        // that close() did not take through closesocket() leaves Winsock state behind for it.
+        // The OS soon gives the value of a closed descriptor to a new one. On Windows, closing a
+        // socket with CloseHandle() instead of closesocket() leaves Winsock state behind for that value.
         boolean isReused = false;
         for (int i = 0; i < 100; i++) {
             int fd = NF.socketTcp(true);
