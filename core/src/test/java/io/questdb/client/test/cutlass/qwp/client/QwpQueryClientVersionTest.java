@@ -25,8 +25,11 @@
 package io.questdb.client.test.cutlass.qwp.client;
 
 import io.questdb.client.cutlass.http.client.HttpClientException;
+import io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
+import io.questdb.client.cutlass.qwp.client.QwpQueryOptions;
 import io.questdb.client.cutlass.qwp.client.QwpVersionMismatchException;
+import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -39,10 +42,11 @@ import java.util.concurrent.TimeUnit;
  * version 3 and speaks versions 1 and 3, so it fails to connect to a server
  * that names any other version. Version 2 is the one QuestDB 9.4.0 to 9.4.2
  * name for a client that asks for more: their frames have an earlier layout,
- * which the client would misread. The server's side of the negotiation, and
- * the INTERVAL and NULL columns of version 3, are checked against a live
- * server in the questdb repo (QwpEgressVersionWireTest,
- * QwpEgressTypesExhaustiveTest).
+ * which the client would misread. A failover replay goes by the version of the
+ * connection it runs on, not of the one the query started on. The server's
+ * side of the negotiation, and the INTERVAL, NULL and LONG128 columns of
+ * version 3, are checked against a live server in the questdb repo
+ * (QwpEgressVersionWireTest, QwpEgressTypesExhaustiveTest).
  */
 public class QwpQueryClientVersionTest {
     private static final String SQL = "SELECT x FROM t";
@@ -56,6 +60,66 @@ public class QwpQueryClientVersionTest {
                 Assert.assertEquals("3", server.pollMaxVersionRequest(5, TimeUnit.SECONDS));
             }
         });
+    }
+
+    @Test
+    public void testFailoverReplaysAtTheVersionOfTheNewServer() throws Exception {
+        // A cluster upgraded node by node: the upgraded node dies mid-query, and the
+        // replay lands on one that still speaks version 1. That node advertises the
+        // capabilities but ignores the flags that came with version 3, so the replay
+        // leaves out the options it can do without, and is refused before it is sent
+        // when it needs the service account or the variables.
+        final int capabilities = QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_DETAILS;
+        final long optionFlags = QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP | QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES;
+        // {service account, variables, error of the replay or null when it runs}
+        final String[][] cases = {
+                {null, null, null},
+                {"sa", null, "server cannot run the query as service account sa [qwpVersion=1, capabilities=0x12];"
+                        + " it needs a server that speaks QWP version 3 and advertises CAP_QUERY_FLAGS"},
+                {null, "@lo := 10", "server cannot run the query with variables [qwpVersion=1, capabilities=0x12];"
+                        + " they need a server that speaks QWP version 3 and advertises CAP_QUERY_FLAGS"},
+        };
+        for (String[] c : cases) {
+            TestUtils.assertMemoryLeak(() -> {
+                try (QwpEgressMockServer upgraded = new QwpEgressMockServer(capabilities, QwpConstants.VERSION_3, r -> null);
+                     QwpEgressMockServer old = new QwpEgressMockServer(capabilities, QwpConstants.VERSION, QwpQueryClientVersionTest::threeRows);
+                     QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=" + upgraded.getAddress() + ',' + old.getAddress()
+                             + ";auth_timeout_ms=2000;failover_backoff_initial_ms=0;")) {
+                    client.setServiceAccount(c[0]);
+                    client.connect();
+                    Assert.assertEquals(3, client.getNegotiatedQwpVersion());
+                    RecordingQueryHandler handler = new RecordingQueryHandler();
+                    client.execute(SQL, handler, new QwpQueryOptions()
+                            .designatedTimestamp(true)
+                            .omitBinaryValues(true)
+                            .variables(c[1]));
+
+                    // the first attempt asked the upgraded node for everything
+                    Assert.assertEquals(1, upgraded.getRequests().size());
+                    QwpEgressFrames.QueryRequest first = upgraded.getRequests().get(0);
+                    Assert.assertEquals(optionFlags, first.queryFlags & optionFlags);
+                    Assert.assertEquals(c[0] == null ? "" : c[0], first.serviceAccount);
+                    Assert.assertEquals(c[1], first.variables);
+
+                    Assert.assertEquals(1, handler.failoverResetCount);
+                    Assert.assertEquals(1, client.getNegotiatedQwpVersion());
+                    if (c[2] == null) {
+                        Assert.assertEquals(0, handler.errorCount);
+                        Assert.assertEquals(Arrays.asList(1L, 2L, 3L), handler.values);
+                        handler.assertNoDetails();
+                        Assert.assertEquals(1, old.getRequests().size());
+                        QwpEgressFrames.QueryRequest replay = old.getRequests().get(0);
+                        Assert.assertFalse(replay.toString(), replay.hasQueryFlags);
+                    } else {
+                        handler.assertOnlyError();
+                        Assert.assertEquals(c[2], handler.errorMessage);
+                        Assert.assertEquals("a refused replay must not reach the server", 0, old.getRequests().size());
+                    }
+                    upgraded.assertNoFailure();
+                    old.assertNoFailure();
+                }
+            });
+        }
     }
 
     @Test

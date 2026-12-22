@@ -642,6 +642,9 @@ public class QwpEgressTerminatorDecodeTest {
                     {new byte[]{}, "truncated mid service_account length varint"},
                     {new byte[]{(byte) 0x80}, "truncated mid service_account length varint"},
                     {new byte[]{3, 's', 'a'}, "truncated mid service_account"},
+                    // lengths with bit 63 set, which decode negative
+                    {new QwpEgressFrames.Body().varint(Long.MIN_VALUE).toBody(), "truncated mid service_account"},
+                    {new QwpEgressFrames.Body().varint(-1).toBody(), "truncated mid service_account"},
                     {new byte[]{2, 's', (byte) 0x80}, "service_account is not valid UTF-8"},
             };
             for (Object[] c : cases) {
