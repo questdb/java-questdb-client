@@ -1299,7 +1299,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         }
 
         private static String describe(ConnectStep step, IOException cause) {
-            String message = cause.getMessage();
+            String message = String.valueOf(cause.getMessage());
             switch (step) {
                 case DIAL:
                     return "could not be reached: " + (cause instanceof UnknownHostException ? "unknown host " : "") + message;
@@ -1308,7 +1308,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 default:
                     // In TLS 1.3 the client finishes the handshake before the coordinator checks its certificate,
                     // so a rejection arrives here, as an alert or as a bare disconnect.
-                    return message != null && message.contains("Received fatal alert")
+                    return message.contains("Received fatal alert")
                             ? "rejected the client certificate: " + message
                             : "closed the connection without an answer, it may have rejected the client certificate: " + message;
             }

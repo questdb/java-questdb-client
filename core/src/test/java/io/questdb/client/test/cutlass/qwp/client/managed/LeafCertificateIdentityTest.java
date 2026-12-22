@@ -36,6 +36,7 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import javax.net.ssl.SSLContext;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyPairGenerator;
 import java.security.NoSuchAlgorithmException;
@@ -53,6 +54,17 @@ public class LeafCertificateIdentityTest {
 
     @Rule
     public TemporaryFolder tmp = new TemporaryFolder();
+
+    @Test
+    public void testDerCertificateFileIsAccepted() throws Exception {
+        CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
+        Path path = tmp.newFolder("der").toPath().resolve("ca.der");
+        Files.write(path, ca.cert.getEncoded());
+        Assert.assertEquals(
+                Collections.singletonList(ca.cert),
+                LeafCertificateIdentity.loadCertificateChain(path.toString(), "tls_roots")
+        );
+    }
 
     @Test
     public void testDnsSanIsSentAsSpelledInCertificate() throws Exception {

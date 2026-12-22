@@ -4952,17 +4952,14 @@ public class QwpWebSocketSender implements Sender {
                     if (!hasEverConnected) {
                         successKind = SenderConnectionEvent.Kind.CONNECTED;
                         hasEverConnected = true;
-                    } else if (prevBinding != null && prevBinding.parsedHost().equals(host)
-                            && prevBinding.parsedPort() == port) {
+                    } else if (prevBinding.parsedHost().equals(host) && prevBinding.parsedPort() == port) {
                         // The events describe endpoints: a restarted primary has a new grant owner
                         // but the same address.
                         successKind = SenderConnectionEvent.Kind.RECONNECTED;
                     } else {
                         successKind = SenderConnectionEvent.Kind.FAILED_OVER;
-                        if (prevBinding != null) {
-                            prevHost = prevBinding.parsedHost();
-                            prevPort = prevBinding.parsedPort();
-                        }
+                        prevHost = prevBinding.parsedHost();
+                        prevPort = prevBinding.parsedPort();
                     }
                     dispatchConnectionEvent(
                             successKind, host, port, prevHost, prevPort,

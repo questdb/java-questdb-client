@@ -147,6 +147,9 @@ public class ManagedConnectFencerTest {
                 {ManagedDiscoveryClient.LookupResult.unavailable(null),
                         QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE, "authority_unavailable",
                         "managed discovery quorum unavailable (authority_unavailable); refusing cached fallback", null},
+                {ManagedDiscoveryClient.LookupResult.unavailable(""),
+                        QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE, "authority_unavailable",
+                        "managed discovery quorum unavailable (authority_unavailable); refusing cached fallback", null},
                 {ManagedDiscoveryClient.LookupResult.unavailable("authority_unavailable", true, "coordinator c1:9012 replied authority_unavailable", null),
                         QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE, "authority_unavailable",
                         "managed discovery quorum unavailable (authority_unavailable): coordinator c1:9012 replied authority_unavailable;"
@@ -161,6 +164,9 @@ public class ManagedConnectFencerTest {
                         QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED, "authority_unavailable",
                         "managed discovery lookup returned null", null},
                 {ManagedDiscoveryClient.LookupResult.refused("not_authorized"),
+                        QwpManagedDiscoveryUnavailableException.Reason.REFUSED, "not_authorized",
+                        "managed discovery refused (not_authorized)", null},
+                {ManagedDiscoveryClient.LookupResult.refused("not_authorized", null),
                         QwpManagedDiscoveryUnavailableException.Reason.REFUSED, "not_authorized",
                         "managed discovery refused (not_authorized)", null},
                 {ManagedDiscoveryClient.LookupResult.refused("not_authorized", "binding_unverified"),
@@ -181,6 +187,9 @@ public class ManagedConnectFencerTest {
                 Assert.assertSame("case " + i, cases[i][4], e.getCause());
             }
         }
+
+        ManagedCursor cursor = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 1L);
+        Assert.assertEquals("none", ManagedDiscoveryClient.LookupResult.noActive(null, cursor).reason());
 
         // The attempt's detail does not change which answer it is, but who said "unavailable" does.
         ManagedDiscoveryClient.LookupResult quorumLoss = ManagedDiscoveryClient.LookupResult.unavailable("authority_unavailable");

@@ -56,11 +56,20 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import javax.net.ssl.HandshakeCompletedListener;
+import javax.net.ssl.KeyManager;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLContextSpi;
+import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLServerSocket;
+import javax.net.ssl.SSLServerSocketFactory;
+import javax.net.ssl.SSLSession;
+import javax.net.ssl.SSLSessionContext;
 import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
@@ -931,6 +940,22 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     @Test
+    public void testHandshakeTimeoutInsideSslExceptionIsReportedAsTimeout() throws Exception {
+        try (ServerSocket silent = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
+            assertLookupFails(
+                    CoordinatorDiscoveryConfig.builder(SCOPE, new TimeoutWrappingSslContext())
+                            .addEndpoint("wss://127.0.0.1:" + silent.getLocalPort() + "/v1/discovery").build(),
+                    5_000L,
+                    QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED,
+                    "request_timeout",
+                    "managed discovery failed: coordinator 127.0.0.1:" + silent.getLocalPort()
+                            + " timed out: Read timed out; refusing cached fallback",
+                    SocketTimeoutException.class
+            );
+        }
+    }
+
+    @Test
     public void testRotatedCertificateIsPresentedWithoutRestart() throws Exception {
         RotationPki pki = new RotationPki();
         Path dir = tmp.newFolder("rotation").toPath();
@@ -940,6 +965,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
              CoordinatorDiscoveryClient client = CoordinatorDiscoveryClient.fromConnectString(connectString(dir, server.port()));
              CoordinatorDiscoveryClient pinned = CoordinatorDiscoveryClient.fromConnectString(
                      connectString(dir, server.port()) + "identity=sender.test;")) {
+            SSLContext initialContext = client.config().sslContext();
             Assert.assertEquals("CN=cert-1 sender.test", lookupAndGetPresented(client, handler));
 
             // The same bytes, even in new files, keep the TLS session: a resumed session keeps its creation time.
@@ -956,6 +982,8 @@ public class CoordinatorDiscoveryClientMtlsTest {
             pki.write(dir, pki.otherIdentity);
             Assert.assertEquals("CN=cert-3 Other.test", lookupAndGetPresented(client, handler));
             Assert.assertEquals("Other.test", client.resolvedIdentity());
+            Assert.assertEquals("the config stays as built", "sender.test", client.config().clientIdentity());
+            Assert.assertSame("the config stays as built", initialContext, client.config().sslContext());
             Assert.assertEquals("CN=cert-2 sender.test", lookupAndGetPresented(pinned, handler));
             Assert.assertEquals("sender.test", pinned.resolvedIdentity());
             pki.write(dir, pki.first);
@@ -3634,6 +3662,178 @@ public class CoordinatorDiscoveryClientMtlsTest {
 
         private void sendText(String text) throws IOException {
             sendFrame(0x1, text.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    /**
+     * Its sockets time out in the TLS handshake the way older JDKs do: the timeout is the cause of an SSLException.
+     */
+    private static final class TimeoutWrappingSslContext extends SSLContext {
+        private TimeoutWrappingSslContext() throws GeneralSecurityException {
+            super(new TimeoutWrappingSslContextSpi(), SSLContext.getDefault().getProvider(), "TLS");
+        }
+    }
+
+    private static final class TimeoutWrappingSslContextSpi extends SSLContextSpi {
+        @Override
+        protected SSLEngine engineCreateSSLEngine() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        protected SSLEngine engineCreateSSLEngine(String host, int port) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        protected SSLSessionContext engineGetClientSessionContext() {
+            return null;
+        }
+
+        @Override
+        protected SSLSessionContext engineGetServerSessionContext() {
+            return null;
+        }
+
+        @Override
+        protected SSLServerSocketFactory engineGetServerSocketFactory() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        protected SSLSocketFactory engineGetSocketFactory() {
+            return new TimeoutWrappingSslSocketFactory();
+        }
+
+        @Override
+        protected void engineInit(KeyManager[] km, TrustManager[] tm, SecureRandom sr) {
+        }
+    }
+
+    private static final class TimeoutWrappingSslSocket extends SSLSocket {
+        @Override
+        public void addHandshakeCompletedListener(HandshakeCompletedListener listener) {
+        }
+
+        @Override
+        public boolean getEnableSessionCreation() {
+            return true;
+        }
+
+        @Override
+        public String[] getEnabledCipherSuites() {
+            return new String[0];
+        }
+
+        @Override
+        public String[] getEnabledProtocols() {
+            return new String[0];
+        }
+
+        @Override
+        public boolean getNeedClientAuth() {
+            return false;
+        }
+
+        @Override
+        public SSLSession getSession() {
+            return null;
+        }
+
+        @Override
+        public String[] getSupportedCipherSuites() {
+            return new String[0];
+        }
+
+        @Override
+        public String[] getSupportedProtocols() {
+            return new String[0];
+        }
+
+        @Override
+        public boolean getUseClientMode() {
+            return true;
+        }
+
+        @Override
+        public boolean getWantClientAuth() {
+            return false;
+        }
+
+        @Override
+        public void removeHandshakeCompletedListener(HandshakeCompletedListener listener) {
+        }
+
+        @Override
+        public void setEnableSessionCreation(boolean flag) {
+        }
+
+        @Override
+        public void setEnabledCipherSuites(String[] suites) {
+        }
+
+        @Override
+        public void setEnabledProtocols(String[] protocols) {
+        }
+
+        @Override
+        public void setNeedClientAuth(boolean need) {
+        }
+
+        @Override
+        public void setUseClientMode(boolean mode) {
+        }
+
+        @Override
+        public void setWantClientAuth(boolean want) {
+        }
+
+        @Override
+        public void startHandshake() throws IOException {
+            SocketTimeoutException timeout = new SocketTimeoutException("Read timed out");
+            throw new SSLException(timeout.getMessage(), timeout);
+        }
+    }
+
+    private static final class TimeoutWrappingSslSocketFactory extends SSLSocketFactory {
+        @Override
+        public Socket createSocket() {
+            return new TimeoutWrappingSslSocket();
+        }
+
+        @Override
+        public Socket createSocket(Socket s, String host, int port, boolean autoClose) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Socket createSocket(String host, int port) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Socket createSocket(String host, int port, InetAddress localHost, int localPort) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Socket createSocket(InetAddress host, int port) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public String[] getDefaultCipherSuites() {
+            return new String[0];
+        }
+
+        @Override
+        public String[] getSupportedCipherSuites() {
+            return new String[0];
         }
     }
 
