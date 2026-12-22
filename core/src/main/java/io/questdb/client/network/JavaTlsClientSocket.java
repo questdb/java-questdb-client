@@ -434,6 +434,8 @@ public final class JavaTlsClientSocket implements Socket {
     private static void resetBufferToPointer(ByteBuffer buffer, long ptr, int len) {
         assert buffer.isDirect();
         Unsafe.getUnsafe().putLong(buffer, ADDRESS_FIELD_OFFSET, ptr);
+        // limit and capacity are 32-bit int fields on java.nio.Buffer; writing with putLong
+        // overwrites the adjacent 4 bytes (e.g. Buffer.segment on newer JDKs).
         Unsafe.getUnsafe().putInt(buffer, LIMIT_FIELD_OFFSET, len);
         Unsafe.getUnsafe().putInt(buffer, CAPACITY_FIELD_OFFSET, len);
         buffer.position(0);

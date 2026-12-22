@@ -36,7 +36,9 @@ import io.questdb.client.cutlass.http.client.HttpClientOsx;
 import io.questdb.client.cutlass.http.client.Response;
 import io.questdb.client.cutlass.http.client.WebSocketClientOsx;
 import io.questdb.client.network.IOOperation;
+import io.questdb.client.network.JavaTlsClientSocketFactory;
 import io.questdb.client.network.KqueueFacade;
+import io.questdb.client.network.KqueueFacadeImpl;
 import io.questdb.client.network.Net;
 import io.questdb.client.network.NetworkFacade;
 import io.questdb.client.network.NetworkFacadeImpl;
@@ -59,9 +61,6 @@ import javax.net.ssl.SSLEngineResult;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -224,63 +223,80 @@ public class HttpClientReconnectTest {
     @Test
     public void testKqueueRegisterErrorIncludesErrno() throws Exception {
         Assume.assumeTrue("kqueue is only available on macOS/FreeBSD", Os.type == Os.DARWIN || Os.type == Os.FREEBSD);
-        final NetworkFacade fakeNf = new NetworkFacadeImpl() {
-            @Override
-            public int errno() {
-                return 22;
+        TestUtils.assertMemoryLeak(() -> {
+            final NetworkFacade fakeNf = new NetworkFacadeImpl() {
+                @Override
+                public int errno() {
+                    return 22;
+                }
+            };
+            final KqueueFacade failingKqueue = new KqueueFacade() {
+                @Override
+                public NetworkFacade getNetworkFacade() {
+                    return fakeNf;
+                }
+
+                @Override
+                public int kevent(int kq, long changeList, int nChanges, long eventList, int nEvents, int timeout) {
+                    return -1;
+                }
+
+                @Override
+                public int kqueue() {
+                    return KqueueFacadeImpl.INSTANCE.kqueue();
+                }
+            };
+            final HttpClientConfiguration cfg = new DefaultHttpClientConfiguration() {
+                @Override
+                public KqueueFacade getKQueueFacade() {
+                    return failingKqueue;
+                }
+
+                @Override
+                public NetworkFacade getNetworkFacade() {
+                    return fakeNf;
+                }
+            };
+
+            class TestHttpClientOsx extends HttpClientOsx {
+                TestHttpClientOsx() {
+                    super(cfg, PlainSocketFactory.INSTANCE);
+                }
+
+                @Override
+                public void ioWait(int timeout, int op) {
+                    super.ioWait(timeout, op);
+                }
             }
-        };
-        final KqueueFacade failingKqueue = new KqueueFacade() {
-            @Override
-            public NetworkFacade getNetworkFacade() {
-                return fakeNf;
+            class TestWebSocketClientOsx extends WebSocketClientOsx {
+                TestWebSocketClientOsx() {
+                    super(cfg, PlainSocketFactory.INSTANCE);
+                }
+
+                @Override
+                public void ioWait(int timeout, int op) {
+                    super.ioWait(timeout, op);
+                }
             }
 
-            @Override
-            public int kevent(int kq, long changeList, int nChanges, long eventList, int nEvents, int timeout) {
-                return -1;
+            try (TestHttpClientOsx httpOsx = new TestHttpClientOsx()) {
+                try {
+                    httpOsx.ioWait(100, IOOperation.READ);
+                    Assert.fail("expected HttpClientException");
+                } catch (HttpClientException expected) {
+                    TestUtils.assertContains(expected.getMessage(), "errno=22]");
+                }
             }
 
-            @Override
-            public int kqueue() {
-                return 99;
+            try (TestWebSocketClientOsx wsOsx = new TestWebSocketClientOsx()) {
+                try {
+                    wsOsx.ioWait(100, IOOperation.WRITE);
+                    Assert.fail("expected HttpClientException");
+                } catch (HttpClientException expected) {
+                    TestUtils.assertContains(expected.getMessage(), "errno=22]");
+                }
             }
-        };
-        final HttpClientConfiguration cfg = new DefaultHttpClientConfiguration() {
-            @Override
-            public KqueueFacade getKQueueFacade() {
-                return failingKqueue;
-            }
-
-            @Override
-            public NetworkFacade getNetworkFacade() {
-                return fakeNf;
-            }
-        };
-
-        try (HttpClientOsx httpOsx = new HttpClientOsx(cfg, PlainSocketFactory.INSTANCE)) {
-            Method ioWait = HttpClientOsx.class.getDeclaredMethod("ioWait", int.class, int.class);
-            ioWait.setAccessible(true);
-            try {
-                ioWait.invoke(httpOsx, 100, IOOperation.READ);
-                Assert.fail("expected HttpClientException");
-            } catch (InvocationTargetException e) {
-                Assert.assertTrue(e.getCause() instanceof HttpClientException);
-                TestUtils.assertContains(e.getCause().getMessage(), "errno=22]");
-            }
-        }
-
-        try (WebSocketClientOsx wsOsx = new WebSocketClientOsx(cfg, PlainSocketFactory.INSTANCE)) {
-            Method ioWait = WebSocketClientOsx.class.getDeclaredMethod("ioWait", int.class, int.class);
-            ioWait.setAccessible(true);
-            try {
-                ioWait.invoke(wsOsx, 100, IOOperation.WRITE);
-                Assert.fail("expected HttpClientException");
-            } catch (InvocationTargetException e) {
-                Assert.assertTrue(e.getCause() instanceof HttpClientException);
-                TestUtils.assertContains(e.getCause().getMessage(), "errno=22]");
-            }
-        }
+        });
     }
 
     @Test(timeout = 30_000)
@@ -410,9 +426,14 @@ public class HttpClientReconnectTest {
                 t.setDaemon(true);
                 t.start();
 
-                try (HttpClient client = HttpClientFactory.newTlsInstance(
+                final AtomicReference<io.questdb.client.network.Socket> clientSocket = new AtomicReference<>();
+                try (HttpClient client = HttpClientFactory.newInstance(
                         DefaultHttpClientConfiguration.INSTANCE,
-                        ClientTlsConfiguration.INSECURE_NO_VALIDATION
+                        (nf, log) -> {
+                            io.questdb.client.network.Socket s = JavaTlsClientSocketFactory.INSECURE_NO_VALIDATION.newInstance(nf, log);
+                            clientSocket.set(s);
+                            return s;
+                        }
                 )) {
                     HttpClient.ResponseHeaders h1 = client.newRequest("127.0.0.1", port).GET().url("/1").send(5_000);
                     h1.await(5_000);
@@ -420,7 +441,7 @@ public class HttpClientReconnectTest {
                     response1Consumed.countDown();
 
                     Assert.assertTrue(closeNotifyFlushed.await(10, TimeUnit.SECONDS));
-                    awaitClientReadableBytes(client, alertLen.get());
+                    awaitClientReadableBytes(clientSocket.get(), alertLen.get());
 
                     HttpClient.ResponseHeaders h2 = client.newRequest("127.0.0.1", port).GET().url("/2").send(5_000);
                     h2.await(5_000);
@@ -626,10 +647,7 @@ public class HttpClientReconnectTest {
         }
     }
 
-    private static void awaitClientReadableBytes(HttpClient client, int minBytes) throws Exception {
-        Field socketField = HttpClient.class.getDeclaredField("socket");
-        socketField.setAccessible(true);
-        io.questdb.client.network.Socket clientSocket = (io.questdb.client.network.Socket) socketField.get(client);
+    private static void awaitClientReadableBytes(io.questdb.client.network.Socket clientSocket, int minBytes) {
         int fd = clientSocket.getFd();
         long buf = Unsafe.malloc(minBytes, MemoryTag.NATIVE_DEFAULT);
         try {
