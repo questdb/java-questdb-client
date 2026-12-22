@@ -403,8 +403,8 @@ public class SocketTrafficShutdownTest {
 
     @Test
     public void testNetShutdownRejectsNonSocketThatReusesClosedSocketDescriptor() {
-        // The OS soon gives the value of a closed descriptor to a new one. On Windows, closing a
-        // socket with CloseHandle() instead of closesocket() leaves Winsock state behind for that value.
+        // On Windows, a socket closed without closesocket() can leave Winsock state behind for its
+        // handle value, which a doorbell may then reuse.
         boolean isReused = false;
         for (int i = 0; i < 100; i++) {
             int fd = NF.socketTcp(true);
@@ -415,7 +415,7 @@ public class SocketTrafficShutdownTest {
             Assert.assertTrue("could not allocate doorbell", doorbell >= 0);
             try {
                 isReused |= doorbell == fd;
-                Assert.assertEquals("i=" + i + ", isReused=" + isReused, -1, Net.shutdown(doorbell));
+                Assert.assertEquals(-1, Net.shutdown(doorbell));
             } finally {
                 Net.doorbellClose(doorbell);
             }

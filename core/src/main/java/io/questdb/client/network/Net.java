@@ -73,8 +73,8 @@ public final class Net {
     }
 
     /**
-     * Closes a socket. On Windows this calls closesocket(), so do not pass a file or another
-     * handle here, and do not close a socket through {@link io.questdb.client.std.Files#close}.
+     * Closes a socket, or any descriptor on POSIX. On Windows, sockets need closesocket(), which
+     * {@link io.questdb.client.std.Files#close} does not call.
      */
     public static int close(int fd) {
         return fd >= 0 ? close0(fd) : -1;
