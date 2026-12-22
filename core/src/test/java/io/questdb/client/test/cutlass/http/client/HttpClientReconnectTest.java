@@ -27,6 +27,7 @@ package io.questdb.client.test.cutlass.http.client;
 import io.questdb.client.ClientTlsConfiguration;
 import io.questdb.client.DefaultHttpClientConfiguration;
 import io.questdb.client.HttpClientConfiguration;
+import io.questdb.client.cutlass.http.HttpException;
 import io.questdb.client.cutlass.http.HttpKeywords;
 import io.questdb.client.cutlass.http.client.Fragment;
 import io.questdb.client.cutlass.http.client.HttpClient;
@@ -334,12 +335,12 @@ public class HttpClientReconnectTest {
                     try {
                         h1.await(5_000);
                         Assert.fail("expected negative Content-Length rejection");
-                    } catch (HttpClientException expected) {
+                    } catch (HttpException expected) {
                         TestUtils.assertContains(expected.getMessage(), "negative Content-Length");
                     }
                     try {
                         h1.getResponse();
-                        Assert.fail("getResponse must fail after beginResponse error");
+                        Assert.fail("getResponse must fail after response header error");
                     } catch (HttpClientException expected) {
                         TestUtils.assertContains(expected.getMessage(), "http response not available");
                     }

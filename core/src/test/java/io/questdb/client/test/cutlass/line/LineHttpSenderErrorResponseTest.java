@@ -174,6 +174,37 @@ public class LineHttpSenderErrorResponseTest {
     }
 
     @Test(timeout = 30_000)
+    public void testNegativeContentLengthOnFlushFailsOnceWithoutResending() throws Exception {
+        assertMemoryLeak(() -> {
+            AtomicInteger requests = new AtomicInteger();
+            try (MockOidcServer server = new MockOidcServer((method, path, body) -> {
+                requests.incrementAndGet();
+                return MockOidcServer.raw("HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n");
+            })) {
+                try (Sender sender = Sender.builder(Sender.Transport.HTTP)
+                        .address("127.0.0.1:" + server.port())
+                        .protocolVersion(Sender.PROTOCOL_VERSION_V1)
+                        .httpTimeoutMillis(1_000)
+                        .retryTimeoutMillis(5_000)
+                        .build()) {
+                    sender.table("t").longColumn("v", 1L).atNow();
+                    try {
+                        sender.flush();
+                        Assert.fail("expected LineSenderException");
+                    } catch (LineSenderException e) {
+                        Assert.assertTrue(e.getMessage(),
+                                e.getMessage().contains("Malformed HTTP response head"));
+                        Assert.assertTrue(e.getMessage(),
+                                e.getMessage().contains("negative Content-Length"));
+                        Assert.assertFalse(e.isRetryable());
+                    }
+                }
+                Assert.assertEquals(1, requests.get());
+            }
+        });
+    }
+
+    @Test(timeout = 30_000)
     public void testProtocolDetectionErrorBodyControlAndBidiAreEscaped() throws Exception {
         assertMemoryLeak(() -> {
             // when the caller does not pin a protocol version, build() probes the server for one; a

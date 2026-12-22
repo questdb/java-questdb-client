@@ -1060,9 +1060,6 @@ public abstract class HttpClient implements QuietCloseable {
             }
             final long contentLength = getContentLength();
             if (getHeader(HEADER_CONTENT_LENGTH) != null) {
-                if (contentLength < 0) {
-                    throw new HttpClientException("negative Content-Length [contentLength=").put(contentLength).put(']');
-                }
                 if (contentLength > bufferSize) {
                     throw new HttpClientException("insufficient http client buffer size: " + contentLength);
                 }
