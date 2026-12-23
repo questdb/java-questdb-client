@@ -322,6 +322,8 @@ public class DiscoveryConnectConfigTest {
                         ErrorKind.INVALID_ADDR, "addr", addressRefused(1));
             }
         }
+        Assert.assertEquals("c1.prod:9012", DiscoveryConnectConfig.HostPort.parse("C1.prod:9012").toString());
+        Assert.assertEquals("[2001:db8::1]:9012", DiscoveryConnectConfig.HostPort.parse("[2001:DB8::1]:9012").toString());
         for (String nothing : new String[]{null, ""}) {
             assertFailsWithoutSecret("no address", () -> DiscoveryConnectConfig.HostPort.parse(nothing), null,
                     ErrorKind.INVALID_ADDR, "addr", addressRefused(1));
