@@ -24,7 +24,6 @@
 
 package io.questdb.client.network;
 
-import io.questdb.client.std.Files;
 import io.questdb.client.std.Os;
 import io.questdb.client.std.str.CharSink;
 import io.questdb.client.std.str.DirectUtf8Sequence;
@@ -73,8 +72,12 @@ public final class Net {
                 .put(ip & 0xff);
     }
 
+    /**
+     * Closes a socket, or any descriptor on POSIX. On Windows, sockets need closesocket(), which
+     * {@link io.questdb.client.std.Files#close} does not call.
+     */
     public static int close(int fd) {
-        return Files.close(fd);
+        return fd >= 0 ? close0(fd) : -1;
     }
 
     public static void configureKeepAlive(int fd) {
@@ -188,6 +191,8 @@ public final class Net {
      * every return.
      */
     public static native int awaitReadableOrRing(int socketFd, int doorbell, int timeoutMillis);
+
+    private static native int close0(int fd);
 
     private static native void freeAddrInfo0(long pAddrInfo);
 
