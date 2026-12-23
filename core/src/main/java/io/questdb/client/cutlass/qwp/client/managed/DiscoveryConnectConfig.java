@@ -874,7 +874,7 @@ public final class DiscoveryConnectConfig {
                     "addr",
                     "invalid coordinator address: entry " + entry + " of addr is not host:port or [ipv6]:port;"
                             + " a host is an IPv4 address or a name of up to 253 characters, a name has no dot at either end,"
-                            + " each part between dots has 1 to 63 letters, digits or '-' and no '-' at either end,"
+                            + " each part between dots has 1 to 63 characters a-z, A-Z, 0-9 or '-' and no '-' at either end,"
                             + " and the last part is not a number; an IPv6 address has no zone and is not IPv4-mapped;"
                             + " a port is a number from 1 to 65535, only digits; numbers have no extra zero in front"
             );

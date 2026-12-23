@@ -117,8 +117,7 @@ public final class ManagedBinding {
         } catch (URISyntaxException e) {
             throw new ManagedProtocolException(
                     ManagedProtocolException.Kind.BINDING_INVALID,
-                    "qwp_origin is not a valid URI: " + qwpOrigin,
-                    e
+                    "qwp_origin is not a valid URI"
             );
         }
         String scheme = uri.getScheme();

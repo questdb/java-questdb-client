@@ -31,14 +31,26 @@ import javax.net.ssl.SSLServerSocketFactory;
 import javax.net.ssl.SSLSessionContext;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
+import java.security.Key;
 import java.security.KeyManagementException;
+import java.security.KeyStore;
+import java.security.KeyStoreException;
+import java.security.KeyStoreSpi;
 import java.security.PrivateKey;
 import java.security.Provider;
 import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.security.SignatureException;
 import java.security.SignatureSpi;
+import java.security.cert.Certificate;
+import java.util.Date;
+import java.util.Enumeration;
+import java.util.concurrent.Callable;
 
 /**
  * A security provider with scripted signatures, key stores and TLS contexts, for the errors that the JDK's own never
@@ -68,6 +80,20 @@ final class ScriptedProvider extends Provider {
             @Override
             public Object newInstance(Object constructorParameter) {
                 throw (RuntimeException) failure;
+            }
+        });
+        return this;
+    }
+
+    /**
+     * Adds a key store that takes certificates in any order, and that refuses keys with {@code keyFailure} unless it
+     * is null.
+     */
+    ScriptedProvider withKeyStore(String type, KeyStoreException keyFailure) {
+        putService(new Service(this, "KeyStore", type, ScriptedKeyStore.class.getName(), null, null) {
+            @Override
+            public Object newInstance(Object constructorParameter) {
+                return new ScriptedKeyStore(keyFailure);
             }
         });
         return this;
@@ -139,6 +165,114 @@ final class ScriptedProvider extends Provider {
 
         @Override
         protected void engineInit(KeyManager[] km, TrustManager[] tm, SecureRandom sr) throws KeyManagementException {
+        }
+    }
+
+    /**
+     * Keeps its entries in a JKS store of the JDK, which takes any key and any certificates.
+     */
+    private static class ScriptedKeyStore extends KeyStoreSpi {
+        private final KeyStore entries;
+        private final KeyStoreException keyFailure;
+
+        private ScriptedKeyStore(KeyStoreException keyFailure) {
+            this.keyFailure = keyFailure;
+            try {
+                entries = KeyStore.getInstance("JKS", "SUN");
+                entries.load(null, null);
+            } catch (GeneralSecurityException | IOException e) {
+                throw new AssertionError(e);
+            }
+        }
+
+        @Override
+        public Enumeration<String> engineAliases() {
+            return get(entries::aliases);
+        }
+
+        @Override
+        public boolean engineContainsAlias(String alias) {
+            return get(() -> entries.containsAlias(alias));
+        }
+
+        @Override
+        public void engineDeleteEntry(String alias) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Certificate engineGetCertificate(String alias) {
+            return get(() -> entries.getCertificate(alias));
+        }
+
+        @Override
+        public String engineGetCertificateAlias(Certificate cert) {
+            return get(() -> entries.getCertificateAlias(cert));
+        }
+
+        @Override
+        public Certificate[] engineGetCertificateChain(String alias) {
+            return get(() -> entries.getCertificateChain(alias));
+        }
+
+        @Override
+        public Date engineGetCreationDate(String alias) {
+            return get(() -> entries.getCreationDate(alias));
+        }
+
+        @Override
+        public Key engineGetKey(String alias, char[] password) {
+            return get(() -> entries.getKey(alias, password));
+        }
+
+        @Override
+        public boolean engineIsCertificateEntry(String alias) {
+            return get(() -> entries.isCertificateEntry(alias));
+        }
+
+        @Override
+        public boolean engineIsKeyEntry(String alias) {
+            return get(() -> entries.isKeyEntry(alias));
+        }
+
+        @Override
+        public void engineLoad(InputStream stream, char[] password) {
+        }
+
+        @Override
+        public void engineSetCertificateEntry(String alias, Certificate cert) throws KeyStoreException {
+            entries.setCertificateEntry(alias, cert);
+        }
+
+        @Override
+        public void engineSetKeyEntry(String alias, Key key, char[] password, Certificate[] chain) throws KeyStoreException {
+            if (keyFailure != null) {
+                throw keyFailure;
+            }
+            entries.setKeyEntry(alias, key, password, chain);
+        }
+
+        @Override
+        public void engineSetKeyEntry(String alias, byte[] key, Certificate[] chain) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public int engineSize() {
+            return get(entries::size);
+        }
+
+        @Override
+        public void engineStore(OutputStream stream, char[] password) {
+            throw new UnsupportedOperationException();
+        }
+
+        private static <T> T get(Callable<T> read) {
+            try {
+                return read.call();
+            } catch (Exception e) {
+                throw new AssertionError(e);
+            }
         }
     }
 

@@ -158,7 +158,7 @@ public final class LeafCertificateIdentity {
             );
         }
         checkKeyMatchesCertificate(clientChain.get(0), clientKey);
-        checkCertificatesFormChain(clientChain);
+        checkNamesAreReadable(clientChain);
         String trustStoreType = KeyStore.getDefaultType();
         String step = "trusted certificates in a key store of type " + trustStoreType;
         try {
@@ -167,22 +167,36 @@ public final class LeafCertificateIdentity {
             for (int i = 0; i < roots.size(); i++) {
                 trustStore.setCertificateEntry("root-" + i, roots.get(i));
             }
-            TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            String trustAlgorithm = TrustManagerFactory.getDefaultAlgorithm();
+            step = "trust manager factory " + trustAlgorithm + " (ssl.TrustManagerFactory.algorithm)";
+            TrustManagerFactory tmf = TrustManagerFactory.getInstance(trustAlgorithm);
             tmf.init(trustStore);
 
             step = "client certificate and key in a key store of type PKCS12";
             char[] ephemeralPass = new char[0];
-            KeyStore keyStore = KeyStore.getInstance("PKCS12");
-            keyStore.load(null, null);
-            Certificate[] chainArr = clientChain.toArray(new Certificate[0]);
-            keyStore.setKeyEntry("client", clientKey, ephemeralPass, chainArr);
-            KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            KeyStore keyStore;
+            try {
+                keyStore = createKeyStore("PKCS12", ephemeralPass, clientChain, clientKey);
+            } catch (Exception e) {
+                // A JVM limited to the algorithms that FIPS approves has no PKCS12, or one that cannot protect a key.
+                String keyStoreType = KeyStore.getDefaultType();
+                if (e instanceof ManagedDiscoveryConfigException || "PKCS12".equalsIgnoreCase(keyStoreType)) {
+                    throw e;
+                }
+                step += " or " + keyStoreType;
+                keyStore = createKeyStore(keyStoreType, ephemeralPass, clientChain, clientKey);
+            }
+            String keyAlgorithm = KeyManagerFactory.getDefaultAlgorithm();
+            step = "key manager factory " + keyAlgorithm + " (ssl.KeyManagerFactory.algorithm)";
+            KeyManagerFactory kmf = KeyManagerFactory.getInstance(keyAlgorithm);
             kmf.init(keyStore, ephemeralPass);
 
             step = "TLSv1.3 context";
             SSLContext ctx = SSLContext.getInstance("TLSv1.3");
             ctx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), new SecureRandom());
             return ctx;
+        } catch (ManagedDiscoveryConfigException e) {
+            throw e;
         } catch (Exception e) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.CERT_LOAD_FAILED,
@@ -525,6 +539,43 @@ public final class LeafCertificateIdentity {
         }
     }
 
+    /**
+     * The JDK refuses a certificate with a malformed name when it reads the file. Other providers load it, and the TLS
+     * handshake then fails when it needs the name.
+     */
+    private static void checkNamesAreReadable(List<X509Certificate> certs) {
+        try {
+            for (int i = 0, n = certs.size(); i < n; i++) {
+                certs.get(i).getIssuerX500Principal();
+                certs.get(i).getSubjectX500Principal();
+            }
+        } catch (RuntimeException e) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.CERT_LOAD_FAILED,
+                    "tls_cert",
+                    "this JVM cannot read the issuer or subject name of a certificate in tls_cert"
+            );
+        }
+    }
+
+    private static KeyStore createKeyStore(
+            String type,
+            char[] password,
+            List<X509Certificate> clientChain,
+            PrivateKey clientKey
+    ) throws GeneralSecurityException, IOException {
+        KeyStore keyStore = KeyStore.getInstance(type);
+        keyStore.load(null, null);
+        try {
+            keyStore.setKeyEntry("client", clientKey, password, clientChain.toArray(new Certificate[0]));
+        } catch (GeneralSecurityException | RuntimeException e) {
+            // Only now: some key stores sort the certificates themselves.
+            checkCertificatesFormChain(clientChain);
+            throw e;
+        }
+        return keyStore;
+    }
+
     private static String describeCertificateDefect(byte[] pemBytes) {
         String pem = new String(pemBytes, StandardCharsets.US_ASCII);
         if (pem.contains("PRIVATE KEY-----")) {
@@ -542,7 +593,7 @@ public final class LeafCertificateIdentity {
      */
     private static String describeReadFailure(Exception e, String path) {
         if (e instanceof InvalidPathException) {
-            return "not a valid path";
+            return "this JVM cannot use it as a path; one with characters outside ASCII needs a UTF-8 locale";
         }
         if (!(e instanceof IOException)) {
             return e.getClass().getName();

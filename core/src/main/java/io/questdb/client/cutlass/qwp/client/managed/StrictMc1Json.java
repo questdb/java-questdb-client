@@ -57,6 +57,8 @@ public final class StrictMc1Json {
     public static final int MAX_JSON_DEPTH = 16;
     public static final int MAX_WIRE_JSON_BYTES = 16_384;
     public static final String QUESTDB_LONG_NULL_UUID = "80000000-0000-0000-8000-000000000000";
+    // A key of 256 bits needs at least 50 characters of those that a code takes.
+    private static final int MAX_CODE_LENGTH = 45;
 
     private StrictMc1Json() {
     }
@@ -184,7 +186,7 @@ public final class StrictMc1Json {
             if (!found) {
                 throw new ManagedProtocolException(
                         ManagedProtocolException.Kind.UNEXPECTED_FIELD,
-                        context + " contains unexpected field '" + actual + "'"
+                        context + " contains unexpected field: " + codeOrLength(actual)
                 );
             }
         }
@@ -329,6 +331,29 @@ public final class StrictMc1Json {
             );
         }
         return raw;
+    }
+
+    /**
+     * What an error text shows of {@code raw}, which the peer sent and which can echo a configured value.
+     */
+    static String codeOrLength(String raw) {
+        return isCode(raw) ? raw : "a text of " + raw.length() + " characters, not shown";
+    }
+
+    /**
+     * Whether {@code raw} can be a code of the protocol; an empty text shows nothing and passes.
+     */
+    static boolean isCode(String raw) {
+        if (raw.length() > MAX_CODE_LENGTH) {
+            return false;
+        }
+        for (int i = 0, n = raw.length(); i < n; i++) {
+            char c = raw.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static String decodeStrictUtf8(byte[] bytes) {
@@ -520,7 +545,7 @@ public final class StrictMc1Json {
                 if (map.containsKey(key)) {
                     throw new ManagedProtocolException(
                             ManagedProtocolException.Kind.DUPLICATE_JSON_KEY,
-                            "duplicate JSON object key: '" + key + "'"
+                            "duplicate JSON object key: " + codeOrLength(key)
                     );
                 }
                 skipWhitespace();
@@ -731,8 +756,7 @@ public final class StrictMc1Json {
             } catch (NumberFormatException e) {
                 throw new ManagedProtocolException(
                         ManagedProtocolException.Kind.INVALID_JSON,
-                        "JSON integer out of signed 64-bit range: " + num,
-                        e
+                        "JSON integer out of signed 64-bit range"
                 );
             }
         }

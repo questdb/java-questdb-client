@@ -24,6 +24,8 @@
 
 package io.questdb.client.test.cutlass.qwp.client.managed;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
 import io.questdb.client.ConnectionHealth;
 import io.questdb.client.DefaultHttpClientConfiguration;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
@@ -76,15 +78,22 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.NoRouteToHostException;
+import java.net.Proxy;
+import java.net.ProxySelector;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketAddress;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -720,11 +729,58 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     @Test
+    public void testClosedWhileDialingConnectsNowhere() throws Exception {
+        final QwpManagedDiscoveryUnavailableException.Reason failed = QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED;
+        final AtomicInteger connections = new AtomicInteger();
+        final AtomicReference<DialScript> onDial = new AtomicReference<>();
+        try (MockDiscoveryServer server = new MockDiscoveryServer(serverMtlsContext, true, null) {
+            @Override
+            protected void beforeHandshake(SSLSocket sock) {
+                connections.incrementAndGet();
+            }
+        }; ScriptedDial ignored = new ScriptedDial(server.port(), () -> onDial.get().run())) {
+            CoordinatorDiscoveryClient closing = new CoordinatorDiscoveryClient(configOf(server.address()));
+            onDial.set(closing::close);
+            assertUnavailable(closing.lookupFresh(60_000L), failed, "client_closed",
+                    "managed discovery unavailable (client_closed)" + NO_FALLBACK);
+
+            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(server.address()))) {
+                onDial.set(() -> client.abortInFlightLookup(Thread.currentThread()));
+                assertUnavailable(client.lookupFresh(60_000L), failed, "authority_unavailable",
+                        FAILED + "coordinator " + server.address() + " could not be reached: <jdk>" + NO_FALLBACK,
+                        "ConnectFailedException <- SocketException");
+
+                CountDownLatch dialing = new CountDownLatch(1);
+                onDial.set(() -> {
+                    dialing.countDown();
+                    // Until close() interrupts the watch.
+                    awaitQuietly(new CountDownLatch(1));
+                });
+                ManagedDiscoveryClient.WatchHandle watch = client.watch(null, new RecordingWatchListener());
+                Assert.assertTrue(dialing.await(10, TimeUnit.SECONDS));
+                watch.close();
+                Assert.assertEquals(0, connections.get());
+
+                // An interrupt does not end the dial, but the lookup.
+                onDial.set(() -> Thread.currentThread().interrupt());
+                try {
+                    assertUnavailable(client.lookupFresh(60_000L), failed, "request_cancelled",
+                            "managed discovery unavailable (request_cancelled)" + NO_FALLBACK);
+                } finally {
+                    Assert.assertTrue(Thread.interrupted());
+                }
+            }
+        }
+    }
+
+    @Test
     public void testDefinitiveAnswerEndsTheLookup() throws Exception {
         final QwpManagedDiscoveryUnavailableException.Reason failed = QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED;
         final AtomicInteger untouchedConnections = new AtomicInteger();
         final ManagedBinding binding = bindingFor(NODE_A, 1L, 1L, 9443);
         try (ClosedPort down = new ClosedPort();
+             ListeningPort first = new ListeningPort();
+             ListeningPort second = new ListeningPort();
              MockDiscoveryServer follower = replying(serverMtlsContext, unavailableReply("authority_unavailable"));
              MockDiscoveryServer active = replying(serverMtlsContext, lookupReplyJson("$ID", "active", cursor(1L, 5L), binding, "none"));
              MockDiscoveryServer noActive = replying(serverMtlsContext, lookupReplyJson("$ID", "no_active", cursor(1L, 5L), null, "boot_pending"));
@@ -800,7 +856,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
             // but after the last one the lookup still reports what it saw.
             for (boolean isClosed : new boolean[]{true, false}) {
                 String code = isClosed ? "client_closed" : "request_cancelled";
-                SSLContext context = new ScriptedSslContext(() -> new FailingSslSocket(false, new SocketTimeoutException("Read timed out"), () -> {
+                SSLContext context = new ScriptedSslContext((tcp, host, port, autoClose) -> new FailingSslSocket(tcp, new SocketTimeoutException("Read timed out"), () -> {
                     if (isClosed) {
                         client.get().close();
                     } else {
@@ -808,14 +864,14 @@ public class CoordinatorDiscoveryClientMtlsTest {
                     }
                 }));
                 try {
-                    client.set(new CoordinatorDiscoveryClient(configOf(context, "127.0.0.1:1", "127.0.0.1:2")));
+                    client.set(new CoordinatorDiscoveryClient(configOf(context, first.address(), second.address())));
                     assertUnavailable(client.get().lookupFresh(60_000L), failed, code,
                             "managed discovery unavailable (" + code + ')' + NO_FALLBACK);
                     Assert.assertEquals(!isClosed, Thread.interrupted());
 
-                    client.set(new CoordinatorDiscoveryClient(configOf(context, "127.0.0.1:1")));
+                    client.set(new CoordinatorDiscoveryClient(configOf(context, first.address())));
                     assertUnavailable(client.get().lookupFresh(60_000L), failed, "request_timeout",
-                            FAILED + "coordinator 127.0.0.1:1 timed out: Read timed out" + NO_FALLBACK, "SocketTimeoutException");
+                            FAILED + "coordinator " + first.address() + " timed out: Read timed out" + NO_FALLBACK, "SocketTimeoutException");
                     assertUnavailable(client.get().lookupFresh(60_000L), failed, code,
                             "managed discovery unavailable (" + code + ')' + NO_FALLBACK);
                 } finally {
@@ -824,6 +880,32 @@ public class CoordinatorDiscoveryClientMtlsTest {
             }
         }
         Assert.assertEquals(0, untouchedConnections.get());
+    }
+
+    @Test
+    public void testFinishedLookupsHoldNoSockets() throws Exception {
+        final ReferenceQueue<Socket> collected = new ReferenceQueue<>();
+        final List<WeakReference<Socket>> sockets = new ArrayList<>();
+        SSLContext context = new ScriptedSslContext((tcp, host, port, autoClose) -> {
+            sockets.add(new WeakReference<>(tcp, collected));
+            return clientMtlsContext.getSocketFactory().createSocket(tcp, host, port, autoClose);
+        });
+        try (MockDiscoveryServer replying = replying(serverMtlsContext, unavailableReply("authority_unavailable"));
+             MockDiscoveryServer refusing = answering(serverMtlsContext, httpStatus(503));
+             CoordinatorDiscoveryClient replied = new CoordinatorDiscoveryClient(configOf(context, replying.address()));
+             CoordinatorDiscoveryClient refused = new CoordinatorDiscoveryClient(configOf(context, refusing.address()))) {
+            Assert.assertTrue(replied.lookupFresh(60_000L).isUnavailable());
+            Assert.assertTrue(refused.lookupFresh(60_000L).isUnavailable());
+            Assert.assertEquals(2, sockets.size());
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            for (int left = 2; left > 0; ) {
+                Assert.assertTrue(left + " sockets are still in use", System.nanoTime() < deadline);
+                System.gc();
+                if (collected.remove(100L) != null) {
+                    left--;
+                }
+            }
+        }
     }
 
     @Test
@@ -889,9 +971,12 @@ public class CoordinatorDiscoveryClientMtlsTest {
     public void testHandshakeTimeoutInsideSslExceptionIsReportedAsTimeout() throws Exception {
         SocketTimeoutException timeout = new SocketTimeoutException("Read timed out");
         SSLContext context = new ScriptedSslContext(
-                () -> new FailingSslSocket(false, new SSLException(timeout.getMessage(), timeout)));
-        assertLookupFails(configOf(context, "127.0.0.1:1"), QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED, "request_timeout",
-                FAILED + "coordinator 127.0.0.1:1 timed out: Read timed out" + NO_FALLBACK, "SocketTimeoutException");
+                (tcp, host, port, autoClose) -> new FailingSslSocket(tcp, new SSLException(timeout.getMessage(), timeout)));
+        try (ListeningPort coordinator = new ListeningPort()) {
+            assertLookupFails(configOf(context, coordinator.address()), QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED,
+                    "request_timeout", FAILED + "coordinator " + coordinator.address() + " timed out: Read timed out" + NO_FALLBACK,
+                    "SocketTimeoutException");
+        }
     }
 
     @Test
@@ -932,13 +1017,16 @@ public class CoordinatorDiscoveryClientMtlsTest {
 
         // A text of the JDK that fills the rest alone still leaves the coordinator's address.
         String longText = String.join(" ", Collections.nCopies(30, "PKIX path"));
-        SSLContext context = new ScriptedSslContext(() -> new FailingSslSocket(false, new SSLHandshakeException(longText)));
+        SSLContext context = new ScriptedSslContext(
+                (tcp, host, port, autoClose) -> new FailingSslSocket(tcp, new SSLHandshakeException(longText)));
         String failure = " failed the TLS handshake: " + longText;
-        assertHealthTextIsCut(
-                assertLookupFails(configOf(context, "127.0.0.1:1", "127.0.0.1:2"), failed, "authority_unavailable",
-                        FAILED + "coordinator 127.0.0.1:1" + failure + "; coordinator 127.0.0.1:2" + failure + NO_FALLBACK,
-                        "ConnectFailedException <- SSLHandshakeException", "ConnectFailedException <- SSLHandshakeException"),
-                FAILED + "coordinator 127.0.0.1:1 failed the TLS handshake: PKIX path PKIX path ");
+        try (ListeningPort first = new ListeningPort(); ListeningPort second = new ListeningPort()) {
+            assertHealthTextIsCut(
+                    assertLookupFails(configOf(context, first.address(), second.address()), failed, "authority_unavailable",
+                            FAILED + "coordinator " + first.address() + failure + "; coordinator " + second.address() + failure + NO_FALLBACK,
+                            "ConnectFailedException <- SSLHandshakeException", "ConnectFailedException <- SSLHandshakeException"),
+                    FAILED + "coordinator " + first.address() + " failed the TLS handshake: PKIX path PKIX path ");
+        }
     }
 
     @Test
@@ -1002,6 +1090,45 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     @Test
+    public void testInterruptedReadOfTheTlsFilesIsNotTheirFault() throws Exception {
+        final RotationPki pki = new RotationPki();
+        final Path dir = tmp.newFolder("interrupted-read").toPath();
+        final ManualClock clock = new ManualClock();
+        // The client reads the clock three times between its last check for an interrupt and the files.
+        final AtomicInteger readingsUntilInterrupt = new AtomicInteger();
+        final LongSupplier interruptingClock = () -> {
+            if (readingsUntilInterrupt.getAndDecrement() == 1) {
+                Thread.currentThread().interrupt();
+            }
+            return clock.getAsLong();
+        };
+        pki.write(dir, pki.first);
+        try (MockDiscoveryServer server = new MockDiscoveryServer(pki.serverContext(), true, new RecordingHandler());
+             CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                     CoordinatorDiscoveryConfig.fromConnectString(connectString(dir, server.port())), interruptingClock)) {
+            TestUtils.LeakProneCode lookup = () -> {
+                ManagedDiscoveryClient.LookupResult res = client.lookupFresh(60_000L);
+                Assert.assertTrue("got " + res, res.isActive());
+            };
+            // Only JDK 8 lets an interrupt end the read of a file.
+            TestUtils.LeakProneCode interruptedLookup = () -> {
+                readingsUntilInterrupt.set(3);
+                ManagedDiscoveryClient.LookupResult res = client.lookupFresh(60_000L);
+                Assert.assertTrue("the interrupt must stay visible to the caller", Thread.interrupted());
+                Assert.assertEquals("request_cancelled", res.reason());
+            };
+            assertWarnings(interruptedLookup);
+            assertWarnings(lookup);
+
+            // It is no new reason either, after which the old one would be logged again.
+            pki.second.writeKey(dir, "client.key");
+            assertWarnings(lookup, "the private key in tls_key does not match the first certificate in tls_cert");
+            assertWarnings(interruptedLookup);
+            assertWarnings(lookup);
+        }
+    }
+
+    @Test
     public void testLookupFailureNamesCoordinatorAndCause() throws Exception {
         final QwpManagedDiscoveryUnavailableException.Reason failed = QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED;
         final QwpManagedDiscoveryUnavailableException.Reason quorum = QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE;
@@ -1052,9 +1179,9 @@ public class CoordinatorDiscoveryClientMtlsTest {
             }
         }
 
-        // Errors that depend on the JDK or the network, thrown by the client's own socket.
+        // Errors that depend on the JDK or the network, thrown by the client's own sockets.
         final Object[][] socketErrors = {
-                // whether connect() throws it, the error, code, text, name
+                // whether connect() throws it or startHandshake(), the error, code, text, name
                 {true, new SocketTimeoutException("connect timed out"), "request_timeout", " timed out: connect timed out", "SocketTimeoutException"},
                 {true, new NoRouteToHostException("No route to host"), "authority_unavailable", " could not be reached: No route to host",
                         "ConnectFailedException <- NoRouteToHostException"},
@@ -1065,9 +1192,16 @@ public class CoordinatorDiscoveryClientMtlsTest {
                         " failed the TLS handshake: No appropriate protocol", "ConnectFailedException <- SSLHandshakeException"},
         };
         for (Object[] row : socketErrors) {
-            SSLContext context = new ScriptedSslContext(() -> new FailingSslSocket((Boolean) row[0], (IOException) row[1]));
-            assertLookupFails(configOf(context, "127.0.0.1:1"), failed, (String) row[2],
-                    FAILED + "coordinator 127.0.0.1:1" + row[3] + NO_FALLBACK, (String) row[4]);
+            boolean isConnectError = (Boolean) row[0];
+            SSLContext context = isConnectError ? clientMtlsContext : new ScriptedSslContext(
+                    (tcp, host, port, autoClose) -> new FailingSslSocket(tcp, (IOException) row[1]));
+            try (ListeningPort coordinator = new ListeningPort();
+                 ScriptedDial ignored = isConnectError ? new ScriptedDial(coordinator.port(), () -> {
+                     throw (IOException) row[1];
+                 }) : null) {
+                assertLookupFails(configOf(context, coordinator.address()), failed, (String) row[2],
+                        FAILED + "coordinator " + coordinator.address() + row[3] + NO_FALLBACK, (String) row[4]);
+            }
         }
 
         // Client certificate from a CA the coordinator does not trust. In TLS 1.3 the alert follows the handshake; the
@@ -1733,12 +1867,11 @@ public class CoordinatorDiscoveryClientMtlsTest {
         }
 
         // The first coordinator uses all of it.
-        SSLContext slowConnect = new ScriptedSslContext(() -> {
+        try (ScriptedDial ignored = new ScriptedDial(1, () -> {
             clock.advance(1, TimeUnit.HOURS);
-            return new FailingSslSocket(true, new ConnectException("Connection refused"));
-        });
-        try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
-                configOf(slowConnect, "127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3"), clock)) {
+            throw new ConnectException("Connection refused");
+        }); CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                configOf("127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3"), clock)) {
             assertUnavailable(client.lookupFresh(60_000L), failed, "authority_unavailable",
                     FAILED + "coordinator 127.0.0.1:1 could not be reached: Connection refused; coordinator 127.0.0.1:2" + notTried
                             + "; coordinator 127.0.0.1:3" + notTried + NO_FALLBACK,
@@ -1747,11 +1880,11 @@ public class CoordinatorDiscoveryClientMtlsTest {
 
         // A follower replies in time, the second coordinator uses up the rest.
         final AtomicInteger sockets = new AtomicInteger();
-        SSLContext slowSecondSocket = new ScriptedSslContext(() -> {
+        SSLContext slowSecondSocket = new ScriptedSslContext((tcp, host, port, autoClose) -> {
             if (sockets.incrementAndGet() == 2) {
                 clock.advance(1, TimeUnit.HOURS);
             }
-            return clientMtlsContext.getSocketFactory().createSocket();
+            return clientMtlsContext.getSocketFactory().createSocket(tcp, host, port, autoClose);
         });
         try (MockDiscoveryServer follower = replying(serverMtlsContext, unavailableReply("authority_unavailable"));
              MockDiscoveryServer slow = replying(serverMtlsContext, unavailableReply("authority_unavailable"));
@@ -2383,6 +2516,117 @@ public class CoordinatorDiscoveryClientMtlsTest {
         }
     }
 
+    /**
+     * The coordinator can echo a configured value where a code belongs.
+     */
+    @Test
+    public void testTextInPlaceOfACodeIsNotShown() throws Exception {
+        final QwpManagedDiscoveryUnavailableException.Reason failed = QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED;
+        final QwpManagedDiscoveryUnavailableException.Reason refused = QwpManagedDiscoveryUnavailableException.Reason.REFUSED;
+        final String violation = FAILED + "coordinator {} broke the discovery protocol: ";
+        final String longest = String.join("", Collections.nCopies(45, "z"));
+        for (String text : new String[]{longest + 'z', "Private_Text", "private-text", "private text"}) {
+            String length = "a text of " + text.length() + " characters, not shown" + NO_FALLBACK;
+            Object[][] cases = {
+                    // the coordinator, reason, code, text, errors
+                    {replying(serverMtlsContext, unavailableReply(text)), failed, "malformed_code",
+                            FAILED + "coordinator {} replied malformed_code" + NO_FALLBACK},
+                    {replying(serverMtlsContext, wireErrorReplyJson("$ID", text)), refused, "malformed_code",
+                            "managed discovery refused (malformed_code): coordinator {} replied malformed_code"},
+                    {replying(serverMtlsContext, lookupReplyJson("$ID", "refused", null, null, text)), refused, "not_authorized",
+                            "managed discovery refused (not_authorized): coordinator {} replied malformed_code"},
+                    {replying(serverMtlsContext, lookupReplyJson("$ID", "no_active", cursor(1L, 5L), null, text)),
+                            QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY, "malformed_code",
+                            "no active primary published (malformed_code)"},
+                    {answering(serverMtlsContext, httpError(403, text)), refused, "malformed_code",
+                            "managed discovery refused (malformed_code): coordinator {} answered: HTTP upgrade refused with status 403"
+                                    + " (malformed_code)", "UpgradeRefusedException"},
+                    {answering(serverMtlsContext, httpError(503, text)), failed, "malformed_code",
+                            FAILED + "coordinator {} answered: HTTP upgrade refused with status 503 (malformed_code)" + NO_FALLBACK,
+                            "UpgradeRefusedException"},
+                    {answering(serverMtlsContext, "HTTP/1.1 " + text + "\r\n\r\n"), failed, "authority_unavailable",
+                            violation + "malformed HTTP/1.1 status line" + NO_FALLBACK, "ManagedProtocolException"},
+                    {answering(serverMtlsContext, "HTTP/1.1 abc " + text + "\r\n\r\n"), failed, "authority_unavailable",
+                            violation + "invalid HTTP status code" + NO_FALLBACK, "ManagedProtocolException"},
+                    {replying(serverMtlsContext, lookupReplyJson(text, "active", null, null, "none")), failed, "authority_unavailable",
+                            violation + "lookup reply request_id mismatch" + NO_FALLBACK, "ManagedProtocolException"},
+                    {replying(serverMtlsContext, lookupReplyJson("$ID", text, null, null, "none")), failed, "authority_unavailable",
+                            violation + "unknown lookup outcome: " + length, "ManagedProtocolException"},
+                    {replying(serverMtlsContext, unavailableReply("shutdown").replace("mc/1", text)), failed, "authority_unavailable",
+                            violation + "unsupported mc/1 format: " + length, "ManagedProtocolException"},
+            };
+            for (Object[] row : cases) {
+                try (MockDiscoveryServer server = (MockDiscoveryServer) row[0];
+                     CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(server.address()))) {
+                    ManagedDiscoveryClient.LookupResult res = client.lookupFresh(60_000L);
+                    QwpManagedDiscoveryUnavailableException e = assertUnavailable(
+                            res, (QwpManagedDiscoveryUnavailableException.Reason) row[1], (String) row[2],
+                            ((String) row[3]).replace("{}", server.address()), Arrays.copyOfRange(row, 4, row.length, String[].class));
+                    StringWriter shown = new StringWriter();
+                    e.printStackTrace(new PrintWriter(shown, true));
+                    Assert.assertFalse(e.getMessage(), LeafCertificateIdentityTest.hasPartOf(shown + res.toString(), text));
+                }
+            }
+        }
+
+        // A code is shown up to 45 characters. A missing one still means that the coordinator cannot name the primary.
+        assertLookupFails(replying(serverMtlsContext, unavailableReply(longest)), failed, longest,
+                FAILED + "coordinator {} replied " + longest + NO_FALLBACK);
+        assertLookupFails(replying(serverMtlsContext, unavailableReply("")), QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
+                "authority_unavailable", NO_PRIMARY + "coordinator {} replied authority_unavailable" + NO_FALLBACK);
+    }
+
+    @Test
+    public void testTlsSocketIsCreatedOnTheConnectionWithTheConfiguredHost() throws Exception {
+        List<String> calls = new ArrayList<>();
+        SSLContext context = new ScriptedSslContext((tcp, host, port, autoClose) -> {
+            calls.add(host + ' ' + port + ' ' + autoClose + ' ' + tcp.isConnected());
+            return new FailingSslSocket(tcp, new SSLHandshakeException("the test ends here")) {
+                @Override
+                public void close() throws IOException {
+                    calls.add("closed");
+                    super.close();
+                }
+            };
+        });
+        SSLContext noSockets = new ScriptedSslContext((tcp, host, port, autoClose) -> {
+            throw new SSLException("the test ends here");
+        });
+        String[][] hosts = {
+                // address to listen on, host of the endpoint, host that the TLS provider gets
+                {"127.0.0.1", "127.0.0.1", "127.0.0.1"},
+                {"127.0.0.1", "localhost", "localhost"},
+                {"::1", "[::1]", "::1"},
+        };
+        for (String[] row : hosts) {
+            ListeningPort coordinator;
+            try {
+                coordinator = new ListeningPort(row[0]);
+            } catch (IOException e) {
+                Assert.assertEquals("a system without IPv6", "::1", row[0]);
+                continue;
+            }
+            try {
+                String address = row[1] + ':' + coordinator.port();
+                String message = FAILED + "coordinator " + address + " failed the TLS handshake: the test ends here" + NO_FALLBACK;
+                assertLookupFails(configOf(context, address), QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED,
+                        "authority_unavailable", message, "ConnectFailedException <- SSLHandshakeException");
+                Assert.assertEquals(Arrays.asList(row[2] + ' ' + coordinator.port() + " true true", "closed"), calls);
+                calls.clear();
+                assertLookupFails(configOf(noSockets, address), QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED,
+                        "authority_unavailable", message, "ConnectFailedException <- SSLException");
+                for (int i = 0; i < 2; i++) {
+                    try (Socket accepted = coordinator.socket.accept()) {
+                        accepted.setSoTimeout(10_000);
+                        Assert.assertEquals("the client must close the connection", -1, accepted.getInputStream().read());
+                    }
+                }
+            } finally {
+                coordinator.close();
+            }
+        }
+    }
+
     @Test
     public void testUnusableFilesKeepTheLastGoodCertificateUntilFixed() throws Exception {
         final RotationPki pki = new RotationPki();
@@ -2823,6 +3067,37 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     @Test
+    public void testWatchLogsNoTextInPlaceOfACode() throws Exception {
+        final String text = "Private-Text";
+        final String snapshot = snapshotFrameJson("$ID", cursor(1L, 5L), noActiveProjectionMap("none"));
+        final String hidden = "a text of 12 characters, not shown";
+        final String[][] cases = {
+                // error, frames of the coordinator
+                {"expected kind='snapshot', got: " + hidden, snapshot.replace("\"snapshot\"", '"' + text + '"')},
+                {"unknown DiscoveryProjection outcome: " + hidden, snapshot.replace("\"no_active\"", '"' + text + '"')},
+                {"unknown WatchFrame kind: " + hidden, snapshot, resnapshotFrameJson("none").replace("resnapshot_required", text)},
+        };
+        for (String[] row : cases) {
+            CountDownLatch secondConnection = new CountDownLatch(2);
+            try (MockDiscoveryServer server = new MockDiscoveryServer(serverMtlsContext, true, session -> {
+                secondConnection.countDown();
+                String requestId = requestIdOf(session.readClientTextFrame());
+                for (int i = 1; i < row.length; i++) {
+                    session.sendText(row[i].replace("$ID", requestId));
+                }
+            }); CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(server.address()))) {
+                List<ILoggingEvent> events = TestUtils.captureLog(CoordinatorDiscoveryClient.class, Level.DEBUG, () -> {
+                    try (ManagedDiscoveryClient.WatchHandle ignored = client.watch(null, new RecordingWatchListener())) {
+                        Assert.assertTrue(secondConnection.await(10, TimeUnit.SECONDS));
+                    }
+                });
+                Assert.assertEquals("managed discovery watch disconnected from wss://" + server.address()
+                        + "/v1/discovery (san=coord-1.internal): " + row[0], events.get(0).getFormattedMessage());
+            }
+        }
+    }
+
+    @Test
     public void testWatchProtocolViolationNotifiesResnapshotListener() throws Exception {
         final ManagedBinding bindingA = bindingFor(NODE_A, 1L, 1L, 9443);
         final ManagedBinding bindingB = bindingFor(NODE_B, 2L, 2L, 9444);
@@ -3019,6 +3294,44 @@ public class CoordinatorDiscoveryClientMtlsTest {
                         "expected 3rd backoff gap >= 120 ms (nominal 200 ms), got " + thirdGapMs + " ms",
                         thirdGapMs >= 120L
                 );
+            }
+        }
+    }
+
+    @Test
+    public void testWatchDoesNotPassOnTextInPlaceOfACode() throws Exception {
+        final String text = "Private-Text";
+        final String active = "5 ACTIVE wss://127.0.0.1:9443";
+        final String snapshot = snapshotFrameJson("$ID", cursor(1L, 5L), activeProjectionMap(bindingFor(NODE_A, 1L, 1L, 9443)));
+        final Map<String, Object> bindingRefused = noActiveProjectionMap(text);
+        bindingRefused.put("outcome", "binding_refused");
+        final String[][][] cases = {
+                // frames of the coordinator, events of the listener
+                {{resnapshotFrameJson(text)}, {"resnapshot malformed_code"}},
+                {{wireErrorReplyJson("$ID", text)}, {"resnapshot malformed_code"}},
+                {{unavailableReply(text)}, {"resnapshot malformed_code"}},
+                {{snapshotFrameJson("$ID", cursor(1L, 5L), noActiveProjectionMap(text))}, {"5 NO_ACTIVE malformed_code"}},
+                {{snapshotFrameJson("$ID", cursor(1L, 5L), bindingRefused)}, {"5 BINDING_REFUSED malformed_code"}},
+                {{snapshot, resnapshotFrameJson(text)}, {active, "resnapshot malformed_code"}},
+                {{snapshot, wireErrorReplyJson(null, text)}, {active, "resnapshot malformed_code"}},
+                {{snapshot, resnapshotFrameJson("server_restart")}, {active, "resnapshot server_restart"}},
+        };
+        for (String[][] row : cases) {
+            CountDownLatch release = new CountDownLatch(1);
+            RecordingWatchListener listener = new RecordingWatchListener();
+            try (MockDiscoveryServer server = new MockDiscoveryServer(serverMtlsContext, true, session -> {
+                String requestId = requestIdOf(session.readClientTextFrame());
+                for (String frame : row[0]) {
+                    session.sendText(frame.replace("$ID", requestId));
+                }
+                awaitQuietly(release);
+            }); CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(server.address()));
+                 ManagedDiscoveryClient.WatchHandle ignored = client.watch(null, listener)) {
+                for (String event : row[1]) {
+                    Assert.assertEquals(row[0][row[0].length - 1], event, listener.events.poll(10, TimeUnit.SECONDS));
+                }
+            } finally {
+                release.countDown();
             }
         }
     }
@@ -4117,22 +4430,25 @@ public class CoordinatorDiscoveryClientMtlsTest {
         }
     }
 
+    private interface DialScript {
+        void run() throws IOException;
+    }
+
     /**
-     * Connects to nothing and throws the given error, from {@link #connect} when it {@code isConnectError}, else from
-     * {@link #startHandshake()}.
+     * Throws the given error from {@link #startHandshake()}.
      */
-    private static final class FailingSslSocket extends SSLSocket {
+    private static class FailingSslSocket extends SSLSocket {
         private final Runnable beforeError;
         private final IOException error;
-        private final boolean isConnectError;
+        private final Socket tcp;
 
-        private FailingSslSocket(boolean isConnectError, IOException error) {
-            this(isConnectError, error, () -> {
+        private FailingSslSocket(Socket tcp, IOException error) {
+            this(tcp, error, () -> {
             });
         }
 
-        private FailingSslSocket(boolean isConnectError, IOException error, Runnable beforeError) {
-            this.isConnectError = isConnectError;
+        private FailingSslSocket(Socket tcp, IOException error, Runnable beforeError) {
+            this.tcp = tcp;
             this.error = error;
             this.beforeError = beforeError;
         }
@@ -4142,11 +4458,8 @@ public class CoordinatorDiscoveryClientMtlsTest {
         }
 
         @Override
-        public void connect(SocketAddress endpoint, int timeout) throws IOException {
-            if (isConnectError) {
-                beforeError.run();
-                throw error;
-            }
+        public void close() throws IOException {
+            tcp.close();
         }
 
         @Override
@@ -4226,6 +4539,34 @@ public class CoordinatorDiscoveryClientMtlsTest {
         public void startHandshake() throws IOException {
             beforeError.run();
             throw error;
+        }
+    }
+
+    /**
+     * A coordinator that accepts connections and does nothing else.
+     */
+    private static final class ListeningPort implements Closeable {
+        private final ServerSocket socket;
+
+        private ListeningPort() throws IOException {
+            this("127.0.0.1");
+        }
+
+        private ListeningPort(String ip) throws IOException {
+            socket = new ServerSocket(0, 16, InetAddress.getByName(ip));
+        }
+
+        @Override
+        public void close() throws IOException {
+            socket.close();
+        }
+
+        private String address() {
+            return "127.0.0.1:" + port();
+        }
+
+        private int port() {
+            return socket.getLocalPort();
         }
     }
 
@@ -4554,6 +4895,51 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     /**
+     * Runs {@code script} on the thread that connects a socket to {@code port}, before the connect, which then throws
+     * what the script throws. Every socket first asks the default proxy selector for a proxy.
+     */
+    private static final class ScriptedDial extends ProxySelector implements Closeable {
+        private final int port;
+        private final ProxySelector previous = ProxySelector.getDefault();
+        private final DialScript script;
+
+        private ScriptedDial(int port, DialScript script) {
+            this.port = port;
+            this.script = script;
+            ProxySelector.setDefault(this);
+        }
+
+        @Override
+        public void close() {
+            ProxySelector.setDefault(previous);
+        }
+
+        @Override
+        public void connectFailed(URI uri, SocketAddress address, IOException e) {
+        }
+
+        @Override
+        public List<Proxy> select(URI uri) {
+            if (uri.getPort() == port) {
+                try {
+                    script.run();
+                } catch (IOException e) {
+                    throw ScriptedDial.<RuntimeException>unchecked(e);
+                }
+            }
+            return Collections.singletonList(Proxy.NO_PROXY);
+        }
+
+        /**
+         * Lets {@link #select} throw what {@link Socket#connect} declares.
+         */
+        @SuppressWarnings("unchecked")
+        private static <E extends Throwable> E unchecked(IOException e) throws E {
+            throw (E) e;
+        }
+    }
+
+    /**
      * Hands out the sockets of {@code source}, so that a test decides what happens on the client's side.
      */
     private static final class ScriptedSslContext extends SSLContext {
@@ -4570,13 +4956,8 @@ public class CoordinatorDiscoveryClientMtlsTest {
         }
 
         @Override
-        public Socket createSocket() throws IOException {
-            return source.createSocket();
-        }
-
-        @Override
-        public Socket createSocket(Socket s, String host, int port, boolean autoClose) {
-            throw new UnsupportedOperationException();
+        public Socket createSocket(Socket s, String host, int port, boolean autoClose) throws IOException {
+            return source.createSocket(s, host, port, autoClose);
         }
 
         @Override
@@ -4611,7 +4992,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     private interface SocketSource {
-        Socket createSocket() throws IOException;
+        Socket createSocket(Socket tcp, String host, int port, boolean autoClose) throws IOException;
     }
 
     private static final class WatchClientConn {

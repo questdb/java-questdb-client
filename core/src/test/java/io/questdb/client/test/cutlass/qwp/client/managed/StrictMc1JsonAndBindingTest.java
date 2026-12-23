@@ -37,6 +37,7 @@ import org.junit.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Random;
@@ -260,6 +261,50 @@ public class StrictMc1JsonAndBindingTest {
                 StrictMc1Json.requireExactKeys(validObj, "ctx", "a", "b", "c"));
         assertProtocolKind(ManagedProtocolException.Kind.UNEXPECTED_FIELD, () ->
                 StrictMc1Json.requireExactKeys(validObj, "ctx", "a"));
+    }
+
+    /**
+     * The peer can echo a configured value where a name of the protocol belongs.
+     */
+    @Test
+    public void testUnexpectedTextIsShownOnlyWhenItLooksLikeACode() {
+        String longest = String.join("", Collections.nCopies(45, "z"));
+        String[][] texts = {
+                // text, what the errors show of it
+                {"extra_9", "extra_9"},
+                {longest, longest},
+                {longest + 'z', "a text of 46 characters, not shown"},
+                {"Extra", "a text of 5 characters, not shown"},
+                {"ex-tra", "a text of 6 characters, not shown"},
+                {"ex/tra", "a text of 6 characters, not shown"},
+                {"ex:tra", "a text of 6 characters, not shown"},
+                {"ex`tra", "a text of 6 characters, not shown"},
+                {"ex{tra", "a text of 6 characters, not shown"},
+                {"ex tra", "a text of 6 characters, not shown"},
+                {"extr\u00e4", "a text of 5 characters, not shown"},
+        };
+        for (String[] row : texts) {
+            assertProtocolError("ctx contains unexpected field: " + row[1], ManagedProtocolException.Kind.UNEXPECTED_FIELD, () ->
+                    StrictMc1Json.requireExactKeys(Collections.singletonMap(row[0], "1"), "ctx"));
+            assertProtocolError("duplicate JSON object key: " + row[1], ManagedProtocolException.Kind.DUPLICATE_JSON_KEY, () ->
+                    StrictMc1Json.parseObject(("{\"" + row[0] + "\":1,\"" + row[0] + "\":2}").getBytes(StandardCharsets.UTF_8), 1024));
+        }
+        assertProtocolError("JSON integer out of signed 64-bit range", ManagedProtocolException.Kind.INVALID_JSON, () ->
+                StrictMc1Json.parseObject("{\"x\":9223372036854775808}".getBytes(StandardCharsets.UTF_8), 1024));
+        assertProtocolError("qwp_origin is not a valid URI", ManagedProtocolException.Kind.BINDING_INVALID, () ->
+                sampleBinding(1L, 1L, 1L, 1L, "wss://qdb-a.internal:9000/%"));
+    }
+
+    private static void assertProtocolError(String expected, ManagedProtocolException.Kind kind, Runnable fn) {
+        try {
+            fn.run();
+            Assert.fail("expected ManagedProtocolException(" + kind + ")");
+        } catch (ManagedProtocolException e) {
+            Assert.assertEquals(expected, e.getMessage());
+            Assert.assertEquals(expected, kind, e.getKind());
+            // The JDK's errors quote the text.
+            Assert.assertNull(expected, e.getCause());
+        }
     }
 
     private static void assertProtocolKind(ManagedProtocolException.Kind expected, Runnable fn) {

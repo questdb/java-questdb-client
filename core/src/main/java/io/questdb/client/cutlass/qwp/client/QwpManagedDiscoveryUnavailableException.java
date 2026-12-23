@@ -70,8 +70,9 @@ public final class QwpManagedDiscoveryUnavailableException extends HttpClientExc
          * names each of them.</li>
          * <li>The client was closed ({@code client_closed}) or the thread interrupted ({@code request_cancelled}).
          * The message has only that code and names no coordinator.</li>
-         * <li>The discovery client returned null, which a client of the application can do. The code is
-         * {@code authority_unavailable} and the message names no coordinator.</li>
+         * <li>The application brings its own discovery client, and that one returned null, or an unavailable result
+         * that does not stand for {@link #QUORUM_UNAVAILABLE}. The code is {@code authority_unavailable} for null and
+         * otherwise the reason in the result. The message names a coordinator only if the result does.</li>
          * </ul>
          */
         LOOKUP_FAILED,

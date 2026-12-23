@@ -55,9 +55,9 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Live end-to-end TLS 1.3 mTLS wire-interoperability test against the REAL Rust
- * {@code coordinator-node} 3-voter cluster's {@code C5} {@code WSS /v1/discovery} listener.
+ * coordinator ({@code qdbctl}, a 3-voter cluster) and its {@code C5} {@code WSS /v1/discovery} listener.
  * <p>
- * Enabled when {@code -Dcoordinator.node.bin=/path/to/coordinator-node} (or
+ * Enabled when {@code -Dcoordinator.node.bin=/path/to/qdbctl} (or
  * {@code COORDINATOR_NODE_BIN}) is supplied; skipped cleanly via {@link Assume} in standalone
  * {@code java-questdb-client} CI runs where the Rust binary is absent.
  */
@@ -75,7 +75,7 @@ public class LiveRustC5DiscoveryInteropTest {
     @Test
     public void testLiveInteropWithRealRustC5DiscoveryListener() throws Exception {
         Path bin = locateCoordinatorBinary();
-        Assume.assumeTrue("coordinator-node binary not configured (pass -Dcoordinator.node.bin=...)",
+        Assume.assumeTrue("qdbctl binary of the coordinator not configured (pass -Dcoordinator.node.bin=/path/to/qdbctl)",
                 bin != null && Files.isExecutable(bin));
 
         Path root = tmp.newFolder("rust-c5-interop").toPath();

@@ -37,6 +37,7 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import javax.net.ssl.SSLContext;
+import javax.security.auth.x500.X500Principal;
 import java.io.File;
 import java.io.InputStream;
 import java.io.PrintWriter;
@@ -50,6 +51,7 @@ import java.nio.file.Paths;
 import java.security.InvalidKeyException;
 import java.security.KeyManagementException;
 import java.security.KeyPairGenerator;
+import java.security.KeyStoreException;
 import java.security.NoSuchAlgorithmException;
 import java.security.Principal;
 import java.security.PrivateKey;
@@ -85,6 +87,7 @@ public class LeafCertificateIdentityTest {
     private static final String KEY_MISMATCH = "the private key in tls_key does not match the first certificate in tls_cert";
     private static final String NO_CHAIN = "the certificates in tls_cert do not form a chain; tls_cert takes the client certificate first,"
             + " then the certificate of its issuer, and so on, each one once";
+    private static final String NO_PATH = "this JVM cannot use it as a path; one with characters outside ASCII needs a UTF-8 locale";
     private static final String NO_SAN = "the first certificate in tls_cert contains 0 valid DNS/URI SANs; it must be the client"
             + " certificate, with a DNS or URI SAN";
     private static final String UNKNOWN_IDENTITY = "the value of identity does not match any valid DNS or URI SAN of the first"
@@ -106,7 +109,8 @@ public class LeafCertificateIdentityTest {
                 + " empty, no part starts or ends with '-', and the last part of a name with dots starts with a letter;"
                 + " a port is a number from 1 to 65535";
         String raw = good.replace("addr=127.0.0.1:9012", "addr=c1:9012,db.1a:9012,c3:9012");
-        RuntimeException e = assertFailsWithoutSecret(raw, () -> Sender.builder(raw), null, "entry 2 of addr: " + noHost);
+        RuntimeException e = assertFailsWithoutSecret(raw, () -> Sender.builder(raw), null,
+                "entry 2 of addr: the last part of a name with dots must start with a letter");
         Assert.assertEquals(IllegalArgumentException.class, e.getClass());
         // A name without dots may start with a digit, as a container id does.
         Assert.assertEquals("1a", CoordinatorDiscoveryConfig.fromConnectString(good.replace("127.0.0.1", "1a")).endpoints().get(0).host());
@@ -303,40 +307,6 @@ public class LeafCertificateIdentityTest {
                 assertConfigFails(() -> id.resolveIdentity("sender-b.test"), ErrorKind.IDENTITY_NOT_IN_CERT_SANS).getMessage());
     }
 
-    /**
-     * The files are intact, and the JVM has no usable key store.
-     */
-    @Test
-    public void testFailingKeyStoreIsNotBlamedOnTheCertificates() throws Exception {
-        Path dir = tmp.newFolder("key-store").toPath();
-        CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
-        CertAndKey leaf = ManagedTestPki.issueLeaf(ca, "client", new String[]{"client.test"}, null, null);
-        String good = connectString(ca.writeCert(dir, "ca.pem"), leaf.writeCert(dir, "client.pem"), leaf.writeKey(dir, "client.key"));
-        String secret = keyForms(leaf)[0][1];
-        String defaultType = Security.getProperty("keystore.type");
-        ScriptedProvider keyStores = new ScriptedProvider("none").withFailingKeyStore();
-        keyStores.failure = new ProviderException(secret);
-        Security.insertProviderAt(keyStores, 1);
-        try {
-            Security.setProperty("keystore.type", "missing");
-            assertEntryPointsRefuse("default type", good, secret, ErrorKind.CERT_LOAD_FAILED, null,
-                    "this JVM cannot set up the trusted certificates in a key store of type missing: java.security.KeyStoreException"
-                            + JVM_HINT);
-            Security.setProperty("keystore.type", "jks");
-            assertEntryPointsRefuse("PKCS12", good, secret, ErrorKind.CERT_LOAD_FAILED, null,
-                    "this JVM cannot set up the client certificate and key in a key store of type PKCS12: java.security.ProviderException"
-                            + JVM_HINT);
-            assertFailsWithoutSecret("no chain either",
-                    () -> LeafCertificateIdentity.buildMtlsSslContext(
-                            Collections.singletonList(ca.cert), Arrays.asList(leaf.cert, leaf.cert), leaf.privateKey),
-                    secret, ErrorKind.CERT_LOAD_FAILED, "tls_cert", NO_CHAIN);
-        } finally {
-            Security.setProperty("keystore.type", defaultType);
-            Security.removeProvider(keyStores.getName());
-        }
-        Assert.assertNotNull(Sender.builder(good));
-    }
-
     @Test
     public void testKeyInPlaceOfAnIdentityIsNotShown() throws Exception {
         Path dir = tmp.newFolder("key-as-identity").toPath();
@@ -374,16 +344,99 @@ public class LeafCertificateIdentityTest {
 
         String secret = keyForms(leaf)[0][1];
         String euro = secret + '\u20ac';
-        assertPathRefused("not ASCII", roots, cert, key, euro, secret, isPath(euro) ? "no such file" : "not a valid path");
+        assertPathRefused("not ASCII", roots, cert, key, euro, secret, isPath(euro) ? "no such file" : NO_PATH);
 
         // Only direct calls get past the check of the connect string with these.
         String pem = leaf.keyPem();
-        assertLoadersRefuse("NUL", secret + '\0', secret, "not a valid path");
+        assertLoadersRefuse("NUL", secret + '\0', secret, NO_PATH);
         assertLoadersRefuse("null", null, null, "java.lang.NullPointerException");
         if (!IS_WINDOWS) {
             assertLoadersRefuse("line break", secret + '\n', secret, "no such file");
             assertLoadersRefuse("PEM", pem, secret.substring(0, 64), "no such file");
         }
+    }
+
+    /**
+     * The files are intact. A JVM limited to the algorithms that FIPS approves has no PKCS12 key store, or one that
+     * takes no key.
+     */
+    @Test
+    public void testKeyStoreTypeIsPkcs12OrElseTheDefault() throws Exception {
+        Path dir = tmp.newFolder("key-store").toPath();
+        CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
+        CertAndKey issuer = ManagedTestPki.issueLeaf(ca, "issuer", null, null, null);
+        CertAndKey leaf = ManagedTestPki.issueLeaf(issuer, "client", new String[]{"client.test"}, null, null);
+        Path cert = ManagedTestPki.writePem(dir, "client.pem", leaf.certPem() + issuer.certPem() + ca.certPem());
+        String good = connectString(ca.writeCert(dir, "ca.pem"), cert, leaf.writeKey(dir, "client.key"));
+        List<X509Certificate> wrongOrder = Arrays.asList(leaf.cert, ca.cert, issuer.cert);
+        String secret = keyForms(leaf)[0][1];
+        String notTrusted = "this JVM cannot set up the trusted certificates in a key store of type ";
+        String notSet = "this JVM cannot set up the client certificate and key in a key store of type ";
+        String refusal = ": java.security.KeyStoreException" + JVM_HINT;
+        KeyStoreException keyFailure = new KeyStoreException(secret);
+        Object[][] cases = {
+                // PKCS12, the default type, the error or null, the error for certificates in the wrong order or null
+                {"of the JDK", "jks", null, NO_CHAIN},
+                {"of the JDK", "refusing", null, NO_CHAIN},
+                {"of the JDK", "missing", notTrusted + "missing" + refusal, notTrusted + "missing" + refusal},
+                {"missing", "jks", null, null},
+                {"missing", "refusing", notSet + "PKCS12 or refusing" + refusal, NO_CHAIN},
+                {"refusing", "jks", null, NO_CHAIN},
+                {"refusing", "refusing", notSet + "PKCS12 or refusing" + refusal, NO_CHAIN},
+                {"refusing", "pkcs12", notSet + "PKCS12" + refusal, NO_CHAIN},
+                {"sorting", "refusing", null, null},
+        };
+        String defaultType = Security.getProperty("keystore.type");
+        for (Object[] row : cases) {
+            String name = row[0] + ", " + row[1];
+            ScriptedProvider keyStores = new ScriptedProvider("none").withKeyStore("refusing", keyFailure);
+            if ("missing".equals(row[0])) {
+                keyStores.withFailingKeyStore().failure = new ProviderException(secret);
+            } else if (!"of the JDK".equals(row[0])) {
+                keyStores.withKeyStore("PKCS12", "refusing".equals(row[0]) ? keyFailure : null);
+            }
+            Runnable loadWrongOrder = () -> Assert.assertNotNull(LeafCertificateIdentity.buildMtlsSslContext(
+                    Collections.singletonList(ca.cert), wrongOrder, leaf.privateKey));
+            Security.insertProviderAt(keyStores, 1);
+            try {
+                Security.setProperty("keystore.type", (String) row[1]);
+                if (row[2] == null) {
+                    Assert.assertNotNull(name, Sender.builder(good));
+                } else {
+                    assertEntryPointsRefuse(name, good, secret, ErrorKind.CERT_LOAD_FAILED, null, (String) row[2]);
+                }
+                if (row[3] == null) {
+                    loadWrongOrder.run();
+                } else {
+                    assertFailsWithoutSecret(name + ", wrong order", loadWrongOrder, secret, ErrorKind.CERT_LOAD_FAILED,
+                            NO_CHAIN.equals(row[3]) ? "tls_cert" : null, (String) row[3]);
+                }
+            } finally {
+                Security.setProperty("keystore.type", defaultType);
+                Security.removeProvider(keyStores.getName());
+            }
+        }
+    }
+
+    @Test
+    public void testMissingManagerFactoryIsNamedWithItsSetting() throws Exception {
+        Path dir = tmp.newFolder("manager-factory").toPath();
+        CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
+        CertAndKey leaf = ManagedTestPki.issueLeaf(ca, "client", new String[]{"client.test"}, null, null);
+        String good = connectString(ca.writeCert(dir, "ca.pem"), leaf.writeCert(dir, "client.pem"), leaf.writeKey(dir, "client.key"));
+        String[][] settings = {{"ssl.KeyManagerFactory.algorithm", "key"}, {"ssl.TrustManagerFactory.algorithm", "trust"}};
+        for (String[] row : settings) {
+            String algorithm = Security.getProperty(row[0]);
+            Security.setProperty(row[0], "Missing509");
+            try {
+                assertEntryPointsRefuse(row[0], good, keyForms(leaf)[0][1], ErrorKind.CERT_LOAD_FAILED, null,
+                        "this JVM cannot set up the " + row[1] + " manager factory Missing509 (" + row[0]
+                                + "): java.security.NoSuchAlgorithmException" + JVM_HINT);
+            } finally {
+                Security.setProperty(row[0], algorithm);
+            }
+        }
+        Assert.assertNotNull(Sender.builder(good));
     }
 
     @Test
@@ -396,10 +449,10 @@ public class LeafCertificateIdentityTest {
         String key = leaf.writeKey(dir, "client.key").toString();
         String missing = dir.resolve("missing.pem").toString();
         assertPathRefused("missing file", roots, cert, key, missing, missing, "no such file");
+        assertPathRefused("directory", roots, cert, key, dir.toString(), dir.toString(), "it is a directory");
         if (IS_WINDOWS) {
             return; // It reports the other cases with other errors.
         }
-        assertPathRefused("directory", roots, cert, key, dir.toString(), dir.toString(), "it is a directory");
         // Without the permission to read it, the system reports that instead.
         Path lockedDir = Files.createDirectory(dir.resolve("locked"));
         Assert.assertTrue(lockedDir.toFile().setReadable(false));
@@ -579,6 +632,48 @@ public class LeafCertificateIdentityTest {
                             Collections.singletonList(ca.cert), Collections.singletonList(leaf.cert), new UnusableKey(row[0])),
                     secret, ErrorKind.KEY_LOAD_FAILED, "tls_key", unchecked + row[1]
             );
+        }
+    }
+
+    /**
+     * The JDK refuses such certificates when it reads the file, other providers do not.
+     */
+    @Test
+    public void testUnreadableCertificateNamesAreReported() throws Exception {
+        CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
+        CertAndKey leaf = ManagedTestPki.issueLeaf(ca, "client", new String[]{"client.test"}, null, null);
+        String secret = keyForms(leaf)[0][1];
+        for (boolean isIssuer : new boolean[]{true, false}) {
+            X509Certificate nameless = new UnreadableSanCertificate(null) {
+                @Override
+                public X500Principal getIssuerX500Principal() {
+                    return nameOrFail(isIssuer);
+                }
+
+                @Override
+                public PublicKey getPublicKey() {
+                    return leaf.cert.getPublicKey();
+                }
+
+                @Override
+                public X500Principal getSubjectX500Principal() {
+                    return nameOrFail(!isIssuer);
+                }
+
+                private X500Principal nameOrFail(boolean isFailing) {
+                    if (isFailing) {
+                        throw new IllegalArgumentException(secret);
+                    }
+                    return ca.cert.getSubjectX500Principal();
+                }
+            };
+            for (List<X509Certificate> chain : Arrays.asList(
+                    Collections.singletonList(nameless), Arrays.asList(nameless, ca.cert), Arrays.asList(leaf.cert, nameless))) {
+                assertFailsWithoutSecret(chain.size() + " certificates, issuer " + isIssuer,
+                        () -> LeafCertificateIdentity.buildMtlsSslContext(Collections.singletonList(ca.cert), chain, leaf.privateKey),
+                        secret, ErrorKind.CERT_LOAD_FAILED, "tls_cert",
+                        "this JVM cannot read the issuer or subject name of a certificate in tls_cert");
+            }
         }
     }
 

@@ -188,7 +188,9 @@ public final class CoordinatorDiscoveryConfig {
             try {
                 b.addEndpoint(CoordinatorEndpoint.parse("wss://" + authorityHost + ":" + hp.port() + "/v1/discovery", host));
             } catch (IllegalArgumentException e) {
-                throw new IllegalArgumentException("entry " + (i + 1) + " of addr: " + e.getMessage());
+                // DiscoveryConnectConfig has refused everything else that java.net.URI does not take.
+                throw new IllegalArgumentException(
+                        "entry " + (i + 1) + " of addr: the last part of a name with dots must start with a letter");
             }
         }
         return b.build();

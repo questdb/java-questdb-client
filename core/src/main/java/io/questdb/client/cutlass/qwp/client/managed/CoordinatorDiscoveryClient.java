@@ -39,9 +39,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -92,6 +94,8 @@ import java.util.function.LongSupplier;
 public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient {
 
     private static final Logger LOG = LoggerFactory.getLogger(CoordinatorDiscoveryClient.class);
+    // Stands for a code whose text is not shown.
+    private static final String MALFORMED_CODE = "malformed_code";
     private static final int MAX_FRAGMENTS_PER_MESSAGE = 1_024;
     private static final int OPCODE_BINARY = 0x2;
     private static final int OPCODE_CLOSE = 0x8;
@@ -102,10 +106,11 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     private static final long TLS_RELOAD_WARN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5);
     private static final String WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-    private final Set<SSLSocket> activeLookupSockets =
-            Collections.newSetFromMap(new ConcurrentHashMap<SSLSocket, Boolean>());
-    private final ConcurrentHashMap<Thread, SSLSocket> activeLookupSocketsByThread =
-            new ConcurrentHashMap<Thread, SSLSocket>();
+    // The TCP sockets below TLS: closing one ends the dial and the handshake at once with every TLS provider.
+    private final Set<Socket> activeLookupSockets =
+            Collections.newSetFromMap(new ConcurrentHashMap<Socket, Boolean>());
+    private final ConcurrentHashMap<Thread, Socket> activeLookupSocketsByThread =
+            new ConcurrentHashMap<Thread, Socket>();
     private final Set<LiveWatchHandle> activeWatches =
             Collections.newSetFromMap(new ConcurrentHashMap<LiveWatchHandle, Boolean>());
     private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -169,7 +174,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         if (thread == null) {
             return;
         }
-        SSLSocket s = activeLookupSocketsByThread.get(thread);
+        Socket s = activeLookupSocketsByThread.get(thread);
         if (s != null) {
             try {
                 s.close();
@@ -201,7 +206,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             watchesToClose = new ArrayList<LiveWatchHandle>(activeWatches);
             activeWatches.clear();
         }
-        for (SSLSocket s : activeLookupSockets) {
+        for (Socket s : activeLookupSockets) {
             try {
                 s.close();
             } catch (IOException ignored) {
@@ -336,8 +341,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 ));
             } finally {
                 if (conn != null) {
-                    activeLookupSockets.remove(conn.socket);
-                    activeLookupSocketsByThread.remove(Thread.currentThread(), conn.socket);
+                    activeLookupSockets.remove(conn.tcpSocket);
+                    activeLookupSocketsByThread.remove(Thread.currentThread(), conn.tcpSocket);
                     conn.closeQuietly();
                 }
             }
@@ -705,9 +710,9 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     private DiscoveryWsConnection connectAndUpgrade(
             CoordinatorDiscoveryConfig.CoordinatorEndpoint endpoint,
             long deadlineNanos,
-            AtomicReference<SSLSocket> inFlightSocketRef,
+            AtomicReference<Socket> inFlightSocketRef,
             AtomicBoolean watchRunning,
-            Set<SSLSocket> trackedSockets
+            Set<Socket> trackedSockets
     ) throws IOException {
         // Take the material once: the certificate and the identity header of one connection must match.
         final CoordinatorDiscoveryConfig.TlsMaterial tls = refreshTlsMaterial();
@@ -715,35 +720,40 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         if (remainingMs <= 0L) {
             throw new SocketTimeoutException("discovery connect timed out before dial");
         }
-        SSLSocket socket = (SSLSocket) tls.sslContext.getSocketFactory().createSocket();
+        final Socket tcpSocket = new Socket();
+        Socket openSocket = tcpSocket;
         ConnectStep step = ConnectStep.DIAL;
         final Thread currentThread = Thread.currentThread();
         final boolean isLookup = watchRunning == null;
         try {
             if (inFlightSocketRef != null) {
-                inFlightSocketRef.set(socket);
+                inFlightSocketRef.set(tcpSocket);
             }
             if (trackedSockets != null) {
-                trackedSockets.add(socket);
+                trackedSockets.add(tcpSocket);
             }
             if (isLookup) {
-                activeLookupSocketsByThread.put(currentThread, socket);
+                activeLookupSocketsByThread.put(currentThread, tcpSocket);
             }
             if (closed.get()
                     || (watchRunning != null && !watchRunning.get())
                     || (isLookup && currentThread.isInterrupted())) {
                 throw new IOException("CoordinatorDiscoveryClient operation cancelled or closed");
             }
-            socket.setTcpNoDelay(true);
-            socket.connect(new InetSocketAddress(stripIpBrackets(endpoint.host()), endpoint.port()), (int) Math.min(remainingMs, Integer.MAX_VALUE));
+            tcpSocket.setTcpNoDelay(true);
+            String host = stripIpBrackets(endpoint.host());
+            tcpSocket.connect(new InetSocketAddress(host, endpoint.port()), (int) Math.min(remainingMs, Integer.MAX_VALUE));
             step = ConnectStep.TLS;
+            // Some TLS providers can check the certificate for an IP address only when the socket is created with it.
+            SSLSocket socket = (SSLSocket) tls.sslContext.getSocketFactory().createSocket(tcpSocket, host, endpoint.port(), true);
+            openSocket = socket;
             long hsLeftMs = remainingMillis(deadlineNanos);
             if (hsLeftMs <= 0L) {
                 throw new SocketTimeoutException("discovery TLS handshake budget exhausted");
             }
             socket.setSoTimeout((int) Math.min(hsLeftMs, Integer.MAX_VALUE));
             SSLParameters params = socket.getSSLParameters();
-            if (stripIpBrackets(endpoint.expectedTlsSan()).equalsIgnoreCase(stripIpBrackets(endpoint.host()))) {
+            if (stripIpBrackets(endpoint.expectedTlsSan()).equalsIgnoreCase(host)) {
                 params.setEndpointIdentificationAlgorithm("HTTPS");
             }
             if (isValidSniHostName(endpoint.expectedTlsSan())) {
@@ -793,16 +803,16 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 String errorCode = readOptionalErrorCode(in, parsed.contentLength, config.maxFrameBytes(), socket, deadlineNanos, isLookup, closed);
                 throw new UpgradeRefusedException(parsed.status, errorCode);
             }
-            return new DiscoveryWsConnection(socket, in, out, rng, config.maxFrameBytes());
+            return new DiscoveryWsConnection(tcpSocket, socket, in, out, rng, config.maxFrameBytes());
         } catch (Throwable e) {
             if (trackedSockets != null) {
-                trackedSockets.remove(socket);
+                trackedSockets.remove(tcpSocket);
             }
             if (isLookup) {
-                activeLookupSocketsByThread.remove(currentThread, socket);
+                activeLookupSocketsByThread.remove(currentThread, tcpSocket);
             }
             try {
-                socket.close();
+                openSocket.close();
             } catch (IOException ignored) {
                 // ignore
             }
@@ -822,7 +832,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             throw (Error) e;
         } finally {
             if (inFlightSocketRef != null) {
-                inFlightSocketRef.compareAndSet(socket, null);
+                inFlightSocketRef.compareAndSet(tcpSocket, null);
             }
         }
     }
@@ -857,11 +867,11 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         if (!expectedRequestId.equals(reqId)) {
             throw new ManagedProtocolException(
                     ManagedProtocolException.Kind.REQUEST_ID_MISMATCH,
-                    "lookup reply request_id mismatch: expected " + expectedRequestId + ", got " + reqId
+                    "lookup reply request_id mismatch"
             );
         }
         String outcome = StrictMc1Json.requireString(obj, "outcome", "DiscoveryLookupReply");
-        String reason = StrictMc1Json.requireString(obj, "reason", "DiscoveryLookupReply");
+        String reason = requireCode(obj, "reason", "DiscoveryLookupReply");
         Object cursorVal = obj.get("cursor");
         Object bindingVal = obj.get("binding");
 
@@ -911,7 +921,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         }
         throw new ManagedProtocolException(
                 ManagedProtocolException.Kind.INVALID_JSON,
-                "unknown lookup outcome: " + outcome
+                "unknown lookup outcome: " + StrictMc1Json.codeOrLength(outcome)
         );
     }
 
@@ -926,15 +936,15 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         }
         if ("no_active".equals(outcome)) {
             StrictMc1Json.requireExactKeys(obj, "DiscoveryProjection.NoActive", "outcome", "reason");
-            return WatchProjection.noActive(StrictMc1Json.requireString(obj, "reason", "DiscoveryProjection.NoActive"));
+            return WatchProjection.noActive(requireCode(obj, "reason", "DiscoveryProjection.NoActive"));
         }
         if ("binding_refused".equals(outcome)) {
             StrictMc1Json.requireExactKeys(obj, "DiscoveryProjection.BindingRefused", "outcome", "reason");
-            return WatchProjection.bindingRefused(StrictMc1Json.requireString(obj, "reason", "DiscoveryProjection.BindingRefused"));
+            return WatchProjection.bindingRefused(requireCode(obj, "reason", "DiscoveryProjection.BindingRefused"));
         }
         throw new ManagedProtocolException(
                 ManagedProtocolException.Kind.INVALID_JSON,
-                "unknown DiscoveryProjection outcome: " + outcome
+                "unknown DiscoveryProjection outcome: " + StrictMc1Json.codeOrLength(outcome)
         );
     }
 
@@ -997,6 +1007,10 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     LOG.info("managed discovery loaded rotated TLS files [tls_cert={}]", files.tlsCert());
                 }
             } catch (RuntimeException e) {
+                if (e.getCause() instanceof ClosedByInterruptException) {
+                    // The caller stops at the interrupt, which says nothing about the files.
+                    return current;
+                }
                 // The message of any other exception can quote the files.
                 String failure = e instanceof ManagedDiscoveryConfigException ? e.getMessage() : e.getClass().getName();
                 long now = nanoClock.getAsLong();
@@ -1069,8 +1083,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         }
         Map<String, Object> errBody = StrictMc1Json.requireObject(obj, "error", "WireErrorReply");
         StrictMc1Json.requireExactKeys(errBody, "ErrorBody", "code", "operation_id", "retry_after_ms");
-        String code = StrictMc1Json.requireString(errBody, "code", "ErrorBody");
-        return new ErrorReply(code);
+        return new ErrorReply(requireCode(errBody, "code", "ErrorBody"));
     }
 
     private static String mapReasonToErrorCode(String reason) {
@@ -1116,7 +1129,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         if (statusParts.length < 2 || !"HTTP/1.1".equals(statusParts[0]) || statusParts[1].length() != 3) {
             throw new ManagedProtocolException(
                     ManagedProtocolException.Kind.WEBSOCKET_PROTOCOL_ERROR,
-                    "malformed HTTP/1.1 status line: " + lines[0]
+                    "malformed HTTP/1.1 status line"
             );
         }
         int status;
@@ -1125,7 +1138,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         } catch (NumberFormatException e) {
             throw new ManagedProtocolException(
                     ManagedProtocolException.Kind.WEBSOCKET_PROTOCOL_ERROR,
-                    "invalid HTTP status code: " + statusParts[1]
+                    "invalid HTTP status code"
             );
         }
 
@@ -1350,12 +1363,21 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         return null;
     }
 
+    /**
+     * Reads a reason or an error code. Other text in its place can echo a configured value, and codes end up in logs
+     * and exceptions.
+     */
+    private static String requireCode(Map<String, Object> parent, String key, String context) {
+        String raw = StrictMc1Json.requireString(parent, key, context);
+        return StrictMc1Json.isCode(raw) ? raw : MALFORMED_CODE;
+    }
+
     private static void validateMc1Format(Map<String, Object> obj) {
         String fmt = StrictMc1Json.requireString(obj, "format", "mc/1");
         if (!StrictMc1Json.FORMAT_MC1.equals(fmt)) {
             throw new ManagedProtocolException(
                     ManagedProtocolException.Kind.UNSUPPORTED_FORMAT,
-                    "unsupported mc/1 format: " + fmt
+                    "unsupported mc/1 format: " + StrictMc1Json.codeOrLength(fmt)
             );
         }
     }
@@ -1422,6 +1444,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         private final OutputStream out;
         private final SecureRandom rng;
         private final SSLSocket socket;
+        private final Socket tcpSocket;
         private ByteArrayOutputStream fragmentBuf;
         private int fragmentCount;
         private boolean frameFin;
@@ -1434,12 +1457,14 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         private int lastSoTimeoutMs = -1;
 
         private DiscoveryWsConnection(
+                Socket tcpSocket,
                 SSLSocket socket,
                 InputStream in,
                 OutputStream out,
                 SecureRandom rng,
                 int maxFrameBytes
         ) {
+            this.tcpSocket = tcpSocket;
             this.socket = socket;
             this.in = in;
             this.out = out;
@@ -1688,7 +1713,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
 
     private final class LiveWatchHandle implements WatchHandle {
         private final ManagedCursor afterCursor;
-        private final AtomicReference<SSLSocket> connectingSocket = new AtomicReference<SSLSocket>();
+        private final AtomicReference<Socket> connectingSocket = new AtomicReference<Socket>();
         private final WatchListener listener;
         private final AtomicBoolean running = new AtomicBoolean(true);
         private final CoordinatorWatchStateMachine stateMachine;
@@ -1713,7 +1738,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 return;
             }
             try {
-                SSLSocket inFlight = connectingSocket.getAndSet(null);
+                Socket inFlight = connectingSocket.getAndSet(null);
                 if (inFlight != null) {
                     try {
                         inFlight.close();
@@ -1884,7 +1909,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             Map<String, Object> obj = StrictMc1Json.parseObject(bytes, config.maxFrameBytes());
             if (!obj.containsKey("format") && "resnapshot_required".equals(obj.get("kind"))) {
                 StrictMc1Json.requireExactKeys(obj, "WatchFrame.ResnapshotRequired", "kind", "reason");
-                String reason = StrictMc1Json.requireString(obj, "reason", "WatchFrame.ResnapshotRequired");
+                String reason = requireCode(obj, "reason", "WatchFrame.ResnapshotRequired");
                 notifyResnapshotOnce(reason);
                 return false;
             }
@@ -1926,7 +1951,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             if (!"snapshot".equals(kind)) {
                 throw new ManagedProtocolException(
                         ManagedProtocolException.Kind.INVALID_JSON,
-                        "expected kind='snapshot', got '" + kind + '\''
+                        "expected kind='snapshot', got: " + StrictMc1Json.codeOrLength(kind)
                 );
             }
             ManagedCursor cursor = ManagedCursor.fromJsonMap(
@@ -1957,7 +1982,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             String kind = StrictMc1Json.requireString(obj, "kind", "WatchFrame");
             if ("resnapshot_required".equals(kind)) {
                 StrictMc1Json.requireExactKeys(obj, "WatchFrame.ResnapshotRequired", "kind", "reason");
-                String reason = StrictMc1Json.requireString(obj, "reason", "WatchFrame.ResnapshotRequired");
+                String reason = requireCode(obj, "reason", "WatchFrame.ResnapshotRequired");
                 notifyResnapshotOnce(reason);
                 return false;
             }
@@ -1995,7 +2020,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             }
             throw new ManagedProtocolException(
                     ManagedProtocolException.Kind.INVALID_JSON,
-                    "unknown WatchFrame kind: " + kind
+                    "unknown WatchFrame kind: " + StrictMc1Json.codeOrLength(kind)
             );
         }
 
