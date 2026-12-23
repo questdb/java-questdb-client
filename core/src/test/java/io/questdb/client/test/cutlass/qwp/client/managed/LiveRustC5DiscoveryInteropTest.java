@@ -47,6 +47,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -119,11 +120,12 @@ public class LiveRustC5DiscoveryInteropTest {
         Path unauthCertPath = unauthorizedClient.writeCert(pkiDir, "client-unauth.pem");
         Path unauthKeyPath = unauthorizedClient.writeKey(pkiDir, "client-unauth.key");
 
-        int[] raftPorts = {freePort(), freePort(), freePort()};
-        int[] adminPorts = {freePort(), freePort(), freePort()};
-        int[] computePorts = {freePort(), freePort(), freePort()};
-        int[] discoveryPorts = {freePort(), freePort(), freePort()};
-        int[] forwardingPorts = {freePort(), freePort(), freePort()};
+        int[] ports = freePorts(15);
+        int[] raftPorts = Arrays.copyOfRange(ports, 0, 3);
+        int[] adminPorts = Arrays.copyOfRange(ports, 3, 6);
+        int[] computePorts = Arrays.copyOfRange(ports, 6, 9);
+        int[] discoveryPorts = Arrays.copyOfRange(ports, 9, 12);
+        int[] forwardingPorts = Arrays.copyOfRange(ports, 12, 15);
 
         Path[] cfgPaths = new Path[3];
         for (int i = 0; i < 3; i++) {
@@ -339,10 +341,25 @@ public class LiveRustC5DiscoveryInteropTest {
         return last;
     }
 
-    private static int freePort() throws IOException {
-        try (ServerSocket s = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
-            return s.getLocalPort();
+    /**
+     * Holds all ports until the last one is taken: the system may give out a freed port again.
+     */
+    private static int[] freePorts(int n) throws IOException {
+        int[] ports = new int[n];
+        ServerSocket[] sockets = new ServerSocket[n];
+        try {
+            for (int i = 0; i < n; i++) {
+                sockets[i] = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+                ports[i] = sockets[i].getLocalPort();
+            }
+        } finally {
+            for (ServerSocket socket : sockets) {
+                if (socket != null) {
+                    socket.close();
+                }
+            }
         }
+        return ports;
     }
 
     private static void killProcess(Process p) {

@@ -188,7 +188,10 @@ public final class TestUtils {
         }
         List<String> messages = new ArrayList<>();
         for (ILoggingEvent event : appender.list) {
-            messages.add(event.getFormattedMessage());
+            // An event that passed the level check before setLevel() can still arrive.
+            if (event.getLevel().isGreaterOrEqual(Level.WARN)) {
+                messages.add(event.getFormattedMessage());
+            }
         }
         return messages;
     }

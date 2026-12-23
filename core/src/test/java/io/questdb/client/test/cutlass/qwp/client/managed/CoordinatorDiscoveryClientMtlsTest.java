@@ -1316,10 +1316,8 @@ public class CoordinatorDiscoveryClientMtlsTest {
                     texts.add("coordinator " + coordinators.get(name)[0] + ' ' + coordinators.get(name)[1]);
                 }
                 List<String> errors = new ArrayList<>();
-                List<String> errorAddresses = new ArrayList<>();
                 for (String name : row[4].isEmpty() ? new String[0] : row[4].split(" ")) {
                     errors.add(coordinators.get(name)[2]);
-                    errorAddresses.add(coordinators.get(name)[0]);
                 }
                 QwpManagedDiscoveryUnavailableException.Reason reason = QwpManagedDiscoveryUnavailableException.Reason.valueOf(row[1]);
                 assertLookupFails(configOf(addresses.toArray(new String[0])), reason, row[2],
@@ -2696,20 +2694,19 @@ public class CoordinatorDiscoveryClientMtlsTest {
             Files.delete(dir.resolve("client.pem"));
             assertWarnings(lookup, missing);
 
-            // A watch shares the limit with the lookups. Its second connection from here on has read the files again.
-            TestUtils.LeakProneCode reconnectWatch = () -> {
+            // A watch shares the limit with the lookups. Each capture covers the whole life of the watch, because its
+            // thread logs until it is closed. The second connection from here on has read the files again.
+            TestUtils.LeakProneCode watch = () -> {
                 connections.clear();
-                Assert.assertNotNull(connections.poll(10, TimeUnit.SECONDS));
-                Assert.assertNotNull(connections.poll(10, TimeUnit.SECONDS));
+                try (ManagedDiscoveryClient.WatchHandle ignored = client.watch(null, new RecordingWatchListener())) {
+                    Assert.assertNotNull(connections.poll(10, TimeUnit.SECONDS));
+                    Assert.assertNotNull(connections.poll(10, TimeUnit.SECONDS));
+                }
             };
-            try (ManagedDiscoveryClient.WatchHandle ignored = client.watch(null, new RecordingWatchListener())) {
-                assertWarnings(reconnectWatch);
-                assertWarnings(() -> {
-                    clock.advance(5, TimeUnit.SECONDS);
-                    reconnectWatch.run();
-                    lookup.run();
-                }, missing);
-            }
+            assertWarnings(watch);
+            clock.advance(5, TimeUnit.SECONDS);
+            assertWarnings(watch, missing);
+            assertWarnings(lookup);
         }
     }
 
@@ -4076,18 +4073,25 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     /**
-     * An address that refuses connections. The port stays bound, so that no other process can start to listen on it.
+     * An address that refuses connections: the local end of an open connection. It stays taken, so that no other
+     * process can start to listen on it. A socket that is only bound is not enough, macOS lets connects to it time out.
      */
     private static final class ClosedPort implements Closeable {
+        private final Socket peer;
         private final Socket socket = new Socket();
 
         private ClosedPort() throws IOException {
             socket.bind(new InetSocketAddress("127.0.0.1", 0));
+            try (ServerSocket listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+                socket.connect(listener.getLocalSocketAddress(), 5_000);
+                peer = listener.accept();
+            }
         }
 
         @Override
         public void close() throws IOException {
             socket.close();
+            peer.close();
         }
 
         private String address() {
