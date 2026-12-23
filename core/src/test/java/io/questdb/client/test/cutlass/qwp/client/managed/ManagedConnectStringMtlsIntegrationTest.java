@@ -52,11 +52,13 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import java.io.Closeable;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -75,6 +77,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -151,14 +154,15 @@ public class ManagedConnectStringMtlsIntegrationTest {
     public void testConnectTimeoutEndsAStalledConnectWithoutAWatch() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (Cluster cluster = new Cluster(tmp.newFolder("no-watch").toPath());
-                 ServerSocket stalled = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+                 StalledPrimary stalled = new StalledPrimary();
                  TestManagedQwpServer primaryA = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t");
                  TestManagedQwpServer primaryB = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t")) {
                 cluster.c5.setLimitsPerIdentity(8, 0);
                 cluster.publish(primaryA);
                 try (Sender sender = cluster.senderBuilder(null).connectTimeoutMillis(1_500).build()) {
-                    cluster.publish(stalled.getLocalPort());
+                    cluster.publish(stalled.port());
                     primaryA.disconnectAllClients();
+                    awaitAtLeast("stalled connects", 1, stalled::connectionCount);
                     awaitAtLeast("refused watches", 1, cluster.c5::refusedWatchCount);
                     cluster.publish(primaryB);
                     assertRowDelivered(sender, "t", 10_000L);
@@ -267,7 +271,7 @@ public class ManagedConnectStringMtlsIntegrationTest {
         TestUtils.assertMemoryLeak(() -> {
             final List<Sender> senders = new ArrayList<>();
             try (Cluster cluster = new Cluster(tmp.newFolder("watch-limit").toPath());
-                 ServerSocket stalled = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+                 StalledPrimary stalled = new StalledPrimary();
                  TestManagedQwpServer primaryA = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t");
                  TestManagedQwpServer primaryB = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t")) {
                 cluster.c5.setLimitsPerIdentity(8, 2);
@@ -276,9 +280,9 @@ public class ManagedConnectStringMtlsIntegrationTest {
                     for (int i = 0; i < 3; i++) {
                         senders.add(cluster.senderBuilder(null).build());
                     }
-                    // The next primary accepts connections and then stalls in the TLS handshake.
-                    cluster.publish(stalled.getLocalPort());
+                    cluster.publish(stalled.port());
                     primaryA.disconnectAllClients();
+                    awaitAtLeast("stalled connects", 3, stalled::connectionCount);
                     awaitAtLeast("watches", 2, cluster.c5::activeWatchCount);
                     awaitAtLeast("refused watches", 1, cluster.c5::refusedWatchCount);
 
@@ -1197,6 +1201,44 @@ public class ManagedConnectStringMtlsIntegrationTest {
 
         @Override
         public void onResnapshotRequired(String reason) {
+        }
+    }
+
+    /**
+     * Accepts connections and then stalls in the TLS handshake.
+     */
+    private static final class StalledPrimary implements Closeable {
+        private final List<Socket> connections = new CopyOnWriteArrayList<>();
+        private final ServerSocket serverSocket = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+
+        private StalledPrimary() throws IOException {
+            Thread acceptThread = new Thread(() -> {
+                try {
+                    while (true) {
+                        connections.add(serverSocket.accept());
+                    }
+                } catch (IOException ignored) {
+                    // closed
+                }
+            }, "stalled-primary-accept");
+            acceptThread.setDaemon(true);
+            acceptThread.start();
+        }
+
+        @Override
+        public void close() throws IOException {
+            serverSocket.close();
+            for (Socket connection : connections) {
+                connection.close();
+            }
+        }
+
+        private int connectionCount() {
+            return connections.size();
+        }
+
+        private int port() {
+            return serverSocket.getLocalPort();
         }
     }
 }

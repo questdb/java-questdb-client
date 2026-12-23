@@ -333,16 +333,9 @@ public class CoordinatorDiscoveryClientMtlsTest {
         release.countDown();
 
         // The first of two busy coordinators uses up the time. Each coordinator appears once, in the listed order.
-        try (ScriptedCoordinator first = new ScriptedCoordinator(serverMtlsContext, unavailableReply("rate_limited")) {
-            @Override
-            protected void beforeAnswer(int ask, boolean isUpgraded) {
-                if (ask == 2) {
-                    clock.advance(1, TimeUnit.HOURS);
-                }
-            }
-        };
+        try (ScriptedCoordinator first = stayingBusy(serverMtlsContext, clock, unavailableReply("rate_limited"));
              ClosedPort down = new ClosedPort();
-             ScriptedCoordinator second = new ScriptedCoordinator(serverMtlsContext, refusal);
+             ScriptedCoordinator second = stayingBusy(serverMtlsContext, clock, refusal);
              ScriptedCoordinator follower = new ScriptedCoordinator(serverMtlsContext, unavailableReply("authority_unavailable"))) {
             assertLookupFails(configOf(follower.address(), first.address(), down.address(), second.address()), clock, failed, "rate_limited",
                     FAILED + "coordinator " + first.address() + " replied rate_limited; coordinator " + down.address()
@@ -4527,7 +4520,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
      * A coordinator that gives the busy {@code answer} every time. One lookup asks it twice, because the time on
      * {@code clock} is over when it asks again.
      */
-    private static MockDiscoveryServer stayingBusy(SSLContext sslContext, ManualClock clock, String answer) throws IOException {
+    private static ScriptedCoordinator stayingBusy(SSLContext sslContext, ManualClock clock, String answer) throws IOException {
         return new ScriptedCoordinator(sslContext, answer) {
             @Override
             protected void beforeAnswer(int ask, boolean isUpgraded) {

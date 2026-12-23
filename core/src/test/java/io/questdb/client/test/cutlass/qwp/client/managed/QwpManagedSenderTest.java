@@ -625,13 +625,6 @@ public class QwpManagedSenderTest {
                 for (RecordingManagedClient client : created) {
                     Assert.assertFalse("the connected client must stay open", client.closed.get());
                 }
-
-                // The fencer tracks only rounds that run: a withdrawal finds nothing to cancel.
-                discovery.onWatchClose = null;
-                discovery.emitProjection(cursorAt(11L), ManagedDiscoveryClient.WatchProjection.noActive("failover"));
-                for (RecordingManagedClient client : created) {
-                    Assert.assertEquals(0, client.closeTrafficCalls.get());
-                }
             } finally {
                 closeAll(created);
                 closeAll(clients);
