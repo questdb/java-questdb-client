@@ -24,6 +24,8 @@
 
 package io.questdb.client.impl;
 
+import io.questdb.client.std.Chars;
+
 /**
  * Decides which text of a connect string an error may repeat. A secret can stand
  * anywhere in a mistyped string, so an error repeats a text only when it can be what
@@ -43,15 +45,22 @@ public final class ConfigErrorText {
     }
 
     /**
-     * An entry of {@code addr}, or its number when the entry cannot be an address.
+     * An entry of {@code addr}, or its number when the entry does not look like an address. This decides only what an
+     * error shows: a host that looks odd can still be a name that the machine resolves.
      */
     public static String address(CharSequence entry, int entryNumber) {
-        return isAddress(entry) ? entry.toString() : "entry " + entryNumber + ' ' + notShown(entry);
+        if (isAddress(entry)) {
+            return entry.toString();
+        }
+        String hint = Chars.indexOf(entry, 0, entry.length(), '/') < 0
+                ? "" : "; addr takes host or host:port, without scheme or path";
+        return "entry " + entryNumber + ' ' + notShown(entry, hint);
     }
 
     /**
-     * Refuses a value that swallowed an option with a secret, because a blank or two
-     * semicolons stand between them. Later errors and logs repeat the value as it is.
+     * Refuses a value that swallowed an option with a secret, because a blank, a comma, an
+     * ampersand or two semicolons stand between them. Later errors and logs repeat the value
+     * as it is.
      */
     public static void checkSeparated(String option, CharSequence value) {
         String swallowed = swallowedSecretOption(value);
@@ -66,28 +75,6 @@ public final class ConfigErrorText {
      */
     public static String freeText(CharSequence text) {
         return swallowedSecretOption(text) == null ? text.toString() : notShown(text);
-    }
-
-    /**
-     * Tells whether the text has only characters and lengths that a host, with or without a port, can have.
-     */
-    public static boolean isAddress(CharSequence text) {
-        int colons = 0;
-        int partLength = 0;
-        for (int i = 0, n = text.length(); i < n; i++) {
-            char c = text.charAt(i);
-            if (c == ':') {
-                colons++;
-                partLength = 0;
-            } else if (c == '.') {
-                partLength = 0;
-            } else if (!Character.isLetterOrDigit(c) && "-_%[]".indexOf(c) < 0) {
-                return false;
-            } else if (++partLength > (colons == 0 ? MAX_HOST_LABEL_LENGTH : MAX_VALUE_LENGTH)) {
-                return false;
-            }
-        }
-        return colons <= MAX_ADDRESS_COLONS;
     }
 
     /**
@@ -119,14 +106,47 @@ public final class ConfigErrorText {
         return false;
     }
 
+    /**
+     * Tells whether the text has only characters and lengths that a host, with or without a port, usually has.
+     */
+    private static boolean isAddress(CharSequence text) {
+        int colons = 0;
+        int partLength = 0;
+        for (int i = 0, n = text.length(), c; i < n; i += Character.charCount(c)) {
+            c = Character.codePointAt(text, i);
+            if (c == ':') {
+                colons++;
+                partLength = 0;
+            } else if (c == '.') {
+                partLength = 0;
+            } else if (!Character.isLetterOrDigit(c) && !isCombiningMark(c) && "-_%[]".indexOf(c) < 0) {
+                return false;
+            } else if (++partLength > (colons == 0 ? MAX_HOST_LABEL_LENGTH : MAX_VALUE_LENGTH)) {
+                return false;
+            }
+        }
+        return colons <= MAX_ADDRESS_COLONS;
+    }
+
     // The other white space is a control character, which the parser refuses.
     private static boolean isBlank(char c) {
         return Character.isSpaceChar(c);
     }
 
+    // Part of how many scripts spell a name, and of a letter whose accent is a character of its own.
+    private static boolean isCombiningMark(int codePoint) {
+        int type = Character.getType(codePoint);
+        return type == Character.NON_SPACING_MARK || type == Character.COMBINING_SPACING_MARK
+                || type == Character.ENCLOSING_MARK;
+    }
+
     private static String notShown(CharSequence text) {
+        return notShown(text, "");
+    }
+
+    private static String notShown(CharSequence text, String hint) {
         return "<not shown, " + text.length() + " characters"
-                + (hasBlankOrEquals(text) ? "; options are separated by ';'>" : ">");
+                + (hasBlankOrEquals(text) ? "; options are separated by ';'" : "") + hint + '>';
     }
 
     private static String swallowedSecretOption(CharSequence value) {
@@ -138,7 +158,7 @@ public final class ConfigErrorText {
             }
             for (String option : SECRET_OPTIONS) {
                 int start = end - option.length();
-                if (start > 0 && (isBlank(text.charAt(start - 1)) || text.charAt(start - 1) == ';')
+                if (start > 0 && (isBlank(text.charAt(start - 1)) || ";,&".indexOf(text.charAt(start - 1)) >= 0)
                         && text.regionMatches(true, start, option, 0, option.length())) {
                     return option;
                 }

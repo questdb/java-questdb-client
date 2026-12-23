@@ -3439,6 +3439,14 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             return true;
         }
 
+        private static void checkSeparated(String option, CharSequence value) {
+            try {
+                ConfigErrorText.checkSeparated(option, value);
+            } catch (IllegalArgumentException e) {
+                throw new LineSenderException(e.getMessage());
+            }
+        }
+
         private static int getValue(CharSequence configurationString, int pos, StringSink sink, String name) {
             if ((pos = ConfStringParser.value(configurationString, pos, sink)) < 0) {
                 throw new LineSenderException("invalid ").put(name).put(" [error=").put(sink).put("]");
@@ -3882,11 +3890,6 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 throw new LineSenderException("empty host in addr entry [address=")
                         .put(src.subSequence(start, end)).put("]");
             }
-            CharSequence host = src.subSequence(start, hostEnd);
-            if (!ConfigErrorText.isAddress(host)) {
-                throw new LineSenderException("invalid host in addr entry, use IPv4 address or a domain name [address=")
-                        .put(ConfigErrorText.address(host, entryNumber)).put("]");
-            }
             int effectivePort = parsedPort != -1 ? parsedPort : defaultPort;
             for (int i = 0, n = hosts.size(); i < n; i++) {
                 String storedHost = hosts.get(i);
@@ -3895,14 +3898,14 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                             ? ports.getQuick(i) : defaultPort;
                     if (storedEffectivePort == effectivePort) {
                         throw new LineSenderException("duplicated addresses are not allowed [address=")
-                                .put(src.subSequence(start, end)).put("]");
+                                .put(ConfigErrorText.address(src.subSequence(start, end), entryNumber)).put("]");
                     }
                 }
             }
             while (ports.size() < hosts.size()) {
                 ports.add(defaultPort);
             }
-            hosts.add(host.toString());
+            hosts.add(src.subSequence(start, hostEnd).toString());
             ports.add(effectivePort);
         }
 
@@ -4423,6 +4426,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 }
                 if (Chars.equals("addr", sink)) {
                     pos = getValue(configurationString, pos, sink, "address");
+                    checkSeparated("addr", sink);
                     int defaultPort = protocol == PROTOCOL_HTTP ? DEFAULT_HTTP_PORT
                             : protocol == PROTOCOL_UDP ? DEFAULT_UDP_PORT
                               : protocol == PROTOCOL_WEBSOCKET ? DEFAULT_WEBSOCKET_PORT
@@ -4489,11 +4493,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     if (trustStorePath != null) {
                         throw new LineSenderException("tls_roots was already configured");
                     }
-                    try {
-                        ConfigErrorText.checkSeparated("tls_roots", sink);
-                    } catch (IllegalArgumentException e) {
-                        throw new LineSenderException(e.getMessage());
-                    }
+                    checkSeparated("tls_roots", sink);
                     trustStorePath = sink.toString();
                 } else if (Chars.equals("tls_roots_password", sink)) {
                     pos = getValue(configurationString, pos, sink, "tls_roots_password");

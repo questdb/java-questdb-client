@@ -158,6 +158,7 @@ public final class ConfigView {
                 continue;
             }
             String value = normValues.getQuick(i);
+            ConfigErrorText.checkSeparated(key, value);
             int start = 0;
             int len = value.length();
             for (int j = 0; j <= len; j++) {
@@ -322,14 +323,10 @@ public final class ConfigView {
         if (host.isEmpty()) {
             throw new IllegalArgumentException("empty host in addr entry: " + entry);
         }
-        if (!ConfigErrorText.isAddress(host)) {
-            throw new IllegalArgumentException("invalid host in addr: " + ConfigErrorText.address(host, entryNumber)
-                    + " (expected host, host:port or [ipv6]:port)");
-        }
         // port is numeric and neither hostnames nor IPv6 literals contain '/',
         // so this key is unique per (host, port).
         if (!seen.add(port + "/" + host)) {
-            throw new IllegalArgumentException("duplicate addr entry: " + entry);
+            throw new IllegalArgumentException("duplicate addr entry: " + ConfigErrorText.address(entry, entryNumber));
         }
         sink.accept(host, port);
     }

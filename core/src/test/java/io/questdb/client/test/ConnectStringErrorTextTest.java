@@ -26,8 +26,13 @@ package io.questdb.client.test;
 
 import io.questdb.client.QuestDB;
 import io.questdb.client.Sender;
+import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.client.impl.ConfigSchema;
+import io.questdb.client.std.Rnd;
+import io.questdb.client.test.cutlass.auth.MockOidcServer;
+import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
+import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Rule;
@@ -38,9 +43,10 @@ import java.io.File;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.security.Provider;
-import java.security.SecureRandom;
 import java.security.Security;
 import java.util.Base64;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.questdb.client.test.tools.TestUtils.assertMemoryLeak;
 
@@ -49,10 +55,17 @@ import static io.questdb.client.test.tools.TestUtils.assertMemoryLeak;
  * one that can be a secret in the wrong place.
  */
 public class ConnectStringErrorTextTest {
+    // Has nonspacing and spacing combining marks.
+    private static final String DEVANAGARI_HOST = "\u0939\u093f\u0928\u094d\u0926\u0940.test";
     private static final EntryPoint BUILDER = config -> Sender.builder(config);
     private static final EntryPoint CONNECT = config -> QuestDB.connect(config).close();
     private static final EntryPoint QUERY = config -> QwpQueryClient.fromConfig(config).close();
-    private static final SecureRandom RND = new SecureRandom();
+    // Most of them resolve only where a hosts file has them, or are a placeholder that nobody filled in.
+    private static final String[] ODD_HOSTS = {
+            "${DB2}", "<db2>", "{db2}", "db 2", "db\u00a02", "db+1", "zoe\u2019s-mac.local", "user@db", "db/path", "db=1",
+            "db username=u", DEVANAGARI_HOST, "bu\u0308cher.test", "db\ud83d\ude00.test", "\ud835\udd38.test",
+            repeat("a", 64) + ".test",
+    };
     private static final EntryPoint SENDER = config -> Sender.fromConfig(config).close();
     private static final EntryPoint[] ENTRY_POINTS = {SENDER, BUILDER, CONNECT, QUERY};
     private static final EntryPoint[] SENDER_ENTRY_POINTS = {SENDER, BUILDER};
@@ -63,33 +76,73 @@ public class ConnectStringErrorTextTest {
 
     @Rule
     public final TemporaryFolder folder = new TemporaryFolder();
+    private final Rnd rnd = TestUtils.generateRandom(null);
 
     @Test
-    public void testBlankInsteadOfSemicolonInAddr() throws Exception {
+    public void testAddressListConnectsToItsGoodEntry() throws Exception {
         assertMemoryLeak(() -> {
-            String secret = secret();
-            for (String blank : new String[]{" ", "  ", "\u00a0", "\u2003"}) {
-                String withPort = "h1:9000" + blank + "token=" + secret;
-                String noPort = "h1" + blank + "token=" + secret;
-                for (String scheme : LEGACY_SCHEMES) {
-                    for (EntryPoint entryPoint : SENDER_ENTRY_POINTS) {
-                        assertError(entryPoint, scheme + "::addr=" + withPort + ";", secret,
-                                "cannot parse a port from the address, use IPv4 address or a domain name [address=entry 1 "
-                                        + swallowed(withPort) + "]");
-                        assertError(entryPoint, scheme + "::addr=" + noPort + ";", secret,
-                                "invalid host in addr entry, use IPv4 address or a domain name [address=entry 1 "
-                                        + swallowed(noPort) + "]");
+            for (String host : ODD_HOSTS) {
+                AtomicInteger requests = new AtomicInteger();
+                try (MockOidcServer server = new MockOidcServer((method, path, body) -> {
+                    requests.incrementAndGet();
+                    return MockOidcServer.raw("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+                })) {
+                    try (Sender sender = Sender.fromConfig("http::addr=127.0.0.1:" + server.port() + "," + host
+                            + ":9000;protocol_version=2;")) {
+                        sender.table("t").longColumn("v", 1).atNow();
+                        sender.flush();
+                    }
+                    Assert.assertEquals(host, 1, requests.get());
+                }
+                try (TestWebSocketServer server = new TestWebSocketServer(new TestWebSocketServer.WebSocketServerHandler() {
+                })) {
+                    server.start();
+                    String config = "ws::addr=127.0.0.1:" + server.getPort() + "," + host + ":9000;";
+                    for (String mode : new String[]{"off", "async"}) {
+                        try (Sender ignored = Sender.fromConfig(config + "initial_connect_retry=" + mode + ";")) {
+                            Assert.assertNotNull(host, server.pollAuthorizationHeader(30, TimeUnit.SECONDS));
+                        }
                     }
                 }
-                for (String scheme : WS_SCHEMES) {
-                    for (EntryPoint entryPoint : ENTRY_POINTS) {
-                        assertError(entryPoint, scheme + "::addr=" + withPort + ";", secret,
-                                "invalid port in addr: entry 1 " + swallowed(withPort));
-                        assertError(entryPoint, scheme + "::addr=" + noPort + ";", secret,
-                                "invalid host in addr: entry 1 " + swallowed(noPort)
-                                        + " (expected host, host:port or [ipv6]:port)");
-                    }
-                }
+            }
+        });
+    }
+
+    @Test
+    public void testAddressShowsNamesOfEveryScript() throws Exception {
+        assertMemoryLeak(() -> {
+            // the port is wrong, so that the error has to show the host or to hide it
+            String[] shown = {
+                    // the three kinds of combining marks: nonspacing, spacing, enclosing
+                    "bu\u0308cher.test", DEVANAGARI_HOST, "a\u20dd.test",
+                    // letters and digits that take two chars each, as many as a part of a host can have
+                    repeat("\ud835\udd38", 63) + ".\ud835\udfd8",
+            };
+            String[] hidden = {
+                    "db\ud83d\ude00.test", "db\ud835.test", "db\udd38.test", "db+1", "zoe\u2019s-mac.local",
+                    repeat("\ud835\udd38", 64), repeat("u\u0308", 32),
+            };
+            for (String host : shown) {
+                assertAddressText(host + ":x", host + ":x");
+            }
+            for (String host : hidden) {
+                assertAddressText(host + ":x", "entry 1 " + notShown(host + ":x"));
+            }
+        });
+    }
+
+    @Test
+    public void testAddressWithSlashNamesTheExpectedForm() throws Exception {
+        assertMemoryLeak(() -> {
+            for (String entry : new String[]{"localhost:9000/", "/localhost:x", "http://localhost", "localhost/db=1:9000/exec"}) {
+                assertAddressText(entry, "entry 1 " + notShownAddress(entry));
+            }
+            // the first colon ends the host for these transports
+            String url = "http://localhost:9000";
+            for (String scheme : LEGACY_SCHEMES) {
+                assertError(BUILDER, scheme + "::addr=" + url + ";", null,
+                        "cannot parse a port from the address, use IPv4 address or a domain name [address=entry 1 "
+                                + "<not shown, 21 characters; addr takes host or host:port, without scheme or path>]");
             }
         });
     }
@@ -100,7 +153,7 @@ public class ConnectStringErrorTextTest {
             String secret = secret();
             String dir = folder.getRoot().getAbsolutePath() + "/missing/sf";
             for (String option : new String[]{"token", "password", "pass", "tls_roots_password", "tls_key", "TOKEN"}) {
-                for (String gap : new String[]{" ", "\u00a0", ";;", " tls_cert=/c.pem "}) {
+                for (String gap : new String[]{" ", "\u00a0", ";;", ",", "&", " , ", " tls_cert=/c.pem "}) {
                     for (String equals : new String[]{"=", " = "}) {
                         String next = gap + option + equals + secret;
                         String refused = ": it holds the option " + option.toLowerCase() + "; options are separated by one ';'";
@@ -348,6 +401,7 @@ public class ConnectStringErrorTextTest {
                 {"addr=[::1:9000;", "missing closing ']' in IPv6 addr entry: [::1:9000"},
                 {"addr=[1:2:3:4:5:6:7:8]x9000;", "expected ':' after ']' in IPv6 addr entry: [1:2:3:4:5:6:7:8]x9000"},
                 {"addr=[1:2:3:4:5:6:7:8]:x;", "invalid port in addr: [1:2:3:4:5:6:7:8]:x"},
+                {"addr=[2001:0db8:85a3:0000:0000:8a2e:0370:7334]:x;", "invalid port in addr: [2001:0db8:85a3:0000:0000:8a2e:0370:7334]:x"},
                 {"addr=:9000;", "empty host in addr entry: :9000"},
                 {"addr=my_host,my_host;", "duplicate addr entry: my_host"},
                 {"addr=localhost;tokn=x;", "unknown configuration key: tokn"},
@@ -384,7 +438,7 @@ public class ConnectStringErrorTextTest {
     @Test
     public void testFreeTextWithoutASecretOptionStaysAsItIs() throws Exception {
         assertMemoryLeak(() -> {
-            for (String name : new String[]{"team a", "a=b", "date token", "x-token=1", "my token/a=b", " mytoken=1", "token=1", "=x", "= a=b"}) {
+            for (String name : new String[]{"team a", "a=b", "date token", "x-token=1", "my token/a=b", " mytoken=1", "token=1", "=x", "= a=b", "a,b=c", "a&b=c", "a,mytoken=1", "a|token=1"}) {
                 assertError(config -> Sender.builder(config).httpToken("t"),
                         "http::addr=h1;username=" + name + ";password=p;", null,
                         "authentication username was already configured [username=" + name + "]");
@@ -398,18 +452,35 @@ public class ConnectStringErrorTextTest {
     }
 
     @Test
-    public void testHostsThatCanExistAreAccepted() {
-        for (String host : new String[]{"my_host", "db-1.example.com", "b\u00fccher.example", "10.0.0.1", repeat('a', 63) + ".b." + repeat('c', 63)}) {
-            for (String scheme : LEGACY_SCHEMES) {
-                Assert.assertNotNull(Sender.builder(scheme + "::addr= " + host + " : 9000 ;"));
+    public void testHostsAreAcceptedWhateverTheyLookLike() throws Exception {
+        assertMemoryLeak(() -> {
+            String[] plain = {"my_host", "db-1.example.com", "b\u00fccher.example", "10.0.0.1", repeat("a", 63) + ".b." + repeat("c", 63)};
+            for (String[] hosts : new String[][]{plain, ODD_HOSTS, {base64Key(), hex(), secret()}}) {
+                for (String host : hosts) {
+                    for (String addr : new String[]{host, " " + host + " : 9000 ", "h1:9000," + host, host + ":9000,h1;addr=h2"}) {
+                        for (String scheme : LEGACY_SCHEMES) {
+                            Assert.assertNotNull(Sender.builder(scheme + "::addr=" + addr + ";"));
+                        }
+                        for (String scheme : WS_SCHEMES) {
+                            String config = scheme + "::addr=" + addr + ";";
+                            Assert.assertNotNull(Sender.builder(config + "initial_connect_retry=async;"));
+                            QUERY.open(config);
+                            // without a pool that connects at start
+                            CONNECT.open(config + "sender_pool_min=0;query_pool_min=0;");
+                        }
+                    }
+                }
             }
-            for (String scheme : WS_SCHEMES) {
-                Assert.assertNotNull(Sender.builder(scheme + "::addr= " + host + " : 9000 ;"));
+            // nothing in front of the option, so it can only be the host
+            for (String scheme : new String[]{"http", "ws"}) {
+                Assert.assertNotNull(Sender.builder(scheme + "::addr=token=t;"));
             }
-        }
-        for (String host : new String[]{"::1", "fe80::1%eth0", "[1:2:3:4:5:6:7:8]:9000", "2001:0db8:85a3:0000:0000:8a2e:0370:7334", "::ffff:10.0.0.1"}) {
-            Assert.assertNotNull(Sender.builder("ws::addr=" + host + ";"));
-        }
+            for (String host : new String[]{"::1", "fe80::1%eth0", "[1:2:3:4:5:6:7:8]:9000", "2001:0db8:85a3:0000:0000:8a2e:0370:7334",
+                    "::ffff:10.0.0.1", "http://localhost:9000", "[${DB2}]:9000", hexWithColons()}) {
+                Assert.assertNotNull(Sender.builder("ws::addr=" + host + ";"));
+                QUERY.open("ws::addr=" + host + ";");
+            }
+        });
     }
 
     @Test
@@ -468,27 +539,35 @@ public class ConnectStringErrorTextTest {
         assertMemoryLeak(() -> {
             String userInfo = secret();
             String[] secrets = {
-                    // base64 with its own characters, base64url of a longer key, hex, hex with colons
-                    base64Key(), Base64.getUrlEncoder().withoutPadding().encodeToString(randomBytes(64)), hex(), hexWithColons(),
+                    // base64 with its own characters, base64url of a longer key, hex
+                    base64Key(), Base64.getUrlEncoder().withoutPadding().encodeToString(randomBytes(64)), hex(),
                     // one character longer than a part of a host can be
-                    repeat('a', 64),
+                    repeat("a", 64),
             };
             for (String secret : secrets) {
+                String entry = secret + ":1";
+                String shown = notShownAddress(entry);
                 for (String scheme : LEGACY_SCHEMES) {
                     for (EntryPoint entryPoint : SENDER_ENTRY_POINTS) {
-                        String text = secret.indexOf(':') < 0
-                                ? "invalid host in addr entry, use IPv4 address or a domain name [address=entry "
-                                : "cannot parse a port from the address, use IPv4 address or a domain name [address=entry ";
-                        assertError(entryPoint, scheme + "::addr=" + secret + ";", secret, text + "1 " + notShown(secret) + "]");
-                        assertError(entryPoint, scheme + "::addr=h1,h2;addr=" + secret + ";", secret, text + "3 " + notShown(secret) + "]");
+                        String text = "duplicated addresses are not allowed [address=entry ";
+                        assertError(entryPoint, scheme + "::addr=" + entry + "," + entry + ";", secret, text + "2 " + shown + "]");
+                        assertError(entryPoint, scheme + "::addr=h1," + entry + ";addr=" + entry + ";", secret, text + "3 " + shown + "]");
                     }
                 }
                 for (String scheme : WS_SCHEMES) {
                     for (EntryPoint entryPoint : ENTRY_POINTS) {
-                        String expected = notShown(secret) + " (expected host, host:port or [ipv6]:port)";
-                        assertError(entryPoint, scheme + "::addr=" + secret + ";", secret, "invalid host in addr: entry 1 " + expected);
-                        assertError(entryPoint, scheme + "::addr=h1,h2;addr=" + secret + ";", secret, "invalid host in addr: entry 3 " + expected);
+                        String text = "duplicate addr entry: entry ";
+                        assertError(entryPoint, scheme + "::addr=" + entry + "," + entry + ";", secret, text + "2 " + shown);
+                        assertError(entryPoint, scheme + "::addr=h1," + entry + ";addr=" + entry + ";", secret, text + "3 " + shown);
                     }
+                }
+            }
+            // one colon more than an address can have; the other transports take it for an IPv6 address
+            String hexWithColons = hexWithColons();
+            for (String scheme : LEGACY_SCHEMES) {
+                for (EntryPoint entryPoint : SENDER_ENTRY_POINTS) {
+                    assertError(entryPoint, scheme + "::addr=" + hexWithColons + ";", hexWithColons,
+                            "cannot parse a port from the address, use IPv4 address or a domain name [address=entry 1 " + notShown(hexWithColons) + "]");
                 }
             }
             // a user name and password in front of the host, a secret for a port, a URL
@@ -496,13 +575,13 @@ public class ConnectStringErrorTextTest {
                 for (String scheme : LEGACY_SCHEMES) {
                     for (EntryPoint entryPoint : SENDER_ENTRY_POINTS) {
                         assertError(entryPoint, scheme + "::addr=" + entry + ";", userInfo,
-                                "cannot parse a port from the address, use IPv4 address or a domain name [address=entry 1 " + notShown(entry) + "]");
+                                "cannot parse a port from the address, use IPv4 address or a domain name [address=entry 1 " + notShownAddress(entry) + "]");
                     }
                 }
                 for (String scheme : WS_SCHEMES) {
                     for (EntryPoint entryPoint : ENTRY_POINTS) {
                         assertError(entryPoint, scheme + "::addr=" + entry + ";", userInfo,
-                                "invalid port in addr: entry 1 " + notShown(entry));
+                                "invalid port in addr: entry 1 " + notShownAddress(entry));
                     }
                 }
             }
@@ -516,32 +595,27 @@ public class ConnectStringErrorTextTest {
             String[][] legacy = {
                     {secret + ":", "invalid address, use IPv4 address or a domain name"},
                     {secret + ":x", "cannot parse a port from the address, use IPv4 address or a domain name"},
-                    {secret + ":9000", "invalid host in addr entry, use IPv4 address or a domain name"},
             };
             String[][] ws = {
                     {secret + ":x", "invalid port in addr: ", ""},
                     {secret + ":0", "port out of range in addr: ", " (must be 1-65535)"},
-                    {secret + ":9000", "invalid host in addr: ", " (expected host, host:port or [ipv6]:port)"},
                     {"[" + secret, "missing closing ']' in IPv6 addr entry: ", ""},
                     {"[::1]" + secret, "expected ':' after ']' in IPv6 addr entry: ", ""},
                     {"[::1]:" + secret, "invalid port in addr: ", ""},
             };
             for (String[] row : legacy) {
-                // the text of a refused host has only the host
-                String shown = row[0].endsWith(":9000") ? secret : row[0];
                 for (String scheme : LEGACY_SCHEMES) {
                     for (EntryPoint entryPoint : SENDER_ENTRY_POINTS) {
                         assertError(entryPoint, scheme + "::addr=" + row[0] + ";", secret,
-                                row[1] + " [address=entry 1 " + notShown(shown) + "]");
+                                row[1] + " [address=entry 1 " + notShownAddress(row[0]) + "]");
                     }
                 }
             }
             for (String[] row : ws) {
-                String shown = row[0].endsWith(":9000") ? secret : row[0];
                 for (String scheme : WS_SCHEMES) {
                     for (EntryPoint entryPoint : ENTRY_POINTS) {
                         assertError(entryPoint, scheme + "::addr=" + row[0] + ";", secret,
-                                row[1] + "entry 1 " + notShown(shown) + row[2]);
+                                row[1] + "entry 1 " + notShownAddress(row[0]) + row[2]);
                     }
                 }
             }
@@ -552,7 +626,7 @@ public class ConnectStringErrorTextTest {
     public void testSecretInPlaceOfOptionName() throws Exception {
         assertMemoryLeak(() -> {
             // the last ones are one character longer than what is shown
-            for (String secret : new String[]{secret(), hex(), 'A' + repeat('b', 30), repeat('b', 46)}) {
+            for (String secret : new String[]{secret(), hex(), 'A' + repeat("b", 30), repeat("b", 46)}) {
                 for (String scheme : LEGACY_SCHEMES) {
                     for (EntryPoint entryPoint : SENDER_ENTRY_POINTS) {
                         assertError(entryPoint, scheme + "::addr=127.0.0.1:1;" + secret + "=x;", secret,
@@ -590,7 +664,7 @@ public class ConnectStringErrorTextTest {
     public void testSecretInPlaceOfValue() throws Exception {
         assertMemoryLeak(() -> {
             // the last one is one character longer than what is shown
-            for (String secret : new String[]{secret(), hex(), repeat('9', 31)}) {
+            for (String secret : new String[]{secret(), hex(), repeat("9", 31)}) {
                 for (String scheme : LEGACY_SCHEMES) {
                     assertError(BUILDER, scheme + "::addr=127.0.0.1:1;max_name_len=" + secret + ";", secret,
                             "invalid max_name_len [value=" + notShown(secret) + "]");
@@ -601,6 +675,46 @@ public class ConnectStringErrorTextTest {
                 }
             }
         });
+    }
+
+    @Test
+    public void testSwallowedSecretOptionInAddrIsRefused() throws Exception {
+        assertMemoryLeak(() -> {
+            String secret = secret();
+            for (String option : new String[]{"token", "password", "pass", "tls_roots_password", "tls_key", "PASSWORD"}) {
+                String expected = "invalid addr: it holds the option " + option.toLowerCase() + "; options are separated by one ';'";
+                for (String gap : new String[]{" ", "  ", "\u00a0", "\u2003", ",", " , ", "&", ";;", " username=u "}) {
+                    for (String before : new String[]{"h1", "h1:9000", "h1:9000,h2", "[::1]:9000", "${DB2}"}) {
+                        String rest = "::addr=" + before + gap + option + '=' + secret + ";";
+                        for (String scheme : LEGACY_SCHEMES) {
+                            for (EntryPoint entryPoint : SENDER_ENTRY_POINTS) {
+                                assertError(entryPoint, scheme + rest, secret, expected);
+                            }
+                        }
+                        for (String scheme : WS_SCHEMES) {
+                            for (EntryPoint entryPoint : ENTRY_POINTS) {
+                                assertError(entryPoint, scheme + rest, secret, expected);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // The entry has a port that is not a number.
+    private static void assertAddressText(String entry, String expected) throws Exception {
+        for (String scheme : LEGACY_SCHEMES) {
+            for (EntryPoint entryPoint : SENDER_ENTRY_POINTS) {
+                assertError(entryPoint, scheme + "::addr=" + entry + ";", null,
+                        "cannot parse a port from the address, use IPv4 address or a domain name [address=" + expected + "]");
+            }
+        }
+        for (String scheme : WS_SCHEMES) {
+            for (EntryPoint entryPoint : ENTRY_POINTS) {
+                assertError(entryPoint, scheme + "::addr=" + entry + ";", null, "invalid port in addr: " + expected);
+            }
+        }
     }
 
     private static void assertError(EntryPoint entryPoint, String config, String secret, String expected) throws Exception {
@@ -627,15 +741,6 @@ public class ConnectStringErrorTextTest {
                 + trace.toString().replace(secret, "<secret>"), trace.toString().contains(secret));
     }
 
-    private static String base64Key() {
-        // the slash and the padding are always there
-        return "/" + Base64.getEncoder().encodeToString(randomBytes(31));
-    }
-
-    private static String ecKey() {
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(randomBytes(31));
-    }
-
     private static Exception failure(EntryPoint entryPoint, String config, String secret) throws Exception {
         try {
             entryPoint.open(config);
@@ -643,12 +748,45 @@ public class ConnectStringErrorTextTest {
             if (secret != null) {
                 assertHidden(e, config, secret);
             }
+            // what the methods of the Sender declare
+            Assert.assertTrue(e.getClass().getName(), e instanceof LineSenderException || entryPoint == CONNECT || entryPoint == QUERY);
             return e;
         }
         throw new AssertionError("accepted: " + (secret == null ? config : config.replace(secret, "<secret>")));
     }
 
-    private static String hex() {
+    private static String notShown(String text) {
+        return "<not shown, " + text.length() + " characters" + (text.indexOf('=') < 0 ? ">" : "; options are separated by ';'>");
+    }
+
+    private static String notShownAddress(String entry) {
+        String text = notShown(entry);
+        return entry.indexOf('/') < 0 ? text
+                : text.substring(0, text.length() - 1) + "; addr takes host or host:port, without scheme or path>";
+    }
+
+    private static String repeat(String text, int count) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < count; i++) {
+            sb.append(text);
+        }
+        return sb.toString();
+    }
+
+    private static String swallowed(String text) {
+        return "<not shown, " + text.length() + " characters; options are separated by ';'>";
+    }
+
+    private String base64Key() {
+        // the slash and the padding are always there
+        return "/" + Base64.getEncoder().encodeToString(randomBytes(31));
+    }
+
+    private String ecKey() {
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(randomBytes(31));
+    }
+
+    private String hex() {
         StringBuilder sb = new StringBuilder("a");
         for (byte b : randomBytes(32)) {
             sb.append(String.format("%02x", b & 0xff));
@@ -656,7 +794,7 @@ public class ConnectStringErrorTextTest {
         return sb.toString();
     }
 
-    private static String hexWithColons() {
+    private String hexWithColons() {
         StringBuilder sb = new StringBuilder("aa");
         for (byte b : randomBytes(9)) {
             sb.append(String.format(":%02x", b & 0xff));
@@ -664,36 +802,22 @@ public class ConnectStringErrorTextTest {
         return sb.toString();
     }
 
-    private static String notShown(String text) {
-        return "<not shown, " + text.length() + " characters" + (text.indexOf('=') < 0 ? ">" : "; options are separated by ';'>");
-    }
-
-    private static byte[] randomBytes(int count) {
+    private byte[] randomBytes(int count) {
         byte[] bytes = new byte[count];
-        RND.nextBytes(bytes);
+        for (int i = 0; i < count; i++) {
+            bytes[i] = (byte) rnd.nextInt();
+        }
         return bytes;
     }
 
-    private static String repeat(char c, int count) {
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < count; i++) {
-            sb.append(c);
-        }
-        return sb.toString();
-    }
-
     // As long as a 256-bit key in base64url, with letters and digits only, so that it also fits a name.
-    private static String secret() {
+    private String secret() {
         String alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
         StringBuilder sb = new StringBuilder("S");
         while (sb.length() < 43) {
-            sb.append(alphabet.charAt(RND.nextInt(alphabet.length())));
+            sb.append(alphabet.charAt(rnd.nextInt(alphabet.length())));
         }
         return sb.toString();
-    }
-
-    private static String swallowed(String text) {
-        return "<not shown, " + text.length() + " characters; options are separated by ';'>";
     }
 
     private interface EntryPoint {
