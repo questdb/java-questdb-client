@@ -74,7 +74,10 @@ import java.util.function.Consumer;
  * {@link OrphanScanner#FAILED_SENTINEL_NAME} sentinel into the slot before
  * exiting. Future scans skip the slot until an operator clears the sentinel —
  * bounded automatic retry, then human-in-the-loop. Operational setup failures
- * leave no sentinel so a later orphan scan can retry. JVM/programming Errors
+ * leave no sentinel so a later orphan scan can retry. Nor does a coordinator that
+ * refuses the managed discovery lookup: the refusal says nothing about the rows,
+ * and ends when the certificate or the coordinator's list of allowed names is
+ * corrected. JVM/programming Errors
  * also leave no sentinel and propagate after teardown. A transient all-replica
  * failover window is NOT terminal: it is retried indefinitely (Invariant B),
  * never quarantined on a wall-clock budget or attempt cap.
@@ -654,14 +657,7 @@ public final class BackgroundDrainer implements Runnable {
                 }
             } catch (QwpManagedDiscoveryUnavailableException e) {
                 if (e.isRefused()) {
-                    String msg = e.getMessage();
-                    LOG.error("drainer terminal managed discovery refusal for slot {} [code={}]: {}",
-                            slotPath, e.getCode(), msg);
-                    lastErrorMessage = msg;
-                    String reason = "managed-discovery-refused: " + msg;
-                    OrphanScanner.markFailed(slotPath, reason);
-                    dispatchDataLoss(reason);
-                    outcome = DrainOutcome.FAILED;
+                    stopOnDiscoveryRefusal(e);
                     return null;
                 }
                 lastErrorMessage = e.getMessage();
@@ -961,15 +957,42 @@ public final class BackgroundDrainer implements Runnable {
             // DATA_LOSS without a quarantined path would violate the factory's contract.
             return;
         }
+        reportToErrorSink(SenderError.dataLoss(reason, slotPath));
+    }
+
+    private void reportToErrorSink(SenderError error) {
         SenderErrorHandler sink = errorSink;
         if (sink != null) {
             try {
-                sink.onError(SenderError.dataLoss(reason, slotPath));
+                sink.onError(error);
             } catch (Throwable t) {
-                LOG.warn("drainer error sink threw while reporting abandoned slot {}: {}",
+                LOG.warn("drainer error sink threw while reporting slot {}: {}",
                         slotPath, String.valueOf(t));
             }
         }
+    }
+
+    /**
+     * Ends the drain without the {@code .failed} sentinel, so that the next orphan scan picks the slot up again.
+     */
+    private void stopOnDiscoveryRefusal(QwpManagedDiscoveryUnavailableException e) {
+        String msg = e.getMessage();
+        LOG.error("coordinator refused the drainer of slot {}, the next sender that drains orphans tries again [code={}]: {}",
+                slotPath, e.getCode(), msg);
+        lastErrorMessage = msg;
+        reportToErrorSink(new SenderError(
+                CursorWebSocketSendLoop.discoveryRefusalCategory(e),
+                SenderError.Policy.RETRIABLE,
+                SenderError.NO_STATUS_BYTE,
+                "managed-discovery-refused: " + msg + "; the unsent rows stay in " + slotPath
+                        + " and the next sender that drains orphans tries again",
+                SenderError.NO_MESSAGE_SEQUENCE,
+                SenderError.NO_MESSAGE_SEQUENCE,
+                SenderError.NO_MESSAGE_SEQUENCE,
+                null,
+                System.nanoTime()
+        ));
+        outcome = DrainOutcome.FAILED;
     }
 
     /**
@@ -1262,7 +1285,8 @@ public final class BackgroundDrainer implements Runnable {
                         if (t.getCause() instanceof Error) {
                             throw (Error) t.getCause();
                         }
-                        if (loop.capabilityGapTerminal() != null || loop.authTerminal() != null) {
+                        if (loop.capabilityGapTerminal() != null || loop.authTerminal() != null
+                                || loop.discoveryRefusedTerminal() != null) {
                             // The I/O thread publishes a durable ack before it latches a later terminal.
                             // That publication can land after the poll at the top of this iteration but
                             // before checkError() observes the terminal. Re-read here so recycling the wire
@@ -1275,6 +1299,10 @@ public final class BackgroundDrainer implements Runnable {
                                 LOG.info("drainer fully drained slot {} before recoverable terminal "
                                                 + "(target={}, acked={})",
                                         slotPath, target, ackedAfterTerminal);
+                                return;
+                            }
+                            if (loop.discoveryRefusedTerminal() != null) {
+                                stopOnDiscoveryRefusal(loop.discoveryRefusedTerminal());
                                 return;
                             }
                             // Mid-drain RECOVERABLE terminal: recycle the wire, NOT

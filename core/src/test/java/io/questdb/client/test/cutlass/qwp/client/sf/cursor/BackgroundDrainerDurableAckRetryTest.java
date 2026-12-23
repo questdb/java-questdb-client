@@ -286,25 +286,20 @@ public class BackgroundDrainerDurableAckRetryTest {
     }
 
     @Test(timeout = 60_000)
-    public void testManagedDiscoveryRefusedMidDrainQuarantinesSlot() throws Exception {
+    public void testManagedDiscoveryRefusedMidDrainLeavesSlotForNextSender() throws Exception {
         assertMemoryLeak(() -> {
             List<SenderError> captured = Collections.synchronizedList(new ArrayList<SenderError>());
-            MidDrainFactory factory = new MidDrainFactory(
-                    Integer.MAX_VALUE, () -> new QwpManagedDiscoveryUnavailableException(
-                    QwpManagedDiscoveryUnavailableException.Reason.REFUSED,
-                    "not_authorized",
-                    "coordinator refused client"
-            ));
-            BackgroundDrainer drainer = drainWithWireDrop(factory, captured);
-            assertEquals(BackgroundDrainer.DrainOutcome.FAILED, drainer.outcome());
-            assertEquals("a refusal must quarantine on the first reconnect", 2, factory.attempts.get());
-            assertTrue(Files.exists(slotPath + "/" + OrphanScanner.FAILED_SENTINEL_NAME));
-            assertEquals("exactly one abandonment report: " + captured, 1, captured.size());
-            SenderError err = captured.get(0);
-            assertEquals(SenderError.Category.DATA_LOSS, err.getCategory());
-            assertEquals(slotPath, err.getQuarantinedPath());
-            assertTrue("reason must name the refusal [msg=" + err.getServerMessage() + ']',
-                    err.getServerMessage().contains("managed-discovery-refused: coordinator refused client"));
+            MidDrainFactory refusing = new MidDrainFactory(Integer.MAX_VALUE, () -> discoveryRefusal("not_authorized"));
+            BackgroundDrainer drainer = drainWithWireDrop(refusing, captured);
+            assertEquals("a refusal must end the drain on the first reconnect", 2, refusing.attempts.get());
+            assertSlotLeftForNextSender(drainer, captured, SenderError.Category.SECURITY_ERROR);
+
+            // The coordinator accepts the next sender: its drainer finds the slot and sends the rest.
+            captured.clear();
+            BackgroundDrainer next = drain(new MidDrainFactory(0, null), captured);
+            assertEquals("lastError=" + next.getLastErrorMessage(), BackgroundDrainer.DrainOutcome.SUCCESS, next.outcome());
+            assertFalse("the slot must be empty", OrphanScanner.isCandidateOrphan(slotPath));
+            assertTrue("nothing to report: " + captured, captured.isEmpty());
         });
     }
 
@@ -354,29 +349,25 @@ public class BackgroundDrainerDurableAckRetryTest {
     }
 
     @Test(timeout = 60_000)
-    public void testManagedDiscoveryRefusedQuarantinesSlotImmediately() throws Exception {
+    public void testManagedDiscoveryRefusedOnConnectLeavesSlotForNextSender() throws Exception {
         assertMemoryLeak(() -> {
-            ScriptedFactory factory = ScriptedFactory.alwaysFailing(
-                    () -> new QwpManagedDiscoveryUnavailableException(
-                            QwpManagedDiscoveryUnavailableException.Reason.REFUSED,
-                            "not_authorized",
-                            "coordinator refused client"
-                    ));
-            BackgroundDrainer drainer = newDrainer(factory);
-            List<SenderError> captured = Collections.synchronizedList(new ArrayList<SenderError>());
-            drainer.setErrorSink(captured::add);
-            WebSocketClient out = drainer.connectWithDurableAckRetry();
-            assertNull(out);
-            assertEquals(BackgroundDrainer.DrainOutcome.FAILED, drainer.outcome());
-            assertEquals("managed discovery refusal must quarantine on first attempt", 1, factory.attempts());
-            assertTrue(Files.exists(slotPath + "/" + OrphanScanner.FAILED_SENTINEL_NAME));
-            assertEquals("exactly one abandonment report: " + captured, 1, captured.size());
-            SenderError err = captured.get(0);
-            assertEquals(SenderError.Category.DATA_LOSS, err.getCategory());
-            assertEquals(SenderError.Policy.ABANDONED, err.getAppliedPolicy());
-            assertEquals(slotPath, err.getQuarantinedPath());
-            assertTrue("reason must carry managed-discovery-refused prefix [msg=" + err.getServerMessage() + ']',
-                    err.getServerMessage() != null && err.getServerMessage().startsWith("managed-discovery-refused: "));
+            seedSlot();
+            String[] codes = {"not_authorized", "unauthenticated", "authority_mismatch"};
+            SenderError.Category[] categories = {
+                    SenderError.Category.SECURITY_ERROR,
+                    SenderError.Category.SECURITY_ERROR,
+                    SenderError.Category.PROTOCOL_VIOLATION
+            };
+            for (int i = 0; i < codes.length; i++) {
+                String code = codes[i];
+                ScriptedFactory factory = ScriptedFactory.alwaysFailing(() -> discoveryRefusal(code));
+                BackgroundDrainer drainer = newDrainer(factory);
+                List<SenderError> captured = Collections.synchronizedList(new ArrayList<SenderError>());
+                drainer.setErrorSink(captured::add);
+                assertNull(code, drainer.connectWithDurableAckRetry());
+                assertEquals(code + " must end the drain on the first attempt", 1, factory.attempts());
+                assertSlotLeftForNextSender(drainer, captured, categories[i]);
+            }
         });
     }
 
@@ -1844,11 +1835,41 @@ public class BackgroundDrainerDurableAckRetryTest {
         }
     }
 
+    private static QwpManagedDiscoveryUnavailableException discoveryRefusal(String code) {
+        return new QwpManagedDiscoveryUnavailableException(
+                QwpManagedDiscoveryUnavailableException.Reason.REFUSED, code, "coordinator refused client");
+    }
+
+    private void assertSlotLeftForNextSender(
+            BackgroundDrainer drainer,
+            List<SenderError> captured,
+            SenderError.Category category
+    ) {
+        assertEquals(BackgroundDrainer.DrainOutcome.FAILED, drainer.outcome());
+        assertEquals("coordinator refused client", drainer.getLastErrorMessage());
+        assertFalse(Files.exists(slotPath + "/" + OrphanScanner.FAILED_SENTINEL_NAME));
+        assertTrue("the next orphan scan must find the slot", OrphanScanner.isCandidateOrphan(slotPath));
+        assertEquals("exactly one report: " + captured, 1, captured.size());
+        SenderError err = captured.get(0);
+        assertEquals(category, err.getCategory());
+        assertEquals(SenderError.Policy.RETRIABLE, err.getAppliedPolicy());
+        assertEquals(SenderError.NO_MESSAGE_SEQUENCE, err.getFromFsn());
+        assertEquals(SenderError.NO_MESSAGE_SEQUENCE, err.getToFsn());
+        assertNull(err.getQuarantinedPath());
+        assertEquals("managed-discovery-refused: coordinator refused client; the unsent rows stay in " + slotPath
+                + " and the next sender that drains orphans tries again", err.getServerMessage());
+    }
+
     /**
      * Runs a drainer over a seeded slot against a server that drops the first connection after one
      * durable ack, so every later connect attempt is a mid-drain reconnect.
      */
     private BackgroundDrainer drainWithWireDrop(MidDrainFactory factory, List<SenderError> captured) throws Exception {
+        seedSlot();
+        return drain(factory, captured);
+    }
+
+    private void seedSlot() {
         try (CursorSendEngine engine = new CursorSendEngine(slotPath, SEGMENT_SIZE_BYTES)) {
             long frame = Unsafe.malloc(16, MemoryTag.NATIVE_DEFAULT);
             try {
@@ -1860,6 +1881,9 @@ public class BackgroundDrainerDurableAckRetryTest {
                 Unsafe.free(frame, 16, MemoryTag.NATIVE_DEFAULT);
             }
         }
+    }
+
+    private BackgroundDrainer drain(MidDrainFactory factory, List<SenderError> captured) throws Exception {
         try (TestWebSocketServer server = new TestWebSocketServer(new DropFirstConnectionHandler(), true)) {
             server.start();
             assertTrue(server.awaitStart(5, TimeUnit.SECONDS));

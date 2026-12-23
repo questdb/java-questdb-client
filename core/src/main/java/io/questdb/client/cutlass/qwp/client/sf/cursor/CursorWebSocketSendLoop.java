@@ -575,6 +575,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     // Write-once alongside terminalError: the only writer runs on the I/O thread
     // under the same first-writer-wins latch.
     private volatile HttpClientException capabilityGapTerminal;
+    // Typed marker for a coordinator that refused the managed discovery lookup, set before the
+    // terminalError latch like the two above. The orphan drainer then stops without quarantining the slot.
+    private volatile QwpManagedDiscoveryUnavailableException discoveryRefusedTerminal;
     // Failed-stop hand-off callback: set when an owner could not stop the I/O
     // thread and must defer worker-reachable cleanup until the thread exits.
     // Read strictly after shutdownLatch.countDown(); see delegateClose().
@@ -1546,6 +1549,14 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      */
     HttpClientException capabilityGapTerminal() {
         return capabilityGapTerminal;
+    }
+
+    /**
+     * The refusal of the managed discovery lookup that ended this loop, or {@code null}. Non-null only after
+     * {@link #checkError()} started throwing.
+     */
+    QwpManagedDiscoveryUnavailableException discoveryRefusedTerminal() {
+        return discoveryRefusedTerminal;
     }
 
     /**
@@ -2625,10 +2636,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                     lastLogNanos = now;
                 }
             } catch (QwpManagedDiscoveryUnavailableException e) {
-                SenderError.Category refusalCategory =
-                        ("unauthenticated".equals(e.getCode()) || "not_authorized".equals(e.getCode()))
-                                ? SenderError.Category.SECURITY_ERROR
-                                : SenderError.Category.PROTOCOL_VIOLATION;
+                SenderError.Category refusalCategory = discoveryRefusalCategory(e);
                 if (e.isRefused() && endpointPolicyFailureIsTerminal()) {
                     LOG.error("managed discovery refused during {} [code={}]: {}",
                             phase, e.getCode(), e.getMessage());
@@ -2646,6 +2654,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                             System.nanoTime()
                     );
                     counters.serverErrors.incrementAndGet();
+                    if (terminalError == null) {
+                        discoveryRefusedTerminal = e;
+                    }
                     recordFatal(new LineSenderServerException(err));
                     dispatchError(err);
                     return;
@@ -2790,6 +2801,12 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         LOG.info("cursor I/O loop {} stopped after {}ms, {} attempts (sender closing); "
                         + "un-acked rows remain in SF for retry; last error: {}",
                 phase, elapsedMs, attempts, lastMsg);
+    }
+
+    static SenderError.Category discoveryRefusalCategory(QwpManagedDiscoveryUnavailableException e) {
+        return "unauthenticated".equals(e.getCode()) || "not_authorized".equals(e.getCode())
+                ? SenderError.Category.SECURITY_ERROR
+                : SenderError.Category.PROTOCOL_VIOLATION;
     }
 
     /**
