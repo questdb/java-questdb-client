@@ -475,6 +475,7 @@ public class DiscoveryConnectConfigTest {
                 {"addr", ec, "wss::addr=" + ec + '%' + rest},
                 {"http", ec, "http::tls_key=" + ec + '%' + rest},
                 {"tcp", ec, "tcp::addr=" + ec + '%' + rest},
+                {"character near the start", null, "ws::addr=h%" + rest},
                 {"no cluster and no authority", ec, "wss::addr=h:1;tls_key=" + ec + "%;"},
                 {"no semicolon at the end", ec, "wss::addr=h:1;tls_key=" + ec + '%'},
                 {"names on lines of their own", ec, "wss::tls_roots=" + ec + "%;%cluster=x;%authority=y"},
