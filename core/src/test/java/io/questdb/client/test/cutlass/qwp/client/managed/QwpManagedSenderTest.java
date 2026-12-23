@@ -735,6 +735,32 @@ public class QwpManagedSenderTest {
         }
     }
 
+    @Test
+    public void testPinsWithoutManagedConnectStringAreRefused() {
+        final StubDiscoveryClient stub = new StubDiscoveryClient(new AtomicReference<ManagedDiscoveryClient.LookupResult>());
+        final String databaseId = "22222222-2222-4222-8222-222222222222";
+        final String storageNamespace = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        final Sender.LineSenderBuilder[] builders = {
+                Sender.builder(Sender.Transport.WEBSOCKET).managedDiscovery(stub).managedDatabaseId(databaseId),
+                Sender.builder(Sender.Transport.WEBSOCKET).managedDatabaseId(databaseId).managedDiscovery(stub),
+                Sender.builder(Sender.Transport.WEBSOCKET).managedDiscovery(stub).managedStorageNamespace(storageNamespace),
+                Sender.builder("ws::addr=127.0.0.1:1;").managedDatabaseId(databaseId),
+                Sender.builder("http::addr=127.0.0.1:1;protocol_version=2;").managedStorageNamespace(storageNamespace)
+        };
+        for (int i = 0; i < builders.length; i++) {
+            try (Sender ignored = builders[i].build()) {
+                Assert.fail("build() must refuse builder " + i);
+            } catch (LineSenderException expected) {
+                Assert.assertEquals(
+                        "builder " + i,
+                        "managedDatabaseId and managedStorageNamespace work only with managedDiscovery(connectString);"
+                                + " with your own ManagedDiscoveryClient, set the expected values on that client",
+                        expected.getMessage()
+                );
+            }
+        }
+    }
+
     private static void assertBuildFails(
             String config,
             Sender.SchemaMode schemaMode,

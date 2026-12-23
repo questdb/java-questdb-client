@@ -2600,6 +2600,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         /**
          * Pins the expected {@code storage_namespace} ({@code sha256:<64-hex>}) when using
          * {@link #managedDiscovery(CharSequence)}.
+         * {@link #build()} refuses it without a managed connect string, because nothing would check it.
          */
         public LineSenderBuilder managedStorageNamespace(String storageNamespace) {
             this.managedStorageNamespace = storageNamespace;
@@ -2609,6 +2610,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         /**
          * Pins the expected {@code database_id} (canonical lowercase UUID) when using
          * {@link #managedDiscovery(CharSequence)}.
+         * {@link #build()} refuses it without a managed connect string, because nothing would check it.
          */
         public LineSenderBuilder managedDatabaseId(String databaseId) {
             this.managedDatabaseId = databaseId;
@@ -5366,6 +5368,10 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         }
 
         private void validateParameters() {
+            if (managedDiscoveryConnectConfig == null && (managedDatabaseId != null || managedStorageNamespace != null)) {
+                throw new LineSenderException("managedDatabaseId and managedStorageNamespace work only with managedDiscovery(connectString);"
+                        + " with your own ManagedDiscoveryClient, set the expected values on that client");
+            }
             if (managedDiscoveryClient != null || managedDiscoveryConnectConfig != null) {
                 if (managedDiscoveryClient != null && managedDiscoveryConnectConfig != null) {
                     throw new LineSenderException("cannot combine managedDiscovery(connectString) with managedDiscovery(ManagedDiscoveryClient)");
