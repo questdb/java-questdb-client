@@ -26,6 +26,7 @@ package io.questdb.client;
 
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainerListener;
+import io.questdb.client.impl.ConfigErrorText;
 import io.questdb.client.impl.ConfigString;
 import io.questdb.client.impl.ConfigView;
 import io.questdb.client.impl.QuestDBImpl;
@@ -479,7 +480,7 @@ public final class QuestDBBuilder {
         String schema = ConfigString.parse(config).schema();
         if (!"ws".equals(schema) && !"wss".equals(schema)) {
             throw new IllegalArgumentException(
-                    role + " configuration must use the ws or wss schema; got: " + schema);
+                    role + " configuration must use the ws or wss schema; got: " + ConfigErrorText.name(schema));
         }
     }
 

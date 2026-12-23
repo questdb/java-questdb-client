@@ -154,7 +154,8 @@ public final class ConfStringParser {
      * Call this method only after a previous call to {@link #nextKey(CharSequence, int, StringSink)} returned
      * a non-negative value.
      * <p>
-     * This method will return -1 if it encounters an error.
+     * This method will return -1 if it encounters an error. In this case, the output holds only
+     * the error message, without the part of the value before the error.
      *
      * @param input  input
      * @param pos    position handler
@@ -174,6 +175,7 @@ public final class ConfStringParser {
                 }
                 output.put(';');
             } else if (c <= 0x1F || (c >= 0x7F && c <= 0x9F)) { // control characters
+                output.clear();
                 output.put("invalid character '").putAsPrintable(c);
                 output.put("' at position ").put(pos);
                 return -1;

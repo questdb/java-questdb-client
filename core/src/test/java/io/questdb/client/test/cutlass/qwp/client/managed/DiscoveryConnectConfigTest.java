@@ -538,19 +538,19 @@ public class DiscoveryConnectConfigTest {
     @Test
     public void testControlCharacterWithoutADiscoveryKeyGetsOrdinaryParserError() {
         String[][] cases = {
-                {"wss::addr=h:1;token=abc\n;", "invalid configuration string: abcinvalid character '\\u000a' at position 23"},
-                {"wss::addr=h:1;token=abc\u0085;", "invalid configuration string: abcinvalid character '\\u0085' at position 23"},
-                {"http::addr=h:1;token=abc\n;", "invalid token [error=abcinvalid character '\\u000a' at position 24]"},
-                {"wss::addr=h:1;token=abc\n", "invalid configuration string: abcinvalid character '\\u000a' at position 23"},
-                {"wss::addr=h:1;token=abc\n;junk", "invalid configuration string: abcinvalid character '\\u000a' at position 23"},
-                {"wss::addr=h:1;tls=1;token=a\n;", "invalid configuration string: ainvalid character '\\u000a' at position 27"},
+                {"wss::addr=h:1;token=abc\n;", "invalid configuration string: invalid character '\\u000a' at position 23"},
+                {"wss::addr=h:1;token=abc\u0085;", "invalid configuration string: invalid character '\\u0085' at position 23"},
+                {"http::addr=h:1;token=abc\n;", "invalid token [error=invalid character '\\u000a' at position 24]"},
+                {"wss::addr=h:1;token=abc\n", "invalid configuration string: invalid character '\\u000a' at position 23"},
+                {"wss::addr=h:1;token=abc\n;junk", "invalid configuration string: invalid character '\\u000a' at position 23"},
+                {"wss::addr=h:1;tls=1;token=a\n;", "invalid configuration string: invalid character '\\u000a' at position 27"},
                 {"wss::addr=h:1;=1;token=a\n;", "invalid configuration string: empty key"},
                 // Key text inside a value is not a key, also after an escaped semicolon.
-                {"wss::addr=h:1;token=cluster=x\n;", "invalid configuration string: cluster=xinvalid character '\\u000a' at position 29"},
-                {"wss::addr=h:1;token=a;;cluster=x\n;", "invalid configuration string: a;cluster=xinvalid character '\\u000a' at position 32"},
+                {"wss::addr=h:1;token=cluster=x\n;", "invalid configuration string: invalid character '\\u000a' at position 29"},
+                {"wss::addr=h:1;token=a;;cluster=x\n;", "invalid configuration string: invalid character '\\u000a' at position 32"},
                 {"wss::addr=h:1;a b=1;;cluster=x;token=a\n;", "invalid configuration string: key must be consist of alpha-numerical ascii "
                         + "characters and underscore, not ' ' at position 15"},
-                {"wss::addr=h:1;xcluster=1;token=a\n;", "invalid configuration string: ainvalid character '\\u000a' at position 32"},
+                {"wss::addr=h:1;xcluster=1;token=a\n;", "invalid configuration string: invalid character '\\u000a' at position 32"},
                 {"wss::addr=h:1;clus ter=1;token=a\n;", "invalid configuration string: key must be consist of alpha-numerical ascii "
                         + "characters and underscore, not ' ' at position 18"},
         };

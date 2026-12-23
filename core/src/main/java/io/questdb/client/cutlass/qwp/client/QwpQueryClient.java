@@ -34,6 +34,7 @@ import io.questdb.client.cutlass.http.client.WebSocketFrameHandler;
 import io.questdb.client.cutlass.auth.TokenProviderRegistry;
 import io.questdb.client.cutlass.auth.TokenProviderSpec;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
+import io.questdb.client.impl.ConfigErrorText;
 import io.questdb.client.impl.ConfigString;
 import io.questdb.client.impl.ConfigView;
 import io.questdb.client.std.Chars;
@@ -448,7 +449,7 @@ public class QwpQueryClient implements QuietCloseable {
             tls = true;
         } else {
             throw new IllegalArgumentException(
-                    "unsupported schema [schema=" + cs.schema() + ", supported-schemas=[ws, wss]]");
+                    "unsupported schema [schema=" + ConfigErrorText.name(cs.schema()) + ", supported-schemas=[ws, wss]]");
         }
         ConfigView view = new ConfigView(cs);
         TokenProviderSpec tokenProviderSpec = validateConfigAndResolveTokenProvider(view, tls);
@@ -1710,6 +1711,9 @@ public class QwpQueryClient implements QuietCloseable {
         }
         if (tlsRoots != null && "unsafe_off".equals(tlsVerify)) {
             throw new IllegalArgumentException(TLS_ROOTS_INSECURE_CONFIG_ERROR);
+        }
+        if (tlsRoots != null) {
+            ConfigErrorText.checkSeparated("tls_roots", tlsRoots);
         }
         // token_provider and its keys (design/qwp-token-provider-spec.md, section 7.2): resolves the factory, never
         // fetches a token.

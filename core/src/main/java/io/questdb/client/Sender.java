@@ -55,6 +55,7 @@ import io.questdb.client.cutlass.qwp.client.sf.cursor.SfSanitizedResidueExceptio
 import io.questdb.client.cutlass.qwp.client.sf.cursor.UnreplayableSlotException;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.impl.ConfStringParser;
+import io.questdb.client.impl.ConfigErrorText;
 import io.questdb.client.impl.ConfigString;
 import io.questdb.client.impl.ConfigView;
 import io.questdb.client.network.NetworkFacade;
@@ -2151,7 +2152,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         public LineSenderBuilder.AuthBuilder enableAuth(String keyId) {
             if (this.keyId != null) {
                 throw new LineSenderException("authentication keyId was already configured ")
-                        .put("[keyId=").put(this.keyId).put("]");
+                        .put("[keyId=").put(ConfigErrorText.freeText(this.keyId)).put("]");
             }
             if (Chars.isBlank(keyId)) {
                 throw new LineSenderException("keyId cannot be empty nor null");
@@ -2332,7 +2333,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             }
             if (this.username != null) {
                 throw new LineSenderException("authentication username was already configured ")
-                        .put("[username=").put(this.username).put("]");
+                        .put("[username=").put(ConfigErrorText.freeText(this.username)).put("]");
             }
             if (this.httpToken != null) {
                 throw new LineSenderException("token was already configured");
@@ -2401,7 +2402,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             }
             if (this.username != null) {
                 throw new LineSenderException("authentication username was already configured ")
-                        .put("[username=").put(this.username).put("]");
+                        .put("[username=").put(ConfigErrorText.freeText(this.username)).put("]");
             }
             if (this.httpToken != null) {
                 throw new LineSenderException("token was already configured");
@@ -2433,7 +2434,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             }
             if (this.username != null) {
                 throw new LineSenderException("authentication username was already configured ")
-                        .put("[username=").put(this.username).put("]");
+                        .put("[username=").put(ConfigErrorText.freeText(this.username)).put("]");
             }
             if (Chars.isBlank(username)) {
                 throw new LineSenderException("username cannot be empty nor null");
@@ -3469,7 +3470,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             if (Chars.equalsIgnoreCase("periodic", value)) return SfDurability.PERIODIC;
             if (Chars.equalsIgnoreCase("flush", value)) return SfDurability.FLUSH;
             if (Chars.equalsIgnoreCase("append", value)) return SfDurability.APPEND;
-            throw new LineSenderException("invalid sf_durability [value=").put(value)
+            throw new LineSenderException("invalid sf_durability [value=").put(ConfigErrorText.value(value))
                     .put(", allowed-values=[memory, periodic, flush, append]]");
         }
 
@@ -3480,7 +3481,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             try {
                 return Numbers.parseInt(value);
             } catch (NumericException e) {
-                throw new LineSenderException("invalid ").put(name).put(" [value=").put(value).put("]");
+                throw new LineSenderException("invalid ").put(name).put(" [value=").put(ConfigErrorText.value(value)).put("]");
             }
         }
 
@@ -3491,7 +3492,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             try {
                 return Numbers.parseLong(value);
             } catch (NumericException e) {
-                throw new LineSenderException("invalid ").put(name).put(" [value=").put(value).put("]");
+                throw new LineSenderException("invalid ").put(name).put(" [value=").put(ConfigErrorText.value(value)).put("]");
             }
         }
 
@@ -3569,7 +3570,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 }
                 return n * multiplier;
             } catch (NumericException e) {
-                throw new LineSenderException("invalid ").put(name).put(" [value=").put(value).put("]");
+                throw new LineSenderException("invalid ").put(name).put(" [value=").put(ConfigErrorText.value(value)).put("]");
             }
         }
 
@@ -3855,10 +3856,11 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         }
 
         private void addAddressEntry(CharSequence src, int start, int end, int defaultPort) {
+            int entryNumber = hosts.size() + 1;
             int colon = Chars.indexOf(src, start, end, ':');
             if (colon == end - 1) {
                 throw new LineSenderException("invalid address, use IPv4 address or a domain name [address=")
-                        .put(src.subSequence(start, end)).put("]");
+                        .put(ConfigErrorText.address(src.subSequence(start, end), entryNumber)).put("]");
             }
             int hostEnd = colon < 0 ? end : colon;
             int portStart = colon < 0 ? end : colon + 1;
@@ -3873,12 +3875,17 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     }
                 } catch (NumericException e) {
                     throw new LineSenderException("cannot parse a port from the address, use IPv4 address or a domain name")
-                            .put(" [address=").put(src.subSequence(start, end)).put("]");
+                            .put(" [address=").put(ConfigErrorText.address(src.subSequence(start, end), entryNumber)).put("]");
                 }
             }
             if (hostEnd == start) {
                 throw new LineSenderException("empty host in addr entry [address=")
                         .put(src.subSequence(start, end)).put("]");
+            }
+            CharSequence host = src.subSequence(start, hostEnd);
+            if (!ConfigErrorText.isAddress(host)) {
+                throw new LineSenderException("invalid host in addr entry, use IPv4 address or a domain name [address=")
+                        .put(ConfigErrorText.address(host, entryNumber)).put("]");
             }
             int effectivePort = parsedPort != -1 ? parsedPort : defaultPort;
             for (int i = 0, n = hosts.size(); i < n; i++) {
@@ -3895,7 +3902,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             while (ports.size() < hosts.size()) {
                 ports.add(defaultPort);
             }
-            hosts.add(src.subSequence(start, hostEnd).toString());
+            hosts.add(host.toString());
             ports.add(effectivePort);
         }
 
@@ -4051,13 +4058,13 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     // the directory is genuinely absent afterwards.
                     if (rc != 0 && !Files.exists(sfDir)) {
                         throw new LineSenderException(
-                                "could not create sf_dir: " + sfDir + " rc=" + rc);
+                                "could not create sf_dir: " + ConfigErrorText.freeText(sfDir) + " rc=" + rc);
                     }
                 }
                 if (sfDurability == SfDurability.PERIODIC
                         && Files.fsyncParentDir(sfDir) != 0) {
                     throw new LineSenderException(
-                            "could not sync parent directory for sf_dir: " + sfDir);
+                            "could not sync parent directory for sf_dir: " + ConfigErrorText.freeText(sfDir));
                 }
                 slotPath = sfDir + "/" + senderId;
             }
@@ -4393,7 +4400,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             } else if (Chars.equals("udps", sink)) {
                 throw new LineSenderException("TLS is not supported for UDP");
             } else {
-                throw new LineSenderException("invalid schema [schema=").put(sink).put(", supported-schemas=[http, https, tcp, tcps, ws, wss, udp]]");
+                throw new LineSenderException("invalid schema [schema=").put(ConfigErrorText.name(sink)).put(", supported-schemas=[http, https, tcp, tcps, ws, wss, udp]]");
             }
 
             if (protocol == PROTOCOL_WEBSOCKET) {
@@ -4475,12 +4482,17 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     } else if (Chars.equals("unsafe_off", sink)) {
                         tlsValidationMode = TlsValidationMode.INSECURE;
                     } else {
-                        throw new LineSenderException("invalid tls_verify [value=").put(sink).put(", allowed-values=[on, unsafe_off]]");
+                        throw new LineSenderException("invalid tls_verify [value=").put(ConfigErrorText.value(sink)).put(", allowed-values=[on, unsafe_off]]");
                     }
                 } else if (Chars.equals("tls_roots", sink)) {
                     pos = getValue(configurationString, pos, sink, "tls_roots");
                     if (trustStorePath != null) {
                         throw new LineSenderException("tls_roots was already configured");
+                    }
+                    try {
+                        ConfigErrorText.checkSeparated("tls_roots", sink);
+                    } catch (IllegalArgumentException e) {
+                        throw new LineSenderException(e.getMessage());
                     }
                     trustStorePath = sink.toString();
                 } else if (Chars.equals("tls_roots_password", sink)) {
@@ -4581,7 +4593,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     if (Chars.equalsIgnoreCase("off", sink)) {
                         disableAutoFlush();
                     } else if (!Chars.equalsIgnoreCase("on", sink)) {
-                        throw new LineSenderException("invalid auto_flush [value=").put(sink).put(", allowed-values=[on, off]]");
+                        throw new LineSenderException("invalid auto_flush [value=").put(ConfigErrorText.value(sink)).put(", allowed-values=[on, off]]");
                     }
                 } else if (Chars.equals("request_timeout", sink)) {
                     pos = getValue(configurationString, pos, sink, "request_timeout");
@@ -4872,7 +4884,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     // sf-client.md §4.6: parser must reject unknown keys.
                     // Forward-compat is via the spec, not silent ignore — silent
                     // ignore guarantees divergence across language clients.
-                    throw new LineSenderException("unknown configuration key [key=").put(sink).put(']');
+                    throw new LineSenderException("unknown configuration key [key=").put(ConfigErrorText.name(sink)).put(']');
                 }
             }
             if (hosts.size() == 0) {
@@ -5006,7 +5018,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     if (s.equalsIgnoreCase("off")) {
                         disableAutoFlush();
                     } else if (!s.equalsIgnoreCase("on")) {
-                        throw new LineSenderException("invalid auto_flush [value=").put(s).put(", allowed-values=[on, off]]");
+                        throw new LineSenderException("invalid auto_flush [value=").put(ConfigErrorText.value(s)).put(", allowed-values=[on, off]]");
                     }
                 }
 
@@ -5101,18 +5113,19 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     } else if (s.equalsIgnoreCase("off")) {
                         transactional(false);
                     } else {
-                        throw new LineSenderException("invalid transaction [value=").put(s).put(", allowed-values=[on, off]]");
+                        throw new LineSenderException("invalid transaction [value=").put(ConfigErrorText.value(s)).put(", allowed-values=[on, off]]");
                     }
                 }
                 s = view.getStr("owned_by");
                 if (s != null) {
+                    ConfigErrorText.checkSeparated("owned_by", s);
                     ownedBy(s);
                 }
                 s = view.getStr("request_durable_ack");
                 if (s != null) {
                     int tiers = DurableAckTiers.parseConfigValue(s);
                     if (tiers < 0) {
-                        throw new LineSenderException("invalid request_durable_ack [value=").put(s).put(", allowed-values=[on, off, local, replicated, local,replicated]]");
+                        throw new LineSenderException("invalid request_durable_ack [value=").put(ConfigErrorText.value(s)).put(", allowed-values=[on, off, local, replicated, local,replicated]]");
                     }
                     requestDurableAckTiers(tiers);
                 }
@@ -5123,7 +5136,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     } else if (s.equalsIgnoreCase("off") || s.equalsIgnoreCase("false")) {
                         drainOrphans(false);
                     } else {
-                        throw new LineSenderException("invalid drain_orphans [value=").put(s).put(", allowed-values=[on, off, true, false]]");
+                        throw new LineSenderException("invalid drain_orphans [value=").put(ConfigErrorText.value(s)).put(", allowed-values=[on, off, true, false]]");
                     }
                 }
                 s = view.getStr("initial_connect_retry");
@@ -5135,7 +5148,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     } else if (s.equalsIgnoreCase("async")) {
                         initialConnectMode(InitialConnectMode.ASYNC);
                     } else {
-                        throw new LineSenderException("invalid initial_connect_retry [value=").put(s).put(", allowed-values=[on, off, true, false, sync, async]]");
+                        throw new LineSenderException("invalid initial_connect_retry [value=").put(ConfigErrorText.value(s)).put(", allowed-values=[on, off, true, false, sync, async]]");
                     }
                 }
                 s = view.getStr("symbol_dict_reset");
@@ -5145,7 +5158,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     } else if (s.equalsIgnoreCase("off")) {
                         symbolDictReset(false);
                     } else {
-                        throw new LineSenderException("invalid symbol_dict_reset [value=").put(s).put(", allowed-values=[on, off]]");
+                        throw new LineSenderException("invalid symbol_dict_reset [value=").put(ConfigErrorText.value(s)).put(", allowed-values=[on, off]]");
                     }
                 }
                 return this;
@@ -5192,6 +5205,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             if (tlsRoots != null && "unsafe_off".equals(tlsVerify)) {
                 throw new IllegalArgumentException(TLS_ROOTS_INSECURE_CONFIG_ERROR);
             }
+            if (tlsRoots != null) {
+                ConfigErrorText.checkSeparated("tls_roots", tlsRoots);
+            }
         }
 
         /**
@@ -5229,7 +5245,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             if (Chars.equalsIgnoreCase("off", value)) {
                 return SchemaMode.OFF;
             }
-            throw new LineSenderException("invalid schema_mode [value=").put(value)
+            throw new LineSenderException("invalid schema_mode [value=").put(ConfigErrorText.value(value))
                     .put(", allowed-values=[auto, strict, off]]");
         }
 

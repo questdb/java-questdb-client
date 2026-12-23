@@ -56,7 +56,7 @@ public final class AuthUtils {
             ECPrivateKeySpec privateKeySpec = new ECPrivateKeySpec(privateKeyInt, parameterSpec);
             return KeyFactory.getInstance(EC_ALGORITHM).generatePrivate(privateKeySpec);
         } catch (NoSuchAlgorithmException | InvalidAlgorithmParameterException | InvalidKeySpecException ex) {
-            throw new IllegalArgumentException("Failed to decode " + encodedPrivateKey, ex);
+            throw new IllegalArgumentException("Failed to decode the private key", ex);
         }
     }
 
