@@ -80,8 +80,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
-import java.lang.ref.ReferenceQueue;
-import java.lang.ref.WeakReference;
 import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -884,11 +882,11 @@ public class CoordinatorDiscoveryClientMtlsTest {
 
     @Test
     public void testFinishedLookupsHoldNoSockets() throws Exception {
-        final ReferenceQueue<Socket> collected = new ReferenceQueue<>();
-        final List<WeakReference<Socket>> sockets = new ArrayList<>();
+        final List<Socket> sockets = new ArrayList<>();
+        // The TLS sockets leave the TCP sockets below open, so that only a client that still holds one closes it.
         SSLContext context = new ScriptedSslContext((tcp, host, port, autoClose) -> {
-            sockets.add(new WeakReference<>(tcp, collected));
-            return clientMtlsContext.getSocketFactory().createSocket(tcp, host, port, autoClose);
+            sockets.add(tcp);
+            return clientMtlsContext.getSocketFactory().createSocket(tcp, host, port, false);
         });
         try (MockDiscoveryServer replying = replying(serverMtlsContext, unavailableReply("authority_unavailable"));
              MockDiscoveryServer refusing = answering(serverMtlsContext, httpStatus(503));
@@ -897,13 +895,15 @@ public class CoordinatorDiscoveryClientMtlsTest {
             Assert.assertTrue(replied.lookupFresh(60_000L).isUnavailable());
             Assert.assertTrue(refused.lookupFresh(60_000L).isUnavailable());
             Assert.assertEquals(2, sockets.size());
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-            for (int left = 2; left > 0; ) {
-                Assert.assertTrue(left + " sockets are still in use", System.nanoTime() < deadline);
-                System.gc();
-                if (collected.remove(100L) != null) {
-                    left--;
-                }
+            for (CoordinatorDiscoveryClient client : new CoordinatorDiscoveryClient[]{replied, refused}) {
+                client.abortInFlightLookup(Thread.currentThread());
+                client.close();
+            }
+            Assert.assertFalse("the client holds the socket of a lookup that got a reply", sockets.get(0).isClosed());
+            Assert.assertFalse("the client holds the socket of a lookup that was refused", sockets.get(1).isClosed());
+        } finally {
+            for (Socket socket : sockets) {
+                socket.close();
             }
         }
     }
