@@ -255,43 +255,56 @@ public class BackgroundDrainerPoolConnectPhaseCloseTest {
     }
 
     /**
-     * The transport may not be able to shut down its traffic, for example
-     * before its socket connects. The stop then still counts.
+     * What breaks the connect may fail: a transport cannot shut down its
+     * traffic before its socket connects. The stop then still counts.
      */
     @Test
     public void testStopThatCannotBreakTheConnectStillStopsTheDrainer() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CountDownLatch connecting = new CountDownLatch(1);
-            final AtomicInteger attempts = new AtomicInteger();
-            final CountDownLatch release = new CountDownLatch(1);
-            final BackgroundDrainer drainer = newDrainer(LONG_BACKOFF_MILLIS, new CancellableFactory() {
-                @Override
-                public WebSocketClient reconnect(CursorWebSocketSendLoop.ConnectCancellation cancellation) throws Exception {
-                    attempts.incrementAndGet();
-                    try (WebSocketClient client = new BlockedClient(() -> {
-                        throw new IllegalStateException("could not shut down socket traffic");
-                    })) {
-                        cancellation.publish(client);
-                        connecting.countDown();
-                        release.await(10, TimeUnit.SECONDS);
-                        cancellation.clear();
+            for (boolean isAction : new boolean[]{false, true}) {
+                final CountDownLatch connecting = new CountDownLatch(1);
+                final AtomicInteger attempts = new AtomicInteger();
+                final AtomicInteger breaks = new AtomicInteger();
+                final CountDownLatch release = new CountDownLatch(1);
+                final BackgroundDrainer drainer = newDrainer(LONG_BACKOFF_MILLIS, new CancellableFactory() {
+                    @Override
+                    public WebSocketClient reconnect(CursorWebSocketSendLoop.ConnectCancellation cancellation) throws Exception {
+                        attempts.incrementAndGet();
+                        try (WebSocketClient client = new BlockedClient(() -> {
+                            breaks.incrementAndGet();
+                            throw new IllegalStateException("could not shut down socket traffic");
+                        })) {
+                            if (isAction) {
+                                cancellation.publishCancelAction(() -> {
+                                    breaks.incrementAndGet();
+                                    throw new StackOverflowError();
+                                });
+                            } else {
+                                cancellation.publish(client);
+                            }
+                            connecting.countDown();
+                            release.await(10, TimeUnit.SECONDS);
+                            cancellation.clearCancelAction();
+                            cancellation.clear();
+                        }
+                        throw new LineSenderException("connect timed out");
                     }
-                    throw new LineSenderException("connect timed out");
+                });
+                final Thread runner = new Thread(drainer::connectWithDurableAckRetry, "drainer-runner");
+                runner.setDaemon(true);
+                runner.start();
+                try {
+                    assertTrue(connecting.await(10, TimeUnit.SECONDS));
+                    drainer.requestStop();
+                } finally {
+                    release.countDown();
                 }
-            });
-            final Thread runner = new Thread(drainer::connectWithDurableAckRetry, "drainer-runner");
-            runner.setDaemon(true);
-            runner.start();
-            try {
-                assertTrue(connecting.await(10, TimeUnit.SECONDS));
-                drainer.requestStop();
-            } finally {
-                release.countDown();
+                runner.join(10_000L);
+                assertFalse(runner.isAlive());
+                assertEquals(1, breaks.get());
+                assertEquals(BackgroundDrainer.DrainOutcome.STOPPED, drainer.outcome());
+                assertEquals(1, attempts.get());
             }
-            runner.join(10_000L);
-            assertFalse(runner.isAlive());
-            assertEquals(BackgroundDrainer.DrainOutcome.STOPPED, drainer.outcome());
-            assertEquals(1, attempts.get());
         });
     }
 
