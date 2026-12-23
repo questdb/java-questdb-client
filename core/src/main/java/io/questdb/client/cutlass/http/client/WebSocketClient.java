@@ -38,6 +38,7 @@ import io.questdb.client.network.NetworkFacade;
 import io.questdb.client.network.Socket;
 import io.questdb.client.network.SocketFactory;
 import io.questdb.client.network.TlsSessionInitFailedException;
+import io.questdb.client.std.Chars;
 import io.questdb.client.std.MemoryTag;
 import io.questdb.client.std.Misc;
 import io.questdb.client.std.QuietCloseable;
@@ -375,7 +376,7 @@ public abstract class WebSocketClient implements QuietCloseable {
         }
 
         // Close existing connection if connecting to different host:port
-        if (this.host != null && (!this.host.equals(host) || this.port != port)) {
+        if (this.host != null && (!Chars.equalsIgnoreCaseNc(host, this.host) || this.port != port)) {
             disconnect();
         }
 
@@ -804,7 +805,7 @@ public abstract class WebSocketClient implements QuietCloseable {
 
         int n = socket.recv(recvBufPtr + recvPos, recvBufSize - recvPos);
         if (n < 0) {
-            throw new HttpClientException("peer disconnect [errno=").errno(nf.errno()).put(']');
+            throw new HttpClientException("peer disconnect [errno=").put(nf.errno()).put(']');
         }
         if (n == 0) {
             recvDrained = true;
@@ -1227,7 +1228,7 @@ public abstract class WebSocketClient implements QuietCloseable {
 
     private int dieIfNegative(int byteCount) {
         if (byteCount < 0) {
-            throw new HttpClientException("peer disconnect [errno=").errno(nf.errno()).put(']');
+            throw new HttpClientException("peer disconnect [errno=").put(nf.errno()).put(']');
         }
         return byteCount;
     }
@@ -1235,7 +1236,7 @@ public abstract class WebSocketClient implements QuietCloseable {
     private void doConnect(CharSequence host, int port) {
         int fd = nf.socketTcp(true);
         if (fd < 0) {
-            throw new HttpClientException("could not allocate a file descriptor [errno=").errno(nf.errno()).put(']');
+            throw new HttpClientException("could not allocate a file descriptor [errno=").put(nf.errno()).put(']');
         }
 
         if (nf.setTcpNoDelay(fd, true) < 0) {
@@ -1378,7 +1379,7 @@ public abstract class WebSocketClient implements QuietCloseable {
     private int getRemainingTimeOrThrow(int timeoutMillis, long startTimeNanos) {
         int remaining = remainingTime(timeoutMillis, startTimeNanos);
         if (remaining <= 0) {
-            throw new HttpClientException("timed out [errno=").errno(nf.errno()).put(']').flagAsTimeout();
+            throw new HttpClientException("timed out [errno=").put(nf.errno()).put(']').flagAsTimeout();
         }
         return remaining;
     }
@@ -1443,7 +1444,7 @@ public abstract class WebSocketClient implements QuietCloseable {
     private int recvOrTimeout(long ptr, int len, int timeout) {
         int n = socket.recv(ptr, len);
         if (n < 0) {
-            throw new HttpClientException("peer disconnect [errno=").errno(nf.errno()).put(']');
+            throw new HttpClientException("peer disconnect [errno=").put(nf.errno()).put(']');
         }
         if (n == 0) {
             try {
@@ -1456,7 +1457,7 @@ public abstract class WebSocketClient implements QuietCloseable {
             }
             n = socket.recv(ptr, len);
             if (n < 0) {
-                throw new HttpClientException("peer disconnect [errno=").errno(nf.errno()).put(']');
+                throw new HttpClientException("peer disconnect [errno=").put(nf.errno()).put(']');
             }
         }
         return n;

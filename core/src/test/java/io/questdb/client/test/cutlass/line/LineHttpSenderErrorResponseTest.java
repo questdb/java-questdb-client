@@ -29,12 +29,23 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import io.questdb.client.Sender;
 import io.questdb.client.cutlass.line.LineSenderException;
+import io.questdb.client.std.Os;
 import io.questdb.client.test.cutlass.auth.MockOidcServer;
+import io.questdb.client.test.cutlass.qwp.websocket.TestTls;
 import org.junit.Assert;
 import org.junit.Test;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.client.test.tools.TestUtils.assertMemoryLeak;
 
@@ -163,6 +174,37 @@ public class LineHttpSenderErrorResponseTest {
     }
 
     @Test(timeout = 30_000)
+    public void testNegativeContentLengthOnFlushFailsOnceWithoutResending() throws Exception {
+        assertMemoryLeak(() -> {
+            AtomicInteger requests = new AtomicInteger();
+            try (MockOidcServer server = new MockOidcServer((method, path, body) -> {
+                requests.incrementAndGet();
+                return MockOidcServer.raw("HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n");
+            })) {
+                try (Sender sender = Sender.builder(Sender.Transport.HTTP)
+                        .address("127.0.0.1:" + server.port())
+                        .protocolVersion(Sender.PROTOCOL_VERSION_V1)
+                        .httpTimeoutMillis(1_000)
+                        .retryTimeoutMillis(5_000)
+                        .build()) {
+                    sender.table("t").longColumn("v", 1L).atNow();
+                    try {
+                        sender.flush();
+                        Assert.fail("expected LineSenderException");
+                    } catch (LineSenderException e) {
+                        Assert.assertTrue(e.getMessage(),
+                                e.getMessage().contains("Malformed HTTP response head"));
+                        Assert.assertTrue(e.getMessage(),
+                                e.getMessage().contains("negative Content-Length"));
+                        Assert.assertFalse(e.isRetryable());
+                    }
+                }
+                Assert.assertEquals(1, requests.get());
+            }
+        });
+    }
+
+    @Test(timeout = 30_000)
     public void testProtocolDetectionErrorBodyControlAndBidiAreEscaped() throws Exception {
         assertMemoryLeak(() -> {
             // when the caller does not pin a protocol version, build() probes the server for one; a
@@ -201,7 +243,7 @@ public class LineHttpSenderErrorResponseTest {
             // a time, never completing) aborts the read on the configured request timeout: the no-arg recv()
             // the flush uses bounds the WHOLE body read, not each socket read. Drives that bound end to end
             // over a real socket from a real flush (the Response classes are unit-tested in isolation; the ILP
-            // flush path - consumeChunkedResponse -> recv() - is covered here). Without the whole-read bound
+            // flush path - consumeResponseBody -> recv() - is covered here). Without the whole-read bound
             // the dribble would re-arm the per-read timeout forever and this test would hit its @Test timeout.
             //
             // The status here is 200, so the server ALREADY COMMITTED these rows. The abort must therefore not
@@ -719,5 +761,121 @@ public class LineHttpSenderErrorResponseTest {
                 }
             }
         });
+    }
+
+    @Test(timeout = 30_000)
+    public void testSuccessContentLengthBodyReusesConnection() throws Exception {
+        assertMemoryLeak(() -> {
+            assertContentLengthSuccessReusesConnection(false, false);
+            assertContentLengthSuccessReusesConnection(false, true);
+            assertContentLengthSuccessReusesConnection(true, false);
+        });
+    }
+
+    private static void assertContentLengthSuccessReusesConnection(boolean tls, boolean splitBody) throws Exception {
+        final int flushes = 5;
+        final AtomicInteger accepted = new AtomicInteger();
+        final AtomicInteger handled = new AtomicInteger();
+        final AtomicReference<Throwable> serverError = new AtomicReference<>();
+
+        try (ServerSocket server = tls
+                ? TestTls.serverSocketFactory().createServerSocket()
+                : new ServerSocket()) {
+            server.setReuseAddress(true);
+            server.bind(new InetSocketAddress("127.0.0.1", 0));
+            int port = server.getLocalPort();
+            Thread t = new Thread(() -> {
+                try {
+                    server.setSoTimeout(5_000);
+                    while (handled.get() < flushes) {
+                        try (Socket conn = server.accept()) {
+                            conn.setTcpNoDelay(true);
+                            accepted.incrementAndGet();
+                            InputStream in = conn.getInputStream();
+                            OutputStream out = conn.getOutputStream();
+                            while (handled.get() < flushes && readHttpRequest(in)) {
+                                handled.incrementAndGet();
+                                if (splitBody) {
+                                    out.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                                    out.flush();
+                                    Os.sleep(5);
+                                    out.write("ok".getBytes(StandardCharsets.US_ASCII));
+                                } else {
+                                    out.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".getBytes(StandardCharsets.US_ASCII));
+                                }
+                                out.flush();
+                            }
+                        }
+                    }
+                } catch (Throwable th) {
+                    if (!server.isClosed()) {
+                        serverError.compareAndSet(null, th);
+                    }
+                }
+            }, "ilp-200-cl-reuse-server");
+            t.setDaemon(true);
+            t.start();
+
+            Sender.LineSenderBuilder builder = Sender.builder(Sender.Transport.HTTP)
+                    .address("127.0.0.1:" + port)
+                    .protocolVersion(Sender.PROTOCOL_VERSION_V1)
+                    .disableAutoFlush();
+            if (tls) {
+                builder.enableTls().advancedTls().disableCertificateValidation();
+            }
+            try (Sender sender = builder.build()) {
+                for (int i = 0; i < flushes; i++) {
+                    sender.table("t").longColumn("v", i).atNow();
+                    sender.flush();
+                }
+            } finally {
+                server.close();
+                t.join(5_000);
+            }
+            if (serverError.get() != null) {
+                throw new AssertionError("server failed", serverError.get());
+            }
+            Assert.assertEquals(flushes, handled.get());
+            Assert.assertEquals("all flushes must reuse one connection [tls=" + tls + ", splitBody=" + splitBody + ']',
+                    1, accepted.get());
+        }
+    }
+
+    private static boolean readHttpRequest(InputStream in) throws IOException {
+        StringBuilder headers = new StringBuilder();
+        int matched = 0;
+        while (matched < 4) {
+            int b = in.read();
+            if (b < 0) {
+                if (headers.length() == 0) {
+                    return false;
+                }
+                throw new IOException("EOF reading HTTP request headers");
+            }
+            headers.append((char) b);
+            if ((matched == 0 || matched == 2) && b == '\r') {
+                matched++;
+            } else if ((matched == 1 || matched == 3) && b == '\n') {
+                matched++;
+            } else {
+                matched = b == '\r' ? 1 : 0;
+            }
+        }
+        int contentLength = 0;
+        for (String line : headers.toString().split("\r\n")) {
+            if (line.toLowerCase(Locale.ROOT).startsWith("content-length:")) {
+                contentLength = Integer.parseInt(line.substring("content-length:".length()).trim());
+                break;
+            }
+        }
+        byte[] buf = new byte[Math.min(contentLength, 1024)];
+        for (int remaining = contentLength; remaining > 0; ) {
+            int n = in.read(buf, 0, Math.min(remaining, buf.length));
+            if (n < 0) {
+                throw new IOException("EOF reading HTTP request body");
+            }
+            remaining -= n;
+        }
+        return true;
     }
 }

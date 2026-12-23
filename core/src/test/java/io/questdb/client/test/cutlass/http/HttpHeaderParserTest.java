@@ -92,6 +92,25 @@ public class HttpHeaderParserTest {
     }
 
     @Test
+    public void testContentLengthNegative() throws Exception {
+        assertMemoryLeak(() -> {
+            for (String value : new String[]{"-1", "-5"}) {
+                String v = "Content-Length: " + value + "\r\n" +
+                        "\r\n";
+                long p = TestUtils.toMemory(v);
+                try (HttpHeaderParser hp = new HttpHeaderParser(1024, pool)) {
+                    hp.parse(p, p + v.length(), false, false);
+                    Assert.fail("expected HttpException for Content-Length: " + value);
+                } catch (HttpException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "negative Content-Length");
+                } finally {
+                    Unsafe.free(p, v.length(), MemoryTag.NATIVE_DEFAULT);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testDanglingUrlParamWithoutValue() {
         String request = "GET /status?accept HTTP/1.1\r\n" +
                 "Host: localhost:9000\r\n" +

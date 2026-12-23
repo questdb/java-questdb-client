@@ -24,6 +24,7 @@
 
 package io.questdb.client.test.cutlass.auth;
 
+import io.questdb.client.ClientTlsConfiguration;
 import io.questdb.client.Sender;
 import io.questdb.client.cutlass.auth.DeviceAuthorizationChallenge;
 import io.questdb.client.cutlass.auth.DeviceCodePrompt;
@@ -39,6 +40,7 @@ import io.questdb.client.std.MemoryTag;
 import io.questdb.client.std.Os;
 import io.questdb.client.std.Unsafe;
 import io.questdb.client.std.str.StringSink;
+import io.questdb.client.test.cutlass.qwp.websocket.TestTls;
 import io.questdb.client.test.tools.NoBrowserLaunch;
 import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
@@ -46,12 +48,17 @@ import org.junit.Assume;
 import org.junit.ClassRule;
 import org.junit.Test;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -4001,6 +4008,56 @@ public class OidcDeviceAuthTest {
     }
 
     @Test(timeout = 30_000)
+    public void testTlsChunkedTruncatedJsonWithConnectionCloseThrowsOidcAuthException() throws Exception {
+        assertMemoryLeak(() -> {
+            // Chunked HTTPS with Connection: close disconnects on the final chunk; when parseLast()
+            // then rejects the truncated JSON, discardBody() must not crash on the closed TLS socket.
+            final CountDownLatch testDone = new CountDownLatch(1);
+            final AtomicReference<Throwable> serverError = new AtomicReference<>();
+            try (ServerSocket server = TestTls.serverSocketFactory().createServerSocket()) {
+                server.setReuseAddress(true);
+                server.bind(new InetSocketAddress("127.0.0.1", 0));
+                int port = server.getLocalPort();
+                Thread t = new Thread(() -> {
+                    try (Socket conn = server.accept()) {
+                        readHttpHeaders(conn.getInputStream());
+                        conn.getOutputStream().write(("HTTP/1.1 200 OK\r\n"
+                                + "Content-Type: application/json\r\n"
+                                + "Connection: close\r\n"
+                                + "Transfer-Encoding: chunked\r\n\r\n"
+                                + "1\r\n{\r\n"
+                                + "0\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                        conn.getOutputStream().flush();
+                        testDone.await(10, TimeUnit.SECONDS);
+                    } catch (Throwable th) {
+                        serverError.compareAndSet(null, th);
+                    }
+                }, "oidc-tls-chunked-truncated-server");
+                t.setDaemon(true);
+                t.start();
+
+                try (OidcDeviceAuth auth = OidcDeviceAuth.builder()
+                        .clientId("questdb")
+                        .deviceAuthorizationEndpoint("https://127.0.0.1:" + port + DEVICE_PATH)
+                        .tokenEndpoint("https://127.0.0.1:" + port + TOKEN_PATH)
+                        .tlsConfig(ClientTlsConfiguration.INSECURE_NO_VALIDATION)
+                        .httpTimeoutMillis(5_000)
+                        .prompt(noopPrompt())
+                        .build()) {
+                    assertOidcFails(auth::signIn, "could not parse the identity provider response");
+                } finally {
+                    testDone.countDown();
+                    server.close();
+                    t.join(5_000);
+                }
+                if (serverError.get() != null) {
+                    throw new AssertionError("TLS server failed", serverError.get());
+                }
+            }
+        });
+    }
+
+    @Test(timeout = 30_000)
     public void testUnexpectedTokenResponseRejected() throws Exception {
         assertMemoryLeak(() -> {
             // the token endpoint returns 200 with neither tokens nor an error
@@ -4464,6 +4521,23 @@ public class OidcDeviceAuthTest {
         Field f = OidcDeviceAuth.class.getDeclaredField("expiresAtMillis");
         f.setAccessible(true);
         return f.getLong(auth);
+    }
+
+    private static void readHttpHeaders(InputStream in) throws IOException {
+        int matched = 0;
+        while (matched < 4) {
+            int b = in.read();
+            if (b < 0) {
+                throw new IOException("EOF reading HTTP request headers");
+            }
+            if ((matched == 0 || matched == 2) && b == '\r') {
+                matched++;
+            } else if ((matched == 1 || matched == 3) && b == '\n') {
+                matched++;
+            } else {
+                matched = b == '\r' ? 1 : 0;
+            }
+        }
     }
 
     // isEndpointUnderIssuerPath is a private static security check (it scopes a /settings-advertised endpoint

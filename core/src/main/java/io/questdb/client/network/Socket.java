@@ -56,6 +56,15 @@ public interface Socket extends QuietCloseable {
     boolean isClosed();
 
     /**
+     * Checks whether the remote peer has closed or broken this socket.
+     *
+     * @return true if the socket is closed or the peer closed the connection.
+     */
+    default boolean isPeerClosed() {
+        return isClosed();
+    }
+
+    /**
      * Sets the file descriptor associated with the socket.
      * The socket owns the fd after this call.
      *

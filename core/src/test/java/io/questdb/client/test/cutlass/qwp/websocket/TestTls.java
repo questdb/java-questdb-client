@@ -26,11 +26,15 @@ package io.questdb.client.test.cutlass.qwp.websocket;
 
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLEngineResult;
 import javax.net.ssl.SSLServerSocketFactory;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -44,16 +48,117 @@ import java.util.concurrent.TimeUnit;
  */
 public final class TestTls {
     private static final char[] PASSWORD = "test-only".toCharArray();
-    private static SSLServerSocketFactory factory;
+    private static SSLContext sslContext;
 
     private TestTls() {
     }
 
-    public static synchronized SSLServerSocketFactory serverSocketFactory() throws IOException {
-        if (factory == null) {
-            factory = create();
+    public static synchronized SSLContext serverSslContext() throws IOException {
+        if (sslContext == null) {
+            sslContext = create();
         }
-        return factory;
+        return sslContext;
+    }
+
+    public static synchronized SSLServerSocketFactory serverSocketFactory() throws IOException {
+        return serverSslContext().getServerSocketFactory();
+    }
+
+    public static void runServerHandshake(
+            SSLEngine engine,
+            InputStream in,
+            OutputStream out,
+            ByteBuffer netIn,
+            ByteBuffer appIn,
+            ByteBuffer netOut
+    ) throws IOException {
+        runServerHandshake(engine, in, out, netIn, appIn, netOut, null);
+    }
+
+    public static void runServerHandshake(
+            SSLEngine engine,
+            InputStream in,
+            OutputStream out,
+            ByteBuffer netIn,
+            ByteBuffer appIn,
+            ByteBuffer netOut,
+            byte[] coalescedAppData
+    ) throws IOException {
+        engine.beginHandshake();
+        netIn.clear();
+        netIn.flip();
+        byte[] tmp = new byte[16 * 1024];
+        SSLEngineResult.HandshakeStatus hs = engine.getHandshakeStatus();
+        while (hs != SSLEngineResult.HandshakeStatus.FINISHED
+                && hs != SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING) {
+            switch (hs) {
+                case NEED_TASK:
+                    Runnable task;
+                    while ((task = engine.getDelegatedTask()) != null) {
+                        task.run();
+                    }
+                    hs = engine.getHandshakeStatus();
+                    break;
+                case NEED_WRAP:
+                    netOut.clear();
+                    SSLEngineResult wrapRes = engine.wrap(ByteBuffer.allocate(0), netOut);
+                    hs = wrapRes.getHandshakeStatus();
+                    if (coalescedAppData != null
+                            && (hs == SSLEngineResult.HandshakeStatus.FINISHED
+                            || hs == SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING)) {
+                        engine.wrap(ByteBuffer.wrap(coalescedAppData), netOut);
+                    }
+                    netOut.flip();
+                    if (netOut.hasRemaining()) {
+                        byte[] bytes = new byte[netOut.remaining()];
+                        netOut.get(bytes);
+                        out.write(bytes);
+                        out.flush();
+                    }
+                    break;
+                case NEED_UNWRAP:
+                    appIn.clear();
+                    SSLEngineResult unwrapRes = engine.unwrap(netIn, appIn);
+                    hs = unwrapRes.getHandshakeStatus();
+                    if (unwrapRes.getStatus() == SSLEngineResult.Status.BUFFER_UNDERFLOW) {
+                        netIn.compact();
+                        int n = in.read(tmp, 0, Math.min(tmp.length, netIn.remaining()));
+                        if (n < 0) {
+                            throw new IOException("EOF during server handshake");
+                        }
+                        netIn.put(tmp, 0, n);
+                        netIn.flip();
+                    }
+                    break;
+                default:
+                    throw new IllegalStateException("unexpected handshake status: " + hs);
+            }
+        }
+    }
+
+    public static byte[] wrapCloseNotify(SSLEngine engine, ByteBuffer netOut) throws IOException {
+        engine.closeOutbound();
+        netOut.clear();
+        engine.wrap(ByteBuffer.allocate(0), netOut);
+        netOut.flip();
+        byte[] alert = new byte[netOut.remaining()];
+        netOut.get(alert);
+        return alert;
+    }
+
+    public static byte[] wrapToBytes(SSLEngine engine, byte[] plaintext, ByteBuffer netOut) throws IOException {
+        netOut.clear();
+        ByteBuffer src = ByteBuffer.wrap(plaintext);
+        while (src.hasRemaining()) {
+            SSLEngineResult res = engine.wrap(src, netOut);
+            if (res.getStatus() != SSLEngineResult.Status.OK) {
+                throw new IOException("unexpected wrap status: " + res.getStatus());
+            }
+        }
+        netOut.flip();
+        byte[] out = new byte[netOut.remaining()];
+        netOut.get(out);
+        return out;
     }
 
     static void waitForKeytool(Process process, Path output, long timeout, TimeUnit unit) throws IOException {
@@ -85,7 +190,7 @@ public final class TestTls {
         }
     }
 
-    private static SSLServerSocketFactory create() throws IOException {
+    private static SSLContext create() throws IOException {
         File keystore = File.createTempFile("qdb-test-server", ".p12");
         if (!keystore.delete()) {
             throw new IOException("could not prepare " + keystore);
@@ -119,7 +224,7 @@ public final class TestTls {
             kmf.init(ks, PASSWORD);
             SSLContext context = SSLContext.getInstance("TLS");
             context.init(kmf.getKeyManagers(), null, null);
-            return context.getServerSocketFactory();
+            return context;
         } catch (IOException e) {
             throw e;
         } catch (Exception e) {

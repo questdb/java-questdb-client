@@ -49,6 +49,39 @@ public class HttpKeywords {
                 && (tok.byteAt(4) | 32) == 'e';
     }
 
+    public static boolean isConnectionClose(@Nullable Utf8Sequence value) {
+        if (value == null) {
+            return false;
+        }
+        final int len = value.size();
+        int i = 0;
+        while (i < len) {
+            while (i < len && isOws(value.byteAt(i))) {
+                i++;
+            }
+            int start = i;
+            while (i < len && value.byteAt(i) != ',') {
+                i++;
+            }
+            int end = i;
+            while (end > start && isOws(value.byteAt(end - 1))) {
+                end--;
+            }
+            if (end - start == 5
+                    && (value.byteAt(start) | 32) == 'c'
+                    && (value.byteAt(start + 1) | 32) == 'l'
+                    && (value.byteAt(start + 2) | 32) == 'o'
+                    && (value.byteAt(start + 3) | 32) == 's'
+                    && (value.byteAt(start + 4) | 32) == 'e') {
+                return true;
+            }
+            if (i < len && value.byteAt(i) == ',') {
+                i++;
+            }
+        }
+        return false;
+    }
+
     public static boolean isGET(@Nullable Utf8Sequence tok) {
         return tok != null && tok.size() == 3
                 && (tok.byteAt(0)) == 'G'
@@ -83,6 +116,10 @@ public class HttpKeywords {
                 && (tok.byteAt(0)) == 'P'
                 && (tok.byteAt(1)) == 'U'
                 && (tok.byteAt(2)) == 'T';
+    }
+
+    private static boolean isOws(byte b) {
+        return b == ' ' || b == '\t';
     }
 
 }
