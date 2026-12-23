@@ -4571,12 +4571,12 @@ public class QwpWebSocketSender implements Sender {
      * primary.
      * <p>
      * Background (drainer) connects: during an outage a drainer is routinely
-     * parked inside a blocking native connect. close() breaks it, but a stop
-     * that lands just before the connect starts can miss it. The drainer pool
-     * then abandons the drainer (~3s into sender.close()), which holds its
-     * buffers and the slot lock until the OS deadline resolves the connect. A
-     * finite background deadline bounds that window to seconds. Exposed for
-     * unit tests.
+     * parked inside a blocking native connect. close() breaks it, but cannot
+     * break the host name lookup before it. The drainer pool then abandons the
+     * drainer (~3s into sender.close()), and the connect that follows the
+     * lookup holds the drainer's buffers and the slot lock until the OS
+     * deadline resolves it. A finite background deadline bounds that window to
+     * seconds. Exposed for unit tests.
      */
     @TestOnly
     public static int effectiveConnectTimeoutMs(boolean isBounded, int configuredMs) {
@@ -4863,6 +4863,10 @@ public class QwpWebSocketSender implements Sender {
                     }
 
                     newClient.connect(host, port);
+                    if (cancellation != null && cancellation.isCancelled()) {
+                        // Cancelled before the client had a connection to break.
+                        throw new LineSenderException(ctx.abortMessage());
+                    }
                     if (attempt.isCancelled()) {
                         throw new QwpManagedDiscoveryUnavailableException(
                                 QwpManagedDiscoveryUnavailableException.Reason.CANCELLED,
@@ -5230,6 +5234,10 @@ public class QwpWebSocketSender implements Sender {
                     }
                 }
                 newClient.connect(ep.host, ep.port);
+                if (cancellation != null && cancellation.isCancelled()) {
+                    // Cancelled before the client had a connection to break.
+                    throw new LineSenderException(ctx.abortMessage());
+                }
                 int upgradeTimeoutMs = (int) Math.min(authTimeoutMs, Integer.MAX_VALUE);
                 // Present the header resolved once above for this handshake. On a failover to a later endpoint
                 // the same round's token is reused (a token is cluster-wide), so the provider is queried once

@@ -44,6 +44,7 @@ import io.questdb.client.cutlass.qwp.client.managed.ManagedGrantRef;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedIncarnation;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedIntentRef;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedScope;
+import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainer;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorWebSocketSendLoop;
 import io.questdb.client.network.PlainSocketFactory;
@@ -1017,6 +1018,35 @@ public class QwpManagedSenderTest {
         }
     }
 
+    @Test
+    public void testStopBeforeTheConnectionExistsEndsTheConnectOfADrainer() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final StubDiscoveryClient discovery = new StubDiscoveryClient(new AtomicReference<ManagedDiscoveryClient.LookupResult>(
+                    ManagedDiscoveryClient.LookupResult.active(bindingAt(NODE_A, 1L, "wss://127.0.0.1:9443"), cursorAt(10L))));
+            try (QwpWebSocketSender managed = QwpWebSocketSender.createManagedForTesting(discovery, 5_000L);
+                 QwpWebSocketSender fixed = QwpWebSocketSender.createForTesting("127.0.0.1", 9443)) {
+                for (QwpWebSocketSender sender : new QwpWebSocketSender[]{managed, fixed}) {
+                    final CountDownLatch inUpgrade = new CountDownLatch(1);
+                    final RecordingManagedClient client = new RecordingManagedClient(inUpgrade, false, null);
+                    sender.setClientFactoryOverride(() -> client);
+                    final BackgroundDrainer[] ref = new BackgroundDrainer[1];
+                    ref[0] = new BackgroundDrainer(
+                            "no-slot", 16_384L, 1L << 20, sender.newBackgroundReconnectFactory(() -> ref[0].isStopRequested()),
+                            60_000L, 1L, 1L, DurableAckTiers.NONE, 0L);
+                    client.onConnect = ref[0]::requestStop;
+                    try {
+                        Assert.assertNull(ref[0].connectWithDurableAckRetry());
+                    } finally {
+                        client.close();
+                    }
+                    Assert.assertEquals(BackgroundDrainer.DrainOutcome.STOPPED, ref[0].outcome());
+                    Assert.assertEquals("127.0.0.1", client.connectedHost);
+                    Assert.assertEquals("a stopped drainer must not wait for an upgrade", 1, inUpgrade.getCount());
+                }
+            }
+        });
+    }
+
     private static void assertBuildFails(
             String config,
             Sender.SchemaMode schemaMode,
@@ -1225,6 +1255,7 @@ public class QwpManagedSenderTest {
         private volatile int connectedPort;
         private volatile boolean isDurableAckConfirmed = true;
         private volatile boolean isSchemaRequested;
+        private volatile Runnable onConnect;
         private volatile int rejectStatusCode;
 
         private RecordingManagedClient(
@@ -1255,6 +1286,10 @@ public class QwpManagedSenderTest {
         public void connect(CharSequence host, int port) {
             this.connectedHost = host.toString();
             this.connectedPort = port;
+            Runnable hook = onConnect;
+            if (hook != null) {
+                hook.run();
+            }
         }
 
         @Override
