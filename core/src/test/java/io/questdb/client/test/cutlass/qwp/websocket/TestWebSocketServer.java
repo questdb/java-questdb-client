@@ -73,6 +73,9 @@ public class TestWebSocketServer implements Closeable {
     // ("" when absent), in arrival order. Tests poll this to assert the exact request token
     // the client sent for a configured tier set ("true", "local", "local,replicated", ...).
     private final BlockingQueue<String> capturedDurableAckRequests = new LinkedBlockingQueue<>();
+    // X-QWP-Max-Version header value captured from each well-formed upgrade request ("" when absent), in
+    // arrival order.
+    private final BlockingQueue<String> capturedMaxVersionRequests = new LinkedBlockingQueue<>();
     // X-QWP-Owned-By header value captured from each well-formed upgrade request ("" when absent), in
     // arrival order.
     private final BlockingQueue<String> capturedOwnedByRequests = new LinkedBlockingQueue<>();
@@ -156,6 +159,11 @@ public class TestWebSocketServer implements Closeable {
     // builds. Lets a test force the delta-dictionary catch-up to split across
     // several frames. Live-updatable via setAdvertisedMaxBatchSize().
     private volatile int advertisedMaxBatchSize;
+    // When > 0, 101 upgrade responses name this as the negotiated version in
+    // X-QWP-Version, and SERVER_INFO frames carry it in their header, as a real
+    // server does. 0 omits the header, which a client reads as version 1.
+    // Live-updatable via setAdvertisedQwpVersion().
+    private volatile int advertisedQwpVersion;
     private volatile boolean advertiseSchema;
     private final AtomicInteger schemaRequestCount = new AtomicInteger();
     // When true, 101 upgrade responses omit the X-QWP-Owned-By echo -- simulating a server that does not
@@ -388,6 +396,16 @@ public class TestWebSocketServer implements Closeable {
     }
 
     /**
+     * Names {@code version} as the negotiated QWP version on subsequent
+     * handshakes (live update): the 101 carries {@code X-QWP-Version: <version>}
+     * and the {@code SERVER_INFO} frame carries the version in its header. Pass
+     * {@code 0} to omit the header, which clients read as version 1.
+     */
+    public void setAdvertisedQwpVersion(int version) {
+        this.advertisedQwpVersion = version;
+    }
+
+    /**
      * Replaces the advertised role for subsequent handshakes (live update).
      */
     public void setAdvertisedRole(String role) {
@@ -435,6 +453,14 @@ public class TestWebSocketServer implements Closeable {
      */
     public String pollDurableAckRequest(long timeout, TimeUnit unit) throws InterruptedException {
         return capturedDurableAckRequests.poll(timeout, unit);
+    }
+
+    /**
+     * Blocks up to {@code timeout} for the next captured X-QWP-Max-Version header value ("" when the
+     * upgrade request carried none). Values arrive in handshake order, one per well-formed upgrade request.
+     */
+    public String pollMaxVersionRequest(long timeout, TimeUnit unit) throws InterruptedException {
+        return capturedMaxVersionRequests.poll(timeout, unit);
     }
 
     /**
@@ -529,13 +555,13 @@ public class TestWebSocketServer implements Closeable {
         this.capabilities = capabilities;
     }
 
-    private static byte[] buildServerInfoFrame(byte role, int capabilities) {
+    private static byte[] buildServerInfoFrame(int version, byte role, int capabilities) {
         byte[] clusterId = "questdb".getBytes(StandardCharsets.UTF_8);
         byte[] nodeId = "test-node".getBytes(StandardCharsets.UTF_8);
         int bodyLen = 1 + 1 + 8 + 4 + 8 + 2 + clusterId.length + 2 + nodeId.length;
         ByteBuffer bb = ByteBuffer.allocate(12 + bodyLen).order(ByteOrder.LITTLE_ENDIAN);
         bb.put((byte) 'Q').put((byte) 'W').put((byte) 'P').put((byte) '1');
-        bb.put((byte) 1);       // version
+        bb.put((byte) version);
         bb.put((byte) 0);       // flags
         bb.putShort((short) 0); // table_count (unused for control frames)
         bb.putInt(bodyLen);     // payload_length
@@ -647,6 +673,9 @@ public class TestWebSocketServer implements Closeable {
         private InputStream in;
         private boolean isClosed;
         private OutputStream out;
+        // QWP version the handshake named, which every frame of the connection
+        // carries in its header.
+        private int qwpVersion = 1;
         private Thread readThread;
         // Request path from the WebSocket upgrade GET line (e.g. /write/v4,
         // /read/v1). Captured during the handshake so the post-upgrade logic can
@@ -722,6 +751,14 @@ public class TestWebSocketServer implements Closeable {
                     return;
                 }
             }
+        }
+
+        /**
+         * QWP version the handshake named, 1 when it named none. Read it on the
+         * connection's thread, from a {@link WebSocketServerHandler} callback.
+         */
+        public int getQwpVersion() {
+            return qwpVersion;
         }
 
         public synchronized void sendBinary(byte[] data) throws IOException {
@@ -920,6 +957,7 @@ public class TestWebSocketServer implements Closeable {
             String key = null;
             String authorization = "";
             String durableAckRequest = "";
+            String maxVersionRequest = "";
             String ownedByRequest = "";
             String[] lines = request.toString().split("\r\n");
             if (lines.length > 0) {
@@ -937,6 +975,8 @@ public class TestWebSocketServer implements Closeable {
                     authorization = line.substring("authorization:".length()).trim();
                 } else if (lower.startsWith("x-qwp-request-durable-ack:")) {
                     durableAckRequest = line.substring("x-qwp-request-durable-ack:".length()).trim();
+                } else if (lower.startsWith("x-qwp-max-version:")) {
+                    maxVersionRequest = line.substring("x-qwp-max-version:".length()).trim();
                 } else if (lower.startsWith("x-qwp-owned-by:")) {
                     ownedByRequest = line.substring("x-qwp-owned-by:".length()).trim();
                 }
@@ -948,6 +988,7 @@ public class TestWebSocketServer implements Closeable {
             upgradeRequestCount.incrementAndGet();
             capturedAuthHeaders.add(authorization);
             capturedDurableAckRequests.add(durableAckRequest);
+            capturedMaxVersionRequests.add(maxVersionRequest);
             if (request.toString().toLowerCase(java.util.Locale.ROOT)
                     .contains("x-qwp-request-schema: true\r\n")) {
                 schemaRequestCount.incrementAndGet();
@@ -1037,6 +1078,11 @@ public class TestWebSocketServer implements Closeable {
             int maxBatch = advertisedMaxBatchSize;
             if (maxBatch > 0) {
                 sb.append("X-QWP-Max-Batch-Size: ").append(maxBatch).append("\r\n");
+            }
+            int version = advertisedQwpVersion;
+            if (version > 0) {
+                sb.append("X-QWP-Version: ").append(version).append("\r\n");
+                qwpVersion = version;
             }
             if (!ownedByRequest.isEmpty() && !isOwnedByEchoSuppressed) {
                 String echo = ownedByEchoValue;
@@ -1140,7 +1186,7 @@ public class TestWebSocketServer implements Closeable {
                             if (hook != null) {
                                 hook.run();
                             }
-                            sendBinary(buildServerInfoFrame(roleByte(advertisedRole), capabilities));
+                            sendBinary(buildServerInfoFrame(qwpVersion, roleByte(advertisedRole), capabilities));
                         }
 
                         byte[] readBuf = new byte[8192];

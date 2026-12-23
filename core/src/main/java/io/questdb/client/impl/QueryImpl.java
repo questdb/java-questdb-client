@@ -91,6 +91,7 @@ final class QueryImpl {
     private volatile boolean done = true;
     private volatile String resultMessage;
     private volatile int resultPosition = QwpEgressMsgKind.NO_ERROR_POSITION;
+    private volatile byte resultSource = QwpEgressMsgKind.ERROR_SOURCE_SQL;
     private volatile byte resultStatus;
     // Counts submit() calls. Written under doneLock; volatile so runOn() can read
     // it without the lock. Lets runOn() tell its own submission from a later one,
@@ -300,6 +301,7 @@ final class QueryImpl {
             resultStatus = 0;
             resultMessage = null;
             resultPosition = QwpEgressMsgKind.NO_ERROR_POSITION;
+            resultSource = QwpEgressMsgKind.ERROR_SOURCE_SQL;
             unexpectedError = null;
         } finally {
             doneLock.unlock();
@@ -378,10 +380,10 @@ final class QueryImpl {
     }
 
     private void signalDone(byte status, String message, Throwable unexpected) {
-        signalDone(status, message, QwpEgressMsgKind.NO_ERROR_POSITION, unexpected);
+        signalDone(status, message, QwpEgressMsgKind.NO_ERROR_POSITION, QwpEgressMsgKind.ERROR_SOURCE_SQL, unexpected);
     }
 
-    private void signalDone(byte status, String message, int position, Throwable unexpected) {
+    private void signalDone(byte status, String message, int position, byte errorSource, Throwable unexpected) {
         doneLock.lock();
         try {
             if (done) {
@@ -390,6 +392,7 @@ final class QueryImpl {
             this.resultStatus = status;
             this.resultMessage = message;
             this.resultPosition = position;
+            this.resultSource = errorSource;
             this.unexpectedError = unexpected;
             this.done = true;
             doneCondition.signalAll();
@@ -427,7 +430,7 @@ final class QueryImpl {
             throw new QueryException(resultStatus, resultMessage, unexpected);
         }
         if (resultStatus != 0) {
-            throw new QueryException(resultStatus, resultMessage, resultPosition);
+            throw new QueryException(resultStatus, resultMessage, resultPosition, resultSource);
         }
     }
 
@@ -451,6 +454,7 @@ final class QueryImpl {
         resultStatus = 0;
         resultMessage = null;
         resultPosition = QwpEgressMsgKind.NO_ERROR_POSITION;
+        resultSource = QwpEgressMsgKind.ERROR_SOURCE_SQL;
         unexpectedError = null;
         done = true;
     }
@@ -539,7 +543,16 @@ final class QueryImpl {
             try {
                 userHandler.onError(requestId, status, message, position);
             } finally {
-                signalDone(status, message, position, null);
+                signalDone(status, message, position, QwpEgressMsgKind.ERROR_SOURCE_SQL, null);
+            }
+        }
+
+        @Override
+        public void onError(long requestId, byte status, String message, int position, byte errorSource) {
+            try {
+                userHandler.onError(requestId, status, message, position, errorSource);
+            } finally {
+                signalDone(status, message, position, errorSource, null);
             }
         }
 
