@@ -744,11 +744,13 @@ public class QwpManagedSenderTest {
             final StubDiscoveryClient discovery = new StubDiscoveryClient(new AtomicReference<ManagedDiscoveryClient.LookupResult>(
                     ManagedDiscoveryClient.LookupResult.unavailable("request_cancelled")));
             final CountDownLatch inLookup = new CountDownLatch(1);
+            final AtomicBoolean isInterrupted = new AtomicBoolean();
             discovery.onLookup = () -> {
                 inLookup.countDown();
                 try {
                     new CountDownLatch(1).await(10, TimeUnit.SECONDS);
                 } catch (InterruptedException e) {
+                    isInterrupted.set(true);
                     Thread.currentThread().interrupt();
                 }
             };
@@ -762,6 +764,7 @@ public class QwpManagedSenderTest {
             } finally {
                 sender.close();
             }
+            Assert.assertTrue("close() must interrupt the lookup", isInterrupted.get());
             assertCalls(discovery, "watch closed");
         });
     }

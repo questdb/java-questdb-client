@@ -50,14 +50,14 @@ import java.util.concurrent.atomic.AtomicLong;
  * Closing the pool uses a split stop policy: drainers that never started
  * draining (still inside their connect-retry loop — e.g. the cluster is
  * unreachable) are stop-signaled immediately, because no grace window can
- * help them finish; drainers actively replaying frames get a graceful
- * window to reach {@code acked >= target} before being signaled. Drainers
- * that don't exit in time (typically parked in a blocking native connect
- * that neither unpark nor interrupt cancels) are left to finish on their
- * own — the pool's underlying executor uses daemon threads so they don't
- * block JVM exit. A drainer cut down mid-drain exits STOPPED with its
- * unacked rows still in SF — re-adopted by the next orphan scan, never
- * dropped.
+ * help them finish, and the signal breaks a connect that blocks; drainers
+ * actively replaying frames get a graceful window to reach
+ * {@code acked >= target} before being signaled. Drainers that don't exit in
+ * time (typically parked in a host name lookup, which nothing cancels) are
+ * left to finish on their own — the pool's underlying executor uses daemon
+ * threads so they don't block JVM exit. A drainer cut down mid-drain exits
+ * STOPPED with its unacked rows still in SF — re-adopted by the next orphan
+ * scan, never dropped.
  * <p>
  * An interrupt that lands <i>during</i> the graceful window ends it: every
  * active drainer is stop-signaled immediately, then the executor is shut
@@ -168,11 +168,11 @@ public final class BackgroundDrainerPool implements QuietCloseable {
         // first poll, so `< 0` discriminates "never connected/started
         // draining" from "actively draining"; the moments-wide race with a
         // just-connected drainer is benign — it exits as STOPPED and the
-        // slot is re-adopted by the next scan. A drainer parked inside a
-        // blocking native connect ignores the stop until its background
-        // connect deadline resolves; that one still burns the full grace +
-        // stop windows below and is then abandoned to exit on its own
-        // (daemon thread).
+        // slot is re-adopted by the next scan. The stop also breaks a
+        // coordinator lookup, a credential pull or a native connect that
+        // blocks. Only a drainer parked in a host name lookup ignores it;
+        // that one still burns the full grace + stop windows below and is
+        // then abandoned to exit on its own (daemon thread).
         for (BackgroundDrainer d : active) {
             if (d.outcome() == BackgroundDrainer.DrainOutcome.PENDING && d.getAckedFsn() < 0) {
                 d.requestStop();

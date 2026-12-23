@@ -1046,7 +1046,12 @@ public class CoordinatorDiscoveryClientMtlsTest {
     @Test
     public void testDelayedWatchClosedInTimeConnectsNowhere() throws Exception {
         final AtomicInteger connections = new AtomicInteger();
-        try (MockDiscoveryServer server = new MockDiscoveryServer(serverMtlsContext, true, new RecordingHandler()) {
+        final RecordingHandler handler = new RecordingHandler();
+        try (MockDiscoveryServer server = new MockDiscoveryServer(serverMtlsContext, true, session -> {
+            handler.handle(session);
+            // The watch comes back when the coordinator hangs up.
+            awaitQuietly(new CountDownLatch(1));
+        }) {
             @Override
             protected void beforeHandshake(SSLSocket sock) {
                 connections.incrementAndGet();
@@ -2090,12 +2095,13 @@ public class CoordinatorDiscoveryClientMtlsTest {
             Assert.assertTrue(client.lookupFresh(60_000L).isUnavailable());
             Assert.assertEquals(Arrays.asList(20_000, 30_000, 60_000), timeouts);
 
-            // The first and the last are busy at first, and only they get a share of the next attempt.
+            // The first and the last are busy at first. The first keeps a share while the second is asked, and only
+            // the two get one of the next attempt.
             timeouts.clear();
             sockets.set(0);
             realPorts.set(":" + busy1.port() + ":" + busy2.port());
             Assert.assertTrue(client.lookupFresh(60_000L).isUnavailable());
-            Assert.assertEquals(Arrays.asList(30_000, 30_000, 60_000), timeouts);
+            Assert.assertEquals(Arrays.asList(20_000, 30_000, 60_000), timeouts);
             Assert.assertEquals(5, sockets.get());
         }
     }
@@ -2815,6 +2821,23 @@ public class CoordinatorDiscoveryClientMtlsTest {
      * The coordinator can echo a configured value where a code belongs.
      */
     @Test
+    public void testSilentCoordinatorLeavesTimeToAskABusyOneAgain() throws Exception {
+        final ManagedBinding binding = bindingFor(NODE_A, 1L, 1L, 9443);
+        final String activeReply = lookupReplyJson("$ID", "active", cursor(1L, 5L), binding, "none");
+        try (ScriptedCoordinator busyOnce = new ScriptedCoordinator(serverMtlsContext, httpStatus(429), activeReply);
+             ScriptedCoordinator follower = new ScriptedCoordinator(serverMtlsContext, unavailableReply("authority_unavailable"));
+             ListeningPort silent = new ListeningPort();
+             CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(
+                     busyOnce.address(), follower.address(), silent.address()))) {
+            ManagedDiscoveryClient.LookupResult res = client.lookupFresh(5_000L);
+            Assert.assertTrue("got " + res, res.isActive());
+            Assert.assertEquals(binding, res.binding());
+            Assert.assertEquals(2, busyOnce.asks.get());
+            Assert.assertEquals(1, follower.asks.get());
+        }
+    }
+
+    @Test
     public void testTextInPlaceOfACodeIsNotShown() throws Exception {
         final QwpManagedDiscoveryUnavailableException.Reason failed = QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED;
         final QwpManagedDiscoveryUnavailableException.Reason refused = QwpManagedDiscoveryUnavailableException.Reason.REFUSED;
@@ -3403,6 +3426,33 @@ public class CoordinatorDiscoveryClientMtlsTest {
              ManagedDiscoveryClient.WatchHandle ignored = client.watch(null, listener)) {
             Assert.assertEquals("resnapshot capacity_exhausted", listener.events.poll(10, TimeUnit.SECONDS));
             Assert.assertEquals("5 ACTIVE wss://127.0.0.1:9443", listener.events.poll(10, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    public void testWatchOfAConnectLeavesASilentCoordinatorSooner() throws Exception {
+        final BlockingQueue<Integer> timeouts = new LinkedBlockingQueue<>();
+        SSLContext context = new ScriptedSslContext((tcp, host, port, autoClose) ->
+                new FailingSslSocket(tcp, new SocketTimeoutException("Read timed out")) {
+                    @Override
+                    public void setSoTimeout(int timeout) {
+                        timeouts.add(timeout);
+                    }
+                });
+        // The attach delay and the time that each coordinator gets.
+        for (long[] row : new long[][]{{0L, 10_000L}, {1L, 2_000L}}) {
+            timeouts.clear();
+            try (ListeningPort first = new ListeningPort();
+                 ListeningPort second = new ListeningPort();
+                 CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                         configOf(context, first.address(), second.address()), new ManualClock());
+                 ManagedDiscoveryClient.WatchHandle ignored = client.watch(null, new RecordingWatchListener(), row[0])) {
+                for (int i = 0; i < 2; i++) {
+                    Integer timeout = timeouts.poll(10, TimeUnit.SECONDS);
+                    Assert.assertNotNull("delay " + row[0], timeout);
+                    Assert.assertEquals("delay " + row[0], row[1], timeout.longValue());
+                }
+            }
         }
     }
 

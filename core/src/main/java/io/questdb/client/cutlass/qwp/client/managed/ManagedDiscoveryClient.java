@@ -92,8 +92,9 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
 
     /**
      * Attaches the same watch for a single connect, which usually ends sooner than a watch is of use: it opens no
-     * connection in the first {@code attachDelayMillis}, and closing it does not wait for a callback that runs.
-     * A client that does not override this method attaches at once.
+     * connection in the first {@code attachDelayMillis}, it leaves a coordinator that does not answer for the next
+     * one sooner, and closing it does not wait for a callback that runs. A client that does not override this method
+     * attaches at once.
      */
     default WatchHandle watch(ManagedCursor afterCursor, WatchListener listener, long attachDelayMillis) {
         return watch(afterCursor, listener);

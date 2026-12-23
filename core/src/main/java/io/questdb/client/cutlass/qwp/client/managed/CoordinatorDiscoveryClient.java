@@ -96,6 +96,8 @@ import java.util.function.LongSupplier;
  */
 public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient {
 
+    // The watch of a connect must get past silent coordinators well before the connect times out.
+    private static final long CONNECT_WATCH_ATTACH_TIMEOUT_MILLIS = 2_000L;
     private static final Logger LOG = LoggerFactory.getLogger(CoordinatorDiscoveryClient.class);
     // Stands for a code whose text is not shown.
     private static final String MALFORMED_CODE = "malformed_code";
@@ -109,6 +111,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     private static final int OPCODE_PONG = 0xA;
     private static final int OPCODE_TEXT = 0x1;
     private static final long TLS_RELOAD_WARN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5);
+    private static final long WATCH_ATTACH_TIMEOUT_MILLIS = 10_000L;
     private static final String WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
     // The TCP sockets below TLS: closing one ends the dial and the handshake at once with every TLS provider.
@@ -245,7 +248,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             }
             // Clients that start together are refused together, the jitter spreads out their next attempts.
             long pauseMs = backoffMs / 2L + ThreadLocalRandom.current().nextLong(backoffMs);
-            if (countToAsk(failures, 0) == 0 || remainingMillis(deadlineNanos) <= pauseMs) {
+            if (countToAsk(failures) == 0 || remainingMillis(deadlineNanos) <= pauseMs) {
                 return combineFailures(Arrays.asList(failures));
             }
             try {
@@ -335,10 +338,10 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         return payload.length < 2 ? "" : " (close code " + (((payload[0] & 0xFF) << 8) | (payload[1] & 0xFF)) + ')';
     }
 
-    private static int countToAsk(LookupResult[] failures, int from) {
+    private static int countToAsk(LookupResult[] failures) {
         int count = 0;
-        for (int i = from; i < failures.length; i++) {
-            if (isToAsk(failures[i])) {
+        for (LookupResult failure : failures) {
+            if (isToAsk(failure)) {
                 count++;
             }
         }
@@ -637,8 +640,9 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 continue;
             }
             // Slice remaining budget fairly across the endpoints still to ask so a dead voter
-            // cannot consume the entire lookup budget before healthy peers are tried.
-            int remainingEndpoints = countToAsk(failures, i);
+            // cannot consume the entire lookup budget before healthy peers are tried. A busy one that
+            // was asked before keeps its slice too: it is asked again after the last endpoint.
+            int remainingEndpoints = countToAsk(failures);
             long sliceMs = Math.max(1L, remainingMs / remainingEndpoints);
             long attemptDeadlineNanos = nanoClock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(sliceMs);
 
@@ -1864,6 +1868,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     return;
                 }
             }
+            long attachTimeoutMs = attachDelayMillis > 0L ? CONNECT_WATCH_ATTACH_TIMEOUT_MILLIS : WATCH_ATTACH_TIMEOUT_MILLIS;
             ManagedCursor resumeCursor = afterCursor;
             int epIdx = 0;
             long backoffMs = 50L;
@@ -1874,7 +1879,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 epIdx++;
                 DiscoveryWsConnection conn = null;
                 try {
-                    long attachDeadline = nanoClock.getAsLong() + TimeUnit.SECONDS.toNanos(10L);
+                    long attachDeadline = nanoClock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(attachTimeoutMs);
                     conn = connectAndUpgrade(endpoint, attachDeadline, connectingSocket, running, null);
                     activeConn = conn;
                     if (!running.get() || closed.get()) {

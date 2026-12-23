@@ -292,8 +292,8 @@ public class QwpWebSocketSender implements Sender {
     // UNRESOLVED_SCHEMA_BINDING when unresolved, or the pinned QwpSchemaBinding.
     private Object activeSchemaBinding = UNRESOLVED_SCHEMA_BINDING;
     private long authTimeoutMs = DEFAULT_AUTH_TIMEOUT_MS;
-    // Upper bound (ms) on each TCP connect attempt. 0 (default) falls back to
-    // the OS connect timeout. Applied to every WebSocketClient before connect.
+    // Upper bound (ms) on each TCP connect attempt. 0 (default) means not set,
+    // see effectiveConnectTimeoutMs. Applied to every WebSocketClient before connect.
     private int connectTimeoutMs = 0;
     // Double-buffering for async I/O
     private MicrobatchBuffer buffer0;
@@ -2133,11 +2133,11 @@ public class QwpWebSocketSender implements Sender {
      *       never hold anything the foreground waits on (see
      *       {@link #buildAndConnect});</li>
      *   <li>drainer pool: drainers still in their connect-retry phase are
-     *       stop-signaled immediately (exit within ~50ms); drainers actively
-     *       replaying frames get a 2.5s grace window plus a 0.5s stop window
-     *       — worst case ~3s when a drainer sits in a blocking native
-     *       connect (15s background deadline) and must be abandoned to exit
-     *       on its own;</li>
+     *       stop-signaled immediately, which also breaks a connect or a
+     *       coordinator lookup that blocks (exit within ~50ms); drainers
+     *       actively replaying frames get a 2.5s grace window plus a 0.5s
+     *       stop window — worst case ~3s, also when a drainer sits in a host
+     *       name lookup and must be abandoned to exit on its own;</li>
      *   <li>SF manager stop: normally immediate, bounded by 5s when its worker
      *       is stuck in a filesystem operation. On timeout the slot remains
      *       locked rather than being exposed to a stale worker.</li>
@@ -4571,11 +4571,10 @@ public class QwpWebSocketSender implements Sender {
      * primary.
      * <p>
      * Background (drainer) connects: during an outage a drainer is routinely
-     * parked inside a blocking native connect that neither unpark nor
-     * interrupt cancels, so the drainer pool's shutdownNow path (~3s into
-     * sender.close()) reliably lands on the failed-stop protocol -- the
-     * WebSocket client and microbatch buffers are deliberately leaked and
-     * the slot lock is held until the OS deadline resolves the connect. A
+     * parked inside a blocking native connect. close() breaks it, but a stop
+     * that lands just before the connect starts can miss it. The drainer pool
+     * then abandons the drainer (~3s into sender.close()), which holds its
+     * buffers and the slot lock until the OS deadline resolves the connect. A
      * finite background deadline bounds that window to seconds. Exposed for
      * unit tests.
      */

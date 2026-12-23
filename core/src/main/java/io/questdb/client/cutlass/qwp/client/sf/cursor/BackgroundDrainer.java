@@ -230,6 +230,9 @@ public final class BackgroundDrainer implements Runnable {
     private volatile CursorSendEngine engineForTesting;
     @TestOnly
     private Consumer<CursorWebSocketSendLoop> afterAckPollHookForTesting;
+    // Ends a connect of connectWithDurableAckRetry() that blocks; requestStop() cancels it.
+    private final CursorWebSocketSendLoop.ConnectCancellation connectCancellation =
+            new CursorWebSocketSendLoop.ConnectCancellation();
     // Sink for this drainer's SenderError reports. Two feeds: the dataLoss fired
     // when it permanently abandons a slot behind a .failed sentinel, and the
     // non-TERMINAL reports of the drain loop itself -- an unobtainable credential
@@ -387,8 +390,8 @@ public final class BackgroundDrainer implements Runnable {
      * the initial connect, and re-entered from {@link #run()} whenever a
      * mid-drain reconnect sweep hits the same capability gap (each re-entry
      * is a fresh episode -- a successful connect ended the previous one).
-     * The wrapped {@code clientFactory.reconnect()} already walks every
-     * configured endpoint per attempt and only throws
+     * The wrapped {@code clientFactory.reconnect(cancellation)} already walks
+     * every configured endpoint per attempt and only throws
      * {@link QwpDurableAckMismatchException} when none of them advertise
      * durable ack -- i.e. the symptom of a misconfigured cluster or a
      * rolling-upgrade transient. A writable endpoint that answers 101 without
@@ -492,7 +495,15 @@ public final class BackgroundDrainer implements Runnable {
             // to the deadline (which would otherwise busy-loop once past it).
             boolean boundedByBudget = false;
             try {
-                return clientFactory.reconnect();
+                try {
+                    return clientFactory.reconnect(connectCancellation);
+                } catch (Exception e) {
+                    if (stopRequested) {
+                        // The stop breaks the connect, so this failure proves nothing against the slot.
+                        break;
+                    }
+                    throw e;
+                }
             } catch (QwpDurableAckMismatchException | QwpOwnedByMismatchException e) {
                 // Genuine cluster-wide CAPABILITY gap: a server upgraded but does
                 // not advertise durable ack, or it completed the upgrade without
@@ -851,6 +862,12 @@ public final class BackgroundDrainer implements Runnable {
 
     public void requestStop() {
         stopRequested = true;
+        try {
+            connectCancellation.cancel();
+        } catch (RuntimeException e) {
+            // The transport cannot shut down its traffic: the connect runs into its timeout.
+            LOG.debug("drainer slot {}: could not break the connect in flight: {}", slotPath, e.getMessage());
+        }
         // Wake the drainer out of any backoff/poll park immediately so the
         // pool's bounded stop-grace window is spent unwinding (release slot
         // lock, close engine), not sleeping out the remainder of a capped

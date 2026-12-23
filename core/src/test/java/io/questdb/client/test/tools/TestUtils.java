@@ -53,6 +53,8 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.assertNotNull;
 
@@ -160,6 +162,26 @@ public final class TestUtils {
                 throw e;
             }
         }
+    }
+
+    /**
+     * Waits up to 10 s until a thread of the given name runs {@code method}.
+     */
+    public static void awaitThreadIn(String threadName, String method) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadline) {
+            for (Map.Entry<Thread, StackTraceElement[]> thread : Thread.getAllStackTraces().entrySet()) {
+                if (threadName.equals(thread.getKey().getName())) {
+                    for (StackTraceElement frame : thread.getValue()) {
+                        if (method.equals(frame.getMethodName())) {
+                            return;
+                        }
+                    }
+                }
+            }
+            Thread.sleep(5L);
+        }
+        throw new AssertionError(threadName + " never reached " + method + "()");
     }
 
     // Useful for debugging

@@ -44,6 +44,8 @@ import io.questdb.client.cutlass.qwp.client.managed.ManagedGrantRef;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedIncarnation;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedIntentRef;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedScope;
+import io.questdb.client.cutlass.qwp.client.sf.cursor.OrphanScanner;
+import io.questdb.client.std.ObjList;
 import io.questdb.client.test.cutlass.qwp.client.managed.ManagedTestPki.CertAndKey;
 import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
@@ -120,6 +122,27 @@ public class ManagedConnectStringMtlsIntegrationTest {
     public final TemporaryFolder tmp = new TemporaryFolder();
 
     @Test
+    public void testAuthTimeoutEndsAStalledUpgradeWithoutAWatch() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (Cluster cluster = new Cluster(tmp.newFolder("stalled-upgrade").toPath());
+                 TestManagedQwpServer stalled = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t");
+                 TestManagedQwpServer primaryA = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t");
+                 TestManagedQwpServer primaryB = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t")) {
+                cluster.c5.setLimitsPerIdentity(8, 0);
+                stalled.setHandshakeDelayMs(60_000L);
+                cluster.publish(primaryA);
+                try (Sender sender = cluster.senderBuilder(null).authTimeoutMillis(1_500).build()) {
+                    cluster.publish(stalled);
+                    primaryA.disconnectAllClients();
+                    awaitAtLeast("stalled upgrades", 1, stalled::handshakesSeen);
+                    cluster.publish(primaryB);
+                    assertRowDelivered(sender, "t", 10_000L);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testBuilderClosesOnlyDiscoveryClientItCreated() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (Cluster cluster = new Cluster(tmp.newFolder("client-ownership").toPath());
@@ -145,6 +168,64 @@ public class ManagedConnectStringMtlsIntegrationTest {
                     }
                     cluster.c5.setQuorumUnavailable(false);
                     Assert.assertTrue("the caller's client must stay open", supplied.lookupFresh(3_000L).isActive());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCloseStopsADrainerThatLooksUpThePrimary() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            for (boolean isSilent : new boolean[]{false, true}) {
+                String message = isSilent ? "silent coordinator" : "busy coordinator";
+                try (Cluster cluster = new Cluster(tmp.newFolder().toPath());
+                     StalledPrimary silent = new StalledPrimary();
+                     TestManagedQwpServer primary = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t")) {
+                    Path sfDir = cluster.dir.resolve("sf");
+                    // Every session of the identity is refused as busy.
+                    cluster.c5.setLimitsPerIdentity(0, 0);
+                    try (Sender leftover = cluster.senderBuilder(sfDir)
+                            .initialConnectMode(Sender.InitialConnectMode.ASYNC)
+                            .closeFlushTimeoutMillis(0)
+                            .build()) {
+                        leftover.table("t").longColumn("v", 1).at(1_000_000L, ChronoUnit.MICROS);
+                        leftover.flush();
+                    }
+
+                    String connectString = isSilent
+                            ? cluster.connectString().replace(":" + cluster.c5.getPort() + ";", ":" + silent.port() + ";")
+                            : cluster.connectString();
+                    Sender closing = Sender.builder(connectString)
+                            .storeAndForwardDir(sfDir.toString())
+                            .senderId("s2")
+                            .drainOrphans(true)
+                            .initialConnectMode(Sender.InitialConnectMode.ASYNC)
+                            .build();
+                    long elapsedMs;
+                    try {
+                        TestUtils.awaitThreadIn("qdb-orphan-drainer", "lookupFresh");
+                    } finally {
+                        long startNanos = System.nanoTime();
+                        closing.close();
+                        elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                    }
+                    Assert.assertTrue(message + ": close() took " + elapsedMs + " ms", elapsedMs < 1_500L);
+
+                    // The slot is unlocked and its rows are left for the next drainer.
+                    ObjList<String> orphans = OrphanScanner.scan(sfDir.toString(), "s2");
+                    Assert.assertEquals(message, 1, orphans.size());
+                    Assert.assertEquals(message, sfDir.resolve("s1").toString(), orphans.get(0));
+                    cluster.c5.setLimitsPerIdentity(Integer.MAX_VALUE, Integer.MAX_VALUE);
+                    cluster.publish(primary);
+                    try (Sender next = Sender.builder(cluster.connectString())
+                            .storeAndForwardDir(sfDir.toString())
+                            .senderId("s3")
+                            .drainOrphans(true)
+                            .build()) {
+                        awaitAtLeast(message + ", drained slots", 1,
+                                () -> (int) ((QwpWebSocketSender) next).getTotalBackgroundDrainersSucceeded());
+                    }
+                    Assert.assertEquals(message, 1, primary.binaryFramesReceived());
                 }
             }
         });
@@ -185,6 +266,8 @@ public class ManagedConnectStringMtlsIntegrationTest {
                 // Another client of the identity holds the only session until every sender was refused.
                 try (WatchHandle ignored = other.watch(null, new IgnoringWatchListener())) {
                     awaitAtLeast("watches", 1, cluster.c5::activeWatchCount);
+                    // The watch of a slow sender would take the session that its own lookup waits for.
+                    cluster.c5.setLimitsPerIdentity(1, 0);
                     for (int i = 0; i < senders; i++) {
                         built.add(builders.submit(() -> cluster.senderBuilder(null).build()));
                     }
@@ -299,6 +382,30 @@ public class ManagedConnectStringMtlsIntegrationTest {
                     for (Sender sender : senders) {
                         sender.close();
                     }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFailoverSkipsASilentCoordinatorBeforeTheLeader() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (Cluster cluster = new Cluster(tmp.newFolder("silent-first").toPath());
+                 StalledPrimary silentCoordinator = new StalledPrimary();
+                 StalledPrimary stalled = new StalledPrimary();
+                 TestManagedQwpServer primaryA = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t");
+                 TestManagedQwpServer primaryB = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t")) {
+                cluster.publish(primaryA);
+                String connectString = cluster.connectString()
+                        .replace("addr=", "addr=127.0.0.1:" + silentCoordinator.port() + ",");
+                try (Sender sender = Sender.builder(connectString).build()) {
+                    cluster.publish(stalled.port());
+                    primaryA.disconnectAllClients();
+                    awaitAtLeast("stalled connects", 1, stalled::connectionCount);
+
+                    // Only the watch ends the stalled connect before its 15 s are over.
+                    cluster.publish(primaryB);
+                    assertRowDelivered(sender, "t", 6_000L);
                 }
             }
         });

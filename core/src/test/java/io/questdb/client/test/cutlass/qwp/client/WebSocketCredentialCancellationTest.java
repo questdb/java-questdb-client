@@ -182,8 +182,8 @@ public class WebSocketCredentialCancellationTest {
     public void testCloseStopsAnOrphanDrainerBlockedInTheBuiltInCredentialPull() throws Exception {
         assertMemoryLeak(() -> {
             // The orphan drainer's INITIAL connect -- the one it makes before any CursorWebSocketSendLoop
-            // exists, so before the loop's ConnectCancellation is in play. Its lever is a different one:
-            // BackgroundDrainerPool.close() ends its stop grace with executor.shutdownNow(), which
+            // exists, so before the loop's ConnectCancellation is in play. Its lever is one of its own:
+            // BackgroundDrainerPool.close() calls BackgroundDrainer.requestStop(), whose ConnectCancellation
             // interrupts the drainer thread. That interrupt only accomplishes anything if what the thread
             // is blocked in honours it, and a credential pull sat in the token store's uninterruptible
             // waits -- so the drainer sat out the store's whole 30s lock-acquire budget while close() gave

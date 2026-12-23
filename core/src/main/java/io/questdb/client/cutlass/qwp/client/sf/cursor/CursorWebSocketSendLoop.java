@@ -4747,12 +4747,21 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * break the in-flight client's traffic path so a black-holed native
      * connect unwinds and the I/O thread counts down the shutdown latch.
      * <p>
-     * Java 8: two volatiles, no locks. Visibility/ordering:
+     * A {@link BackgroundDrainer} owns one too, for the connects it makes on
+     * its own thread outside a loop. {@link BackgroundDrainer#requestStop()}
+     * cancels it.
+     * <p>
+     * Java 8: volatiles, and this object's monitor for the interrupt and the
+     * cancel action. Visibility/ordering:
      * <ul>
      *   <li>{@code inFlight} is written by the I/O thread (publish/clear) and
      *       read by the owner thread (cancel).</li>
      *   <li>{@code cancelled} is written by the owner thread (cancel) and read
      *       by the I/O thread (the pre-connect guard).</li>
+     *   <li>{@link #cancel()} interrupts the thread and runs the action under
+     *       the monitor that {@link #clearCredentialPull()} and
+     *       {@link #clearCancelAction()} take, so neither reaches the thread
+     *       after the clear: a drainer's thread goes on to other work.</li>
      * </ul>
      * The publish (write inFlight, then read cancelled) / cancel (write
      * cancelled, then read inFlight) handshake covers the close-vs-connect
@@ -4779,11 +4788,11 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         // read by the owner thread (cancel). null when no pull is in flight.
         private volatile Thread credentialPullThread;
 
-        public void clearCancelAction() {
+        public synchronized void clearCancelAction() {
             cancelAction = null;
         }
 
-        public void clearCredentialPull() {
+        public synchronized void clearCredentialPull() {
             credentialPullThread = null;
         }
 
@@ -4864,16 +4873,18 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             //   cancel thread: t.interrupt()                            -> abortInFlightLookup(t)
             // Either cancelAction sees and closes the socket, or the lookup thread
             // observes the interrupt immediately after publishing it.
-            Thread t = credentialPullThread;
-            if (t != null) {
-                t.interrupt();
-            }
-            Runnable action = cancelAction;
-            if (action != null) {
-                try {
-                    action.run();
-                } catch (Throwable ignored) {
-                    // Best-effort abort of in-flight discovery socket.
+            synchronized (this) {
+                Thread t = credentialPullThread;
+                if (t != null) {
+                    t.interrupt();
+                }
+                Runnable action = cancelAction;
+                if (action != null) {
+                    try {
+                        action.run();
+                    } catch (Throwable ignored) {
+                        // Best-effort abort of in-flight discovery socket.
+                    }
                 }
             }
         }

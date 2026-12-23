@@ -1268,7 +1268,8 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         private int bufferCapacity = PARAMETER_NOT_SET_EXPLICITLY;
         private long closeFlushTimeoutMillis = CLOSE_FLUSH_TIMEOUT_NOT_SET;
         // Upper bound (ms) on the TCP connect. PARAMETER_NOT_SET_EXPLICITLY ->
-        // 0 (no application-level connect timeout; OS connect timeout applies).
+        // 0: the OS connect timeout applies, except with managed discovery and
+        // in background drainers, see QwpWebSocketSender.effectiveConnectTimeoutMs.
         private int connectTimeoutMillis = PARAMETER_NOT_SET_EXPLICITLY;
         // Optional user-supplied async connection-event listener. When null,
         // the sender uses DefaultSenderConnectionListener.INSTANCE
@@ -2100,11 +2101,12 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * <p>
          * Close-latency note: {@code close()} stops adopted drainers. A
          * drainer still connecting (e.g. during an outage) is stop-signaled
-         * immediately and exits within ~50ms; a drainer actively replaying
-         * frames is given a ~2.5s grace window to finish, plus a 0.5s stop
-         * window — so {@code close()} may take up to ~3s while orphan
-         * drainers are in flight (and a drainer parked in a blocking native
-         * connect is abandoned to exit on its own daemon thread).
+         * immediately, which also breaks a connect that blocks, and exits
+         * within ~50ms; a drainer actively replaying frames is given a ~2.5s
+         * grace window to finish, plus a 0.5s stop window — so
+         * {@code close()} may take up to ~3s while orphan drainers are in
+         * flight (and a drainer parked in a host name lookup is abandoned to
+         * exit on its own daemon thread).
          * Un-drained slots stay on disk and are re-adopted by the next
          * sender that enables {@code drain_orphans}.
          */
