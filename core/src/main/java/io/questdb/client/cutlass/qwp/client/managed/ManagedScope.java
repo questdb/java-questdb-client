@@ -92,7 +92,7 @@ public final class ManagedScope {
 
     @Override
     public String toString() {
-        return "ManagedScope{authorityId='" + authorityId + "', cluster='" + cluster
-                + "', storageNamespace='" + storageNamespace + "'}";
+        // Without the cluster, which can be any text, also a key given in place of a name.
+        return "ManagedScope{authorityId='" + authorityId + "', storageNamespace='" + storageNamespace + "'}";
     }
 }

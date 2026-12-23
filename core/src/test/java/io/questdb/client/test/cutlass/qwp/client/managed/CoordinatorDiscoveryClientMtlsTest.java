@@ -2589,7 +2589,8 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 Security.insertProviderAt(defective, 1);
                 try {
                     assertUnavailable(client.lookupFresh(60_000L), failed, "authority_unavailable",
-                            failure + "; the TLS files on disk are unusable: java.security.ProviderException" + NO_FALLBACK, eof);
+                            failure + "; the TLS files on disk are unusable: cannot check that the private key in tls_key matches"
+                                    + " the certificate in tls_cert: java.security.ProviderException" + NO_FALLBACK, eof);
                 } finally {
                     Security.removeProvider(defective.getName());
                 }

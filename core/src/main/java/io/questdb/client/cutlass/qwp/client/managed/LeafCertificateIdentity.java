@@ -33,14 +33,21 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Paths;
 import java.security.GeneralSecurityException;
+import java.security.InvalidKeyException;
 import java.security.KeyFactory;
 import java.security.KeyStore;
+import java.security.KeyStoreException;
 import java.security.PrivateKey;
 import java.security.SecureRandom;
 import java.security.Signature;
+import java.security.SignatureException;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
@@ -69,9 +76,9 @@ import java.util.TreeSet;
  *       SANs before any socket is opened. A DNS name may differ in letter case; the identity
  *       is then the certificate's spelling.</li>
  * </ul>
- * A PEM file may hold a private key, also one that should hold only certificates, and the JDK's parse
- * errors can quote its lines. The exceptions here say what is wrong with a file and never quote or
- * attach a JDK parse error.
+ * A PEM file may hold a private key, also one that should hold only certificates, and so may an option that
+ * takes a path or a name. The errors of the JDK and of security providers can quote both. The exceptions here
+ * say what is wrong, do not quote or attach such errors, and show a path only after a file was read through it.
  */
 public final class LeafCertificateIdentity {
 
@@ -170,11 +177,14 @@ public final class LeafCertificateIdentity {
             SSLContext ctx = SSLContext.getInstance("TLSv1.3");
             ctx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), new SecureRandom());
             return ctx;
-        } catch (GeneralSecurityException | IOException e) {
+        } catch (Exception e) {
+            // A key store refuses certificates that do not form a chain.
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.CERT_LOAD_FAILED,
-                    "failed to initialize mTLS SSLContext: " + e.getMessage(),
-                    e
+                    "failed to initialize mTLS SSLContext for TLSv1.3: " + e.getClass().getName()
+                            + (e instanceof KeyStoreException
+                            ? "; tls_cert takes the client certificate first, then the certificate of its issuer, and so on, each one once"
+                            : "")
             );
         }
     }
@@ -232,7 +242,7 @@ public final class LeafCertificateIdentity {
      * Load all X.509 certificates from a PEM file at {@code path}.
      */
     public static List<X509Certificate> loadCertificateChain(String path, String keyName) {
-        byte[] bytes = readFileBytes(path, keyName, ErrorKind.CERT_LOAD_FAILED);
+        byte[] bytes = readFileBytes(path, keyName, ErrorKind.CERT_LOAD_FAILED, false);
         return parsePemCertificates(bytes, path, keyName);
     }
 
@@ -241,7 +251,7 @@ public final class LeafCertificateIdentity {
      * or SEC1 {@code EC PRIVATE KEY}).
      */
     public static PrivateKey loadPrivateKey(String path) {
-        byte[] bytes = readFileBytes(path, "tls_key", ErrorKind.KEY_LOAD_FAILED);
+        byte[] bytes = readFileBytes(path, "tls_key", ErrorKind.KEY_LOAD_FAILED, false);
         return parsePemPrivateKey(bytes, path);
     }
 
@@ -400,7 +410,7 @@ public final class LeafCertificateIdentity {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.IDENTITY_NOT_IN_CERT_SANS,
                     "identity",
-                    "explicit identity '" + explicitIdentity + "' does not match any DNS or URI SAN on leaf certificate"
+                    "the value of identity does not match any DNS or URI SAN on the leaf certificate"
             );
         }
 
@@ -429,10 +439,22 @@ public final class LeafCertificateIdentity {
         return uriSans;
     }
 
-    static byte[] readFileBytes(String path, String keyName, ErrorKind errorKind) {
+    /**
+     * @param isKnownPath whether a file was read through {@code path} before; until then it may be a key given in
+     *                    place of a path, so the exception neither shows it nor attaches the I/O error
+     */
+    static byte[] readFileBytes(String path, String keyName, ErrorKind errorKind, boolean isKnownPath) {
         try {
             return Files.readAllBytes(Paths.get(path));
         } catch (IOException | RuntimeException e) {
+            if (!isKnownPath) {
+                throw new ManagedDiscoveryConfigException(
+                        errorKind,
+                        keyName,
+                        "failed to read the file that " + keyName + " names: " + describeReadFailure(e)
+                                + "; " + keyName + " takes a file path (its value is not shown, it may be a key)"
+                );
+            }
             throw new ManagedDiscoveryConfigException(
                     errorKind,
                     keyName,
@@ -447,7 +469,6 @@ public final class LeafCertificateIdentity {
      */
     private static void checkKeyMatchesCertificate(X509Certificate leaf, PrivateKey key) {
         boolean isMatch = false;
-        GeneralSecurityException cause = null;
         try {
             String keyAlgorithm = key.getAlgorithm();
             Signature signature = Signature.getInstance(
@@ -459,18 +480,25 @@ public final class LeafCertificateIdentity {
             signature.initSign(key);
             signature.update(probe);
             byte[] signed = signature.sign();
-            signature.initVerify(leaf.getPublicKey());
-            signature.update(probe);
-            isMatch = signature.verify(signed);
-        } catch (GeneralSecurityException e) {
-            cause = e;
+            try {
+                signature.initVerify(leaf.getPublicKey());
+                signature.update(probe);
+                isMatch = signature.verify(signed);
+            } catch (InvalidKeyException | SignatureException ignored) {
+                // The certificate holds a key of another algorithm or size.
+            }
+        } catch (Exception e) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.KEY_LOAD_FAILED,
+                    "tls_key",
+                    "cannot check that the private key in tls_key matches the certificate in tls_cert: " + e.getClass().getName()
+            );
         }
         if (!isMatch) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.KEY_LOAD_FAILED,
                     "tls_key",
-                    "the private key in tls_key does not match the certificate in tls_cert",
-                    cause
+                    "the private key in tls_key does not match the certificate in tls_cert"
             );
         }
     }
@@ -483,7 +511,27 @@ public final class LeafCertificateIdentity {
         if (!pem.contains("CERTIFICATE-----")) {
             return "it holds no PEM certificate block";
         }
-        return "a certificate in it is damaged";
+        return "this JVM cannot read the certificates in it: the file is damaged or in a form the JVM does not support;"
+                + " keytool -printcert -v -file <file> shows the reason";
+    }
+
+    /**
+     * Names the kind of error without the path, which the messages of these exceptions hold.
+     */
+    private static String describeReadFailure(Exception e) {
+        if (e instanceof NoSuchFileException) {
+            return "no such file";
+        }
+        if (e instanceof AccessDeniedException) {
+            return "no permission";
+        }
+        if (e instanceof InvalidPathException) {
+            return "not a valid path";
+        }
+        if (e instanceof FileSystemException) {
+            return ((FileSystemException) e).getReason();
+        }
+        return e instanceof IOException ? "not a readable file, maybe a directory" : e.getClass().getName();
     }
 
     private static String detectPkcs8KeyAlgorithm(byte[] pkcs8Der) {

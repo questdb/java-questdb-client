@@ -25,6 +25,7 @@
 package io.questdb.client.test.cutlass.qwp.client.managed;
 
 import io.questdb.client.Sender;
+import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryConfig;
 import io.questdb.client.cutlass.qwp.client.managed.LeafCertificateIdentity;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryConfigException;
@@ -35,32 +36,50 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLContextSpi;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLServerSocketFactory;
+import javax.net.ssl.SSLSessionContext;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
+import java.io.File;
 import java.io.InputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.NoSuchFileException;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.security.InvalidKeyException;
+import java.security.KeyManagementException;
 import java.security.KeyPairGenerator;
 import java.security.NoSuchAlgorithmException;
 import java.security.Principal;
 import java.security.PrivateKey;
 import java.security.Provider;
+import java.security.ProviderException;
 import java.security.PublicKey;
+import java.security.SecureRandom;
 import java.security.Security;
+import java.security.SignatureException;
+import java.security.SignatureSpi;
 import java.security.cert.CRL;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactorySpi;
 import java.security.cert.CertificateParsingException;
 import java.security.cert.X509Certificate;
 import java.security.interfaces.RSAPrivateCrtKey;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 /**
@@ -70,9 +89,63 @@ import java.util.Set;
 public class LeafCertificateIdentityTest {
 
     private static final String AUTH_UUID = "11111111-1111-4111-8111-111111111111";
+    private static final boolean IS_WINDOWS = File.separatorChar == '\\';
+    private static final String KEY_MISMATCH = "the private key in tls_key does not match the certificate in tls_cert";
+    private static final String UNKNOWN_IDENTITY = "the value of identity does not match any DNS or URI SAN on the leaf certificate";
+    private static final String UNREADABLE_CERTIFICATE = "this JVM cannot read the certificates in it: the file is damaged or in a form"
+            + " the JVM does not support; keytool -printcert -v -file <file> shows the reason";
 
     @Rule
     public TemporaryFolder tmp = new TemporaryFolder();
+
+    @Test
+    public void testAddressThatNamesNoHostIsFoundByItsNumber() throws Exception {
+        Path dir = tmp.newFolder("no-host").toPath();
+        CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
+        CertAndKey leaf = ManagedTestPki.issueLeaf(ca, "client", new String[]{"client.test"}, null, null);
+        String good = connectString(ca.writeCert(dir, "ca.pem"), leaf.writeCert(dir, "client.pem"), leaf.writeKey(dir, "client.key"));
+        String noHost = "coordinator endpoint has no valid host; the last part of a name with dots must start with a letter";
+        String raw = good.replace("addr=127.0.0.1:9012", "addr=c1:9012,db.1a:9012,c3:9012");
+        RuntimeException e = assertFailsWithoutSecret(raw, () -> Sender.builder(raw), null, "entry 2 of addr: " + noHost);
+        Assert.assertEquals(IllegalArgumentException.class, e.getClass());
+        // A name without dots may start with a digit, as a container id does.
+        Assert.assertEquals("1a", CoordinatorDiscoveryConfig.fromConnectString(good.replace("127.0.0.1", "1a")).endpoints().get(0).host());
+
+        for (String[] form : keyForms(leaf)) {
+            String key = form[1];
+            // Columns: the endpoint, the message.
+            String[][] endpoints = {
+                    {key, "coordinator endpoint MUST use wss:// scheme"},
+                    {"https://" + key, "coordinator endpoint MUST use wss:// scheme"},
+                    {"wss://" + key + '[', "invalid coordinator endpoint URI"},
+                    {"wss://" + key.replaceAll("[^A-Za-z0-9]", "") + "_:9012", noHost},
+            };
+            for (String[] row : endpoints) {
+                e = assertFailsWithoutSecret(form[0], () -> CoordinatorDiscoveryConfig.CoordinatorEndpoint.parse(row[0], null), key, row[1]);
+                Assert.assertEquals(IllegalArgumentException.class, e.getClass());
+            }
+        }
+    }
+
+    @Test
+    public void testCertificatesThatFormNoChainAreRefusedWithTheRequiredOrder() throws Exception {
+        CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
+        CertAndKey other = ManagedTestPki.createCa("other-ca");
+        CertAndKey leaf = ManagedTestPki.issueLeaf(ca, "client", new String[]{"client.test"}, null, null);
+        List<X509Certificate> roots = Collections.singletonList(ca.cert);
+        Assert.assertNotNull(LeafCertificateIdentity.buildMtlsSslContext(roots, Arrays.asList(leaf.cert, ca.cert), leaf.privateKey));
+        for (X509Certificate second : new X509Certificate[]{other.cert, leaf.cert}) {
+            assertFailsWithoutSecret(
+                    second.getSubjectX500Principal().toString(),
+                    () -> LeafCertificateIdentity.buildMtlsSslContext(roots, Arrays.asList(leaf.cert, second), leaf.privateKey),
+                    keyForms(leaf)[0][1],
+                    ErrorKind.CERT_LOAD_FAILED,
+                    null,
+                    "failed to initialize mTLS SSLContext for TLSv1.3: java.security.KeyStoreException; tls_cert takes the client"
+                            + " certificate first, then the certificate of its issuer, and so on, each one once"
+            );
+        }
+    }
 
     @Test
     public void testDamagedPrivateKeyFileDoesNotExposeTheKey() throws Exception {
@@ -161,7 +234,80 @@ public class LeafCertificateIdentityTest {
         Assert.assertEquals("sender-a.test", id.resolveIdentity("sender-a.test"));
         assertConfigFails(() -> id.resolveIdentity("SENDER-A.test"), ErrorKind.AMBIGUOUS_SAN);
         assertConfigFails(() -> id.resolveIdentity(null), ErrorKind.AMBIGUOUS_SAN);
-        assertConfigFails(() -> id.resolveIdentity("sender-b.test"), ErrorKind.IDENTITY_NOT_IN_CERT_SANS);
+        Assert.assertEquals(UNKNOWN_IDENTITY,
+                assertConfigFails(() -> id.resolveIdentity("sender-b.test"), ErrorKind.IDENTITY_NOT_IN_CERT_SANS).getMessage());
+    }
+
+    @Test
+    public void testKeyInPlaceOfAnIdentityIsNotShown() throws Exception {
+        Path dir = tmp.newFolder("key-as-identity").toPath();
+        CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
+        CertAndKey leaf = ManagedTestPki.issueLeaf(ca, "client", new String[]{"client.test"}, null, null);
+        Path certPath = leaf.writeCert(dir, "client.pem");
+        String good = connectString(ca.writeCert(dir, "ca.pem"), certPath, leaf.writeKey(dir, "client.key"));
+        LeafCertificateIdentity id = LeafCertificateIdentity.extractFromCertificate(leaf.cert);
+        // The hex of the PEM file exceeds the 256 characters of an identity.
+        for (String[] form : Arrays.copyOf(keyForms(leaf), 4)) {
+            String key = form[1];
+            assertEntryPointsRefuse(form[0], good + "identity=" + key + ';', key, ErrorKind.IDENTITY_NOT_IN_CERT_SANS, "identity", UNKNOWN_IDENTITY);
+            assertFailsWithoutSecret(form[0], () -> id.resolveIdentity(key), key, ErrorKind.IDENTITY_NOT_IN_CERT_SANS, "identity", UNKNOWN_IDENTITY);
+            assertFailsWithoutSecret(form[0], () -> LeafCertificateIdentity.resolveFromPemFile(certPath.toString(), key), key,
+                    ErrorKind.IDENTITY_NOT_IN_CERT_SANS, "identity", UNKNOWN_IDENTITY);
+        }
+    }
+
+    @Test
+    public void testKeyInPlaceOfAPathIsNotShown() throws Exception {
+        Path dir = tmp.newFolder("key-as-path").toPath();
+        CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
+        CertAndKey leaf = ManagedTestPki.issueLeaf(ca, "client", new String[]{"client.test"}, null, null);
+        String roots = ca.writeCert(dir, "ca.pem").toString();
+        String cert = leaf.writeCert(dir, "client.pem").toString();
+        String key = leaf.writeKey(dir, "client.key").toString();
+        for (String[] form : keyForms(leaf)) {
+            // The names of files have at most 255 characters.
+            boolean isTooLong = form[1].length() > 255;
+            if (isTooLong && IS_WINDOWS) {
+                continue; // The system words this in its own language.
+            }
+            assertPathRefused(form[0], roots, cert, key, form[1], form[1], isTooLong ? "File name too long" : "no such file");
+        }
+
+        String secret = keyForms(leaf)[0][1];
+        String euro = secret + '\u20ac';
+        assertPathRefused("not ASCII", roots, cert, key, euro, secret, isPath(euro) ? "no such file" : "not a valid path");
+
+        // Only direct calls get past the check of the connect string with these.
+        String pem = leaf.keyPem();
+        assertLoadersRefuse("NUL", secret + '\0', secret, "not a valid path");
+        assertLoadersRefuse("null", null, null, "java.lang.NullPointerException");
+        if (!IS_WINDOWS) {
+            assertLoadersRefuse("line break", secret + '\n', secret, "no such file");
+            assertLoadersRefuse("PEM", pem, secret.substring(0, 64), "no such file");
+        }
+    }
+
+    @Test
+    public void testPathThatCannotBeReadIsNamedByItsOptionAndTheReason() throws Exception {
+        Path dir = tmp.newFolder("bad-path").toPath();
+        CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
+        CertAndKey leaf = ManagedTestPki.issueLeaf(ca, "client", new String[]{"client.test"}, null, null);
+        String roots = ca.writeCert(dir, "ca.pem").toString();
+        String cert = leaf.writeCert(dir, "client.pem").toString();
+        String key = leaf.writeKey(dir, "client.key").toString();
+        String missing = dir.resolve("missing.pem").toString();
+        assertPathRefused("missing file", roots, cert, key, missing, missing, "no such file");
+        if (IS_WINDOWS) {
+            return; // It reports the other cases with other errors.
+        }
+        assertPathRefused("directory", roots, cert, key, dir.toString(), dir.toString(), "not a readable file, maybe a directory");
+        assertPathRefused("below a file", roots, cert, key, cert + "/x", cert, "Not a directory");
+        Path locked = Files.write(dir.resolve("locked.pem"), new byte[]{1});
+        Assert.assertTrue(locked.toFile().setReadable(false));
+        // The administrator may read every file.
+        if (!Files.isReadable(locked)) {
+            assertPathRefused("locked file", roots, cert, key, locked.toString(), locked.toString(), "no permission");
+        }
     }
 
     @Test
@@ -243,16 +389,22 @@ public class LeafCertificateIdentityTest {
         CertAndKey rsa = ManagedTestPki.issueLeaf(ca, "rsa", san, null, null, true);
         CertAndKey rsa2 = ManagedTestPki.issueLeaf(ca, "rsa2", san, null, null, true);
 
-        CertAndKey[][] mismatches = {{ec, ec2}, {rsa, rsa2}, {ec, rsa}, {rsa, ec}};
-        for (int i = 0; i < mismatches.length; i++) {
-            CertAndKey cert = mismatches[i][0];
-            CertAndKey key = mismatches[i][1];
-            ManagedDiscoveryConfigException e = assertConfigFails(() -> buildContext(ca, cert, key), ErrorKind.KEY_LOAD_FAILED);
-            Assert.assertEquals("tls_key", e.getDetailKey());
-            Assert.assertEquals("the private key in tls_key does not match the certificate in tls_cert", e.getMessage());
+        KeyPairGenerator rsa4096 = KeyPairGenerator.getInstance("RSA");
+        rsa4096.initialize(4096);
+        CertAndKey longRsa = ManagedTestPki.issueLeaf(ca, "rsa4096", san, null, null, rsa4096.generateKeyPair());
+        KeyPairGenerator p384 = KeyPairGenerator.getInstance("EC");
+        p384.initialize(384);
+        CertAndKey longEc = ManagedTestPki.issueLeaf(ca, "ec384", san, null, null, p384.generateKeyPair());
+
+        assertKeysDoNotMatch(ca, ec, ec2);
+        assertKeysDoNotMatch(ca, rsa, rsa2);
+        assertKeysDoNotMatch(ca, ec, rsa);
+        // The JDK reports a signature of the wrong length with an exception, not with false.
+        assertKeysDoNotMatch(ca, rsa, longRsa);
+        assertKeysDoNotMatch(ca, ec, longEc);
+        for (CertAndKey pair : new CertAndKey[]{ec, longEc, rsa, longRsa}) {
+            Assert.assertNotNull(buildContext(ca, pair, pair));
         }
-        Assert.assertNotNull(buildContext(ca, ec, ec));
-        Assert.assertNotNull(buildContext(ca, rsa, rsa));
 
         KeyPairGenerator ed25519;
         try {
@@ -262,14 +414,70 @@ public class LeafCertificateIdentityTest {
         }
         CertAndKey ed = ManagedTestPki.issueLeaf(ca, "ed", san, null, null, ed25519.generateKeyPair());
         CertAndKey ed2 = ManagedTestPki.issueLeaf(ca, "ed2", san, null, null, ed25519.generateKeyPair());
+        CertAndKey ed448 = ManagedTestPki.issueLeaf(ca, "ed448", san, null, null, KeyPairGenerator.getInstance("Ed448").generateKeyPair());
         Assert.assertNotNull(buildContext(ca, ed, ed));
-        assertConfigFails(() -> buildContext(ca, ed, ed2), ErrorKind.KEY_LOAD_FAILED);
+        Assert.assertNotNull(buildContext(ca, ed448, ed448));
+        assertKeysDoNotMatch(ca, ed, ed2);
+        assertKeysDoNotMatch(ca, ed, ed448);
+        assertKeysDoNotMatch(ca, ed, rsa);
+    }
+
+    @Test
+    public void testProviderErrorsAreNotQuoted() throws Exception {
+        Path dir = tmp.newFolder("provider-errors").toPath();
+        CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
+        CertAndKey leaf = ManagedTestPki.issueLeaf(ca, "client", new String[]{"client.test"}, null, null);
+        String good = connectString(ca.writeCert(dir, "ca.pem"), leaf.writeCert(dir, "client.pem"), leaf.writeKey(dir, "client.key"));
+        String secret = keyForms(leaf)[0][1];
+        String unchecked = "cannot check that the private key in tls_key matches the certificate in tls_cert: ";
+        ScriptedProvider provider = new ScriptedProvider();
+        Security.insertProviderAt(provider, 1);
+        try {
+            // Only a certificate that refuses the good signature shows a mismatch.
+            Object[][] signatures = {
+                    {"sign", new SignatureException(secret), unchecked + "java.security.SignatureException"},
+                    {"sign", new ProviderException(secret), unchecked + "java.security.ProviderException"},
+                    {"initVerify", new InvalidKeyException(secret), KEY_MISMATCH},
+                    {"initVerify", new ProviderException(secret), unchecked + "java.security.ProviderException"},
+                    {"verify", new SignatureException(secret), KEY_MISMATCH},
+                    {"verify", new ProviderException(secret), unchecked + "java.security.ProviderException"},
+                    // Without an error, verify() answers false.
+                    {"none", null, KEY_MISMATCH},
+            };
+            for (Object[] row : signatures) {
+                provider.failingStep = (String) row[0];
+                provider.failure = (Exception) row[1];
+                assertEntryPointsRefuse(row[0] + ", " + row[2], good, secret, ErrorKind.KEY_LOAD_FAILED, "tls_key", (String) row[2]);
+            }
+
+            provider.isSignatureGood = true;
+            provider.failingStep = "initContext";
+            for (Exception failure : new Exception[]{new KeyManagementException(secret), new ProviderException(secret)}) {
+                provider.failure = failure;
+                assertEntryPointsRefuse(failure.getClass().getName(), good, secret, ErrorKind.CERT_LOAD_FAILED, null,
+                        "failed to initialize mTLS SSLContext for TLSv1.3: " + failure.getClass().getName());
+            }
+        } finally {
+            Security.removeProvider(provider.getName());
+        }
+        Assert.assertNotNull(Sender.builder(good));
+
+        // Errors before the certificate comes into play: no provider signs with such a key, or knows its algorithm.
+        String[][] keys = {{"EC", "java.security.InvalidKeyException"}, {secret, "java.security.NoSuchAlgorithmException"}};
+        for (String[] row : keys) {
+            assertFailsWithoutSecret(
+                    row[1],
+                    () -> LeafCertificateIdentity.buildMtlsSslContext(
+                            Collections.singletonList(ca.cert), Collections.singletonList(leaf.cert), new UnusableKey(row[0])),
+                    secret, ErrorKind.KEY_LOAD_FAILED, "tls_key", unchecked + row[1]
+            );
+        }
     }
 
     @Test
     public void testUnreadableSubjectAlternativeNamesAreNotQuoted() {
         ManagedDiscoveryConfigException e = assertConfigFails(
-                () -> LeafCertificateIdentity.extractFromCertificate(new UnreadableSanCertificate()),
+                () -> LeafCertificateIdentity.extractFromCertificate(new UnreadableSanCertificate(null)),
                 ErrorKind.CERT_LOAD_FAILED
         );
         Assert.assertEquals("tls_cert", e.getDetailKey());
@@ -282,8 +490,10 @@ public class LeafCertificateIdentityTest {
         Path dir = tmp.newFolder("unusable-cert").toPath();
         String cert = ManagedTestPki.createCa("test-disc-ca").certPem();
         String[][] layouts = {
-                {"last base64 line lost", withoutLastBase64Line(cert), "a certificate in it is damaged"},
-                {"second certificate damaged", cert + withoutLastBase64Line(cert), "a certificate in it is damaged"},
+                {"last base64 line lost", withoutLastBase64Line(cert), UNREADABLE_CERTIFICATE},
+                {"second certificate damaged", cert + withoutLastBase64Line(cert), UNREADABLE_CERTIFICATE},
+                {"certificate next to a public key", cert + ManagedTestPki.toPem("PUBLIC KEY", ManagedTestPki.createCa("other").cert.getPublicKey().getEncoded()),
+                        UNREADABLE_CERTIFICATE},
                 {"text", "not a certificate\n", "it holds no PEM certificate block"},
                 // PKCS#7 signed data with an empty certificate list: the JDK returns no certificates and no error.
                 {"empty PKCS#7", "-----BEGIN PKCS7-----\nMCMGCSqGSIb3DQEHAqAWMBQCAQExADALBgkqhkiG9w0BBwExAA==\n-----END PKCS7-----\n",
@@ -459,18 +669,6 @@ public class LeafCertificateIdentityTest {
                 caPath.toString(), certPath.toString(), pkcs1KeyPath.toString());
         Assert.assertNotNull(ctx8);
         Assert.assertNotNull(ctx1);
-
-        // Missing files fail closed and keep the I/O error, which cannot quote the content.
-        ManagedDiscoveryConfigException noCert = assertConfigFails(
-                () -> LeafCertificateIdentity.loadCertificateChain(dir.resolve("missing.pem").toString(), "tls_cert"),
-                ErrorKind.CERT_LOAD_FAILED
-        );
-        Assert.assertTrue(String.valueOf(noCert.getCause()), noCert.getCause() instanceof NoSuchFileException);
-        ManagedDiscoveryConfigException noKey = assertConfigFails(
-                () -> LeafCertificateIdentity.loadPrivateKey(dir.resolve("missing.key").toString()),
-                ErrorKind.KEY_LOAD_FAILED
-        );
-        Assert.assertTrue(String.valueOf(noKey.getCause()), noKey.getCause() instanceof NoSuchFileException);
     }
 
     private static ManagedDiscoveryConfigException assertConfigFails(Runnable action, ErrorKind expected) {
@@ -485,7 +683,102 @@ public class LeafCertificateIdentityTest {
     }
 
     /**
-     * Expects {@code Sender.builder(connectStr)} to fail, and searches everything the application would log.
+     * Expects {@code action} to fail with exactly {@code message}, and searches everything an application would log,
+     * causes and suppressed exceptions included, for 20 consecutive characters of {@code secret} in any letter case.
+     */
+    static RuntimeException assertFailsWithoutSecret(String name, Runnable action, String secret, String message) {
+        RuntimeException thrown = null;
+        try {
+            action.run();
+        } catch (RuntimeException e) {
+            thrown = e;
+        }
+        Assert.assertNotNull(name + ": expected a failure", thrown);
+        StringWriter trace = new StringWriter();
+        thrown.printStackTrace(new PrintWriter(trace, true));
+        Assert.assertFalse(name + ": the stack trace holds the secret", hasPartOf(trace.toString(), secret));
+        Assert.assertEquals(name, message, thrown.getMessage());
+        // An attached error is wrong even when it does not hold the secret here: other JDKs quote more.
+        Assert.assertNull(name, thrown.getCause());
+        Assert.assertEquals(name, 0, thrown.getSuppressed().length);
+        return thrown;
+    }
+
+    static void assertFailsWithoutSecret(
+            String name,
+            Runnable action,
+            String secret,
+            ErrorKind kind,
+            String detailKey,
+            String message
+    ) {
+        RuntimeException e = assertFailsWithoutSecret(name, action, secret, message);
+        Assert.assertEquals(name, ManagedDiscoveryConfigException.class, e.getClass());
+        Assert.assertEquals(name, kind, ((ManagedDiscoveryConfigException) e).getErrorKind());
+        Assert.assertEquals(name, detailKey, ((ManagedDiscoveryConfigException) e).getDetailKey());
+    }
+
+    /**
+     * True when {@code text} holds any 20 consecutive characters of {@code secret}, or all of a shorter one.
+     */
+    static boolean hasPartOf(String text, String secret) {
+        if (secret == null) {
+            return false;
+        }
+        String lowerText = text.toLowerCase(Locale.ROOT);
+        String lowerSecret = secret.toLowerCase(Locale.ROOT);
+        int length = Math.min(20, lowerSecret.length());
+        for (int i = 0; i + length <= lowerSecret.length(); i++) {
+            if (lowerText.contains(lowerSecret.substring(i, i + length))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static String hex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder();
+        for (byte b : bytes) {
+            sb.append(String.format("%02x", b));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * The private key in the forms in which people and tools hold one. Columns: name, text.
+     */
+    static String[][] keyForms(CertAndKey pair) {
+        byte[] der = pair.privateKey.getEncoded();
+        byte[] pem = pair.keyPem().getBytes(StandardCharsets.US_ASCII);
+        return new String[][]{
+                {"base64", Base64.getEncoder().encodeToString(der)},
+                {"base64url", Base64.getUrlEncoder().withoutPadding().encodeToString(der)},
+                {"hex", hex(der)},
+                {"base64 of the PEM file", Base64.getEncoder().encodeToString(pem)},
+                {"hex of the PEM file", hex(pem)},
+        };
+    }
+
+    private static void assertEntryPointsRefuse(
+            String name,
+            String connectStr,
+            String secret,
+            ErrorKind kind,
+            String detailKey,
+            String message
+    ) {
+        assertFailsWithoutSecret("builder, " + name, () -> Sender.builder(connectStr), secret, kind, detailKey, message);
+        assertFailsWithoutSecret("fromConfig, " + name, () -> Sender.fromConfig(connectStr), secret, kind, detailKey, message);
+        assertFailsWithoutSecret("managedDiscovery, " + name,
+                () -> Sender.builder(Sender.Transport.WEBSOCKET).managedDiscovery(connectStr), secret, kind, detailKey, message);
+        assertFailsWithoutSecret("discovery client, " + name,
+                () -> ManagedDiscoveryClient.fromConfig(connectStr), secret, kind, detailKey, message);
+        assertFailsWithoutSecret("discovery config, " + name,
+                () -> CoordinatorDiscoveryConfig.fromConnectString(connectStr), secret, kind, detailKey, message);
+    }
+
+    /**
+     * Expects {@code Sender.builder(connectStr)} to fail without showing the key that a file holds.
      */
     private static void assertFailsWithoutKeyMaterial(
             String layout,
@@ -496,17 +789,58 @@ public class LeafCertificateIdentityTest {
             String fileContent,
             CertAndKey leaf
     ) {
-        Assert.assertTrue(layout + ": the file must hold the key", hasKeyMaterial(fileContent, leaf));
-        String description = expectedOption + ", " + layout;
-        ManagedDiscoveryConfigException e = assertConfigFails(() -> Sender.builder(connectStr), expectedKind);
-        Assert.assertEquals(description, expectedOption, e.getDetailKey());
-        Assert.assertEquals(description, expectedMessage, e.getMessage());
-        StringWriter trace = new StringWriter();
-        e.printStackTrace(new PrintWriter(trace, true));
-        Assert.assertFalse(description + ": the stack trace holds the key", hasKeyMaterial(trace.toString(), leaf));
-        // Newer JDKs quote less, so an attached parse error is wrong even when it does not hold the key here.
-        Assert.assertNull(description, e.getCause());
-        Assert.assertEquals(description, 0, e.getSuppressed().length);
+        String key = keyForms(leaf)[0][1];
+        Assert.assertTrue(layout + ": the file must hold the key", hasPartOf(fileContent, key));
+        assertFailsWithoutSecret(expectedOption + ", " + layout, () -> Sender.builder(connectStr), key,
+                expectedKind, expectedOption, expectedMessage);
+    }
+
+    /**
+     * Expects each certificate to be refused with the key of the other one.
+     */
+    private static void assertKeysDoNotMatch(CertAndKey ca, CertAndKey one, CertAndKey other) {
+        String name = one.cert.getSubjectX500Principal() + " and " + other.cert.getSubjectX500Principal();
+        assertFailsWithoutSecret(name, () -> buildContext(ca, one, other), keyForms(other)[0][1],
+                ErrorKind.KEY_LOAD_FAILED, "tls_key", KEY_MISMATCH);
+        assertFailsWithoutSecret(name + ", swapped", () -> buildContext(ca, other, one), keyForms(one)[0][1],
+                ErrorKind.KEY_LOAD_FAILED, "tls_key", KEY_MISMATCH);
+    }
+
+    /**
+     * Gives {@code value} to the functions that read a file.
+     */
+    private static void assertLoadersRefuse(String name, String value, String secret, String reason) {
+        assertFailsWithoutSecret("key loader, " + name, () -> LeafCertificateIdentity.loadPrivateKey(value), secret,
+                ErrorKind.KEY_LOAD_FAILED, "tls_key", readFailure("tls_key", reason));
+        for (String option : new String[]{"tls_roots", "tls_cert"}) {
+            assertFailsWithoutSecret("certificate loader, " + name, () -> LeafCertificateIdentity.loadCertificateChain(value, option), secret,
+                    ErrorKind.CERT_LOAD_FAILED, option, readFailure(option, reason));
+        }
+        assertFailsWithoutSecret("identity loader, " + name, () -> LeafCertificateIdentity.resolveFromPemFile(value, null), secret,
+                ErrorKind.CERT_LOAD_FAILED, "tls_cert", readFailure("tls_cert", reason));
+        assertFailsWithoutSecret("context loader, " + name, () -> LeafCertificateIdentity.buildMtlsSslContext(value, value, value), secret,
+                ErrorKind.CERT_LOAD_FAILED, "tls_roots", readFailure("tls_roots", reason));
+    }
+
+    /**
+     * Gives {@code value} to each option that takes a path, while the other two name good files, and to the loaders.
+     */
+    private static void assertPathRefused(
+            String name,
+            String roots,
+            String cert,
+            String key,
+            String value,
+            String secret,
+            String reason
+    ) {
+        assertEntryPointsRefuse(name, connectString(value, cert, key), secret,
+                ErrorKind.CERT_LOAD_FAILED, "tls_roots", readFailure("tls_roots", reason));
+        assertEntryPointsRefuse(name, connectString(roots, value, key), secret,
+                ErrorKind.CERT_LOAD_FAILED, "tls_cert", readFailure("tls_cert", reason));
+        assertEntryPointsRefuse(name, connectString(roots, cert, value), secret,
+                ErrorKind.KEY_LOAD_FAILED, "tls_key", readFailure("tls_key", reason));
+        assertLoadersRefuse(name, value, secret, reason);
     }
 
     private static SSLContext buildContext(CertAndKey ca, CertAndKey cert, CertAndKey key) {
@@ -517,22 +851,21 @@ public class LeafCertificateIdentityTest {
         );
     }
 
-    private static String connectString(Path roots, Path cert, Path key) {
+    private static String connectString(Object roots, Object cert, Object key) {
         return "wss::addr=127.0.0.1:9012;cluster=prod;authority=" + AUTH_UUID
                 + ";tls_roots=" + roots + ";tls_cert=" + cert + ";tls_key=" + key + ";";
     }
 
     /**
-     * True when {@code text} holds any 20 consecutive base64 characters of the private key.
+     * False when the JVM's locale has no encoding for a character of {@code value}.
      */
-    private static boolean hasKeyMaterial(String text, CertAndKey leaf) {
-        String base64 = Base64.getEncoder().encodeToString(leaf.privateKey.getEncoded());
-        for (int i = 0; i + 20 <= base64.length(); i++) {
-            if (text.contains(base64.substring(i, i + 20))) {
-                return true;
-            }
+    private static boolean isPath(String value) {
+        try {
+            Paths.get(value);
+            return true;
+        } catch (InvalidPathException e) {
+            return false;
         }
-        return false;
     }
 
     private static CertAndKey[] issueEcAndRsaLeaves(CertAndKey ca) throws Exception {
@@ -545,6 +878,11 @@ public class LeafCertificateIdentityTest {
 
     private static String onOneLine(String pem, String separator) {
         return pem.trim().replace("\n", separator) + '\n';
+    }
+
+    private static String readFailure(String option, String reason) {
+        return "failed to read the file that " + option + " names: " + reason + "; " + option
+                + " takes a file path (its value is not shown, it may be a key)";
     }
 
     private static String withoutEndLine(String pem) {
@@ -624,9 +962,144 @@ public class LeafCertificateIdentityTest {
     }
 
     /**
+     * A security provider with scripted EC signatures and TLS contexts, for the errors that the JDK's own never report.
+     */
+    private static class ScriptedProvider extends Provider {
+        private String failingStep;
+        private Exception failure;
+        private boolean isSignatureGood;
+
+        @SuppressWarnings("deprecation")
+        private ScriptedProvider() {
+            super("Scripted", 1.0, "test");
+            putService(new Service(this, "Signature", "SHA256withECDSA", ScriptedSignature.class.getName(), null, null) {
+                @Override
+                public Object newInstance(Object constructorParameter) {
+                    return new ScriptedSignature(ScriptedProvider.this);
+                }
+            });
+            putService(new Service(this, "SSLContext", "TLSv1.3", ScriptedSslContext.class.getName(), null, null) {
+                @Override
+                public Object newInstance(Object constructorParameter) {
+                    return new ScriptedSslContext(ScriptedProvider.this);
+                }
+            });
+        }
+
+        private <E extends Exception> void runStep(String step, Class<E> checked) throws E {
+            if (step.equals(failingStep)) {
+                if (failure instanceof RuntimeException) {
+                    throw (RuntimeException) failure;
+                }
+                throw checked.cast(failure);
+            }
+        }
+    }
+
+    private static class ScriptedSignature extends SignatureSpi {
+        private final ScriptedProvider script;
+
+        private ScriptedSignature(ScriptedProvider script) {
+            this.script = script;
+        }
+
+        @Override
+        @SuppressWarnings("deprecation")
+        protected Object engineGetParameter(String param) {
+            return null;
+        }
+
+        @Override
+        protected void engineInitSign(PrivateKey privateKey) {
+        }
+
+        @Override
+        protected void engineInitVerify(PublicKey publicKey) throws InvalidKeyException {
+            script.runStep("initVerify", InvalidKeyException.class);
+        }
+
+        @Override
+        @SuppressWarnings("deprecation")
+        protected void engineSetParameter(String param, Object value) {
+        }
+
+        @Override
+        protected byte[] engineSign() throws SignatureException {
+            script.runStep("sign", SignatureException.class);
+            return new byte[]{1};
+        }
+
+        @Override
+        protected void engineUpdate(byte b) {
+        }
+
+        @Override
+        protected void engineUpdate(byte[] b, int off, int len) {
+        }
+
+        @Override
+        protected boolean engineVerify(byte[] sigBytes) throws SignatureException {
+            script.runStep("verify", SignatureException.class);
+            return script.isSignatureGood;
+        }
+    }
+
+    private static class ScriptedSslContext extends SSLContextSpi {
+        private final ScriptedProvider script;
+
+        private ScriptedSslContext(ScriptedProvider script) {
+            this.script = script;
+        }
+
+        @Override
+        protected SSLEngine engineCreateSSLEngine() {
+            return null;
+        }
+
+        @Override
+        protected SSLEngine engineCreateSSLEngine(String host, int port) {
+            return null;
+        }
+
+        @Override
+        protected SSLSessionContext engineGetClientSessionContext() {
+            return null;
+        }
+
+        @Override
+        protected SSLSessionContext engineGetServerSessionContext() {
+            return null;
+        }
+
+        @Override
+        protected SSLServerSocketFactory engineGetServerSocketFactory() {
+            return null;
+        }
+
+        @Override
+        protected SSLSocketFactory engineGetSocketFactory() {
+            return null;
+        }
+
+        @Override
+        protected void engineInit(KeyManager[] km, TrustManager[] tm, SecureRandom sr) throws KeyManagementException {
+            script.runStep("initContext", KeyManagementException.class);
+        }
+    }
+
+    /**
      * A certificate from a security provider that reports damaged SANs; the JDK's own provider ignores them.
      */
-    private static class UnreadableSanCertificate extends X509Certificate {
+    static class UnreadableSanCertificate extends X509Certificate {
+        private final RuntimeException uncheckedFailure;
+
+        /**
+         * @param uncheckedFailure what a defective provider throws, or null for the error that the API names
+         */
+        UnreadableSanCertificate(RuntimeException uncheckedFailure) {
+            this.uncheckedFailure = uncheckedFailure;
+        }
+
         @Override
         public void checkValidity() {
         }
@@ -717,6 +1190,9 @@ public class LeafCertificateIdentityTest {
 
         @Override
         public Collection<List<?>> getSubjectAlternativeNames() throws CertificateParsingException {
+            if (uncheckedFailure != null) {
+                throw uncheckedFailure;
+            }
             throw new CertificateParsingException("content of the file");
         }
 
@@ -756,6 +1232,32 @@ public class LeafCertificateIdentityTest {
 
         @Override
         public void verify(PublicKey key, String sigProvider) {
+        }
+    }
+
+    /**
+     * A private key without the data that a signature needs.
+     */
+    private static class UnusableKey implements PrivateKey {
+        private final String algorithm;
+
+        private UnusableKey(String algorithm) {
+            this.algorithm = algorithm;
+        }
+
+        @Override
+        public String getAlgorithm() {
+            return algorithm;
+        }
+
+        @Override
+        public byte[] getEncoded() {
+            return null;
+        }
+
+        @Override
+        public String getFormat() {
+            return null;
         }
     }
 }

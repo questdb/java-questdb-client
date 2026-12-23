@@ -24,7 +24,12 @@
 
 package io.questdb.client.test.cutlass.qwp.client.managed;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import io.questdb.client.Sender;
+import io.questdb.client.SenderConnectionEvent;
 import io.questdb.client.cutlass.qwp.client.QwpManagedDiscoveryUnavailableException;
 import io.questdb.client.cutlass.qwp.client.QwpManagedHandshakeRefusedException;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
@@ -47,13 +52,29 @@ import org.junit.Assert;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.slf4j.LoggerFactory;
 
 import java.io.Closeable;
+import java.io.InputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.Provider;
+import java.security.Security;
+import java.security.cert.CRL;
+import java.security.cert.CRLException;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
+import java.security.cert.CertificateFactory;
+import java.security.cert.CertificateFactorySpi;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -379,6 +400,106 @@ public class ManagedConnectStringMtlsIntegrationTest {
                 }
                 Assert.assertTrue("the slot must have been set aside",
                         Files.isDirectory(sfDir.resolve("s1.unreplayable-0")));
+            }
+        });
+    }
+
+    @Test
+    public void testReloadLogsNameTheReasonAndNoFileContent() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (Cluster cluster = new Cluster(tmp.newFolder("reload-logs").toPath());
+                 TestManagedQwpServer primary = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t")) {
+                cluster.publish(primary);
+                String unusable = "WARN managed discovery cannot use the TLS files on disk, keeping the last good set: ";
+                Path cert = cluster.dir.resolve("tls_cert.pem");
+                String loaded = "INFO managed discovery loaded rotated TLS files [tls_cert=" + cert + ']';
+                CertAndKey next = ManagedTestPki.issueLeaf(cluster.ca, "sender", new String[]{Cluster.CLIENT_NAME}, null, null);
+                CertAndKey stranger = ManagedTestPki.issueLeaf(cluster.ca, "sender", new String[]{"other.managed.test"}, null, null);
+                String key = LeafCertificateIdentityTest.keyForms(next)[0][1];
+
+                try (ManagedDiscoveryClient client = ManagedDiscoveryClient.fromConfig(
+                        cluster.connectString() + "identity=" + Cluster.CLIENT_NAME + ';')) {
+                    assertLookupLogs(client, key);
+
+                    cluster.writeClient(next);
+                    assertLookupLogs(client, key, loaded);
+                    assertLookupLogs(client, key);
+
+                    cluster.writeClient(stranger);
+                    assertLookupLogs(client, key, unusable + "the value of identity does not match any DNS or URI SAN on the leaf certificate");
+
+                    // Only the exceptions of this package are known not to quote the files.
+                    Provider defective = new DefectiveCertificateProvider("quotes " + key);
+                    Security.insertProviderAt(defective, 1);
+                    try {
+                        assertLookupLogs(client, key, unusable + "java.lang.IllegalStateException");
+                    } finally {
+                        Security.removeProvider(defective.getName());
+                    }
+
+                    cluster.writeClient(next);
+                    Files.write(cert, next.keyPem().getBytes(StandardCharsets.US_ASCII));
+                    assertLookupLogs(client, key, unusable + "failed to parse X.509 certificate PEM [" + cert
+                            + "]: it holds a private key; keep only certificates in this file");
+                    cluster.writeClient(next);
+                    assertLookupLogs(client, key);
+
+                    // Files were read through these paths before, so they are paths and may be shown.
+                    for (String option : new String[]{"tls_roots", "tls_cert", "tls_key"}) {
+                        Path path = cluster.dir.resolve(option + ".pem");
+                        byte[] content = Files.readAllBytes(path);
+                        Files.delete(path);
+                        assertLookupLogs(client, key, unusable + "failed to read " + option + " from '" + path + "': " + path);
+                        Files.write(path, content);
+                        assertLookupLogs(client, key);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testRunningSenderReportsAKeyInTheCertificateFileWithoutShowingIt() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            BlockingQueue<SenderConnectionEvent> events = new LinkedBlockingQueue<>();
+            try (Cluster cluster = new Cluster(tmp.newFolder("reload-events").toPath());
+                 TestManagedQwpServer primary = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t")) {
+                cluster.publish(primary);
+                Path cert = cluster.dir.resolve("tls_cert.pem");
+                Path key = cluster.dir.resolve("tls_key.pem");
+                try (Sender sender = cluster.senderBuilder(null)
+                        .reconnectInitialBackoffMillis(50)
+                        .reconnectMaxBackoffMillis(200)
+                        .closeFlushTimeoutMillis(0)
+                        .connectionListener(events::add)
+                        .build()) {
+                    assertRowDelivered(sender, "t");
+                    String keyPem = new String(Files.readAllBytes(key), StandardCharsets.US_ASCII);
+                    String keyBody = keyPem.substring(keyPem.indexOf('\n') + 1, keyPem.indexOf('\n') + 65);
+                    Files.write(cert, keyPem.getBytes(StandardCharsets.US_ASCII));
+                    cluster.c5.revokeIdentity(Cluster.CLIENT_NAME);
+                    primary.disconnectAllClients();
+
+                    String note = "; the TLS files on disk are unusable: failed to parse X.509 certificate PEM [" + cert
+                            + "]: it holds a private key; keep only certificates in this file";
+                    long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                    // A failed round reaches health() after its event, so the second event says that the first is there.
+                    for (int found = 0; found < 2; ) {
+                        SenderConnectionEvent event = events.poll(deadlineNanos - System.nanoTime(), TimeUnit.NANOSECONDS);
+                        Assert.assertNotNull("no event names the unusable file", event);
+                        if (event.getCause() != null) {
+                            StringWriter trace = new StringWriter();
+                            event.getCause().printStackTrace(new PrintWriter(trace, true));
+                            Assert.assertFalse("the event holds the key", LeafCertificateIdentityTest.hasPartOf(trace.toString() + event, keyBody));
+                            found += String.valueOf(event.getCause().getMessage()).endsWith(note) ? 1 : 0;
+                        }
+                    }
+
+                    // health() shows the start of the same text.
+                    String health = sender.health().getLastFailure().getMessage();
+                    Assert.assertTrue(health, health.contains("; the TLS files on disk"));
+                    Assert.assertFalse("health() holds the key", LeafCertificateIdentityTest.hasPartOf(health, keyBody));
+                }
             }
         });
     }
@@ -767,6 +888,33 @@ public class ManagedConnectStringMtlsIntegrationTest {
         Assert.fail("expected QwpManagedHandshakeRefusedException(" + expectedErrorCode + "), got: " + thrown);
     }
 
+    /**
+     * Expects a lookup to succeed and to log exactly {@code expected} at INFO or above, without {@code secret}.
+     */
+    private static void assertLookupLogs(ManagedDiscoveryClient client, String secret, String... expected) {
+        Logger logger = (Logger) LoggerFactory.getLogger(CoordinatorDiscoveryClient.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        Level savedLevel = logger.getLevel();
+        logger.setLevel(Level.INFO);
+        logger.addAppender(appender);
+        try {
+            LookupResult res = client.lookupFresh(10_000L);
+            Assert.assertTrue("got " + res, res.isActive());
+        } finally {
+            logger.detachAppender(appender);
+            logger.setLevel(savedLevel);
+            appender.stop();
+        }
+        List<String> lines = new ArrayList<>();
+        for (ILoggingEvent event : appender.list) {
+            lines.add(event.getLevel() + " " + event.getFormattedMessage());
+            Assert.assertNull("the log would print the whole exception", event.getThrowableProxy());
+        }
+        Assert.assertFalse("the log holds the key", LeafCertificateIdentityTest.hasPartOf(lines.toString(), secret));
+        Assert.assertEquals(Arrays.asList(expected), lines);
+    }
+
     private static void assertRowDelivered(Sender sender, String table) {
         sender.table(table).longColumn("v", 1).at(1_000_000L, ChronoUnit.MICROS);
         long fsn = sender.flushAndGetSequence();
@@ -845,6 +993,64 @@ public class ManagedConnectStringMtlsIntegrationTest {
         private Sender.LineSenderBuilder senderBuilder(Path sfDir) {
             Sender.LineSenderBuilder builder = Sender.builder(connectString());
             return sfDir == null ? builder : builder.storeAndForwardDir(sfDir.toString()).senderId("s1");
+        }
+
+        private void writeClient(CertAndKey client) throws Exception {
+            client.writeCert(dir, "tls_cert.pem");
+            client.writeKey(dir, "tls_key.pem");
+        }
+    }
+
+    private static final class DefectiveCertificateFactory extends CertificateFactorySpi {
+        private final String text;
+
+        private DefectiveCertificateFactory(String text) {
+            this.text = text;
+        }
+
+        @Override
+        public CRL engineGenerateCRL(InputStream in) throws CRLException {
+            return jdkFactory().generateCRL(in);
+        }
+
+        @Override
+        public Collection<? extends CRL> engineGenerateCRLs(InputStream in) throws CRLException {
+            return jdkFactory().generateCRLs(in);
+        }
+
+        @Override
+        public Certificate engineGenerateCertificate(InputStream in) throws CertificateException {
+            return jdkFactory().generateCertificate(in);
+        }
+
+        @Override
+        public Collection<? extends Certificate> engineGenerateCertificates(InputStream in) {
+            return Collections.singletonList(
+                    new LeafCertificateIdentityTest.UnreadableSanCertificate(new IllegalStateException(text)));
+        }
+
+        private static CertificateFactory jdkFactory() {
+            try {
+                return CertificateFactory.getInstance("X.509", "SUN");
+            } catch (Exception e) {
+                throw new AssertionError(e);
+            }
+        }
+    }
+
+    /**
+     * Its certificates fail with an unchecked exception. TLS reads each certificate on its own and gets good ones.
+     */
+    private static final class DefectiveCertificateProvider extends Provider {
+        @SuppressWarnings("deprecation")
+        private DefectiveCertificateProvider(String text) {
+            super("DefectiveCertificate", 1.0, "test");
+            putService(new Service(this, "CertificateFactory", "X.509", DefectiveCertificateFactory.class.getName(), null, null) {
+                @Override
+                public Object newInstance(Object constructorParameter) {
+                    return new DefectiveCertificateFactory(text);
+                }
+            });
         }
     }
 }

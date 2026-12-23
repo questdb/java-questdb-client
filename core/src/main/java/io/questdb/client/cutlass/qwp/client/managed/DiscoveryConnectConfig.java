@@ -33,6 +33,7 @@ import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -66,6 +67,11 @@ public final class DiscoveryConnectConfig {
             "tls_cert",
             "tls_key"
     };
+
+    /**
+     * The longest option name of this client. A key in hex has 64 characters or more and can pass for a name.
+     */
+    private static final int MAX_SHOWN_NAME_LENGTH = 45;
 
     private final List<HostPort> addrs;
     private final String authority;
@@ -101,10 +107,16 @@ public final class DiscoveryConnectConfig {
      * has {@code cluster} or {@code authority} and at least two different discovery-only keys,
      * whatever its scheme. With fewer it is an ordinary string with a stray key, and the
      * ordinary parser names that key.
+     * <p>
+     * With a control character one discovery-only key is enough: the ordinary parser quotes the
+     * value that holds the character, and that value may be a private key.
      */
     public static boolean looksLikeDiscoveryConnectString(CharSequence raw) {
         if (raw == null) {
             return false;
+        }
+        if (indexOfControlCharacter(raw) >= 0) {
+            return hasDiscoveryKeyAmongControlCharacters(raw.toString());
         }
         boolean hasClusterOrAuthority = false;
         int seenKeys = 0;
@@ -134,21 +146,18 @@ public final class DiscoveryConnectConfig {
             throw new ManagedDiscoveryConfigException(ErrorKind.EMPTY, "connect string is empty");
         }
         String raw = rawSeq.toString();
-        byte[] utf8 = raw.getBytes(StandardCharsets.UTF_8);
-        if (utf8.length > MAX_CONNECT_STRING_BYTES) {
+        if (raw.getBytes(StandardCharsets.UTF_8).length > MAX_CONNECT_STRING_BYTES) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.TOO_LONG,
                     "connect string exceeds " + MAX_CONNECT_STRING_BYTES + " bytes"
             );
         }
-        for (int i = 0; i < utf8.length; i++) {
-            int b = utf8[i] & 0xFF;
-            if (b < 0x20 || b == 0x7F) {
-                throw new ManagedDiscoveryConfigException(
-                        ErrorKind.CONTROL_CHARACTER,
-                        "control character is forbidden in connect string"
-                );
-            }
+        int control = indexOfControlCharacter(raw);
+        if (control >= 0) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.CONTROL_CHARACTER,
+                    "control character is forbidden in connect string, at position " + control
+            );
         }
 
         int sep = raw.indexOf("::");
@@ -173,12 +182,13 @@ public final class DiscoveryConnectConfig {
             );
         }
 
-        Map<String, String> attrs = parseAttributes(body);
+        Map<String, String> attrs = parseAttributes(body, sep + 2);
         if (!CONNECT_SCHEME.equals(scheme)) {
+            boolean isShown = scheme.length() <= MAX_SHOWN_NAME_LENGTH;
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.UNSUPPORTED_SCHEME,
-                    scheme,
-                    "unsupported scheme '" + scheme + "' (expected '" + CONNECT_SCHEME + "')"
+                    isShown ? scheme : null,
+                    "unsupported scheme" + (isShown ? " '" + scheme + '\'' : "") + " (expected '" + CONNECT_SCHEME + "')"
             );
         }
 
@@ -282,16 +292,14 @@ public final class DiscoveryConnectConfig {
         return Objects.hash(addrs, cluster, authority, tlsRoots, tlsCert, tlsKey, identity, staleAfterMs);
     }
 
+    /**
+     * Leaves out the options whose value can be a key given in place of a path or a name.
+     */
     @Override
     public String toString() {
         return "DiscoveryConnectConfig{"
                 + "addrs=" + addrs
-                + ", cluster='" + cluster + '\''
                 + ", authority='" + authority + '\''
-                + ", tlsRoots='" + tlsRoots + '\''
-                + ", tlsCert='" + tlsCert + '\''
-                + ", tlsKey='" + tlsKey + '\''
-                + ", identity='" + identity + '\''
                 + ", staleAfterMs=" + staleAfterMs
                 + '}';
     }
@@ -332,6 +340,34 @@ public final class DiscoveryConnectConfig {
         return raw;
     }
 
+    /**
+     * Looks past what stops a parser: control characters and broken names.
+     */
+    private static boolean hasDiscoveryKeyAmongControlCharacters(String raw) {
+        int n = raw.length();
+        int pos = ConfStringParser.of(raw, new StringSink());
+        while (pos >= 0 && pos < n) {
+            int nameStart = pos;
+            while (pos < n && raw.charAt(pos) != '=' && raw.charAt(pos) != ';') {
+                pos++;
+            }
+            String name = raw.substring(nameStart, pos).replaceAll("[\\x00-\\x1F\\x7F-\\x9F]", "").trim();
+            if (Arrays.asList(DISCOVERY_EXCLUSIVE_KEYS).contains(name)) {
+                return true;
+            }
+            if (pos < n && raw.charAt(pos) == '=') {
+                pos++;
+                // Two semicolons are an escaped one.
+                while (pos < n && (raw.charAt(pos) != ';' || (++pos < n && raw.charAt(pos) == ';'))) {
+                    pos++;
+                }
+            } else {
+                pos++;
+            }
+        }
+        return false;
+    }
+
     private static boolean hasLeadingOrTrailingWhitespace(String val) {
         if (val.isEmpty()) {
             return false;
@@ -340,6 +376,19 @@ public final class DiscoveryConnectConfig {
         int last = val.codePointBefore(val.length());
         return Character.isWhitespace(first) || first <= 0x20
                 || Character.isWhitespace(last) || last <= 0x20;
+    }
+
+    /**
+     * Finds the characters that {@link ConfStringParser} refuses in a value.
+     */
+    private static int indexOfControlCharacter(CharSequence text) {
+        for (int i = 0, n = text.length(); i < n; i++) {
+            char c = text.charAt(i);
+            if (c < 0x20 || (c >= 0x7F && c <= 0x9F)) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     private static boolean isValidDnsHostname(String host) {
@@ -404,11 +453,7 @@ public final class DiscoveryConnectConfig {
             int comma = raw.indexOf(',', start);
             String part = comma < 0 ? raw.substring(start) : raw.substring(start, comma);
             if (part.isEmpty()) {
-                throw new ManagedDiscoveryConfigException(
-                        ErrorKind.INVALID_ADDR,
-                        raw,
-                        "invalid coordinator address '" + raw + "'"
-                );
+                throw HostPort.invalidAddr(out.size() + 1);
             }
             if (out.size() >= MAX_COORDINATOR_ADDRS) {
                 throw new ManagedDiscoveryConfigException(
@@ -416,23 +461,16 @@ public final class DiscoveryConnectConfig {
                         "too many coordinator addresses (max " + MAX_COORDINATOR_ADDRS + ")"
                 );
             }
-            out.add(HostPort.parse(part));
+            out.add(HostPort.parse(part, out.size() + 1));
             if (comma < 0) {
                 break;
             }
             start = comma + 1;
         }
-        if (out.isEmpty()) {
-            throw new ManagedDiscoveryConfigException(
-                    ErrorKind.INVALID_ADDR,
-                    raw,
-                    "invalid coordinator address '" + raw + "'"
-            );
-        }
         return out;
     }
 
-    private static Map<String, String> parseAttributes(String body) {
+    private static Map<String, String> parseAttributes(String body, int bodyStart) {
         Map<String, String> attrs = new TreeMap<>();
         int len = body.length();
         int i = 0;
@@ -458,6 +496,13 @@ public final class DiscoveryConnectConfig {
                 throw new ManagedDiscoveryConfigException(
                         ErrorKind.INVALID_SYNTAX,
                         "malformed attribute syntax: attribute key must match [a-z][a-z0-9_]*"
+                );
+            }
+            if (key.length() > MAX_SHOWN_NAME_LENGTH) {
+                throw new ManagedDiscoveryConfigException(
+                        ErrorKind.UNKNOWN_KEY,
+                        "unknown key at position " + (bodyStart + keyStart) + ": its name of " + key.length()
+                                + " characters is not shown, it may be a secret"
                 );
             }
             i++; // skip '='
@@ -776,43 +821,47 @@ public final class DiscoveryConnectConfig {
         }
 
         public static HostPort parse(String raw) {
+            return parse(raw, 1);
+        }
+
+        private static HostPort parse(String raw, int entry) {
             if (raw == null || raw.isEmpty()) {
-                throw invalidAddr(raw);
+                throw invalidAddr(entry);
             }
             for (int i = 0, n = raw.length(); i < n; i++) {
                 char c = raw.charAt(i);
                 if (c == '/' || c == '?' || c == '#' || c == '@' || c == '\\' || c <= 0x20 || c >= 0x7F) {
-                    throw invalidAddr(raw);
+                    throw invalidAddr(entry);
                 }
             }
             if (raw.charAt(0) == '[') {
                 int close = raw.indexOf(']');
                 if (close < 0 || close + 2 >= raw.length() || raw.charAt(close + 1) != ':') {
-                    throw invalidAddr(raw);
+                    throw invalidAddr(entry);
                 }
                 String ipv6 = parseStrictIpv6(raw.substring(1, close));
                 if (ipv6 == null) {
-                    throw invalidAddr(raw);
+                    throw invalidAddr(entry);
                 }
                 int port = parseNonZeroPort(raw.substring(close + 2));
                 if (port < 0) {
-                    throw invalidAddr(raw);
+                    throw invalidAddr(entry);
                 }
                 return new HostPort(ipv6, port);
             }
 
             int colon = raw.lastIndexOf(':');
             if (colon <= 0 || colon == raw.length() - 1) {
-                throw invalidAddr(raw);
+                throw invalidAddr(entry);
             }
             String hostPart = raw.substring(0, colon);
             String portPart = raw.substring(colon + 1);
             if (hostPart.indexOf(':') >= 0 || hostPart.indexOf('[') >= 0 || hostPart.indexOf(']') >= 0) {
-                throw invalidAddr(raw);
+                throw invalidAddr(entry);
             }
             int port = parseNonZeroPort(portPart);
             if (port < 0) {
-                throw invalidAddr(raw);
+                throw invalidAddr(entry);
             }
 
             String ipv4 = parseStrictIpv4(hostPart);
@@ -821,16 +870,17 @@ public final class DiscoveryConnectConfig {
             }
             String lower = hostPart.toLowerCase(Locale.ROOT);
             if (!isValidDnsHostname(lower)) {
-                throw invalidAddr(raw);
+                throw invalidAddr(entry);
             }
             return new HostPort(lower, port);
         }
 
-        private static ManagedDiscoveryConfigException invalidAddr(String raw) {
+        private static ManagedDiscoveryConfigException invalidAddr(int entry) {
             return new ManagedDiscoveryConfigException(
                     ErrorKind.INVALID_ADDR,
-                    raw,
-                    "invalid coordinator address '" + raw + "'"
+                    "addr",
+                    "invalid coordinator address: entry " + entry + " of addr is not host:port or [ipv6]:port;"
+                            + " a host takes letters, digits, '-' and '.', a port is a number from 1 to 65535"
             );
         }
 

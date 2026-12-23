@@ -185,7 +185,11 @@ public final class CoordinatorDiscoveryConfig {
             DiscoveryConnectConfig.HostPort hp = addrs.get(i);
             String host = hp.host();
             String authorityHost = host.indexOf(':') >= 0 ? ("[" + host + "]") : host;
-            b.addEndpoint(CoordinatorEndpoint.parse("wss://" + authorityHost + ":" + hp.port() + "/v1/discovery", host));
+            try {
+                b.addEndpoint(CoordinatorEndpoint.parse("wss://" + authorityHost + ":" + hp.port() + "/v1/discovery", host));
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("entry " + (i + 1) + " of addr: " + e.getMessage());
+            }
         }
         return b.build();
     }
@@ -357,10 +361,10 @@ public final class CoordinatorDiscoveryConfig {
             try {
                 uri = new URI(wssOrigin);
             } catch (URISyntaxException e) {
-                throw new IllegalArgumentException("invalid coordinator endpoint URI: " + wssOrigin, e);
+                throw new IllegalArgumentException("invalid coordinator endpoint URI");
             }
             if (!"wss".equals(uri.getScheme())) {
-                throw new IllegalArgumentException("coordinator endpoint MUST use wss:// scheme: " + wssOrigin);
+                throw new IllegalArgumentException("coordinator endpoint MUST use wss:// scheme");
             }
             if (uri.getRawUserInfo() != null) {
                 throw new IllegalArgumentException("coordinator endpoint must not contain userinfo");
@@ -370,7 +374,9 @@ public final class CoordinatorDiscoveryConfig {
             }
             String rawHost = uri.getHost();
             if (rawHost == null || rawHost.isEmpty()) {
-                throw new IllegalArgumentException("coordinator endpoint missing host: " + wssOrigin);
+                throw new IllegalArgumentException(
+                        "coordinator endpoint has no valid host; the last part of a name with dots must start with a letter"
+                );
             }
             String host = (rawHost.startsWith("[") && rawHost.endsWith("]") && rawHost.length() > 2)
                     ? rawHost.substring(1, rawHost.length() - 1)
@@ -472,12 +478,13 @@ public final class CoordinatorDiscoveryConfig {
          *                                         match the certificate, or no identity can be resolved
          */
         static TlsMaterial load(DiscoveryConnectConfig files, TlsMaterial current) {
+            boolean isKnownPath = current != null;
             byte[] rootsPem = LeafCertificateIdentity.readFileBytes(
-                    files.tlsRoots(), "tls_roots", ManagedDiscoveryConfigException.ErrorKind.CERT_LOAD_FAILED);
+                    files.tlsRoots(), "tls_roots", ManagedDiscoveryConfigException.ErrorKind.CERT_LOAD_FAILED, isKnownPath);
             byte[] certPem = LeafCertificateIdentity.readFileBytes(
-                    files.tlsCert(), "tls_cert", ManagedDiscoveryConfigException.ErrorKind.CERT_LOAD_FAILED);
+                    files.tlsCert(), "tls_cert", ManagedDiscoveryConfigException.ErrorKind.CERT_LOAD_FAILED, isKnownPath);
             byte[] keyPem = LeafCertificateIdentity.readFileBytes(
-                    files.tlsKey(), "tls_key", ManagedDiscoveryConfigException.ErrorKind.KEY_LOAD_FAILED);
+                    files.tlsKey(), "tls_key", ManagedDiscoveryConfigException.ErrorKind.KEY_LOAD_FAILED, isKnownPath);
             if (current != null
                     && Arrays.equals(current.rootsPem, rootsPem)
                     && Arrays.equals(current.certPem, certPem)
