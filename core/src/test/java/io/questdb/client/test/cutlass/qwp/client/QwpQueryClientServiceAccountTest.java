@@ -40,6 +40,7 @@ import org.junit.Test;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -338,29 +339,33 @@ public class QwpQueryClientServiceAccountTest {
     public void testSetServiceAccountWhileTheQueryChangesTheAccount() throws Exception {
         // another thread sets the account while the client waits for a query that
         // itself changes it, ASSUME, EXIT or one that finds the grant revoked: the
-        // reported account replaces the one the query named, not the one set since.
+        // reported account replaces the one the query named, not the one set since,
+        // even when that is the same one again, set through the same String.
         // The mock server builds the report before it sends the query's last frame,
         // so the account is always set while the query runs.
         TestUtils.assertMemoryLeak(() -> {
             for (String sql : new String[]{ASSUME, EXIT, REVOKED}) {
-                try (QwpEgressMockServer server = newServer(CAPABILITIES, r -> r.sql.equals(REVOKED) ? refuse(r) : execDone(r));
-                     QwpQueryClient client = newClient(server)) {
-                    final String runAs = sql.equals(ASSUME) ? null : "sa";
-                    client.setServiceAccount(runAs);
-                    client.connect();
-                    server.setServiceAccountReporter(r -> {
-                        client.setServiceAccount("other");
-                        return assumeAndExit(r);
-                    });
-                    AccountRecorder handler = new AccountRecorder(client);
-                    client.execute(sql, handler);
-                    Assert.assertEquals(sql, Arrays.asList("other"), handler.accounts);
-                    Assert.assertEquals(sql, "other", client.getServiceAccount());
+                final String runAs = sql.equals(ASSUME) ? null : "sa";
+                for (String next : new String[]{"other", runAs}) {
+                    final String message = sql + ", set to " + next;
+                    try (QwpEgressMockServer server = newServer(CAPABILITIES, r -> r.sql.equals(REVOKED) ? refuse(r) : execDone(r));
+                         QwpQueryClient client = newClient(server)) {
+                        client.setServiceAccount(runAs);
+                        client.connect();
+                        server.setServiceAccountReporter(r -> {
+                            client.setServiceAccount(next);
+                            return assumeAndExit(r);
+                        });
+                        AccountRecorder handler = new AccountRecorder(client);
+                        client.execute(sql, handler);
+                        Assert.assertEquals(message, Collections.singletonList(next), handler.accounts);
+                        Assert.assertEquals(message, next, client.getServiceAccount());
 
-                    server.setServiceAccountReporter(r -> r.serviceAccount);
-                    client.execute(SELECT, new AccountRecorder(client));
-                    Assert.assertEquals(sql, Arrays.asList(runAs == null ? "" : runAs, "other"), namedAccounts(server));
-                    server.assertNoFailure();
+                        server.setServiceAccountReporter(r -> r.serviceAccount);
+                        client.execute(SELECT, new AccountRecorder(client));
+                        Assert.assertEquals(message, Arrays.asList(runAs == null ? "" : runAs, next == null ? "" : next), namedAccounts(server));
+                        server.assertNoFailure();
+                    }
                 }
             }
         });

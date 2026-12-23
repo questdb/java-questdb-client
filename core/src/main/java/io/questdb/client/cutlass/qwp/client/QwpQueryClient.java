@@ -220,12 +220,12 @@ public class QwpQueryClient implements QuietCloseable {
     private final Random failoverRandom = new Random();
     // Connection health (design/qwp-token-provider-spec.md, section 8.4).
     private final QwpConnectionHealthTracker healthTracker = new QwpConnectionHealthTracker();
-    // The service account the client's next query runs as; null runs it as the
-    // user the client authenticated as. execute() reads it once, when it starts,
-    // and names it in every attempt. The server reports with the query's last
-    // frame what the connection runs as after it, which replaces the account the
-    // query started with, but not one that setServiceAccount() set meanwhile.
-    private final AtomicReference<String> serviceAccount = new AtomicReference<>();
+    // What the client's next query runs as. execute() reads it once, when it
+    // starts, and names its account in every attempt. The server reports with the
+    // query's last frame what the connection runs as after it, which replaces the
+    // RunAs the query started with, but not one that setServiceAccount() set
+    // meanwhile.
+    private final AtomicReference<RunAs> runAs = new AtomicReference<>(RunAs.USER);
     // Deterministic barrier used by failover tests. Null in production. execute()
     // runs it after it tore down the connection of a failed attempt and before
     // it backs off and reconnects, the window in which the failover deadline
@@ -1108,7 +1108,7 @@ public class QwpQueryClient implements QuietCloseable {
      * sent while the client runs as a service account.
      */
     public String getServiceAccount() {
-        return serviceAccount.get();
+        return runAs.get().serviceAccount;
     }
 
     /**
@@ -1214,7 +1214,9 @@ public class QwpQueryClient implements QuietCloseable {
      * @param serviceAccount name of the service account, looked up verbatim
      */
     public void setServiceAccount(String serviceAccount) {
-        this.serviceAccount.set(serviceAccount == null || serviceAccount.isEmpty() ? null : serviceAccount);
+        // A new object also for the account the client already runs as: a query that
+        // runs meanwhile and changes the account must not undo this call.
+        runAs.set(new RunAs(serviceAccount == null || serviceAccount.isEmpty() ? null : serviceAccount));
     }
 
     /**
@@ -1738,16 +1740,20 @@ public class QwpQueryClient implements QuietCloseable {
 
     /**
      * Takes the service account the server reported with the last frame of a
-     * query that started as {@code runAs}: the account the connection runs as
-     * after it, empty for the user. Leaves an account that
-     * {@link #setServiceAccount} set while the query ran, which is for the next
-     * query. Allocates only when the query changed the account.
+     * query that started as {@code startedAs}: the account the connection runs
+     * as after it, empty for the user. Leaves what {@link #setServiceAccount}
+     * set while the query ran, which is for the next query, even when that is
+     * the account the query started with. Allocates only when the query changed
+     * the account.
      */
-    private void adoptServiceAccount(String runAs, CharSequence reported) {
+    private void adoptServiceAccount(RunAs startedAs, CharSequence reported) {
+        final String account = startedAs.serviceAccount;
         if (reported.length() == 0) {
-            serviceAccount.compareAndSet(runAs, null);
-        } else if (runAs == null || !runAs.contentEquals(reported)) {
-            serviceAccount.compareAndSet(runAs, reported.toString());
+            if (account != null) {
+                runAs.compareAndSet(startedAs, RunAs.USER);
+            }
+        } else if (account == null || !account.contentEquals(reported)) {
+            runAs.compareAndSet(startedAs, new RunAs(reported.toString()));
         }
     }
 
@@ -2165,7 +2171,7 @@ public class QwpQueryClient implements QuietCloseable {
             failoverDeadlineNanos = Long.MAX_VALUE;
         }
         // Read once, so that every attempt runs as the same account.
-        final String runAs = serviceAccount.get();
+        final RunAs startedAs = runAs.get();
         int attempt = 0;
         while (true) {
             if (isShutdownRequested) {
@@ -2174,7 +2180,7 @@ public class QwpQueryClient implements QuietCloseable {
             }
             attempt++;
             FailoverProbeHandler probe = new FailoverProbeHandler(handler);
-            executeOnce(sql, binds, probe, queryFlags, skipRows, maxRows, runAs, variables, timeoutMs);
+            executeOnce(sql, binds, probe, queryFlags, skipRows, maxRows, startedAs, variables, timeoutMs);
             // An interrupted attempt can end without a failover after giving up on a stuck I/O thread.
             if (probe.transportFailureIntercepted || hasTerminalFailure()) {
                 healthTracker.connectionLost();
@@ -2320,9 +2326,9 @@ public class QwpQueryClient implements QuietCloseable {
      * thread has encoded the request takes the request back, or waits for the
      * encoding, before the caller hears about it (see {@link #retractRequest}).
      * <p>
-     * Every attempt of a query runs as the same service account, {@code runAs},
-     * null for the user the client authenticated as, and declares the same
-     * {@code variables}, null for none.
+     * Every attempt of a query runs as what the client ran as when the query
+     * started, {@code startedAs}, and declares the same {@code variables}, null
+     * for none.
      */
     private void executeOnce(
             CharSequence sql,
@@ -2331,7 +2337,7 @@ public class QwpQueryClient implements QuietCloseable {
             long queryFlags,
             long skipRows,
             long maxRows,
-            String runAs,
+            RunAs startedAs,
             String variables,
             long timeoutMs
     ) {
@@ -2377,10 +2383,11 @@ public class QwpQueryClient implements QuietCloseable {
                     + Integer.toHexString(capabilities) + "]; they need a server that advertises CAP_QUERY_DETAILS");
             return;
         }
-        if (runAs != null && (wireQueryFlags & QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT) == 0) {
+        final String serviceAccount = startedAs.serviceAccount;
+        if (serviceAccount != null && (wireQueryFlags & QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT) == 0) {
             // A server that does not read the service account would run the
             // query as the user. Deterministic on this server, as above.
-            probe.deliverFinal(-1L, "server cannot run the query as service account " + runAs
+            probe.deliverFinal(-1L, "server cannot run the query as service account " + serviceAccount
                     + " [qwpVersion=" + version + ", capabilities=0x" + Integer.toHexString(capabilities)
                     + "]; it needs a server that speaks QWP version 3 and advertises CAP_QUERY_FLAGS");
             return;
@@ -2430,7 +2437,7 @@ public class QwpQueryClient implements QuietCloseable {
         boolean settled = false;
         try {
             io.submitQuery(sql, requestId, initialCreditBytes, bindValues.count(), bindValues.bufferPtr(), bindValues.bufferLen(),
-                    wireQueryFlags, wireTimeoutMs, skipRows, maxRows, runAs, variables);
+                    wireQueryFlags, wireTimeoutMs, skipRows, maxRows, serviceAccount, variables);
             submitted = true;
             boolean isBatchSkipped = false;
             while (true) {
@@ -2449,7 +2456,7 @@ public class QwpQueryClient implements QuietCloseable {
                 if (ev.hasServiceAccount) {
                     // Before the handler hears how the query ended, so that it
                     // sees the account the next query runs as.
-                    adoptServiceAccount(runAs, ev.serviceAccount);
+                    adoptServiceAccount(startedAs, ev.serviceAccount);
                 }
                 try {
                     switch (ev.kind) {
@@ -3002,6 +3009,22 @@ public class QwpQueryClient implements QuietCloseable {
 
         void orphan() {
             this.orphaned = true;
+        }
+    }
+
+    /**
+     * What a query runs as: a service account, or the user the client
+     * authenticated as. The client compares the objects, not the names, so that
+     * two calls that set the same account differ, see
+     * {@link #adoptServiceAccount}.
+     */
+    private static final class RunAs {
+        static final RunAs USER = new RunAs(null);
+        // null for the user
+        final String serviceAccount;
+
+        RunAs(String serviceAccount) {
+            this.serviceAccount = serviceAccount;
         }
     }
 
