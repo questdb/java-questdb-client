@@ -141,6 +141,10 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
         return method;
     }
 
+    public @Nullable DirectUtf8Sequence getProtocol() {
+        return protocol;
+    }
+
     public @Nullable DirectUtf8String getQuery() {
         return query;
     }
@@ -225,7 +229,11 @@ public class HttpHeaderParser implements Mutable, QuietCloseable, HttpRequestHea
         }
 
         try {
-            contentLength = Numbers.parseLong(seq);
+            final long len = Numbers.parseLong(seq);
+            if (len < 0) {
+                throw HttpException.instance("negative ").put(HEADER_CONTENT_LENGTH);
+            }
+            contentLength = len;
         } catch (NumericException ignore) {
             throw HttpException.instance("Malformed ").put(HEADER_CONTENT_LENGTH).put(" header");
         }

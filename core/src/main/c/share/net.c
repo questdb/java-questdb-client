@@ -133,6 +133,11 @@ JNIEXPORT jint JNICALL Java_io_questdb_client_network_Net_send
     return com_questdb_network_Net_EOTHERDISCONNECT;
 }
 
+JNIEXPORT jint JNICALL Java_io_questdb_client_network_Net_close0
+        (JNIEnv *e, jclass cl, jint fd) {
+    return close((int) fd);
+}
+
 JNIEXPORT jint JNICALL Java_io_questdb_client_network_Net_shutdown
         (JNIEnv *e, jclass cl, jint fd) {
     const int result = shutdown((int) fd, SHUT_RDWR);

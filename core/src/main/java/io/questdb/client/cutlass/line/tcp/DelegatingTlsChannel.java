@@ -207,8 +207,8 @@ public final class DelegatingTlsChannel implements LineChannel {
     private static void resetBufferToPointer(ByteBuffer buffer, long ptr, int len) {
         assert buffer.isDirect();
         Unsafe.getUnsafe().putLong(buffer, ADDRESS_FIELD_OFFSET, ptr);
-        Unsafe.getUnsafe().putLong(buffer, LIMIT_FIELD_OFFSET, len);
-        Unsafe.getUnsafe().putLong(buffer, CAPACITY_FIELD_OFFSET, len);
+        Unsafe.getUnsafe().putInt(buffer, LIMIT_FIELD_OFFSET, len);
+        Unsafe.getUnsafe().putInt(buffer, CAPACITY_FIELD_OFFSET, len);
     }
 
     private void growUnwrapInputBuffer() {
