@@ -28,6 +28,7 @@ public final class Vect {
     private static final int SMALL_COPY_MAX = 64;
 
     public static void memcpy(long dst, long src, long len) {
+        assert checkNonOverlapping(dst, src, len);
         if (len <= SMALL_COPY_MAX) {
             // A column of one row is a few bytes: word moves beat the copy
             // stub's call and dispatch.
@@ -53,6 +54,13 @@ public final class Vect {
 
     // note: memset only uses single byte of the given int
     public static native void memset(long dst, long len, int value);
+
+    private static boolean checkNonOverlapping(long dst, long src, long len) {
+        if (len > 0 && (Long.compareUnsigned(dst - src, len) < 0 || Long.compareUnsigned(src - dst, len) < 0)) {
+            throw new AssertionError("overlapping memcpy [dst=" + dst + ", src=" + src + ", len=" + len + ']');
+        }
+        return true;
+    }
 
     private static native void memcpy0(long src, long dst, long len);
 
