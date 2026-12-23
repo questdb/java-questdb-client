@@ -303,6 +303,40 @@ public class LeafCertificateIdentityTest {
                 assertConfigFails(() -> id.resolveIdentity("sender-b.test"), ErrorKind.IDENTITY_NOT_IN_CERT_SANS).getMessage());
     }
 
+    /**
+     * The files are intact, and the JVM has no usable key store.
+     */
+    @Test
+    public void testFailingKeyStoreIsNotBlamedOnTheCertificates() throws Exception {
+        Path dir = tmp.newFolder("key-store").toPath();
+        CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
+        CertAndKey leaf = ManagedTestPki.issueLeaf(ca, "client", new String[]{"client.test"}, null, null);
+        String good = connectString(ca.writeCert(dir, "ca.pem"), leaf.writeCert(dir, "client.pem"), leaf.writeKey(dir, "client.key"));
+        String secret = keyForms(leaf)[0][1];
+        String defaultType = Security.getProperty("keystore.type");
+        ScriptedProvider keyStores = new ScriptedProvider("none").withFailingKeyStore();
+        keyStores.failure = new ProviderException(secret);
+        Security.insertProviderAt(keyStores, 1);
+        try {
+            Security.setProperty("keystore.type", "missing");
+            assertEntryPointsRefuse("default type", good, secret, ErrorKind.CERT_LOAD_FAILED, null,
+                    "this JVM cannot set up the trusted certificates in a key store of type missing: java.security.KeyStoreException"
+                            + JVM_HINT);
+            Security.setProperty("keystore.type", "jks");
+            assertEntryPointsRefuse("PKCS12", good, secret, ErrorKind.CERT_LOAD_FAILED, null,
+                    "this JVM cannot set up the client certificate and key in a key store of type PKCS12: java.security.ProviderException"
+                            + JVM_HINT);
+            assertFailsWithoutSecret("no chain either",
+                    () -> LeafCertificateIdentity.buildMtlsSslContext(
+                            Collections.singletonList(ca.cert), Arrays.asList(leaf.cert, leaf.cert), leaf.privateKey),
+                    secret, ErrorKind.CERT_LOAD_FAILED, "tls_cert", NO_CHAIN);
+        } finally {
+            Security.setProperty("keystore.type", defaultType);
+            Security.removeProvider(keyStores.getName());
+        }
+        Assert.assertNotNull(Sender.builder(good));
+    }
+
     @Test
     public void testKeyInPlaceOfAnIdentityIsNotShown() throws Exception {
         Path dir = tmp.newFolder("key-as-identity").toPath();
@@ -533,29 +567,6 @@ public class LeafCertificateIdentityTest {
             }
         } finally {
             Security.removeProvider(provider.getName());
-        }
-
-        // The files are intact, and the JVM has no usable key store.
-        String defaultType = Security.getProperty("keystore.type");
-        ScriptedProvider keyStores = new ScriptedProvider("none").withFailingKeyStore();
-        keyStores.failure = new ProviderException(secret);
-        Security.insertProviderAt(keyStores, 1);
-        try {
-            Security.setProperty("keystore.type", "jks");
-            assertEntryPointsRefuse("PKCS12", good, secret, ErrorKind.CERT_LOAD_FAILED, null,
-                    "this JVM cannot set up the client certificate and key in a key store of type PKCS12: java.security.ProviderException"
-                            + JVM_HINT);
-            Security.setProperty("keystore.type", "missing");
-            assertEntryPointsRefuse("default type", good, secret, ErrorKind.CERT_LOAD_FAILED, null,
-                    "this JVM cannot set up the trusted certificates in a key store of type missing: java.security.KeyStoreException"
-                            + JVM_HINT);
-            assertFailsWithoutSecret("no chain either",
-                    () -> LeafCertificateIdentity.buildMtlsSslContext(
-                            Collections.singletonList(ca.cert), Arrays.asList(leaf.cert, leaf.cert), leaf.privateKey),
-                    secret, ErrorKind.CERT_LOAD_FAILED, "tls_cert", NO_CHAIN);
-        } finally {
-            Security.setProperty("keystore.type", defaultType);
-            Security.removeProvider(keyStores.getName());
         }
         Assert.assertNotNull(Sender.builder(good));
 
