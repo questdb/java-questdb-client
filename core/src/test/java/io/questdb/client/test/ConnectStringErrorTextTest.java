@@ -34,12 +34,10 @@ import io.questdb.client.test.cutlass.auth.MockOidcServer;
 import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
-import org.junit.Assume;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
-import java.io.File;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.security.Provider;
@@ -151,7 +149,7 @@ public class ConnectStringErrorTextTest {
     public void testBlankInsteadOfSemicolonInFreeText() throws Exception {
         assertMemoryLeak(() -> {
             String secret = secret();
-            String dir = folder.getRoot().getAbsolutePath() + "/missing/sf";
+            String dir = folder.getRoot().getAbsolutePath() + "/sf";
             for (String option : new String[]{"token", "password", "pass", "tls_roots_password", "tls_key", "TOKEN"}) {
                 for (String gap : new String[]{" ", "\u00a0", ";;", ",", "&", " , ", " tls_cert=/c.pem "}) {
                     for (String equals : new String[]{"=", " = "}) {
@@ -171,11 +169,8 @@ public class ConnectStringErrorTextTest {
                             for (EntryPoint entryPoint : WS_SENDER_ENTRY_POINTS) {
                                 assertError(entryPoint, scheme + "::addr=127.0.0.1:1;owned_by=team" + next + ";", secret,
                                         "invalid owned_by" + refused);
-                            }
-                            for (String durability : new String[]{"memory", "periodic"}) {
-                                assertErrorStartsWith(SENDER, scheme + "::addr=127.0.0.1:1;sf_durability=" + durability
-                                                + ";sf_dir=" + dir + next + ";", secret,
-                                        "could not create sf_dir: " + swallowed(dir + value) + " rc=");
+                                assertError(entryPoint, scheme + "::addr=127.0.0.1:1;sf_dir=" + dir + next + ";", secret,
+                                        "invalid sf_dir" + refused);
                             }
                         }
                         String user = ";username=admin" + next + ";";
@@ -196,6 +191,7 @@ public class ConnectStringErrorTextTest {
                     }
                 }
             }
+            Assert.assertArrayEquals("a refused sf_dir must not be created", new String[0], folder.getRoot().list());
         });
     }
 
@@ -325,23 +321,6 @@ public class ConnectStringErrorTextTest {
             for (EntryPoint entryPoint : ENTRY_POINTS) {
                 assertError(entryPoint, "wss::addr=127.0.0.1:1;tls_verify=" + value + ";", secret,
                         "invalid tls_verify: " + swallowed(value) + " (expected on, unsafe_off)");
-            }
-        });
-    }
-
-    @Test
-    public void testBlankInsteadOfSemicolonInUnsyncableDir() throws Exception {
-        assertMemoryLeak(() -> {
-            String secret = secret();
-            File parent = folder.newFolder();
-            // without the read permission a directory can be created in it, but not synced
-            Assume.assumeTrue(parent.setReadable(false) && parent.list() == null);
-            try {
-                String dir = parent.getAbsolutePath() + "/sf token=" + secret;
-                assertError(SENDER, "ws::addr=127.0.0.1:1;sf_durability=periodic;sf_dir=" + dir + ";", secret,
-                        "could not sync parent directory for sf_dir: " + swallowed(dir));
-            } finally {
-                Assert.assertTrue(parent.setReadable(true));
             }
         });
     }

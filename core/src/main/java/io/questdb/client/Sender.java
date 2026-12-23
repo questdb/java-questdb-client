@@ -4063,13 +4063,13 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     // the directory is genuinely absent afterwards.
                     if (rc != 0 && !Files.exists(sfDir)) {
                         throw new LineSenderException(
-                                "could not create sf_dir: " + ConfigErrorText.freeText(sfDir) + " rc=" + rc);
+                                "could not create sf_dir: " + sfDir + " rc=" + rc);
                     }
                 }
                 if (sfDurability == SfDurability.PERIODIC
                         && Files.fsyncParentDir(sfDir) != 0) {
                     throw new LineSenderException(
-                            "could not sync parent directory for sf_dir: " + ConfigErrorText.freeText(sfDir));
+                            "could not sync parent directory for sf_dir: " + sfDir);
                 }
                 slotPath = sfDir + "/" + senderId;
             }
@@ -5096,6 +5096,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
 
                 s = view.getStr("sf_dir");
                 if (s != null) {
+                    ConfigErrorText.checkSeparated("sf_dir", s);
                     storeAndForwardDir(s);
                 }
                 s = view.getStr("sender_id");
