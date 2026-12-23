@@ -108,9 +108,11 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -253,6 +255,112 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 }
             }
             pkiDir.delete();
+        }
+    }
+
+    @Test
+    public void testBusyCoordinatorIsAskedAgain() throws Exception {
+        final ManagedBinding binding = bindingFor(NODE_A, 1L, 1L, 9443);
+        final String active = lookupReplyJson("$ID", "active", cursor(1L, 5L), binding, "none");
+        final String[] busyAnswers = {
+                httpStatus(429),
+                httpError(429, "capacity_exhausted"),
+                httpError(429, "rate_limited"),
+                httpError(503, "capacity_exhausted"),
+                unavailableReply("capacity_exhausted"),
+                unavailableReply("rate_limited"),
+                wireErrorReplyJson("$ID", "capacity_exhausted"),
+                wireErrorReplyJson("$ID", "rate_limited"),
+        };
+        for (String busy : busyAnswers) {
+            try (ScriptedCoordinator coordinator = new ScriptedCoordinator(serverMtlsContext, busy, busy, active);
+                 CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(coordinator.address()))) {
+                ManagedDiscoveryClient.LookupResult res = client.lookupFresh(60_000L);
+                Assert.assertTrue(busy + ", got " + res, res.isActive());
+                Assert.assertEquals(binding, res.binding());
+                Assert.assertEquals(busy, 3, coordinator.asks.get());
+            }
+        }
+
+        // Any other answer to the next attempt ends the lookup too, and is the one it reports.
+        final QwpManagedDiscoveryUnavailableException.Reason failed = QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED;
+        final QwpManagedDiscoveryUnavailableException.Reason refused = QwpManagedDiscoveryUnavailableException.Reason.REFUSED;
+        final Object[][] others = {
+                // answer, reason, code, text, error
+                {lookupReplyJson("$ID", "no_active", cursor(1L, 5L), null, "boot_pending"),
+                        QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY, "boot_pending",
+                        "no active primary published (boot_pending)"},
+                {httpStatus(403), refused, "not_authorized",
+                        "managed discovery refused (not_authorized): coordinator {} answered: HTTP upgrade refused with status 403",
+                        "UpgradeRefusedException"},
+                {httpStatus(503), failed, "authority_unavailable",
+                        FAILED + "coordinator {} answered: HTTP upgrade refused with status 503" + NO_FALLBACK, "UpgradeRefusedException"},
+                {unavailableReply("authority_unavailable"), QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
+                        "authority_unavailable", NO_PRIMARY + "coordinator {} replied authority_unavailable" + NO_FALLBACK},
+                {unavailableReply("request_timeout"), failed, "request_timeout",
+                        FAILED + "coordinator {} replied request_timeout" + NO_FALLBACK},
+        };
+        for (Object[] row : others) {
+            ScriptedCoordinator coordinator = new ScriptedCoordinator(serverMtlsContext, httpStatus(429), (String) row[0]);
+            assertLookupFails(coordinator, (QwpManagedDiscoveryUnavailableException.Reason) row[1], (String) row[2], (String) row[3],
+                    Arrays.copyOfRange(row, 4, row.length, String[].class));
+            Assert.assertEquals((String) row[0], 2, coordinator.asks.get());
+        }
+    }
+
+    @Test
+    public void testBusyCoordinatorKeepsItsAnswerWhenTimeRunsOut() throws Exception {
+        final QwpManagedDiscoveryUnavailableException.Reason failed = QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED;
+        final String refusal = httpError(429, "capacity_exhausted");
+        final String answered = " answered: HTTP upgrade refused with status 429 (capacity_exhausted)";
+        final ManualClock clock = new ManualClock();
+
+        // The next attempt gets no answer, to the upgrade and to the request.
+        final CountDownLatch release = new CountDownLatch(1);
+        for (boolean isUpgraded : new boolean[]{false, true}) {
+            ScriptedCoordinator silent = new ScriptedCoordinator(serverMtlsContext, refusal, isUpgraded ? unavailableReply("shutdown") : httpStatus(503)) {
+                @Override
+                protected void beforeAnswer(int ask, boolean isUpgraded) {
+                    if (ask == 2) {
+                        clock.advance(1, TimeUnit.HOURS);
+                        awaitQuietly(release);
+                    }
+                }
+            };
+            assertLookupFails(silent, clock, failed, "capacity_exhausted", FAILED + "coordinator {}" + answered + NO_FALLBACK, "UpgradeRefusedException");
+            Assert.assertEquals(2, silent.asks.get());
+        }
+        release.countDown();
+
+        // The first of two busy coordinators uses up the time. Each coordinator appears once, in the listed order.
+        try (ScriptedCoordinator first = new ScriptedCoordinator(serverMtlsContext, unavailableReply("rate_limited")) {
+            @Override
+            protected void beforeAnswer(int ask, boolean isUpgraded) {
+                if (ask == 2) {
+                    clock.advance(1, TimeUnit.HOURS);
+                }
+            }
+        };
+             ClosedPort down = new ClosedPort();
+             ScriptedCoordinator second = new ScriptedCoordinator(serverMtlsContext, refusal);
+             ScriptedCoordinator follower = new ScriptedCoordinator(serverMtlsContext, unavailableReply("authority_unavailable"))) {
+            assertLookupFails(configOf(follower.address(), first.address(), down.address(), second.address()), clock, failed, "rate_limited",
+                    FAILED + "coordinator " + first.address() + " replied rate_limited; coordinator " + down.address()
+                            + " could not be reached: <jdk>; coordinator " + second.address() + answered
+                            + "; coordinator " + follower.address() + " replied authority_unavailable" + NO_FALLBACK,
+                    "ConnectFailedException <- ConnectException", "UpgradeRefusedException");
+            Assert.assertEquals(2, first.asks.get());
+            Assert.assertEquals(1, second.asks.get());
+            Assert.assertEquals(1, follower.asks.get());
+        }
+
+        // On the real clock. The pauses take at least 25, 50, 100 and 200 ms, and then 250 ms each.
+        try (ScriptedCoordinator busy = new ScriptedCoordinator(serverMtlsContext, refusal);
+             CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(busy.address()))) {
+            assertUnavailable(client.lookupFresh(2_000L), failed, "capacity_exhausted",
+                    FAILED + "coordinator " + busy.address() + answered + NO_FALLBACK, "UpgradeRefusedException");
+            int asks = busy.asks.get();
+            Assert.assertTrue("asked " + asks + " times", asks >= 3 && asks <= 11);
         }
     }
 
@@ -727,6 +835,51 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     @Test
+    public void testClosedOrInterruptedLookupStopsWaitingForABusyCoordinator() throws Exception {
+        final QwpManagedDiscoveryUnavailableException.Reason failed = QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED;
+        long fastestCloseMs = Long.MAX_VALUE;
+        for (int i = 0; i < 4; i++) {
+            final boolean isClosed = i > 0;
+            final AtomicBoolean isInterrupted = new AtomicBoolean();
+            final AtomicReference<ManagedDiscoveryClient.LookupResult> result = new AtomicReference<>();
+            try (ScriptedCoordinator busy = new ScriptedCoordinator(serverMtlsContext, httpStatus(429));
+                 CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(busy.address()))) {
+                Thread lookup = new Thread(() -> {
+                    result.set(client.lookupFresh(60_000L));
+                    isInterrupted.set(Thread.currentThread().isInterrupted());
+                }, "busy-lookup");
+                lookup.setDaemon(true);
+                lookup.start();
+                // From here on a pause takes at least 200 ms.
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (busy.asks.get() < 4 && System.nanoTime() < deadline) {
+                    Thread.sleep(1L);
+                }
+                awaitPause(lookup);
+                int asks = busy.asks.get();
+                Assert.assertTrue("asked " + asks + " times", asks >= 4);
+
+                long startNanos = System.nanoTime();
+                if (isClosed) {
+                    client.close();
+                } else {
+                    lookup.interrupt();
+                }
+                lookup.join(10_000L);
+                if (isClosed) {
+                    fastestCloseMs = Math.min(fastestCloseMs, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
+                }
+                Assert.assertFalse(lookup.isAlive());
+                String code = isClosed ? "client_closed" : "request_cancelled";
+                assertUnavailable(result.get(), failed, code, "managed discovery unavailable (" + code + ')' + NO_FALLBACK);
+                Assert.assertEquals("the caller must see the interrupt", !isClosed, isInterrupted.get());
+                Assert.assertEquals("asked again", asks, busy.asks.get());
+            }
+        }
+        Assert.assertTrue("close() must end the pause, took " + fastestCloseMs + " ms", fastestCloseMs < 150L);
+    }
+
+    @Test
     public void testClosedWhileDialingConnectsNowhere() throws Exception {
         final QwpManagedDiscoveryUnavailableException.Reason failed = QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED;
         final AtomicInteger connections = new AtomicInteger();
@@ -878,6 +1031,51 @@ public class CoordinatorDiscoveryClientMtlsTest {
             }
         }
         Assert.assertEquals(0, untouchedConnections.get());
+    }
+
+    @Test
+    public void testDelayedWatchClosedInTimeConnectsNowhere() throws Exception {
+        final AtomicInteger connections = new AtomicInteger();
+        try (MockDiscoveryServer server = new MockDiscoveryServer(serverMtlsContext, true, new RecordingHandler()) {
+            @Override
+            protected void beforeHandshake(SSLSocket sock) {
+                connections.incrementAndGet();
+            }
+        }) {
+            for (boolean isClientClosed : new boolean[]{false, true}) {
+                CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(server.address()));
+                try {
+                    Set<Thread> others = watchThreads();
+                    ManagedDiscoveryClient.WatchHandle watch = client.watch(null, new RecordingWatchListener(), 60_000L);
+                    Set<Thread> started = watchThreads();
+                    started.removeAll(others);
+                    Assert.assertEquals(1, started.size());
+                    if (isClientClosed) {
+                        client.close();
+                    } else {
+                        watch.close();
+                    }
+                    for (Thread thread : started) {
+                        thread.join(10_000L);
+                        Assert.assertFalse("the watch must end with its delay", thread.isAlive());
+                    }
+                } finally {
+                    client.close();
+                }
+            }
+            Assert.assertEquals(0, connections.get());
+
+            // Not closed in time.
+            RecordingWatchListener listener = new RecordingWatchListener();
+            long startNanos = System.nanoTime();
+            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(server.address()));
+                 ManagedDiscoveryClient.WatchHandle ignored = client.watch(null, listener, 300L)) {
+                Assert.assertEquals("5 ACTIVE wss://127.0.0.1:9443", listener.events.poll(10, TimeUnit.SECONDS));
+                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                Assert.assertTrue("attached after " + elapsedMs + " ms", elapsedMs >= 300L);
+            }
+            Assert.assertEquals(1, connections.get());
+        }
     }
 
     @Test
@@ -1264,7 +1462,9 @@ public class CoordinatorDiscoveryClientMtlsTest {
         };
         for (Object[] row : httpFailures) {
             int status = (Integer) row[0];
-            assertLookupFails(answering(serverMtlsContext, row[1] == null ? httpStatus(status) : httpError(status, (String) row[1])),
+            String answer = row[1] == null ? httpStatus(status) : httpError(status, (String) row[1]);
+            ManualClock budget = new ManualClock();
+            assertLookupFails(status == 429 ? stayingBusy(serverMtlsContext, budget, answer) : answering(serverMtlsContext, answer), budget,
                     (QwpManagedDiscoveryUnavailableException.Reason) row[2], (String) row[3], row[4] + NO_FALLBACK, "UpgradeRefusedException");
         }
 
@@ -1312,7 +1512,9 @@ public class CoordinatorDiscoveryClientMtlsTest {
                         "managed discovery refused (authority_mismatch): coordinator {} replied authority_mismatch"},
         };
         for (Object[] row : replies) {
-            assertLookupFails(replying(serverMtlsContext, (String) row[0]),
+            boolean isBusy = "capacity_exhausted".equals(row[2]) || "rate_limited".equals(row[2]);
+            ManualClock budget = new ManualClock();
+            assertLookupFails(isBusy ? stayingBusy(serverMtlsContext, budget, (String) row[0]) : replying(serverMtlsContext, (String) row[0]), budget,
                     (QwpManagedDiscoveryUnavailableException.Reason) row[1], (String) row[2], (String) row[3]);
         }
         Object[][] closeFrames = {
@@ -1364,14 +1566,15 @@ public class CoordinatorDiscoveryClientMtlsTest {
 
     @Test
     public void testLookupFailureReportsEveryCoordinatorInAnyOrder() throws Exception {
+        final ManualClock clock = new ManualClock();
         try (ClosedPort down1 = new ClosedPort();
              ClosedPort down2 = new ClosedPort();
              MockDiscoveryServer follower1 = replying(serverMtlsContext, unavailableReply("authority_unavailable"));
              MockDiscoveryServer follower2 = replying(serverMtlsContext, unavailableReply("authority_unavailable"));
              MockDiscoveryServer uninitialized = answering(serverMtlsContext, httpError(503, "authority_unavailable"));
              MockDiscoveryServer broken = answering(serverMtlsContext, httpStatus(503));
-             MockDiscoveryServer busy = answering(serverMtlsContext, httpError(429, "capacity_exhausted"));
-             MockDiscoveryServer busyReply = replying(serverMtlsContext, unavailableReply("capacity_exhausted"));
+             MockDiscoveryServer busy = stayingBusy(serverMtlsContext, clock, httpError(429, "capacity_exhausted"));
+             MockDiscoveryServer busyReply = stayingBusy(serverMtlsContext, clock, unavailableReply("capacity_exhausted"));
              MockDiscoveryServer closing = new MockDiscoveryServer(serverMtlsContext, true, session -> {
                  session.readClientTextFrame();
                  session.sendFrame(0x8, new byte[]{0x03, (byte) 0xE9});
@@ -1444,7 +1647,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
                     errors.add(coordinators.get(name)[2]);
                 }
                 QwpManagedDiscoveryUnavailableException.Reason reason = QwpManagedDiscoveryUnavailableException.Reason.valueOf(row[1]);
-                assertLookupFails(configOf(addresses.toArray(new String[0])), reason, row[2],
+                assertLookupFails(configOf(addresses.toArray(new String[0])), clock, reason, row[2],
                         (reason == QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE ? NO_PRIMARY : FAILED)
                                 + String.join("; ", texts) + NO_FALLBACK,
                         errors.toArray(new String[0]));
@@ -1851,6 +2054,43 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     @Test
+    public void testLookupSharesTheTimeBetweenTheCoordinatorsStillToAsk() throws Exception {
+        final List<Integer> timeouts = new ArrayList<>();
+        final AtomicInteger sockets = new AtomicInteger();
+        final AtomicInteger realSockets = new AtomicInteger();
+        final AtomicReference<String> realPorts = new AtomicReference<>("");
+        SSLContext context = new ScriptedSslContext((tcp, host, port, autoClose) -> {
+            sockets.incrementAndGet();
+            if (realPorts.get().contains(":" + port) && realSockets.getAndIncrement() < 2) {
+                return clientMtlsContext.getSocketFactory().createSocket(tcp, host, port, autoClose);
+            }
+            return new FailingSslSocket(tcp, new SocketException("Broken pipe")) {
+                @Override
+                public void setSoTimeout(int timeout) {
+                    timeouts.add(timeout);
+                }
+            };
+        });
+        try (ListeningPort broken = new ListeningPort();
+             ScriptedCoordinator busy1 = new ScriptedCoordinator(serverMtlsContext, httpStatus(429));
+             ScriptedCoordinator busy2 = new ScriptedCoordinator(serverMtlsContext, httpStatus(429));
+             CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                     configOf(context, busy1.address(), broken.address(), busy2.address()), new ManualClock())) {
+            // Every coordinator fails for good.
+            Assert.assertTrue(client.lookupFresh(60_000L).isUnavailable());
+            Assert.assertEquals(Arrays.asList(20_000, 30_000, 60_000), timeouts);
+
+            // The first and the last are busy at first, and only they get a share of the next attempt.
+            timeouts.clear();
+            sockets.set(0);
+            realPorts.set(":" + busy1.port() + ":" + busy2.port());
+            Assert.assertTrue(client.lookupFresh(60_000L).isUnavailable());
+            Assert.assertEquals(Arrays.asList(30_000, 30_000, 60_000), timeouts);
+            Assert.assertEquals(5, sockets.get());
+        }
+    }
+
+    @Test
     public void testLookupThatRunsOutOfTimeNamesTheUntriedCoordinators() throws Exception {
         final QwpManagedDiscoveryUnavailableException.Reason failed = QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED;
         final String notTried = " was not tried, the lookup ran out of time first";
@@ -2073,6 +2313,18 @@ public class CoordinatorDiscoveryClientMtlsTest {
                     true
             );
 
+            //        So does HTTP 421 of a node that is no longer the primary: the next lookup names another one.
+            assertManagedUpgradeRefusal(
+                    cfg,
+                    binding,
+                    "HTTP/1.1 421 Misdirected Request\r\n"
+                            + "Connection: close\r\n"
+                            + "Content-Length: 0\r\n\r\n",
+                    421,
+                    "invalid_message",
+                    true
+            );
+
             //    5e. HTTP 401 and 403 fall through as WebSocketUpgradeException (preserving token-refresh path).
             assertManagedUpgradeAuthFallsThrough(cfg, binding, 401, "Unauthorized");
             assertManagedUpgradeAuthFallsThrough(cfg, binding, 403, "Forbidden");
@@ -2168,6 +2420,39 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 ManagedDiscoveryClient.LookupResult res = client.lookupFresh(3_000L);
                 Assert.assertEquals(ManagedDiscoveryClient.LookupResult.Outcome.UNAVAILABLE, res.outcome());
             }
+        }
+    }
+
+    @Test
+    public void testOnlyBusyCoordinatorsAreAskedAgain() throws Exception {
+        final ManagedBinding binding = bindingFor(NODE_A, 1L, 1L, 9443);
+        final String activeReply = lookupReplyJson("$ID", "active", cursor(1L, 5L), binding, "none");
+        try (ClosedPort down = new ClosedPort();
+             ScriptedCoordinator active = new ScriptedCoordinator(serverMtlsContext, activeReply);
+             ScriptedCoordinator broken = new ScriptedCoordinator(serverMtlsContext, httpStatus(503));
+             ScriptedCoordinator busy = new ScriptedCoordinator(serverMtlsContext, unavailableReply("capacity_exhausted"));
+             ScriptedCoordinator busyOnce = new ScriptedCoordinator(serverMtlsContext, httpStatus(429), activeReply);
+             ScriptedCoordinator follower = new ScriptedCoordinator(serverMtlsContext, unavailableReply("authority_unavailable"));
+             ScriptedCoordinator untouched = new ScriptedCoordinator(serverMtlsContext, activeReply)) {
+            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(
+                    down.address(), follower.address(), busyOnce.address(), broken.address(), busy.address()))) {
+                ManagedDiscoveryClient.LookupResult res = client.lookupFresh(60_000L);
+                Assert.assertTrue("got " + res, res.isActive());
+                Assert.assertEquals(binding, res.binding());
+            }
+            Assert.assertEquals(1, follower.asks.get());
+            Assert.assertEquals(2, busyOnce.asks.get());
+            Assert.assertEquals(1, broken.asks.get());
+            Assert.assertEquals("the primary was known before", 1, busy.asks.get());
+
+            // An active coordinator needs no second attempt at the busy one before it.
+            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(
+                    busy.address(), active.address(), untouched.address()))) {
+                Assert.assertTrue(client.lookupFresh(60_000L).isActive());
+            }
+            Assert.assertEquals(2, busy.asks.get());
+            Assert.assertEquals(1, active.asks.get());
+            Assert.assertEquals(0, untouched.asks.get());
         }
     }
 
@@ -2699,6 +2984,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
         final CertAndKey noSanLeaf = ManagedTestPki.issueLeaf(pki.ca, "localhost", null, null, null);
         final ManagedBinding binding = bindingFor(NODE_A, 1L, 1L, 9443);
         final Path dir = tmp.newFolder("unusable-tls-files").toPath();
+        final ManualClock clock = new ManualClock();
 
         try (ClosedPort down = new ClosedPort();
              MockDiscoveryServer dropping1 = answering(server, "");
@@ -2710,7 +2996,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
              MockDiscoveryServer otherName = answering(TestC5DiscoveryServer.buildServerSslContext(otherNameLeaf, pki.ca), "");
              MockDiscoveryServer noSan = answering(TestC5DiscoveryServer.buildServerSslContext(noSanLeaf, pki.ca), "");
              MockDiscoveryServer follower = replying(server, unavailableReply("authority_unavailable"));
-             MockDiscoveryServer busy = answering(server, httpStatus(429));
+             MockDiscoveryServer busy = stayingBusy(server, clock, httpStatus(429));
              MockDiscoveryServer closing = new MockDiscoveryServer(server, true, session -> {
                  session.readClientTextFrame();
                  session.sendFrame(0x8, new byte[]{0x03, (byte) 0xF0});
@@ -2787,7 +3073,8 @@ public class CoordinatorDiscoveryClientMtlsTest {
             };
             for (Object[] row : cases) {
                 pki.write(dir, pki.first);
-                try (CoordinatorDiscoveryClient client = CoordinatorDiscoveryClient.fromConnectString(connectString(dir, (String) row[0]))) {
+                try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                        CoordinatorDiscoveryConfig.fromConnectString(connectString(dir, (String) row[0])), clock)) {
                     pki.second.writeKey(dir, "client.key");
                     assertUnavailable(client.lookupFresh(60_000L), (QwpManagedDiscoveryUnavailableException.Reason) row[1], (String) row[2],
                             (String) row[3], Arrays.copyOfRange(row, 4, row.length, String[].class));
@@ -3098,6 +3385,18 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     @Test
+    public void testWatchMovesOnToTheNextCoordinator() throws Exception {
+        RecordingWatchListener listener = new RecordingWatchListener();
+        try (MockDiscoveryServer busy = replying(serverMtlsContext, unavailableReply("capacity_exhausted"));
+             MockDiscoveryServer healthy = new MockDiscoveryServer(serverMtlsContext, true, new RecordingHandler());
+             CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(busy.address(), healthy.address()));
+             ManagedDiscoveryClient.WatchHandle ignored = client.watch(null, listener)) {
+            Assert.assertEquals("resnapshot capacity_exhausted", listener.events.poll(10, TimeUnit.SECONDS));
+            Assert.assertEquals("5 ACTIVE wss://127.0.0.1:9443", listener.events.poll(10, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
     public void testWatchProtocolViolationNotifiesResnapshotListener() throws Exception {
         final ManagedBinding bindingA = bindingFor(NODE_A, 1L, 1L, 9443);
         final ManagedBinding bindingB = bindingFor(NODE_B, 2L, 2L, 9444);
@@ -3294,6 +3593,60 @@ public class CoordinatorDiscoveryClientMtlsTest {
                         "expected 3rd backoff gap >= 120 ms (nominal 200 ms), got " + thirdGapMs + " ms",
                         thirdGapMs >= 120L
                 );
+            }
+        }
+    }
+
+    @Test
+    public void testWatchCloseWaitsForACallbackUnlessTheWatchIsDelayed() throws Exception {
+        for (boolean isDelayed : new boolean[]{false, true}) {
+            CountDownLatch inCallback = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            AtomicBoolean isCallbackDone = new AtomicBoolean();
+            ManagedDiscoveryClient.WatchListener listener = new ManagedDiscoveryClient.WatchListener() {
+                @Override
+                public void onProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
+                    inCallback.countDown();
+                    // close() interrupts the callback, which still takes a while.
+                    awaitQuietly(new CountDownLatch(1));
+                    Thread.interrupted();
+                    try {
+                        release.await(isDelayed ? 10_000L : 200L, TimeUnit.MILLISECONDS);
+                    } catch (InterruptedException e) {
+                        throw new AssertionError(e);
+                    }
+                    isCallbackDone.set(true);
+                }
+
+                @Override
+                public void onResnapshotRequired(String reason) {
+                }
+            };
+            try (MockDiscoveryServer server = new MockDiscoveryServer(serverMtlsContext, true, new RecordingHandler());
+                 CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(server.address()))) {
+                ManagedDiscoveryClient.WatchHandle watch = isDelayed ? client.watch(null, listener, 1L) : client.watch(null, listener);
+                Assert.assertTrue(inCallback.await(10, TimeUnit.SECONDS));
+                long startNanos = System.nanoTime();
+                watch.close();
+                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                Assert.assertEquals(!isDelayed, isCallbackDone.get());
+                Assert.assertTrue("close() took " + elapsedMs + " ms", !isDelayed || elapsedMs < 1_500L);
+            } finally {
+                release.countDown();
+            }
+        }
+
+        // An interrupt that is pending when the watch closes belongs to the caller.
+        try (ListeningPort coordinator = new ListeningPort();
+             CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(coordinator.address()))) {
+            for (long delay : new long[]{0L, 60_000L}) {
+                ManagedDiscoveryClient.WatchHandle watch = client.watch(null, new RecordingWatchListener(), delay);
+                Thread.currentThread().interrupt();
+                try {
+                    watch.close();
+                } finally {
+                    Assert.assertTrue("delay " + delay, Thread.interrupted());
+                }
             }
         }
     }
@@ -3962,8 +4315,19 @@ public class CoordinatorDiscoveryClientMtlsTest {
             String expectedMessage,
             String... errors
     ) throws IOException {
+        assertLookupFails(server, System::nanoTime, reason, code, expectedMessage, errors);
+    }
+
+    private static void assertLookupFails(
+            MockDiscoveryServer server,
+            LongSupplier clock,
+            QwpManagedDiscoveryUnavailableException.Reason reason,
+            String code,
+            String expectedMessage,
+            String... errors
+    ) throws IOException {
         try (MockDiscoveryServer ignored = server) {
-            assertLookupFails(configOf(server.address()), reason, code, expectedMessage.replace("{}", server.address()), errors);
+            assertLookupFails(configOf(server.address()), clock, reason, code, expectedMessage.replace("{}", server.address()), errors);
         }
     }
 
@@ -3974,7 +4338,18 @@ public class CoordinatorDiscoveryClientMtlsTest {
             String expectedMessage,
             String... errors
     ) {
-        try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(config)) {
+        return assertLookupFails(config, System::nanoTime, reason, code, expectedMessage, errors);
+    }
+
+    private static QwpManagedDiscoveryUnavailableException assertLookupFails(
+            CoordinatorDiscoveryConfig config,
+            LongSupplier clock,
+            QwpManagedDiscoveryUnavailableException.Reason reason,
+            String code,
+            String expectedMessage,
+            String... errors
+    ) {
+        try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(config, clock)) {
             return assertUnavailable(client.lookupFresh(60_000L), reason, code, expectedMessage, errors);
         }
     }
@@ -4046,6 +4421,17 @@ public class CoordinatorDiscoveryClientMtlsTest {
             latch.await(10, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Waits until {@code lookup} pauses. It waits for an answer in the socket instead, where a thread is runnable.
+     */
+    private static void awaitPause(Thread lookup) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (lookup.getState() != Thread.State.TIMED_WAITING) {
+            Assert.assertTrue("the lookup does not pause: " + lookup.getState(), lookup.isAlive() && System.nanoTime() < deadline);
+            Thread.sleep(1L);
         }
     }
 
@@ -4138,6 +4524,21 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     /**
+     * A coordinator that gives the busy {@code answer} every time. One lookup asks it twice, because the time on
+     * {@code clock} is over when it asks again.
+     */
+    private static MockDiscoveryServer stayingBusy(SSLContext sslContext, ManualClock clock, String answer) throws IOException {
+        return new ScriptedCoordinator(sslContext, answer) {
+            @Override
+            protected void beforeAnswer(int ask, boolean isUpgraded) {
+                if (ask % 2 == 0) {
+                    clock.advance(1, TimeUnit.HOURS);
+                }
+            }
+        };
+    }
+
+    /**
      * The reply without a primary, which every healthy follower gives too when the reason is authority_unavailable.
      */
     private static String unavailableReply(String reason) {
@@ -4150,7 +4551,17 @@ public class CoordinatorDiscoveryClientMtlsTest {
             ManagedDiscoveryClient.LookupResult.Outcome expectedOutcome,
             String expectedErrorCode
     ) throws Exception {
+        final AtomicInteger connections = new AtomicInteger();
+        final ManualClock clock = new ManualClock();
         try (MockDiscoveryServer server = new MockDiscoveryServer(serverMtlsContext, true, null) {
+            @Override
+            protected void beforeHandshake(SSLSocket sock) {
+                // Only a busy coordinator is asked again.
+                if (connections.incrementAndGet() == 2) {
+                    clock.advance(1, TimeUnit.HOURS);
+                }
+            }
+
             @Override
             protected void writeRawUpgradeResponse(OutputStream out, String accept) throws IOException {
                 String body = "";
@@ -4176,7 +4587,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 out.flush();
             }
         }) {
-            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(singleEndpointConfig(server.port(), "coord-1.internal", 5_000L))) {
+            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(singleEndpointConfig(server.port(), "coord-1.internal", 5_000L), clock)) {
                 ManagedDiscoveryClient.LookupResult result = client.lookupFresh(5_000L);
                 Assert.assertEquals(expectedOutcome, result.outcome());
                 if (expectedOutcome == ManagedDiscoveryClient.LookupResult.Outcome.UNAVAILABLE) {
@@ -4331,6 +4742,16 @@ public class CoordinatorDiscoveryClientMtlsTest {
         m.put("projection", projection);
         m.put("request_id", requestId);
         return StrictMc1Json.encodeCanonical(m);
+    }
+
+    private static Set<Thread> watchThreads() {
+        Set<Thread> threads = new HashSet<>();
+        for (Thread thread : Thread.getAllStackTraces().keySet()) {
+            if ("qdb-managed-discovery-watch".equals(thread.getName())) {
+                threads.add(thread);
+            }
+        }
+        return threads;
     }
 
     /**
@@ -4637,11 +5058,11 @@ public class CoordinatorDiscoveryClientMtlsTest {
             }
         }
 
-        private String address() {
+        protected String address() {
             return "127.0.0.1:" + port();
         }
 
-        private int port() {
+        protected int port() {
             return serverSocket.getLocalPort();
         }
 
@@ -4656,6 +5077,12 @@ public class CoordinatorDiscoveryClientMtlsTest {
         }
 
         protected void beforeHandshake(SSLSocket sock) throws IOException {
+        }
+
+        protected void handle(ServerSession session) throws IOException {
+            if (handler != null) {
+                handler.handle(session);
+            }
         }
 
         private void serveClient(SSLSocket sock) {
@@ -4678,9 +5105,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 String secKey = headers.get("sec-websocket-key");
                 String accept = secKey == null ? "" : computeAccept(secKey);
                 writeRawUpgradeResponse(out, accept);
-                if (handler != null) {
-                    handler.handle(new ServerSession(sock, in, out, headers, peerDn));
-                }
+                handle(new ServerSession(sock, in, out, headers, peerDn));
             } catch (Exception ignored) {
                 // client closed or handshake rejected
             } finally {
@@ -4891,6 +5316,52 @@ public class CoordinatorDiscoveryClientMtlsTest {
 
         private void sendText(String text) throws IOException {
             sendFrame(0x1, text.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    /**
+     * Gives one lookup after the other the next of the {@code answers} and then the last one again. An answer is an
+     * HTTP response instead of the upgrade, or a reply as for {@link #replying}.
+     */
+    private static class ScriptedCoordinator extends MockDiscoveryServer {
+        private final String[] answers;
+        private final AtomicInteger asks = new AtomicInteger();
+
+        private ScriptedCoordinator(SSLContext sslContext, String... answers) throws IOException {
+            super(sslContext, true, null);
+            this.answers = answers;
+        }
+
+        private String answer() {
+            return answers[Math.min(asks.get(), answers.length) - 1];
+        }
+
+        /**
+         * @param ask        counts from 1
+         * @param isUpgraded whether the answer is a reply to the request, not to the upgrade
+         */
+        protected void beforeAnswer(int ask, boolean isUpgraded) {
+        }
+
+        @Override
+        protected void handle(ServerSession session) throws IOException {
+            if (!answer().startsWith("HTTP/")) {
+                String requestId = requestIdOf(session.readClientTextFrame());
+                beforeAnswer(asks.get(), true);
+                session.sendText(answer().replace("$ID", requestId));
+            }
+        }
+
+        @Override
+        protected void writeRawUpgradeResponse(OutputStream out, String accept) throws IOException {
+            asks.incrementAndGet();
+            if (answer().startsWith("HTTP/")) {
+                beforeAnswer(asks.get(), false);
+                out.write(answer().getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+            } else {
+                super.writeRawUpgradeResponse(out, accept);
+            }
         }
     }
 

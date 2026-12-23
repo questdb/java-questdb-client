@@ -37,7 +37,8 @@ import java.util.Objects;
  *   <li>Existing working connections need not close solely on discovery loss;
  *       {@code STATUS_DURABLE_ACK} backpressure governs retention and pruning.</li>
  *   <li>Watch events cancel stale in-flight connects and trigger resnapshot on gaps/overflow,
- *       never acting as a freshness certificate by themselves.</li>
+ *       never acting as a freshness certificate by themselves. A sender watches only while it
+ *       connects, and connects without a watch when it cannot get one.</li>
  * </ul>
  */
 public interface ManagedDiscoveryClient extends AutoCloseable {
@@ -88,6 +89,15 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
      * consistent snapshot when {@code afterCursor == null}).
      */
     WatchHandle watch(ManagedCursor afterCursor, WatchListener listener);
+
+    /**
+     * Attaches the same watch for a single connect, which usually ends sooner than a watch is of use: it opens no
+     * connection in the first {@code attachDelayMillis}, and closing it does not wait for a callback that runs.
+     * A client that does not override this method attaches at once.
+     */
+    default WatchHandle watch(ManagedCursor afterCursor, WatchListener listener, long attachDelayMillis) {
+        return watch(afterCursor, listener);
+    }
 
     final class LookupResult {
         private final ManagedBinding binding;

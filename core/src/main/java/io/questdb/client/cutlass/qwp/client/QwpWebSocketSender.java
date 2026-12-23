@@ -154,8 +154,9 @@ public class QwpWebSocketSender implements Sender {
     public static final int DEFAULT_AUTO_FLUSH_BYTES = 8 * 1024 * 1024;
     public static final long DEFAULT_AUTO_FLUSH_INTERVAL_NANOS = 100_000_000L; // 100ms
     public static final int DEFAULT_AUTO_FLUSH_ROWS = 1_000;
-    // Finite fallback (ms) for BACKGROUND (drainer) TCP connects when the
-    // user left connect_timeout unset. See effectiveConnectTimeoutMs.
+    // Finite fallback (ms) for BACKGROUND (drainer) and all managed TCP
+    // connects when the user left connect_timeout unset. See
+    // effectiveConnectTimeoutMs.
     public static final int DEFAULT_BACKGROUND_CONNECT_TIMEOUT_MS = 15_000;
     // Default for schema_ttl_millis: longest a batch converts against a cached
     // table schema the server has not confirmed, while the wire is up; see
@@ -196,6 +197,9 @@ public class QwpWebSocketSender implements Sender {
     private static final int DEFAULT_BUFFER_SIZE = 8192;
     private static final int DEFAULT_MICROBATCH_BUFFER_SIZE = 1024 * 1024; // 1MB
     private static final Logger LOG = LoggerFactory.getLogger(QwpWebSocketSender.class);
+    // A managed connect that takes longer opens a discovery watch, which counts
+    // against the coordinator's session limits. A healthy connect ends sooner.
+    private static final long MANAGED_WATCH_DELAY_MILLIS = 1_000L;
     private static final int MAX_TABLE_NAME_LENGTH = 127;
     // sf-client.md section 4.4 floor: drop-oldest under bursts needs a wide
     // enough window to preserve the trailing category distribution.
@@ -335,7 +339,6 @@ public class QwpWebSocketSender implements Sender {
     private ManagedDiscoveryClient managedDiscoveryClient;
     private boolean ownsManagedDiscoveryClient;
     private long managedLookupTimeoutMs = 5_000L;
-    private volatile ManagedDiscoveryClient.WatchHandle managedWatchHandle;
     private QwpTableBuffer currentTableBuffer;
     // Tracks currentTableBuffer.getBufferedBytes() at the last point pendingBytes
     // was made consistent (end of sendRow(), or right after a table switch).
@@ -2122,9 +2125,10 @@ public class QwpWebSocketSender implements Sender {
      *       is slow or unreachable ({@code <= 0} opts out);</li>
      *   <li>I/O loop stop: the shutdown-latch await is untimed, but the loop
      *       exits promptly unless the I/O thread sits inside a blocking
-     *       native connect — bounded by {@code connect_timeout}, or by the
-     *       OS SYN-retry deadline (60-130s on Linux) when the default
-     *       {@code 0} is in effect. Background drainer walks never delay
+     *       native connect — bounded by {@code connect_timeout}, or, when
+     *       the default {@code 0} is in effect, by 15s with managed
+     *       discovery and by the OS SYN-retry deadline (60-130s on Linux)
+     *       otherwise. Background drainer walks never delay
      *       this stop: they run lock-free on private round cursors and
      *       never hold anything the foreground waits on (see
      *       {@link #buildAndConnect});</li>
@@ -4556,21 +4560,28 @@ public class QwpWebSocketSender implements Sender {
 
     /**
      * Resolves the connect timeout for one {@code buildAndConnect} walk.
-     * Foreground connects honour the configured value verbatim: 0 (the
-     * default) keeps the historical untimed native connect, bounded only by
-     * the OS (SYN retries, 60-130s on Linux). Background (drainer) connects
-     * get a finite fallback instead: during an outage a drainer is routinely
+     * Foreground connects to fixed addresses honour the configured value
+     * verbatim: 0 (the default) keeps the historical untimed native connect,
+     * bounded only by the OS (SYN retries, 60-130s on Linux). The others are
+     * {@code isBounded} and get a finite fallback instead.
+     * <p>
+     * Managed connects: the primary that a lookup named can lose its host, and
+     * the discovery watch that would cancel the connect is not guaranteed, so
+     * only the timeout brings the sender to the next lookup and the new
+     * primary.
+     * <p>
+     * Background (drainer) connects: during an outage a drainer is routinely
      * parked inside a blocking native connect that neither unpark nor
      * interrupt cancels, so the drainer pool's shutdownNow path (~3s into
      * sender.close()) reliably lands on the failed-stop protocol -- the
      * WebSocket client and microbatch buffers are deliberately leaked and
      * the slot lock is held until the OS deadline resolves the connect. A
-     * finite background deadline bounds that window to seconds without
-     * changing foreground semantics. Exposed for unit tests.
+     * finite background deadline bounds that window to seconds. Exposed for
+     * unit tests.
      */
     @TestOnly
-    public static int effectiveConnectTimeoutMs(boolean background, int configuredMs) {
-        return background && configuredMs <= 0 ? DEFAULT_BACKGROUND_CONNECT_TIMEOUT_MS : configuredMs;
+    public static int effectiveConnectTimeoutMs(boolean isBounded, int configuredMs) {
+        return isBounded && configuredMs <= 0 ? DEFAULT_BACKGROUND_CONNECT_TIMEOUT_MS : configuredMs;
     }
 
     /**
@@ -4617,6 +4628,9 @@ public class QwpWebSocketSender implements Sender {
      *       ({@link #DEFAULT_BACKGROUND_CONNECT_TIMEOUT_MS}) plus
      *       {@code auth_timeout_ms} -- see
      *       {@link #effectiveConnectTimeoutMs(boolean, int)}.</li>
+     *   <li>managed walk, foreground or background: one primary lookup within
+     *       the lookup timeout (default 5s), then the primary as its only
+     *       endpoint, with the timeouts of a background walk.</li>
      * </ul>
      * <p>
      * Concurrency policy -- no network I/O under a sender-wide lock for
@@ -4785,9 +4799,11 @@ public class QwpWebSocketSender implements Sender {
         long attemptNumber = SenderConnectionEvent.NO_ATTEMPT_NUMBER;
         boolean isEndpointAttempted = false;
         ManagedConnectFencer.ConnectAttempt attempt = null;
+        ManagedDiscoveryClient.WatchHandle watch = null;
         try {
             ManagedDiscoveryClient.LookupResult lookup;
             try {
+                watch = watchManagedConnect();
                 lookup = managedDiscoveryClient.lookupFresh(managedLookupTimeoutMs);
             } finally {
                 if (cancellation != null) {
@@ -4830,7 +4846,7 @@ public class QwpWebSocketSender implements Sender {
                     newClient.setQwpOwnedBy(ownedBy);
                     newClient.setQwpManagedBinding(binding);
                     newClient.setTlsPeerName(binding.tlsIdentity());
-                    newClient.setConnectTimeout(effectiveConnectTimeoutMs(background, connectTimeoutMs));
+                    newClient.setConnectTimeout(effectiveConnectTimeoutMs(true, connectTimeoutMs));
 
                     if (cancellation != null) {
                         cancellation.publish(newClient);
@@ -4990,16 +5006,26 @@ public class QwpWebSocketSender implements Sender {
             }
             throw e;
         } finally {
+            if (watch != null) {
+                try {
+                    watch.close();
+                } catch (Throwable t) {
+                    // The round's outcome stands, also a client that is connected already.
+                    LOG.error("Error closing managed discovery watch: {}", String.valueOf(t));
+                }
+            }
             managedConnectFencer.finishAttempt(attempt);
         }
     }
 
-    private void startManagedWatchIfConfigured() {
-        if (managedDiscoveryClient == null || managedWatchHandle != null) {
-            return;
-        }
-        ManagedCursor after = managedConnectFencer.highWaterCursor();
-        managedWatchHandle = managedDiscoveryClient.watch(after, new ManagedDiscoveryClient.WatchListener() {
+    /**
+     * Starts the watch that cancels a managed connect round when the coordinators withdraw its primary. The round
+     * closes it.
+     *
+     * @return {@code null} when the watch cannot start: the round goes on without it, bounded by its timeouts
+     */
+    private ManagedDiscoveryClient.WatchHandle watchManagedConnect() {
+        final ManagedDiscoveryClient.WatchListener listener = new ManagedDiscoveryClient.WatchListener() {
             @Override
             public void onProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
                 try {
@@ -5011,15 +5037,17 @@ public class QwpWebSocketSender implements Sender {
 
             @Override
             public void onResnapshotRequired(String reason) {
-                // Existing working QWP socket stays open; future connects still call lookupFresh().
-                LOG.info("managed discovery watch requires resnapshot [reason={}]", reason);
+                // The watch attaches again on its own.
+                LOG.debug("managed discovery watch requires resnapshot [reason={}]", reason);
             }
-
-            @Override
-            public void onViewStale(long silenceMillis) {
-                LOG.warn("managed discovery watch diagnostic view stale [silenceMs={}]", Long.valueOf(silenceMillis));
-            }
-        });
+        };
+        try {
+            return managedDiscoveryClient.watch(null, listener, MANAGED_WATCH_DELAY_MILLIS);
+        } catch (RuntimeException | OutOfMemoryError e) {
+            // OutOfMemoryError: the JVM cannot create a thread.
+            LOG.warn("managed discovery watch could not start, connecting without it: {}", String.valueOf(e));
+            return null;
+        }
     }
 
     private WebSocketClient connectWalk(ReconnectSupplier ctx, CursorWebSocketSendLoop.ConnectCancellation cancellation) {
@@ -5683,16 +5711,6 @@ public class QwpWebSocketSender implements Sender {
                     terminalError = captureCloseError(terminalError, t);
                 }
             }
-            ManagedDiscoveryClient.WatchHandle watch = managedWatchHandle;
-            if (watch != null) {
-                managedWatchHandle = null;
-                try {
-                    watch.close();
-                } catch (Throwable t) {
-                    LOG.error("Error closing managed discovery watch: {}", String.valueOf(t));
-                    terminalError = captureCloseError(terminalError, t);
-                }
-            }
             if (ownsManagedDiscoveryClient && managedDiscoveryClient != null) {
                 try {
                     managedDiscoveryClient.close();
@@ -5981,7 +5999,6 @@ public class QwpWebSocketSender implements Sender {
             connectionDispatcher = new SenderConnectionDispatcher(
                     connectionListener, connectionListenerInboxCapacity);
         }
-        startManagedWatchIfConfigured();
         CursorWebSocketSendLoop.ReconnectFactory reconnectFactory = newReconnectFactory();
         // initialConnectMode is an *initialization* policy. After the first
         // successful connect the SF contract forbids foreground connects on

@@ -1508,7 +1508,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * QuestDB endpoint. When set, a connect that does not complete within
          * this budget is aborted (instead of riding the much longer OS-level
          * connect timeout). Applies to both HTTP/WebSocket transports. Default
-         * is unset (0), which falls back to the OS connect timeout.
+         * is unset (0), which falls back to the OS connect timeout, or to
+         * {@value QwpWebSocketSender#DEFAULT_BACKGROUND_CONNECT_TIMEOUT_MS} ms
+         * with managed discovery.
          *
          * @param millis connect timeout in milliseconds; must be &gt; 0
          * @return this instance for method chaining

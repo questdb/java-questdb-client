@@ -62,6 +62,7 @@ import java.net.Socket;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
@@ -196,7 +197,7 @@ public class QwpManagedSenderTest {
                     return client;
                 });
 
-                // Start watch via public flush() -> ensureConnected() on call 1 (blocks in upgrade()).
+                // Connect via public flush() -> ensureConnected() on call 1 (blocks in upgrade()).
                 final AtomicReference<Throwable> call1Error = new AtomicReference<Throwable>();
                 final CountDownLatch call1Done = new CountDownLatch(1);
                 Thread t1 = new Thread(new Runnable() {
@@ -215,7 +216,8 @@ public class QwpManagedSenderTest {
                 t1.start();
                 try {
                     Assert.assertTrue("connectWalkManaged must reach upgrade()", inUpgrade.await(5, TimeUnit.SECONDS));
-                    Assert.assertNotNull("ensureConnected() must start managed watch", discovery.watchListener.get());
+                    Assert.assertNotNull("the connect round must start a managed watch", discovery.watchListener.get());
+                    Assert.assertEquals("the watch must last as long as the round", 0, discovery.watchCloseCalls.get());
                     discovery.emitProjection(c11, ManagedDiscoveryClient.WatchProjection.noActive("failover"));
                     Assert.assertTrue("withdrawal must unblock in-flight upgrade promptly", call1Done.await(5, TimeUnit.SECONDS));
                 } finally {
@@ -240,8 +242,9 @@ public class QwpManagedSenderTest {
                 }
                 Assert.assertTrue("post-upgrade cancelled client must be closed", created.get(1).closed.get());
 
-                // 3. Clean reconnect returns client; later watch withdrawal must NOT invoke closeTraffic()
-                //    on the already-established client because clearCancelCallback() ran before returning.
+                // 3. Clean reconnect returns client; a watch withdrawal that is delivered late, after the round
+                //    closed its watch, must NOT invoke closeTraffic() on the already-established client because
+                //    clearCancelCallback() ran before returning.
                 nextLookup.set(ManagedDiscoveryClient.LookupResult.active(bindingA, c14));
                 WebSocketClient established = factory.reconnect();
                 try {
@@ -258,7 +261,45 @@ public class QwpManagedSenderTest {
                     created.get(i).close();
                 }
             }
-            Assert.assertEquals("sender.close() must close managedWatchHandle", 1, discovery.watchCloseCalls.get());
+            Assert.assertEquals("every round must start its own watch", 3, discovery.watchCalls.get());
+            Assert.assertEquals("every round must close its watch", 3, discovery.watchCloseCalls.get());
+        });
+    }
+
+    @Test
+    public void testManagedConnectWalkConfiguresTheClient() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final StubDiscoveryClient discovery = new StubDiscoveryClient(new AtomicReference<ManagedDiscoveryClient.LookupResult>(
+                    ManagedDiscoveryClient.LookupResult.active(bindingAt(NODE_A, 1L, "wss://127.0.0.1:9443"), cursorAt(10L))));
+            final AtomicReference<String> credential = new AtomicReference<String>("Bearer token-1");
+            final ArrayDeque<RecordingManagedClient> clients = new ArrayDeque<RecordingManagedClient>();
+            final RecordingManagedClient rejecting = clientRejectingCredential(() -> credential.set("Bearer token-2"));
+            final RecordingManagedClient foreground = new RecordingManagedClient(null, false, null);
+            final RecordingManagedClient background = new RecordingManagedClient(null, false, null);
+            Collections.addAll(clients, rejecting, foreground, background);
+            try (QwpWebSocketSender sender = QwpWebSocketSender.createManagedForTesting(discovery, 5_000L, credential::get)) {
+                sender.setClientFactoryOverride(clients::remove);
+
+                Assert.assertEquals(0, sender.getServerMaxBatchSize());
+                Assert.assertSame(foreground, sender.newReconnectFactory().reconnect());
+                Assert.assertEquals("Bearer token-1", rejecting.capturedAuthorizationHeader);
+                Assert.assertEquals("Bearer token-2", foreground.capturedAuthorizationHeader);
+                Assert.assertTrue(foreground.isSchemaRequested);
+                Assert.assertEquals(65_432, sender.getServerMaxBatchSize());
+
+                Assert.assertSame(background, sender.newBackgroundReconnectFactory(() -> false).reconnect());
+                Assert.assertEquals("Bearer token-2", background.capturedAuthorizationHeader);
+                Assert.assertFalse("a drainer resends encoded frames", background.isSchemaRequested);
+
+                // Unset, connect_timeout bounds a managed connect all the same.
+                Assert.assertEquals(15_000, rejecting.capturedConnectTimeout);
+                Assert.assertEquals(15_000, foreground.capturedConnectTimeout);
+                Assert.assertEquals(15_000, background.capturedConnectTimeout);
+            } finally {
+                rejecting.close();
+                foreground.close();
+                background.close();
+            }
         });
     }
 
@@ -540,6 +581,171 @@ public class QwpManagedSenderTest {
     }
 
     @Test
+    public void testManagedRoundConnectsWithoutAWatchThatFails() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final StubDiscoveryClient discovery = new StubDiscoveryClient(new AtomicReference<ManagedDiscoveryClient.LookupResult>(
+                    ManagedDiscoveryClient.LookupResult.active(bindingAt(NODE_A, 1L, "wss://127.0.0.1:9443"), cursorAt(10L))));
+            final ArrayDeque<RecordingManagedClient> clients = new ArrayDeque<RecordingManagedClient>();
+            final List<RecordingManagedClient> created = new ArrayList<RecordingManagedClient>();
+            try (QwpWebSocketSender sender = QwpWebSocketSender.createManagedForTesting(discovery, 5_000L)) {
+                sender.setClientFactoryOverride(() -> {
+                    created.add(clients.getFirst());
+                    return clients.remove();
+                });
+                final CursorWebSocketSendLoop.ReconnectFactory foreground = sender.newReconnectFactory();
+                final CursorWebSocketSendLoop.ReconnectFactory background = sender.newBackgroundReconnectFactory(() -> false);
+
+                discovery.onWatch = () -> {
+                    throw new OutOfMemoryError("unable to create native thread");
+                };
+                Assert.assertEquals(
+                        Collections.nCopies(2, "managed discovery watch could not start, connecting without it:"
+                                + " java.lang.OutOfMemoryError: unable to create native thread"),
+                        TestUtils.captureWarnings(QwpWebSocketSender.class, () -> {
+                            connectRound(foreground, clients);
+                            connectRound(background, clients);
+                        }));
+
+                discovery.onWatch = () -> {
+                    throw new IllegalStateException("CoordinatorDiscoveryClient is closed");
+                };
+                Assert.assertEquals(
+                        Collections.singletonList("managed discovery watch could not start, connecting without it:"
+                                + " java.lang.IllegalStateException: CoordinatorDiscoveryClient is closed"),
+                        TestUtils.captureWarnings(QwpWebSocketSender.class, () -> connectRound(foreground, clients)));
+                Assert.assertEquals("there is no watch to close", 0, discovery.watchCloseCalls.get());
+
+                discovery.onWatch = null;
+                discovery.onWatchClose = () -> {
+                    throw new AssertionError("close failed");
+                };
+                Assert.assertEquals(
+                        Collections.singletonList("Error closing managed discovery watch: java.lang.AssertionError: close failed"),
+                        TestUtils.captureWarnings(QwpWebSocketSender.class, () -> connectRound(foreground, clients)));
+                for (RecordingManagedClient client : created) {
+                    Assert.assertFalse("the connected client must stay open", client.closed.get());
+                }
+
+                // The fencer tracks only rounds that run: a withdrawal finds nothing to cancel.
+                discovery.onWatchClose = null;
+                discovery.emitProjection(cursorAt(11L), ManagedDiscoveryClient.WatchProjection.noActive("failover"));
+                for (RecordingManagedClient client : created) {
+                    Assert.assertEquals(0, client.closeTrafficCalls.get());
+                }
+            } finally {
+                closeAll(created);
+                closeAll(clients);
+            }
+        });
+    }
+
+    @Test
+    public void testManagedRoundWatchesFromLookupToOutcome() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final AtomicReference<ManagedDiscoveryClient.LookupResult> nextLookup = new AtomicReference<ManagedDiscoveryClient.LookupResult>();
+            final StubDiscoveryClient discovery = new StubDiscoveryClient(nextLookup);
+            final ArrayDeque<RecordingManagedClient> clients = new ArrayDeque<RecordingManagedClient>();
+            final List<RecordingManagedClient> created = new ArrayList<RecordingManagedClient>();
+            final Runnable onUpgrade = () -> discovery.calls.add("upgrade");
+            try (QwpWebSocketSender sender = QwpWebSocketSender.createManagedForTesting(discovery, 5_000L)) {
+                sender.setClientFactoryOverride(() -> {
+                    created.add(clients.getFirst());
+                    return clients.remove();
+                });
+                final CursorWebSocketSendLoop.ReconnectFactory[] factories = {
+                        sender.newReconnectFactory(), sender.newBackgroundReconnectFactory(() -> false)
+                };
+                final String watch = "watch after=null delay=1000";
+                long index = 10L;
+                for (CursorWebSocketSendLoop.ReconnectFactory factory : factories) {
+                    // The lookup fails.
+                    nextLookup.set(ManagedDiscoveryClient.LookupResult.unavailable("authority_unavailable"));
+                    failRound(factory);
+                    assertCalls(discovery, watch, "lookup", "watch closed");
+
+                    // The connect succeeds.
+                    nextLookup.set(ManagedDiscoveryClient.LookupResult.active(bindingAt(NODE_A, 1L, "wss://127.0.0.1:9443"), cursorAt(index++)));
+                    clients.add(new RecordingManagedClient(null, false, onUpgrade));
+                    factory.reconnect();
+                    assertCalls(discovery, watch, "lookup", "upgrade", "watch closed");
+
+                    // The connect fails, with an exception and with an error.
+                    clients.add(new RecordingManagedClient(null, false, () -> {
+                        onUpgrade.run();
+                        throw new HttpClientException("connection reset");
+                    }));
+                    failRound(factory);
+                    assertCalls(discovery, watch, "lookup", "upgrade", "watch closed");
+                    clients.add(new RecordingManagedClient(null, false, () -> {
+                        onUpgrade.run();
+                        throw new StackOverflowError();
+                    }));
+                    try {
+                        factory.reconnect();
+                        Assert.fail("the error must reach the caller");
+                    } catch (StackOverflowError expected) {
+                        // expected
+                    }
+                    assertCalls(discovery, watch, "lookup", "upgrade", "watch closed");
+
+                    // The watch cancels the connect that hangs.
+                    final CountDownLatch inUpgrade = new CountDownLatch(1);
+                    clients.add(new RecordingManagedClient(inUpgrade, true, null));
+                    final ManagedCursor withdrawal = cursorAt(index++);
+                    final Thread coordinator = new Thread(() -> {
+                        try {
+                            if (inUpgrade.await(10, TimeUnit.SECONDS)) {
+                                discovery.emitProjection(withdrawal, ManagedDiscoveryClient.WatchProjection.noActive("failover"));
+                            }
+                        } catch (InterruptedException ignored) {
+                            // the round then fails with another reason
+                        }
+                    }, "withdrawing-coordinator");
+                    coordinator.start();
+                    Throwable failure = failRound(factory);
+                    coordinator.join(10_000L);
+                    Assert.assertTrue("expected a cancelled round, got " + failure,
+                            failure instanceof QwpManagedDiscoveryUnavailableException
+                                    && ((QwpManagedDiscoveryUnavailableException) failure).getReason()
+                                    == QwpManagedDiscoveryUnavailableException.Reason.CANCELLED);
+                    assertCalls(discovery, watch, "lookup", "watch closed");
+                }
+            } finally {
+                closeAll(created);
+                closeAll(clients);
+            }
+        });
+    }
+
+    @Test
+    public void testManagedSenderCloseEndsTheWatchOfItsRound() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final StubDiscoveryClient discovery = new StubDiscoveryClient(new AtomicReference<ManagedDiscoveryClient.LookupResult>(
+                    ManagedDiscoveryClient.LookupResult.unavailable("request_cancelled")));
+            final CountDownLatch inLookup = new CountDownLatch(1);
+            discovery.onLookup = () -> {
+                inLookup.countDown();
+                try {
+                    new CountDownLatch(1).await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+            Sender sender = Sender.builder(Sender.Transport.WEBSOCKET)
+                    .managedDiscovery(discovery)
+                    .initialConnectMode(Sender.InitialConnectMode.ASYNC)
+                    .build();
+            try {
+                Assert.assertTrue(inLookup.await(10, TimeUnit.SECONDS));
+                assertCalls(discovery, "watch after=null delay=1000", "lookup");
+            } finally {
+                sender.close();
+            }
+            assertCalls(discovery, "watch closed");
+        });
+    }
+
+    @Test
     public void testManagedSenderEventsFromStartupOutageToClose() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             Path dir = tmp.newFolder("managed-events").toPath();
@@ -736,6 +942,32 @@ public class QwpManagedSenderTest {
     }
 
     @Test
+    public void testManagedWatchLogsNoWarningWhenItIsSilentOrEnds() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final StubDiscoveryClient discovery = new StubDiscoveryClient(new AtomicReference<ManagedDiscoveryClient.LookupResult>(
+                    ManagedDiscoveryClient.LookupResult.unavailable("authority_unavailable")));
+            try (QwpWebSocketSender sender = QwpWebSocketSender.createManagedForTesting(discovery, 5_000L)) {
+                sender.setCursorEngine(new CursorSendEngine(null, 16_384L), true);
+                sender.setClientFactoryOverride(() -> null);
+                try {
+                    sender.flush();
+                    Assert.fail("flush() must report the failed lookup");
+                } catch (QwpManagedDiscoveryUnavailableException expected) {
+                    // the round leaves its listener behind
+                }
+                Assert.assertEquals(Collections.<String>emptyList(), TestUtils.captureWarnings(QwpWebSocketSender.class, () -> {
+                    discovery.watchListener.get().onViewStale(30_000L);
+                    discovery.watchListener.get().onResnapshotRequired("stream_closed");
+                }));
+                // A projection that contradicts an earlier one is still worth a warning.
+                discovery.emitProjection(cursorAt(11L), ManagedDiscoveryClient.WatchProjection.noActive("failover"));
+                Assert.assertEquals(1, TestUtils.captureWarnings(QwpWebSocketSender.class, () -> discovery.emitProjection(
+                        cursorAt(11L), ManagedDiscoveryClient.WatchProjection.noActive("other"))).size());
+            }
+        });
+    }
+
+    @Test
     public void testPinsWithoutManagedConnectStringAreRefused() {
         final StubDiscoveryClient stub = new StubDiscoveryClient(new AtomicReference<ManagedDiscoveryClient.LookupResult>());
         final String databaseId = "22222222-2222-4222-8222-222222222222";
@@ -785,6 +1017,14 @@ public class QwpManagedSenderTest {
             Assert.assertTrue("unexpected cause " + event.getCause(), expectedCause.isInstance(event.getCause()));
         }
         Assert.assertTrue("unexpected events: " + events, events.isEmpty());
+    }
+
+    /**
+     * Asserts the calls since the last assertion.
+     */
+    private static void assertCalls(StubDiscoveryClient discovery, String... expected) {
+        Assert.assertEquals(Arrays.asList(expected), new ArrayList<String>(discovery.calls));
+        discovery.calls.clear();
     }
 
     /**
@@ -953,11 +1193,14 @@ public class QwpManagedSenderTest {
         private final CountDownLatch inUpgrade;
         private final Runnable onUpgradeBeforeReturn;
         private volatile ManagedBinding capturedBinding;
+        private volatile String capturedAuthorizationHeader;
+        private volatile int capturedConnectTimeout = -1;
         private volatile int capturedDurableTiers;
         private volatile String capturedTlsPeerName;
         private volatile String connectedHost;
         private volatile int connectedPort;
         private volatile boolean isDurableAckConfirmed = true;
+        private volatile boolean isSchemaRequested;
         private volatile int rejectStatusCode;
 
         private RecordingManagedClient(
@@ -991,6 +1234,11 @@ public class QwpManagedSenderTest {
         }
 
         @Override
+        public int getServerMaxBatchSize() {
+            return 65_432;
+        }
+
+        @Override
         public int getUpgradeStatusCode() {
             return rejectStatusCode;
         }
@@ -998,6 +1246,18 @@ public class QwpManagedSenderTest {
         @Override
         public boolean isServerDurableAckEnabled() {
             return isDurableAckConfirmed;
+        }
+
+        @Override
+        public void requestQwpSchema() {
+            this.isSchemaRequested = true;
+            super.requestQwpSchema();
+        }
+
+        @Override
+        public void setConnectTimeout(int connectTimeoutMillis) {
+            this.capturedConnectTimeout = connectTimeoutMillis;
+            super.setConnectTimeout(connectTimeoutMillis);
         }
 
         @Override
@@ -1020,6 +1280,7 @@ public class QwpManagedSenderTest {
 
         @Override
         public void upgrade(CharSequence path, int timeout, CharSequence authorizationHeader) {
+            this.capturedAuthorizationHeader = authorizationHeader == null ? null : authorizationHeader.toString();
             if (inUpgrade != null) {
                 inUpgrade.countDown();
             }
@@ -1048,12 +1309,16 @@ public class QwpManagedSenderTest {
     }
 
     private static final class StubDiscoveryClient implements ManagedDiscoveryClient {
+        private final List<String> calls = Collections.synchronizedList(new ArrayList<String>());
         private final AtomicReference<Long> lastLookupTimeoutMs = new AtomicReference<Long>(0L);
         private final AtomicInteger lookupCalls = new AtomicInteger();
         private final AtomicReference<LookupResult> nextLookup;
+        private final AtomicInteger watchCalls = new AtomicInteger();
         private final AtomicInteger watchCloseCalls = new AtomicInteger();
         private final AtomicReference<WatchListener> watchListener = new AtomicReference<WatchListener>();
         private volatile Runnable onLookup;
+        private volatile Runnable onWatch;
+        private volatile Runnable onWatchClose;
 
         private StubDiscoveryClient(AtomicReference<LookupResult> nextLookup) {
             this.nextLookup = nextLookup;
@@ -1065,6 +1330,7 @@ public class QwpManagedSenderTest {
 
         @Override
         public LookupResult lookupFresh(long timeoutMs) {
+            calls.add("lookup");
             lookupCalls.incrementAndGet();
             lastLookupTimeoutMs.set(timeoutMs);
             Runnable hook = onLookup;
@@ -1077,11 +1343,27 @@ public class QwpManagedSenderTest {
 
         @Override
         public WatchHandle watch(ManagedCursor afterCursor, WatchListener listener) {
+            return watch(afterCursor, listener, 0L);
+        }
+
+        @Override
+        public WatchHandle watch(ManagedCursor afterCursor, WatchListener listener, long attachDelayMillis) {
+            calls.add("watch after=" + afterCursor + " delay=" + attachDelayMillis);
+            watchCalls.incrementAndGet();
+            Runnable hook = onWatch;
+            if (hook != null) {
+                hook.run();
+            }
             watchListener.set(listener);
             return new WatchHandle() {
                 @Override
                 public void close() {
+                    calls.add("watch closed");
                     watchCloseCalls.incrementAndGet();
+                    Runnable hook = onWatchClose;
+                    if (hook != null) {
+                        hook.run();
+                    }
                 }
 
                 @Override

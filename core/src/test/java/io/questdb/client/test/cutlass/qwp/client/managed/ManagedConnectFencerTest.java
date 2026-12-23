@@ -102,6 +102,29 @@ public class ManagedConnectFencerTest {
     }
 
     @Test
+    public void testNewerLookupCancelsConnectToSupersededPrimary() {
+        ManagedBinding bindingA = bindingFor(NODE_A, 1L, 1L, "wss://qdb-a.internal:9000/write/v4");
+        ManagedBinding bindingB = bindingFor(NODE_B, 2L, 2L, "wss://qdb-b.internal:9000/write/v4");
+        ManagedConnectFencer fencer = new ManagedConnectFencer();
+        AtomicInteger cancelCount = new AtomicInteger();
+        ManagedConnectFencer.ConnectAttempt attemptA = fencer.beginConnect(ManagedDiscoveryClient.LookupResult.active(
+                bindingA, new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 10L)));
+        attemptA.registerCancelCallback(cancelCount::incrementAndGet);
+
+        // The lookup of another connect, of a background drainer for example, still names A.
+        ManagedConnectFencer.ConnectAttempt sameA = fencer.beginConnect(ManagedDiscoveryClient.LookupResult.active(
+                bindingA, new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 11L)));
+        Assert.assertFalse(attemptA.isCancelled());
+
+        ManagedConnectFencer.ConnectAttempt attemptB = fencer.beginConnect(ManagedDiscoveryClient.LookupResult.active(
+                bindingB, new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 12L)));
+        Assert.assertTrue(attemptA.isCancelled());
+        Assert.assertTrue(sameA.isCancelled());
+        Assert.assertEquals(1, cancelCount.get());
+        Assert.assertFalse(attemptB.isCancelled());
+    }
+
+    @Test
     public void testTermRegressionPropagatesInFencerInsteadOfBeingSuppressed() {
         ManagedConnectFencer fencer = new ManagedConnectFencer();
         ManagedBinding bindingA = bindingFor(NODE_A, 1L, 1L, "wss://qdb-a.internal:9000/write/v4");

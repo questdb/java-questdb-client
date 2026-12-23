@@ -44,7 +44,8 @@ import static io.questdb.client.cutlass.qwp.client.QwpWebSocketSender.effectiveC
  * deadline (SYN retries, 60-130s on Linux) resolves the stuck call. A finite
  * background default bounds that window to seconds. Foreground semantics are
  * intentionally untouched: an explicit user value is honoured verbatim on
- * both paths, and the foreground's unset default stays untimed.
+ * both paths, and the foreground's unset default stays untimed, except with
+ * managed discovery, which bounds every connect.
  */
 public class BackgroundConnectTimeoutDefaultTest {
 

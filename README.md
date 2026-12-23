@@ -722,7 +722,7 @@ schema::key1=value1;key2=value2;
 | `tls_verify`         | `on`         | TLS certificate validation (`on` or `unsafe_off`)                   |
 | `tls_roots`          |              | Path to a PEM certificate/bundle, or a JKS/PKCS#12 trust store       |
 | `tls_roots_password` |              | Optional JKS/PKCS#12 password; omit when `tls_roots` is PEM          |
-| `connect_timeout`    | _(OS)_       | TCP connect + TLS handshake timeout, in milliseconds                |
+| `connect_timeout`    | _(OS)_       | TCP connect + TLS handshake timeout, in milliseconds. Senders with managed discovery default to `15000` |
 | `auth_timeout_ms`    | `15000`      | Authentication/upgrade request timeout, in milliseconds             |
 | `token_provider`     |              | Refreshing bearer-token provider, `wss` only: `azure` (needs `questdb-client-azure`) |
 | `azure_resource`     |              | `token_provider=azure`: application ID URI or client ID of the QuestDB app registration |

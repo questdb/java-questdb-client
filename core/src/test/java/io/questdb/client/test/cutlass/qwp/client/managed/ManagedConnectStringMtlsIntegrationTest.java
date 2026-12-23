@@ -55,6 +55,8 @@ import java.io.Closeable;
 import java.io.InputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -74,9 +76,14 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntSupplier;
 
 /**
  * Live TLS 1.3 mTLS integration tests verifying the R2-CLIENT symmetric {@code wss::} connect
@@ -92,7 +99,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *       keep existing live QWP sockets open during coordinator quorum loss via
  *       {@code STATUS_DURABLE_ACK} backpressure, never fall back to cached routes on reconnect
  *       during quorum loss, fail over cleanly to a new primary, cancel stale in-flight connects
- *       on watch withdrawal, and refuse silent legacy downgrade and {@code endpoint_reuse}
+ *       on watch withdrawal, hold a watch only while they connect, and refuse silent legacy downgrade and {@code endpoint_reuse}
  *       before sending any application bytes.</li>
  * </ul>
  */
@@ -136,6 +143,63 @@ public class ManagedConnectStringMtlsIntegrationTest {
                     cluster.c5.setQuorumUnavailable(false);
                     Assert.assertTrue("the caller's client must stay open", supplied.lookupFresh(3_000L).isActive());
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testConnectTimeoutEndsAStalledConnectWithoutAWatch() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (Cluster cluster = new Cluster(tmp.newFolder("no-watch").toPath());
+                 ServerSocket stalled = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+                 TestManagedQwpServer primaryA = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t");
+                 TestManagedQwpServer primaryB = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t")) {
+                cluster.c5.setLimitsPerIdentity(8, 0);
+                cluster.publish(primaryA);
+                try (Sender sender = cluster.senderBuilder(null).connectTimeoutMillis(1_500).build()) {
+                    cluster.publish(stalled.getLocalPort());
+                    primaryA.disconnectAllClients();
+                    awaitAtLeast("refused watches", 1, cluster.c5::refusedWatchCount);
+                    cluster.publish(primaryB);
+                    assertRowDelivered(sender, "t", 10_000L);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDefaultBuildsOutnumberTheSessionsOfTheCoordinator() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final int senders = 5;
+            final ExecutorService builders = Executors.newFixedThreadPool(senders);
+            try (Cluster cluster = new Cluster(tmp.newFolder("busy-coordinator").toPath());
+                 TestManagedQwpServer primary = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t");
+                 ManagedDiscoveryClient other = ManagedDiscoveryClient.fromConfig(cluster.connectString())) {
+                cluster.publish(primary);
+                cluster.c5.setLimitsPerIdentity(1, 1);
+                List<Future<Sender>> built = new ArrayList<>();
+                // Another client of the identity holds the only session until every sender was refused.
+                try (WatchHandle ignored = other.watch(null, new IgnoringWatchListener())) {
+                    awaitAtLeast("watches", 1, cluster.c5::activeWatchCount);
+                    for (int i = 0; i < senders; i++) {
+                        built.add(builders.submit(() -> cluster.senderBuilder(null).build()));
+                    }
+                    awaitAtLeast("refused sessions", senders, cluster.c5::refusedSessionCount);
+                }
+                Throwable failure = null;
+                for (Future<Sender> future : built) {
+                    try (Sender sender = future.get(30, TimeUnit.SECONDS)) {
+                        assertRowDelivered(sender, "t");
+                    } catch (ExecutionException e) {
+                        failure = e.getCause();
+                    }
+                }
+                if (failure != null) {
+                    throw new AssertionError("build() must wait for the busy coordinator", failure);
+                }
+                Assert.assertEquals(senders, primary.handshakesAccepted());
+            } finally {
+                builders.shutdownNow();
             }
         });
     }
@@ -194,6 +258,58 @@ public class ManagedConnectStringMtlsIntegrationTest {
                         }
                     }
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testFailoverReachesEverySenderWhenWatchesRunOut() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final List<Sender> senders = new ArrayList<>();
+            try (Cluster cluster = new Cluster(tmp.newFolder("watch-limit").toPath());
+                 ServerSocket stalled = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+                 TestManagedQwpServer primaryA = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t");
+                 TestManagedQwpServer primaryB = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t")) {
+                cluster.c5.setLimitsPerIdentity(8, 2);
+                cluster.publish(primaryA);
+                try {
+                    for (int i = 0; i < 3; i++) {
+                        senders.add(cluster.senderBuilder(null).build());
+                    }
+                    // The next primary accepts connections and then stalls in the TLS handshake.
+                    cluster.publish(stalled.getLocalPort());
+                    primaryA.disconnectAllClients();
+                    awaitAtLeast("watches", 2, cluster.c5::activeWatchCount);
+                    awaitAtLeast("refused watches", 1, cluster.c5::refusedWatchCount);
+
+                    // The senders with a watch leave at once and free it for the third one, well before the 15 s
+                    // that bound a connect without one.
+                    long startNanos = System.nanoTime();
+                    cluster.publish(primaryB);
+                    for (Sender sender : senders) {
+                        assertRowDelivered(sender, "t", 14_000L);
+                    }
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                    Assert.assertTrue("took " + elapsedMs + " ms", elapsedMs < 10_000L);
+                } finally {
+                    for (Sender sender : senders) {
+                        sender.close();
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testManagedConnectCarriesTheOwner() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (Cluster cluster = new Cluster(tmp.newFolder("owner").toPath());
+                 TestManagedQwpServer primary = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t")) {
+                cluster.publish(primary);
+                try (Sender sender = cluster.senderBuilder(null).ownedBy("team_a").build()) {
+                    assertRowDelivered(sender, "t");
+                }
+                Assert.assertEquals("team_a", primary.lastRequestHeaders().get("x-qwp-owned-by"));
             }
         });
     }
@@ -840,11 +956,7 @@ public class ManagedConnectStringMtlsIntegrationTest {
                         .closeFlushTimeoutMillis(5_000)
                         .build()) {
 
-                    long watchDeadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
-                    while (c5.activeWatchCount() == 0 && System.nanoTime() < watchDeadlineNanos) {
-                        Thread.sleep(20L);
-                    }
-                    Assert.assertTrue("background managed watch must attach", c5.activeWatchCount() >= 1);
+                    awaitNoWatch(c5);
 
                     primaryA.setHandshakeDelayMs(10_000L);
                     primaryA.setHoldDurableAcks(true);
@@ -858,6 +970,7 @@ public class ManagedConnectStringMtlsIntegrationTest {
                         Thread.sleep(20L);
                     }
                     Assert.assertTrue("reconnect attempt to Primary A must be in flight", primaryA.handshakesSeen() >= 2);
+                    awaitAtLeast("watches of the slow connect round", 1, c5::activeWatchCount);
 
                     long cancelStartNanos = System.nanoTime();
                     ManagedCursor c2 = new ManagedCursor(AUTH_ID, DB_ID, 2L, 2L, 20L);
@@ -869,6 +982,7 @@ public class ManagedConnectStringMtlsIntegrationTest {
                     Assert.assertTrue("stale in-flight connect must be cancelled promptly (< 6s), took " + elapsedMs + "ms",
                             elapsedMs < 6_000L);
                     Assert.assertTrue(primaryB.handshakesAccepted() >= 1);
+                    awaitNoWatch(c5);
                 }
             }
         });
@@ -904,9 +1018,32 @@ public class ManagedConnectStringMtlsIntegrationTest {
     }
 
     private static void assertRowDelivered(Sender sender, String table) {
+        assertRowDelivered(sender, table, 5_000L);
+    }
+
+    private static void assertRowDelivered(Sender sender, String table, long timeoutMillis) {
         sender.table(table).longColumn("v", 1).at(1_000_000L, ChronoUnit.MICROS);
         long fsn = sender.flushAndGetSequence();
-        Assert.assertTrue("row must be acknowledged as durable", sender.awaitAckedFsn(fsn, 5_000L));
+        Assert.assertTrue("row must be acknowledged as durable", sender.awaitAckedFsn(fsn, timeoutMillis));
+    }
+
+    private static void awaitAtLeast(String what, int expected, IntSupplier actual) throws InterruptedException {
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (actual.getAsInt() < expected && System.nanoTime() < deadlineNanos) {
+            Thread.sleep(5L);
+        }
+        Assert.assertTrue(what + ": " + actual.getAsInt() + ", expected at least " + expected, actual.getAsInt() >= expected);
+    }
+
+    /**
+     * Expects a connected sender to hold no watch, once the coordinator has noticed that the last one is closed.
+     */
+    private static void awaitNoWatch(TestC5DiscoveryServer coordinator) throws InterruptedException {
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (coordinator.activeWatchCount() > 0 && System.nanoTime() < deadlineNanos) {
+            Thread.sleep(5L);
+        }
+        Assert.assertEquals("a connected sender must not watch", 0, coordinator.activeWatchCount());
     }
 
     private static ManagedBinding bindingFor(
@@ -965,15 +1102,26 @@ public class ManagedConnectStringMtlsIntegrationTest {
                     + ";tls_key=" + dir.resolve("tls_key.pem") + ";";
         }
 
+        private ManagedBinding nextBinding(int port) {
+            epoch++;
+            return bindingFor(epoch, epoch, NODE_A, epoch, epoch, "wss://127.0.0.1:" + port + "/write/v4", PRIMARY_NAME);
+        }
+
         private TestManagedQwpServer newPrimary(String[] dnsNames, String table, String... ips) throws Exception {
             return new TestManagedQwpServer(ManagedTestPki.issueLeaf(ca, "primary", dnsNames, null, ips), table);
         }
 
         private void publish(TestManagedQwpServer primary) {
-            epoch++;
-            ManagedBinding binding = bindingFor(epoch, epoch, NODE_A, epoch, epoch,
-                    "wss://127.0.0.1:" + primary.getPort() + "/write/v4", PRIMARY_NAME);
+            ManagedBinding binding = nextBinding(primary.getPort());
             primary.setExpectedBinding(binding.base64UrlBinding());
+            publish(binding);
+        }
+
+        private void publish(int port) {
+            publish(nextBinding(port));
+        }
+
+        private void publish(ManagedBinding binding) {
             ManagedCursor cursor = new ManagedCursor(AUTH_ID, DB_ID, epoch, epoch, 10L * epoch);
             c5.setState(cursor, LookupResult.active(binding, cursor));
         }
@@ -1039,6 +1187,16 @@ public class ManagedConnectStringMtlsIntegrationTest {
                     return new DefectiveCertificateFactory(text);
                 }
             });
+        }
+    }
+
+    private static final class IgnoringWatchListener implements WatchListener {
+        @Override
+        public void onProjection(ManagedCursor cursor, WatchProjection projection) {
+        }
+
+        @Override
+        public void onResnapshotRequired(String reason) {
         }
     }
 }

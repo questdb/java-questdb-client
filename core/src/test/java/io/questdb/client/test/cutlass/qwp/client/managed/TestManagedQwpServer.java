@@ -85,6 +85,7 @@ final class TestManagedQwpServer implements Closeable {
     private volatile boolean holdDurableAcks;
     private volatile long handshakeDelayMs;
     private volatile String lastReceivedBinding;
+    private volatile Map<String, String> lastRequestHeaders;
 
     TestManagedQwpServer(CertAndKey serverCert, String tableName) throws Exception {
         this.tableName = tableName;
@@ -171,6 +172,13 @@ final class TestManagedQwpServer implements Closeable {
         return lastReceivedBinding;
     }
 
+    /**
+     * The headers of the last upgrade request, with names in lower case.
+     */
+    Map<String, String> lastRequestHeaders() {
+        return lastRequestHeaders;
+    }
+
     @Override
     public void close() {
         running.set(false);
@@ -235,6 +243,7 @@ final class TestManagedQwpServer implements Closeable {
             String reqBinding = headers.get("x-qwp-managed-binding");
             String reqDurable = headers.get("x-qwp-request-durable-ack");
             lastReceivedBinding = reqBinding;
+            lastRequestHeaders = headers;
 
             if (secKey == null) {
                 out.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
@@ -262,6 +271,10 @@ final class TestManagedQwpServer implements Closeable {
             resp.append("Connection: Upgrade\r\n");
             resp.append("Sec-WebSocket-Accept: ").append(accept).append("\r\n");
             resp.append("X-QWP-Version: 1\r\n");
+            String reqOwnedBy = headers.get("x-qwp-owned-by");
+            if (reqOwnedBy != null) {
+                resp.append("X-QWP-Owned-By: ").append(reqOwnedBy).append("\r\n");
+            }
             if (!omitManagedHeaders) {
                 String echoBinding = overrideEchoBinding != null ? overrideEchoBinding : reqBinding;
                 resp.append("X-QWP-Managed-Format: mc/1\r\n");

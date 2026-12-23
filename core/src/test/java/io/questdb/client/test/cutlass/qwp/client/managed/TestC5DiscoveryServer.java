@@ -60,6 +60,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -85,14 +86,20 @@ final class TestC5DiscoveryServer implements Closeable {
     private final Set<String> allowedSans = Collections.synchronizedSet(new HashSet<>());
     private final String authorityId;
     private final AtomicInteger lookupCount = new AtomicInteger();
+    private final AtomicInteger refusedSessionCount = new AtomicInteger();
+    private final AtomicInteger refusedWatchCount = new AtomicInteger();
     private final Set<String> revokedSans = Collections.synchronizedSet(new HashSet<>());
     private final AtomicBoolean running = new AtomicBoolean(true);
     private final SSLServerSocket serverSocket;
+    private final Map<String, AtomicInteger> sessionsByIdentity = new ConcurrentHashMap<>();
     private final Object stateLock = new Object();
+    private final Map<String, AtomicInteger> watchesByIdentity = new ConcurrentHashMap<>();
     private final Thread acceptThread;
 
     private volatile DiscoveryState discoveryState = new DiscoveryState(false, null, null);
     private volatile String lastObservedIdentity;
+    private volatile int maxSessionsPerIdentity = Integer.MAX_VALUE;
+    private volatile int maxWatchesPerIdentity = Integer.MAX_VALUE;
     private volatile String streamId = "c5-stream-1";
 
     TestC5DiscoveryServer(
@@ -156,6 +163,14 @@ final class TestC5DiscoveryServer implements Closeable {
         return lookupCount.get();
     }
 
+    int refusedSessionCount() {
+        return refusedSessionCount.get();
+    }
+
+    int refusedWatchCount() {
+        return refusedWatchCount.get();
+    }
+
     void revokeIdentity(String san) {
         revokedSans.add(san);
         for (WatchSession w : activeWatches) {
@@ -175,6 +190,14 @@ final class TestC5DiscoveryServer implements Closeable {
         for (WatchSession w : activeWatches) {
             w.sendResnapshotAndClose(reason);
         }
+    }
+
+    /**
+     * Limits what one identity can have open at a time, as the coordinator does. A watch counts as a session too.
+     */
+    void setLimitsPerIdentity(int maxSessions, int maxWatches) {
+        maxSessionsPerIdentity = maxSessions;
+        maxWatchesPerIdentity = maxWatches;
     }
 
     void setQuorumUnavailable(boolean unavailable) {
@@ -223,6 +246,15 @@ final class TestC5DiscoveryServer implements Closeable {
         return ctx;
     }
 
+    private static boolean acquire(Map<String, AtomicInteger> openByIdentity, String identity, int max) {
+        AtomicInteger open = openByIdentity.computeIfAbsent(identity, k -> new AtomicInteger());
+        if (open.incrementAndGet() > max) {
+            open.decrementAndGet();
+            return false;
+        }
+        return true;
+    }
+
     private static String computeAccept(String secKey) throws Exception {
         MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
         sha1.update(secKey.getBytes(StandardCharsets.US_ASCII));
@@ -246,6 +278,18 @@ final class TestC5DiscoveryServer implements Closeable {
             proj.put("reason", "none");
         }
         return proj;
+    }
+
+    private static String encodeErrorReply(String reqId, String code) {
+        Map<String, Object> err = new LinkedHashMap<>();
+        err.put("code", code);
+        err.put("operation_id", null);
+        err.put("retry_after_ms", null);
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("format", StrictMc1Json.FORMAT_MC1);
+        m.put("request_id", reqId);
+        m.put("error", err);
+        return StrictMc1Json.encodeCanonical(m);
     }
 
     private static String encodeSnapshotFrame(String reqId, ManagedCursor cursor, LookupResult state) {
@@ -398,15 +442,7 @@ final class TestC5DiscoveryServer implements Closeable {
     }
 
     private static void writeHttpError(OutputStream out, int status, String code) throws IOException {
-        Map<String, Object> errBody = new LinkedHashMap<>();
-        errBody.put("code", code);
-        errBody.put("operation_id", null);
-        errBody.put("retry_after_ms", null);
-        Map<String, Object> env = new LinkedHashMap<>();
-        env.put("format", StrictMc1Json.FORMAT_MC1);
-        env.put("request_id", null);
-        env.put("error", errBody);
-        byte[] body = StrictMc1Json.encodeCanonical(env).getBytes(StandardCharsets.UTF_8);
+        byte[] body = encodeErrorReply(null, code).getBytes(StandardCharsets.UTF_8);
         String resp = "HTTP/1.1 " + status + " Error\r\n"
                 + "Content-Type: application/json\r\n"
                 + "Content-Length: " + body.length + "\r\n\r\n";
@@ -459,6 +495,7 @@ final class TestC5DiscoveryServer implements Closeable {
     }
 
     private void handleClient(SSLSocket socket) {
+        String sessionIdentity = null;
         try {
             socket.setSoTimeout(5_000);
             socket.startHandshake();
@@ -517,6 +554,14 @@ final class TestC5DiscoveryServer implements Closeable {
                 return;
             }
 
+            if (!acquire(sessionsByIdentity, provenSan, maxSessionsPerIdentity)) {
+                refusedSessionCount.incrementAndGet();
+                writeHttpError(out, 429, "capacity_exhausted");
+                socket.close();
+                return;
+            }
+            sessionIdentity = provenSan;
+
             String secKey = headers.get("sec-websocket-key");
             if (secKey == null) {
                 writeHttpError(out, 400, "invalid_message");
@@ -544,7 +589,18 @@ final class TestC5DiscoveryServer implements Closeable {
             Map<String, Object> payload = StrictMc1Json.requireObject(env, "payload", "Envelope");
 
             if (payload.containsKey("resume_after")) {
-                handleWatch(socket, in, out, provenSan, reqId);
+                if (!acquire(watchesByIdentity, provenSan, maxWatchesPerIdentity)) {
+                    refusedWatchCount.incrementAndGet();
+                    sendServerFrame(out, 0x1, encodeErrorReply(reqId, "capacity_exhausted").getBytes(StandardCharsets.UTF_8));
+                    sendClose(out, 1008);
+                    socket.close();
+                    return;
+                }
+                try {
+                    handleWatch(socket, in, out, provenSan, reqId);
+                } finally {
+                    watchesByIdentity.get(provenSan).decrementAndGet();
+                }
             } else {
                 lookupCount.incrementAndGet();
                 String reply = encodeLookupReply(reqId);
@@ -560,6 +616,10 @@ final class TestC5DiscoveryServer implements Closeable {
             try {
                 socket.close();
             } catch (IOException ignored2) {
+            }
+        } finally {
+            if (sessionIdentity != null) {
+                sessionsByIdentity.get(sessionIdentity).decrementAndGet();
             }
         }
     }
