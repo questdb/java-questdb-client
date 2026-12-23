@@ -43,7 +43,6 @@ import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
 import java.security.KeyFactory;
 import java.security.KeyStore;
-import java.security.KeyStoreException;
 import java.security.PrivateKey;
 import java.security.SecureRandom;
 import java.security.Signature;
@@ -57,6 +56,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
@@ -78,7 +78,8 @@ import java.util.TreeSet;
  * </ul>
  * A PEM file may hold a private key, also one that should hold only certificates, and so may an option that
  * takes a path or a name. The errors of the JDK and of security providers can quote both. The exceptions here
- * say what is wrong, do not quote or attach such errors, and show a path only after a file was read through it.
+ * say what is wrong and do not quote or attach such errors. One case differs: once a file was read through a path,
+ * the path is shown, and a later error of reading it is quoted and attached.
  */
 public final class LeafCertificateIdentity {
 
@@ -157,8 +158,11 @@ public final class LeafCertificateIdentity {
             );
         }
         checkKeyMatchesCertificate(clientChain.get(0), clientKey);
+        checkCertificatesFormChain(clientChain);
+        String trustStoreType = KeyStore.getDefaultType();
+        String step = "trusted certificates in a key store of type " + trustStoreType;
         try {
-            KeyStore trustStore = KeyStore.getInstance(KeyStore.getDefaultType());
+            KeyStore trustStore = KeyStore.getInstance(trustStoreType);
             trustStore.load(null, null);
             for (int i = 0; i < roots.size(); i++) {
                 trustStore.setCertificateEntry("root-" + i, roots.get(i));
@@ -166,6 +170,7 @@ public final class LeafCertificateIdentity {
             TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
             tmf.init(trustStore);
 
+            step = "client certificate and key in a key store of type PKCS12";
             char[] ephemeralPass = new char[0];
             KeyStore keyStore = KeyStore.getInstance("PKCS12");
             keyStore.load(null, null);
@@ -174,17 +179,15 @@ public final class LeafCertificateIdentity {
             KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
             kmf.init(keyStore, ephemeralPass);
 
+            step = "TLSv1.3 context";
             SSLContext ctx = SSLContext.getInstance("TLSv1.3");
             ctx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), new SecureRandom());
             return ctx;
         } catch (Exception e) {
-            // A key store refuses certificates that do not form a chain.
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.CERT_LOAD_FAILED,
-                    "failed to initialize mTLS SSLContext for TLSv1.3: " + e.getClass().getName()
-                            + (e instanceof KeyStoreException
-                            ? "; tls_cert takes the client certificate first, then the certificate of its issuer, and so on, each one once"
-                            : "")
+                    "this JVM cannot set up the " + step + ": " + e.getClass().getName()
+                            + "; check its security providers and java.security settings"
             );
         }
     }
@@ -271,7 +274,7 @@ public final class LeafCertificateIdentity {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.CERT_LOAD_FAILED,
                     keyName,
-                    "truncated PEM certificate file [" + sourceDesc + "]"
+                    "failed to parse X.509 certificate PEM [" + sourceDesc + "]: its last PEM block has no complete END line"
             );
         }
         Collection<? extends Certificate> certs;
@@ -361,7 +364,8 @@ public final class LeafCertificateIdentity {
         throw new ManagedDiscoveryConfigException(
                 ErrorKind.KEY_LOAD_FAILED,
                 "tls_key",
-                "failed to decode private key [" + sourceDesc + "]: it is damaged or this JVM does not support its algorithm"
+                "failed to decode private key [" + sourceDesc + "]: it is damaged, in another format than its BEGIN line names,"
+                        + " or of a kind that this client or this JVM does not support"
         );
     }
 
@@ -410,7 +414,7 @@ public final class LeafCertificateIdentity {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.IDENTITY_NOT_IN_CERT_SANS,
                     "identity",
-                    "the value of identity does not match any DNS or URI SAN on the leaf certificate"
+                    "the value of identity does not match any valid DNS or URI SAN of the first certificate in tls_cert"
             );
         }
 
@@ -419,14 +423,14 @@ public final class LeafCertificateIdentity {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.NO_VALID_SAN,
                     "identity",
-                    "leaf certificate contains 0 valid DNS/URI SANs; provision a certificate with a SAN and/or specify identity=<san>;"
+                    "the first certificate in tls_cert contains 0 valid DNS/URI SANs; it must be the client certificate, with a DNS or URI SAN"
             );
         }
         if (total > 1) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.AMBIGUOUS_SAN,
                     "identity",
-                    "leaf certificate contains " + total + " DNS/URI SANs; explicit identity=<san>; is required"
+                    "the first certificate in tls_cert contains " + total + " valid DNS/URI SANs; explicit identity=<san>; is required"
             );
         }
         if (!uriSans.isEmpty()) {
@@ -451,7 +455,7 @@ public final class LeafCertificateIdentity {
                 throw new ManagedDiscoveryConfigException(
                         errorKind,
                         keyName,
-                        "failed to read the file that " + keyName + " names: " + describeReadFailure(e)
+                        "failed to read the file that " + keyName + " names: " + describeReadFailure(e, path)
                                 + "; " + keyName + " takes a file path (its value is not shown, it may be a key)"
                 );
             }
@@ -460,6 +464,24 @@ public final class LeafCertificateIdentity {
                     keyName,
                     "failed to read " + keyName + " from '" + path + "': " + e.getMessage(),
                     e
+            );
+        }
+    }
+
+    /**
+     * A key store refuses certificates that do not form a chain, with the same exception as for a problem of the JVM.
+     */
+    private static void checkCertificatesFormChain(List<X509Certificate> certs) {
+        boolean isChain = new HashSet<>(certs).size() == certs.size();
+        for (int i = 1, n = certs.size(); i < n; i++) {
+            isChain &= certs.get(i - 1).getIssuerX500Principal().equals(certs.get(i).getSubjectX500Principal());
+        }
+        if (!isChain) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.CERT_LOAD_FAILED,
+                    "tls_cert",
+                    "the certificates in tls_cert do not form a chain; tls_cert takes the client certificate first,"
+                            + " then the certificate of its issuer, and so on, each one once"
             );
         }
     }
@@ -498,7 +520,7 @@ public final class LeafCertificateIdentity {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.KEY_LOAD_FAILED,
                     "tls_key",
-                    "the private key in tls_key does not match the certificate in tls_cert"
+                    "the private key in tls_key does not match the first certificate in tls_cert"
             );
         }
     }
@@ -518,20 +540,27 @@ public final class LeafCertificateIdentity {
     /**
      * Names the kind of error without the path, which the messages of these exceptions hold.
      */
-    private static String describeReadFailure(Exception e) {
+    private static String describeReadFailure(Exception e, String path) {
+        if (e instanceof InvalidPathException) {
+            return "not a valid path";
+        }
+        if (!(e instanceof IOException)) {
+            return e.getClass().getName();
+        }
+        // Each system reports a directory with another error, Windows as a missing permission.
+        if (Files.isDirectory(Paths.get(path))) {
+            return "it is a directory";
+        }
         if (e instanceof NoSuchFileException) {
             return "no such file";
         }
         if (e instanceof AccessDeniedException) {
             return "no permission";
         }
-        if (e instanceof InvalidPathException) {
-            return "not a valid path";
-        }
         if (e instanceof FileSystemException) {
             return ((FileSystemException) e).getReason();
         }
-        return e instanceof IOException ? "not a readable file, maybe a directory" : e.getClass().getName();
+        return "reading its content failed with " + e.getClass().getName();
     }
 
     private static String detectPkcs8KeyAlgorithm(byte[] pkcs8Der) {
@@ -596,7 +625,11 @@ public final class LeafCertificateIdentity {
             int bodyStart = startIdx + begin.length();
             int endIdx = pem.indexOf(end, bodyStart);
             if (endIdx < 0) {
-                return null;
+                throw new ManagedDiscoveryConfigException(
+                        ErrorKind.KEY_LOAD_FAILED,
+                        "tls_key",
+                        "the PEM private key block in [" + sourceDesc + "] has no END line that matches its BEGIN line"
+                );
             }
             String b64 = pem.substring(bodyStart, endIdx).replaceAll("\\s+", "");
             try {
@@ -606,7 +639,7 @@ public final class LeafCertificateIdentity {
                 throw new ManagedDiscoveryConfigException(
                         ErrorKind.KEY_LOAD_FAILED,
                         "tls_key",
-                        "invalid base64 in PEM private key [" + sourceDesc + "]"
+                        "the PEM private key block in [" + sourceDesc + "] is not plain base64; an encrypted key is not supported"
                 );
             }
         }

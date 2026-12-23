@@ -43,10 +43,6 @@ public class ManagedDiscoveryConfigException extends LineSenderException {
         this(errorKind, detailKey, message, null);
     }
 
-    public ManagedDiscoveryConfigException(ErrorKind errorKind, String message, Throwable cause) {
-        this(errorKind, null, message, cause);
-    }
-
     public ManagedDiscoveryConfigException(ErrorKind errorKind, String detailKey, String message, Throwable cause) {
         super(message, cause);
         this.errorKind = errorKind;

@@ -108,8 +108,9 @@ public final class DiscoveryConnectConfig {
      * whatever its scheme. With fewer it is an ordinary string with a stray key, and the
      * ordinary parser names that key.
      * <p>
-     * With a control character one discovery-only key is enough: the ordinary parser quotes the
-     * value that holds the character, and that value may be a private key.
+     * With a control character after the scheme one discovery-only key is enough: the ordinary
+     * parser quotes the value that holds the character, and that value may be a private key. It
+     * quotes no value when the scheme itself is broken.
      */
     public static boolean looksLikeDiscoveryConnectString(CharSequence raw) {
         if (raw == null) {
@@ -199,7 +200,7 @@ public final class DiscoveryConnectConfig {
         String authority = validateStrictLowerUuid(
                 takeRequired(attrs, "authority"),
                 ErrorKind.INVALID_AUTHORITY,
-                "invalid authority UUID"
+                "invalid authority UUID (expected lower-case hex digits in groups of 8-4-4-4-12)"
         );
         String tlsRoots = validateFilePath("tls_roots", takeRequired(attrs, "tls_roots"));
         String tlsCert = validateFilePath("tls_cert", takeRequired(attrs, "tls_cert"));
@@ -389,6 +390,14 @@ public final class DiscoveryConnectConfig {
             }
         }
         return -1;
+    }
+
+    private static ManagedDiscoveryConfigException invalidStaleAfterMs() {
+        return new ManagedDiscoveryConfigException(
+                ErrorKind.INVALID_STALE_AFTER_MS,
+                "stale_after_ms",
+                "invalid stale_after_ms value (expected 1..=" + MAX_STALE_AFTER_MS + ", only digits, no zero in front)"
+        );
     }
 
     private static boolean isValidDnsHostname(String host) {
@@ -589,37 +598,21 @@ public final class DiscoveryConnectConfig {
 
     private static Long parseStaleAfterMs(String raw) {
         if (raw.isEmpty() || (raw.length() > 1 && raw.charAt(0) == '0') || raw.length() > 20) {
-            throw new ManagedDiscoveryConfigException(
-                    ErrorKind.INVALID_STALE_AFTER_MS,
-                    "stale_after_ms",
-                    "invalid stale_after_ms value (expected 1..=" + MAX_STALE_AFTER_MS + ")"
-            );
+            throw invalidStaleAfterMs();
         }
         for (int i = 0, n = raw.length(); i < n; i++) {
             if (!isAsciiDigit(raw.charAt(i))) {
-                throw new ManagedDiscoveryConfigException(
-                        ErrorKind.INVALID_STALE_AFTER_MS,
-                        "stale_after_ms",
-                        "invalid stale_after_ms value (expected 1..=" + MAX_STALE_AFTER_MS + ")"
-                );
+                throw invalidStaleAfterMs();
             }
         }
         long parsed;
         try {
             parsed = Long.parseLong(raw);
         } catch (NumberFormatException e) {
-            throw new ManagedDiscoveryConfigException(
-                    ErrorKind.INVALID_STALE_AFTER_MS,
-                    "stale_after_ms",
-                    "invalid stale_after_ms value (expected 1..=" + MAX_STALE_AFTER_MS + ")"
-            );
+            throw invalidStaleAfterMs();
         }
         if (parsed <= 0L || parsed > MAX_STALE_AFTER_MS) {
-            throw new ManagedDiscoveryConfigException(
-                    ErrorKind.INVALID_STALE_AFTER_MS,
-                    "stale_after_ms",
-                    "invalid stale_after_ms value (expected 1..=" + MAX_STALE_AFTER_MS + ")"
-            );
+            throw invalidStaleAfterMs();
         }
         return Long.valueOf(parsed);
     }
@@ -746,7 +739,7 @@ public final class DiscoveryConnectConfig {
                 throw new ManagedDiscoveryConfigException(
                         ErrorKind.INLINE_SECRET_FORBIDDEN,
                         e.getKey(),
-                        "inline secret or PEM material is forbidden in key '" + e.getKey() + "'; pass a file path"
+                        "inline secret or PEM material is forbidden in key '" + e.getKey() + "'; tls_roots, tls_cert and tls_key take file paths"
                 );
             }
         }
@@ -880,7 +873,10 @@ public final class DiscoveryConnectConfig {
                     ErrorKind.INVALID_ADDR,
                     "addr",
                     "invalid coordinator address: entry " + entry + " of addr is not host:port or [ipv6]:port;"
-                            + " a host takes letters, digits, '-' and '.', a port is a number from 1 to 65535"
+                            + " a host is an IPv4 address or a name of up to 253 characters, a name has no dot at either end,"
+                            + " each part between dots has 1 to 63 letters, digits or '-' and no '-' at either end,"
+                            + " and the last part is not a number; an IPv6 address has no zone and is not IPv4-mapped;"
+                            + " a port is a number from 1 to 65535, only digits; numbers have no extra zero in front"
             );
         }
 

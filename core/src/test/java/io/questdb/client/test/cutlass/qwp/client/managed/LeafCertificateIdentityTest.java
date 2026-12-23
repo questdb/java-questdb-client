@@ -36,14 +36,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
-import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLContextSpi;
-import javax.net.ssl.SSLEngine;
-import javax.net.ssl.SSLServerSocketFactory;
-import javax.net.ssl.SSLSessionContext;
-import javax.net.ssl.SSLSocketFactory;
-import javax.net.ssl.TrustManager;
 import java.io.File;
 import java.io.InputStream;
 import java.io.PrintWriter;
@@ -63,10 +56,8 @@ import java.security.PrivateKey;
 import java.security.Provider;
 import java.security.ProviderException;
 import java.security.PublicKey;
-import java.security.SecureRandom;
 import java.security.Security;
 import java.security.SignatureException;
-import java.security.SignatureSpi;
 import java.security.cert.CRL;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactorySpi;
@@ -90,8 +81,14 @@ public class LeafCertificateIdentityTest {
 
     private static final String AUTH_UUID = "11111111-1111-4111-8111-111111111111";
     private static final boolean IS_WINDOWS = File.separatorChar == '\\';
-    private static final String KEY_MISMATCH = "the private key in tls_key does not match the certificate in tls_cert";
-    private static final String UNKNOWN_IDENTITY = "the value of identity does not match any DNS or URI SAN on the leaf certificate";
+    private static final String JVM_HINT = "; check its security providers and java.security settings";
+    private static final String KEY_MISMATCH = "the private key in tls_key does not match the first certificate in tls_cert";
+    private static final String NO_CHAIN = "the certificates in tls_cert do not form a chain; tls_cert takes the client certificate first,"
+            + " then the certificate of its issuer, and so on, each one once";
+    private static final String NO_SAN = "the first certificate in tls_cert contains 0 valid DNS/URI SANs; it must be the client"
+            + " certificate, with a DNS or URI SAN";
+    private static final String UNKNOWN_IDENTITY = "the value of identity does not match any valid DNS or URI SAN of the first"
+            + " certificate in tls_cert";
     private static final String UNREADABLE_CERTIFICATE = "this JVM cannot read the certificates in it: the file is damaged or in a form"
             + " the JVM does not support; keytool -printcert -v -file <file> shows the reason";
 
@@ -104,12 +101,45 @@ public class LeafCertificateIdentityTest {
         CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
         CertAndKey leaf = ManagedTestPki.issueLeaf(ca, "client", new String[]{"client.test"}, null, null);
         String good = connectString(ca.writeCert(dir, "ca.pem"), leaf.writeCert(dir, "client.pem"), leaf.writeKey(dir, "client.key"));
-        String noHost = "coordinator endpoint has no valid host; the last part of a name with dots must start with a letter";
+        String noHost = "coordinator endpoint has no valid host and port: it takes wss://host or wss://host:port; a host is an IPv4"
+                + " address, an IPv6 address in brackets or a name; a name takes letters, digits, '-' and '.', no part before a dot is"
+                + " empty, no part starts or ends with '-', and the last part of a name with dots starts with a letter;"
+                + " a port is a number from 1 to 65535";
         String raw = good.replace("addr=127.0.0.1:9012", "addr=c1:9012,db.1a:9012,c3:9012");
         RuntimeException e = assertFailsWithoutSecret(raw, () -> Sender.builder(raw), null, "entry 2 of addr: " + noHost);
         Assert.assertEquals(IllegalArgumentException.class, e.getClass());
         // A name without dots may start with a digit, as a container id does.
         Assert.assertEquals("1a", CoordinatorDiscoveryConfig.fromConnectString(good.replace("127.0.0.1", "1a")).endpoints().get(0).host());
+
+        // Each breaks another rule of the text. Columns: the endpoint, the name in its certificate, the message.
+        String[][] refused = {
+                {"wss://coord_1:9012", null, noHost},
+                {"wss://c1:90l2", null, noHost},
+                {"wss://c1:99999999999", null, noHost},
+                {"wss://2001:db8::1:9012", null, noHost},
+                {"wss://10.0.0.256:9012", null, noHost},
+                {"wss://c1..prod:9012", null, noHost},
+                {"wss://c1-.prod:9012", null, noHost},
+                {"wss://c1.1a:9012", null, noHost},
+                {"wss:c1:9012", null, noHost},
+                {"wss://c1:70000", null, "coordinator endpoint port out of range: 70000"},
+                {"wss://c 1:9012", null, "coordinator endpoint must be a non-empty wss:// URI in printable ASCII without whitespace"},
+                {"wss://c1:9012", "c 1", "expectedTlsSan must be non-empty printable ASCII without whitespace"},
+        };
+        for (String[] row : refused) {
+            CoordinatorDiscoveryConfig.Builder builder = CoordinatorDiscoveryConfig.builder(null, null);
+            for (int number = 1; number < 3; number++) {
+                e = assertFailsWithoutSecret(row[0], () -> builder.addEndpoint(row[0], row[1]), null, "endpoint " + number + ": " + row[2]);
+                Assert.assertEquals(IllegalArgumentException.class, e.getClass());
+                if (row[1] == null) {
+                    assertFailsWithoutSecret(row[0], () -> builder.addEndpoint(row[0]), null, "endpoint " + number + ": " + row[2]);
+                }
+                builder.addEndpoint("wss://c1:9012");
+            }
+        }
+        for (String host : new String[]{"c1", "C-1.prod2", "10.0.0.255:1", "[::1]:65535"}) {
+            Assert.assertNotNull(CoordinatorDiscoveryConfig.CoordinatorEndpoint.parse("wss://" + host, null));
+        }
 
         for (String[] form : keyForms(leaf)) {
             String key = form[1];
@@ -129,22 +159,40 @@ public class LeafCertificateIdentityTest {
 
     @Test
     public void testCertificatesThatFormNoChainAreRefusedWithTheRequiredOrder() throws Exception {
+        Path dir = tmp.newFolder("no-chain").toPath();
         CertAndKey ca = ManagedTestPki.createCa("test-disc-ca");
         CertAndKey other = ManagedTestPki.createCa("other-ca");
+        CertAndKey sibling = ManagedTestPki.issueLeaf(ca, "sibling", null, null, null);
         CertAndKey leaf = ManagedTestPki.issueLeaf(ca, "client", new String[]{"client.test"}, null, null);
         List<X509Certificate> roots = Collections.singletonList(ca.cert);
         Assert.assertNotNull(LeafCertificateIdentity.buildMtlsSslContext(roots, Arrays.asList(leaf.cert, ca.cert), leaf.privateKey));
-        for (X509Certificate second : new X509Certificate[]{other.cert, leaf.cert}) {
-            assertFailsWithoutSecret(
-                    second.getSubjectX500Principal().toString(),
-                    () -> LeafCertificateIdentity.buildMtlsSslContext(roots, Arrays.asList(leaf.cert, second), leaf.privateKey),
-                    keyForms(leaf)[0][1],
-                    ErrorKind.CERT_LOAD_FAILED,
-                    null,
-                    "failed to initialize mTLS SSLContext for TLSv1.3: java.security.KeyStoreException; tls_cert takes the client"
-                            + " certificate first, then the certificate of its issuer, and so on, each one once"
-            );
+        String secret = keyForms(leaf)[0][1];
+        CertAndKey[][] noChains = {
+                {leaf, other},
+                {leaf, leaf},
+                {leaf, ca, ca},
+                {leaf, sibling, ca},
+                {leaf, ca, other},
+        };
+        String caPath = ca.writeCert(dir, "ca.pem").toString();
+        String keyPath = leaf.writeKey(dir, "client.key").toString();
+        for (int i = 0; i < noChains.length; i++) {
+            StringBuilder pem = new StringBuilder();
+            for (CertAndKey pair : noChains[i]) {
+                pem.append(pair.certPem());
+            }
+            Path path = ManagedTestPki.writePem(dir, i + ".pem", pem.toString());
+            assertEntryPointsRefuse("chain " + i, connectString(caPath, path, keyPath), secret, ErrorKind.CERT_LOAD_FAILED, "tls_cert", NO_CHAIN);
         }
+
+        // The client takes the first certificate for its own, so it reports what that one lacks.
+        String issuerFirst = connectString(caPath, ManagedTestPki.writePem(dir, "issuer-first.pem", ca.certPem() + leaf.certPem()), keyPath);
+        assertEntryPointsRefuse("issuer first", issuerFirst, secret, ErrorKind.NO_VALID_SAN, "identity", NO_SAN);
+        assertEntryPointsRefuse("issuer first, identity", issuerFirst + "identity=client.test;", secret,
+                ErrorKind.IDENTITY_NOT_IN_CERT_SANS, "identity", UNKNOWN_IDENTITY);
+        assertFailsWithoutSecret("issuer first, no identity check",
+                () -> LeafCertificateIdentity.buildMtlsSslContext(roots, Arrays.asList(ca.cert, leaf.cert), leaf.privateKey),
+                secret, ErrorKind.KEY_LOAD_FAILED, "tls_key", KEY_MISMATCH);
     }
 
     @Test
@@ -156,14 +204,22 @@ public class LeafCertificateIdentityTest {
             String algorithm = leaf.privateKey.getAlgorithm();
             String key = leaf.keyPem();
             Path certPath = leaf.writeCert(dir, algorithm + ".pem");
-            String decodeFailure = "failed to decode private key [%s]: it is damaged or this JVM does not support its algorithm";
+            String decodeFailure = "failed to decode private key [%s]: it is damaged, in another format than its BEGIN line names,"
+                    + " or of a kind that this client or this JVM does not support";
+            String notBase64 = "the PEM private key block in [%s] is not plain base64; an encrypted key is not supported";
+            String noEndLine = "the PEM private key block in [%s] has no END line that matches its BEGIN line";
             String[][] layouts = {
-                    {"line breaks written as \\n", key.replace("\n", "\\n"), "invalid base64 in PEM private key [%s]"},
+                    {"line breaks written as \\n", key.replace("\n", "\\n"), notBase64},
+                    // The header lines of a key that OpenSSL encrypted in the format that names the algorithm.
+                    {"encrypted key", key.replaceFirst("PRIVATE KEY-----\n",
+                            "PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,00\n\n"), notBase64},
                     {"last base64 line lost", withoutLastBase64Line(key), decodeFailure},
                     {"PKCS#8 key labelled as PKCS#1", ManagedTestPki.toPem("RSA PRIVATE KEY", leaf.privateKey.getEncoded()), decodeFailure},
                     {"PKCS#8 key labelled as SEC1", ManagedTestPki.toPem("EC PRIVATE KEY", leaf.privateKey.getEncoded()),
                             "failed to wrap SEC1 EC private key [%s]: it is damaged or not in SEC1 format"},
-                    {"END line lost", withoutEndLine(key), "no supported PEM private key block found in [%s]"},
+                    {"END line lost", withoutEndLine(key), noEndLine},
+                    {"END line of another key", key.replace("-----END ", "-----END X "), noEndLine},
+                    {"another BEGIN line", key.replace("-----BEGIN ", "-----BEGIN X "), "no supported PEM private key block found in [%s]"},
             };
             for (int i = 0; i < layouts.length; i++) {
                 Path keyPath = ManagedTestPki.writePem(dir, algorithm + "-" + i + ".key", layouts[i][1]);
@@ -178,6 +234,15 @@ public class LeafCertificateIdentityTest {
                 );
             }
         }
+
+        // An intact key that the JVM supports and this client does not.
+        CertAndKey leaf = ManagedTestPki.issueLeaf(ca, "client", new String[]{"client.test"}, null, null);
+        PrivateKey dsa = KeyPairGenerator.getInstance("DSA").generateKeyPair().getPrivate();
+        Path dsaPath = ManagedTestPki.writePem(dir, "dsa.key", ManagedTestPki.toPem("PRIVATE KEY", dsa.getEncoded()));
+        assertEntryPointsRefuse("DSA", connectString(caPath, leaf.writeCert(dir, "client.pem"), dsaPath),
+                Base64.getEncoder().encodeToString(dsa.getEncoded()), ErrorKind.KEY_LOAD_FAILED, "tls_key",
+                "failed to decode private key [" + dsaPath + "]: it is damaged, in another format than its BEGIN line names,"
+                        + " or of a kind that this client or this JVM does not support");
     }
 
     @Test
@@ -300,7 +365,16 @@ public class LeafCertificateIdentityTest {
         if (IS_WINDOWS) {
             return; // It reports the other cases with other errors.
         }
-        assertPathRefused("directory", roots, cert, key, dir.toString(), dir.toString(), "not a readable file, maybe a directory");
+        assertPathRefused("directory", roots, cert, key, dir.toString(), dir.toString(), "it is a directory");
+        // Without the permission to read it, the system reports that instead.
+        Path lockedDir = Files.createDirectory(dir.resolve("locked"));
+        Assert.assertTrue(lockedDir.toFile().setReadable(false));
+        assertPathRefused("locked directory", roots, cert, key, lockedDir.toString(), lockedDir.toString(), "it is a directory");
+        // On Linux this file opens, and reading its first byte fails with an I/O error.
+        String unreadable = "/proc/self/mem";
+        if (Files.isReadable(Paths.get(unreadable))) {
+            assertPathRefused("I/O error", roots, cert, key, unreadable, unreadable, "reading its content failed with java.io.IOException");
+        }
         assertPathRefused("below a file", roots, cert, key, cert + "/x", cert, "Not a directory");
         Path locked = Files.write(dir.resolve("locked.pem"), new byte[]{1});
         Assert.assertTrue(locked.toFile().setReadable(false));
@@ -342,7 +416,7 @@ public class LeafCertificateIdentityTest {
             Path certPath = leaf.writeCert(dir, algorithm + ".pem");
             Path keyPath = leaf.writeKey(dir, algorithm + ".key");
             String keyFound = "failed to parse X.509 certificate PEM [%s]: it holds a private key; keep only certificates in this file";
-            String truncated = "truncated PEM certificate file [%s]";
+            String truncated = "failed to parse X.509 certificate PEM [%s]: its last PEM block has no complete END line";
             String[][] layouts = {
                     {"key with the first line break lost", key.replaceFirst("\n", ""), keyFound},
                     {"key", key, keyFound},
@@ -430,7 +504,7 @@ public class LeafCertificateIdentityTest {
         String good = connectString(ca.writeCert(dir, "ca.pem"), leaf.writeCert(dir, "client.pem"), leaf.writeKey(dir, "client.key"));
         String secret = keyForms(leaf)[0][1];
         String unchecked = "cannot check that the private key in tls_key matches the certificate in tls_cert: ";
-        ScriptedProvider provider = new ScriptedProvider();
+        ScriptedProvider provider = new ScriptedProvider("SHA256withECDSA").withTlsContext();
         Security.insertProviderAt(provider, 1);
         try {
             // Only a certificate that refuses the good signature shows a mismatch.
@@ -455,10 +529,33 @@ public class LeafCertificateIdentityTest {
             for (Exception failure : new Exception[]{new KeyManagementException(secret), new ProviderException(secret)}) {
                 provider.failure = failure;
                 assertEntryPointsRefuse(failure.getClass().getName(), good, secret, ErrorKind.CERT_LOAD_FAILED, null,
-                        "failed to initialize mTLS SSLContext for TLSv1.3: " + failure.getClass().getName());
+                        "this JVM cannot set up the TLSv1.3 context: " + failure.getClass().getName() + JVM_HINT);
             }
         } finally {
             Security.removeProvider(provider.getName());
+        }
+
+        // The files are intact, and the JVM has no usable key store.
+        String defaultType = Security.getProperty("keystore.type");
+        ScriptedProvider keyStores = new ScriptedProvider("none").withFailingKeyStore();
+        keyStores.failure = new ProviderException(secret);
+        Security.insertProviderAt(keyStores, 1);
+        try {
+            Security.setProperty("keystore.type", "jks");
+            assertEntryPointsRefuse("PKCS12", good, secret, ErrorKind.CERT_LOAD_FAILED, null,
+                    "this JVM cannot set up the client certificate and key in a key store of type PKCS12: java.security.ProviderException"
+                            + JVM_HINT);
+            Security.setProperty("keystore.type", "missing");
+            assertEntryPointsRefuse("default type", good, secret, ErrorKind.CERT_LOAD_FAILED, null,
+                    "this JVM cannot set up the trusted certificates in a key store of type missing: java.security.KeyStoreException"
+                            + JVM_HINT);
+            assertFailsWithoutSecret("no chain either",
+                    () -> LeafCertificateIdentity.buildMtlsSslContext(
+                            Collections.singletonList(ca.cert), Arrays.asList(leaf.cert, leaf.cert), leaf.privateKey),
+                    secret, ErrorKind.CERT_LOAD_FAILED, "tls_cert", NO_CHAIN);
+        } finally {
+            Security.setProperty("keystore.type", defaultType);
+            Security.removeProvider(keyStores.getName());
         }
         Assert.assertNotNull(Sender.builder(good));
 
@@ -489,7 +586,11 @@ public class LeafCertificateIdentityTest {
     public void testUnusableCertificateFileNamesTheDefect() throws Exception {
         Path dir = tmp.newFolder("unusable-cert").toPath();
         String cert = ManagedTestPki.createCa("test-disc-ca").certPem();
+        String incomplete = "its last PEM block has no complete END line";
         String[][] layouts = {
+                {"END line lost", withoutEndLine(cert), incomplete},
+                {"first dash of the END line lost", cert.replace("-----END", "----END"), incomplete},
+                {"last dash of the END line lost", cert.trim().substring(0, cert.trim().length() - 1), incomplete},
                 {"last base64 line lost", withoutLastBase64Line(cert), UNREADABLE_CERTIFICATE},
                 {"second certificate damaged", cert + withoutLastBase64Line(cert), UNREADABLE_CERTIFICATE},
                 {"certificate next to a public key", cert + ManagedTestPki.toPem("PUBLIC KEY", ManagedTestPki.createCa("other").cert.getPublicKey().getEncoded()),
@@ -580,13 +681,11 @@ public class LeafCertificateIdentityTest {
 
         String noSanConnect = "wss::addr=127.0.0.1:9012;cluster=prod;authority=" + AUTH_UUID
                 + ";tls_roots=" + caPath + ";tls_cert=" + noSanPath + ";tls_key=" + noSanKey + ";";
-        assertConfigFails(() -> ManagedDiscoveryClient.fromConfig(noSanConnect), ErrorKind.NO_VALID_SAN);
-        assertConfigFails(() -> Sender.builder(noSanConnect), ErrorKind.NO_VALID_SAN);
+        assertEntryPointsRefuse("no SAN", noSanConnect, null, ErrorKind.NO_VALID_SAN, "identity", NO_SAN);
 
         String ipOnlyConnect = "wss::addr=127.0.0.1:9012;cluster=prod;authority=" + AUTH_UUID
                 + ";tls_roots=" + caPath + ";tls_cert=" + ipOnlyPath + ";tls_key=" + ipOnlyKey + ";";
-        assertConfigFails(() -> ManagedDiscoveryClient.fromConfig(ipOnlyConnect), ErrorKind.NO_VALID_SAN);
-        assertConfigFails(() -> Sender.builder(ipOnlyConnect), ErrorKind.NO_VALID_SAN);
+        assertEntryPointsRefuse("IP SAN", ipOnlyConnect, null, ErrorKind.NO_VALID_SAN, "identity", NO_SAN);
     }
 
     @Test
@@ -599,7 +698,8 @@ public class LeafCertificateIdentityTest {
                 ca,
                 "multi-san",
                 new String[]{dns1},
-                new String[]{uri1},
+                // The second one exceeds the longest name that the client accepts.
+                new String[]{uri1, "spiffe://" + String.format("%01028d", 0)},
                 null
         );
 
@@ -611,10 +711,8 @@ public class LeafCertificateIdentityTest {
                 + ";tls_roots=" + caPath + ";tls_cert=" + certPath + ";tls_key=" + keyPath + ";";
 
         // Omitting identity fails closed with AMBIGUOUS_SAN requiring identity=<san>;.
-        ManagedDiscoveryConfigException amb = assertConfigFails(
-                () -> ManagedDiscoveryClient.fromConfig(base), ErrorKind.AMBIGUOUS_SAN);
-        Assert.assertTrue(amb.getMessage().contains("identity="));
-        assertConfigFails(() -> Sender.builder(base), ErrorKind.AMBIGUOUS_SAN);
+        assertEntryPointsRefuse("two SANs", base, null, ErrorKind.AMBIGUOUS_SAN, "identity",
+                "the first certificate in tls_cert contains 2 valid DNS/URI SANs; explicit identity=<san>; is required");
 
         // Explicit matching DNS SAN succeeds.
         try (ManagedDiscoveryClient c = ManagedDiscoveryClient.fromConfig(base + "identity=" + dns1 + ";")) {
@@ -958,132 +1056,6 @@ public class LeafCertificateIdentityTest {
                     return new ForeignCertificateFactory();
                 }
             });
-        }
-    }
-
-    /**
-     * A security provider with scripted EC signatures and TLS contexts, for the errors that the JDK's own never report.
-     */
-    private static class ScriptedProvider extends Provider {
-        private String failingStep;
-        private Exception failure;
-        private boolean isSignatureGood;
-
-        @SuppressWarnings("deprecation")
-        private ScriptedProvider() {
-            super("Scripted", 1.0, "test");
-            putService(new Service(this, "Signature", "SHA256withECDSA", ScriptedSignature.class.getName(), null, null) {
-                @Override
-                public Object newInstance(Object constructorParameter) {
-                    return new ScriptedSignature(ScriptedProvider.this);
-                }
-            });
-            putService(new Service(this, "SSLContext", "TLSv1.3", ScriptedSslContext.class.getName(), null, null) {
-                @Override
-                public Object newInstance(Object constructorParameter) {
-                    return new ScriptedSslContext(ScriptedProvider.this);
-                }
-            });
-        }
-
-        private <E extends Exception> void runStep(String step, Class<E> checked) throws E {
-            if (step.equals(failingStep)) {
-                if (failure instanceof RuntimeException) {
-                    throw (RuntimeException) failure;
-                }
-                throw checked.cast(failure);
-            }
-        }
-    }
-
-    private static class ScriptedSignature extends SignatureSpi {
-        private final ScriptedProvider script;
-
-        private ScriptedSignature(ScriptedProvider script) {
-            this.script = script;
-        }
-
-        @Override
-        @SuppressWarnings("deprecation")
-        protected Object engineGetParameter(String param) {
-            return null;
-        }
-
-        @Override
-        protected void engineInitSign(PrivateKey privateKey) {
-        }
-
-        @Override
-        protected void engineInitVerify(PublicKey publicKey) throws InvalidKeyException {
-            script.runStep("initVerify", InvalidKeyException.class);
-        }
-
-        @Override
-        @SuppressWarnings("deprecation")
-        protected void engineSetParameter(String param, Object value) {
-        }
-
-        @Override
-        protected byte[] engineSign() throws SignatureException {
-            script.runStep("sign", SignatureException.class);
-            return new byte[]{1};
-        }
-
-        @Override
-        protected void engineUpdate(byte b) {
-        }
-
-        @Override
-        protected void engineUpdate(byte[] b, int off, int len) {
-        }
-
-        @Override
-        protected boolean engineVerify(byte[] sigBytes) throws SignatureException {
-            script.runStep("verify", SignatureException.class);
-            return script.isSignatureGood;
-        }
-    }
-
-    private static class ScriptedSslContext extends SSLContextSpi {
-        private final ScriptedProvider script;
-
-        private ScriptedSslContext(ScriptedProvider script) {
-            this.script = script;
-        }
-
-        @Override
-        protected SSLEngine engineCreateSSLEngine() {
-            return null;
-        }
-
-        @Override
-        protected SSLEngine engineCreateSSLEngine(String host, int port) {
-            return null;
-        }
-
-        @Override
-        protected SSLSessionContext engineGetClientSessionContext() {
-            return null;
-        }
-
-        @Override
-        protected SSLSessionContext engineGetServerSessionContext() {
-            return null;
-        }
-
-        @Override
-        protected SSLServerSocketFactory engineGetServerSocketFactory() {
-            return null;
-        }
-
-        @Override
-        protected SSLSocketFactory engineGetSocketFactory() {
-            return null;
-        }
-
-        @Override
-        protected void engineInit(KeyManager[] km, TrustManager[] tm, SecureRandom sr) throws KeyManagementException {
-            script.runStep("initContext", KeyManagementException.class);
         }
     }
 

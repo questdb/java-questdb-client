@@ -25,9 +25,7 @@
 package io.questdb.client.test.cutlass.qwp.client.managed;
 
 import ch.qos.logback.classic.Level;
-import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
-import ch.qos.logback.core.read.ListAppender;
 import io.questdb.client.Sender;
 import io.questdb.client.SenderConnectionEvent;
 import io.questdb.client.cutlass.qwp.client.QwpManagedDiscoveryUnavailableException;
@@ -52,7 +50,6 @@ import org.junit.Assert;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
-import org.slf4j.LoggerFactory;
 
 import java.io.Closeable;
 import java.io.InputStream;
@@ -426,7 +423,8 @@ public class ManagedConnectStringMtlsIntegrationTest {
                     assertLookupLogs(client, key);
 
                     cluster.writeClient(stranger);
-                    assertLookupLogs(client, key, unusable + "the value of identity does not match any DNS or URI SAN on the leaf certificate");
+                    assertLookupLogs(client, key, unusable + "the value of identity does not match any valid DNS or URI SAN of the first"
+                            + " certificate in tls_cert");
 
                     // Only the exceptions of this package are known not to quote the files.
                     Provider defective = new DefectiveCertificateProvider("quotes " + key);
@@ -891,23 +889,13 @@ public class ManagedConnectStringMtlsIntegrationTest {
     /**
      * Expects a lookup to succeed and to log exactly {@code expected} at INFO or above, without {@code secret}.
      */
-    private static void assertLookupLogs(ManagedDiscoveryClient client, String secret, String... expected) {
-        Logger logger = (Logger) LoggerFactory.getLogger(CoordinatorDiscoveryClient.class);
-        ListAppender<ILoggingEvent> appender = new ListAppender<>();
-        appender.start();
-        Level savedLevel = logger.getLevel();
-        logger.setLevel(Level.INFO);
-        logger.addAppender(appender);
-        try {
+    private static void assertLookupLogs(ManagedDiscoveryClient client, String secret, String... expected) throws Exception {
+        List<ILoggingEvent> events = TestUtils.captureLog(CoordinatorDiscoveryClient.class, Level.INFO, () -> {
             LookupResult res = client.lookupFresh(10_000L);
             Assert.assertTrue("got " + res, res.isActive());
-        } finally {
-            logger.detachAppender(appender);
-            logger.setLevel(savedLevel);
-            appender.stop();
-        }
+        });
         List<String> lines = new ArrayList<>();
-        for (ILoggingEvent event : appender.list) {
+        for (ILoggingEvent event : events) {
             lines.add(event.getLevel() + " " + event.getFormattedMessage());
             Assert.assertNull("the log would print the whole exception", event.getThrowableProxy());
         }

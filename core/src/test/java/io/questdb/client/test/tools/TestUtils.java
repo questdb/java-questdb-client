@@ -169,15 +169,15 @@ public final class TestUtils {
     }
 
     /**
-     * Runs {@code code} and returns the messages that {@code loggerClass} logged at WARN or above meanwhile.
+     * Runs {@code code} and returns what {@code loggerClass} logged at {@code level} or above meanwhile.
      */
-    public static List<String> captureWarnings(Class<?> loggerClass, LeakProneCode code) throws Exception {
+    public static List<ILoggingEvent> captureLog(Class<?> loggerClass, Level level, LeakProneCode code) throws Exception {
         ch.qos.logback.classic.Logger logger =
                 (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(loggerClass);
         ListAppender<ILoggingEvent> appender = new ListAppender<>();
         appender.start();
         Level savedLevel = logger.getLevel();
-        logger.setLevel(Level.WARN);
+        logger.setLevel(level);
         logger.addAppender(appender);
         try {
             code.run();
@@ -186,12 +186,23 @@ public final class TestUtils {
             logger.setLevel(savedLevel);
             appender.stop();
         }
-        List<String> messages = new ArrayList<>();
+        List<ILoggingEvent> events = new ArrayList<>();
         for (ILoggingEvent event : appender.list) {
             // An event that passed the level check before setLevel() can still arrive.
-            if (event.getLevel().isGreaterOrEqual(Level.WARN)) {
-                messages.add(event.getFormattedMessage());
+            if (event.getLevel().isGreaterOrEqual(level)) {
+                events.add(event);
             }
+        }
+        return events;
+    }
+
+    /**
+     * Runs {@code code} and returns the messages that {@code loggerClass} logged at WARN or above meanwhile.
+     */
+    public static List<String> captureWarnings(Class<?> loggerClass, LeakProneCode code) throws Exception {
+        List<String> messages = new ArrayList<>();
+        for (ILoggingEvent event : captureLog(loggerClass, Level.WARN, code)) {
+            messages.add(event.getFormattedMessage());
         }
         return messages;
     }

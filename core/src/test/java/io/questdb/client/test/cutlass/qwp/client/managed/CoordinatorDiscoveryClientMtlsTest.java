@@ -57,20 +57,14 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import javax.net.ssl.HandshakeCompletedListener;
-import javax.net.ssl.KeyManager;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLContextSpi;
-import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLServerSocket;
-import javax.net.ssl.SSLServerSocketFactory;
 import javax.net.ssl.SSLSession;
-import javax.net.ssl.SSLSessionContext;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
-import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
@@ -97,13 +91,9 @@ import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.MessageDigest;
-import java.security.PrivateKey;
-import java.security.Provider;
 import java.security.ProviderException;
-import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.security.Security;
-import java.security.SignatureSpi;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
@@ -2453,7 +2443,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
         final QwpManagedDiscoveryUnavailableException.Reason failed = QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED;
         final QwpManagedDiscoveryUnavailableException.Reason quorum = QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE;
         final QwpManagedDiscoveryUnavailableException.Reason refused = QwpManagedDiscoveryUnavailableException.Reason.REFUSED;
-        final String mismatch = "; the TLS files on disk are unusable: the private key in tls_key does not match the certificate in tls_cert";
+        final String mismatch = "; the TLS files on disk are unusable: the private key in tls_key does not match the first certificate in tls_cert";
         final String dropped = " closed the connection without an answer, it may have rejected the client certificate: <jdk>";
         final String eof = "ConnectFailedException <- EOFException";
         final String handshake = "ConnectFailedException <- SSLHandshakeException";
@@ -2583,7 +2573,10 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 // Only the exceptions of this package are known not to quote the files.
                 CertAndKey rsa = ManagedTestPki.issueLeaf(pki.ca, "rsa", new String[]{"sender.test"}, null, null, true);
                 pki.write(dir, rsa);
-                Provider defective = new DefectiveRsaProvider();
+                // Its RSA signatures fail with an unchecked exception, as those of a defective hardware token do.
+                ScriptedProvider defective = new ScriptedProvider("SHA256withRSA");
+                defective.failingStep = "sign";
+                defective.failure = new ProviderException("quotes the key");
                 Security.insertProviderAt(defective, 1);
                 try {
                     assertUnavailable(client.lookupFresh(60_000L), failed, "authority_unavailable",
@@ -2655,7 +2648,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
     public void testUnusableTlsFilesWarnOnChangeAndAtMostEveryFiveSeconds() throws Exception {
         final RotationPki pki = new RotationPki();
         final Path dir = tmp.newFolder("tls-warnings").toPath();
-        final String mismatch = "the private key in tls_key does not match the certificate in tls_cert";
+        final String mismatch = "the private key in tls_key does not match the first certificate in tls_cert";
         final String missing = "failed to read tls_cert from '" + dir.resolve("client.pem") + "': " + dir.resolve("client.pem");
         final BlockingQueue<Boolean> connections = new LinkedBlockingQueue<>();
         final RecordingHandler handler = new RecordingHandler();
@@ -4125,61 +4118,6 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     /**
-     * Fails RSA signatures with an unchecked exception, as a defective hardware token does.
-     */
-    private static final class DefectiveRsaProvider extends Provider {
-        @SuppressWarnings("deprecation")
-        private DefectiveRsaProvider() {
-            super("DefectiveRsa", 1.0, "test");
-            putService(new Service(this, "Signature", "SHA256withRSA", DefectiveRsaSignature.class.getName(), null, null) {
-                @Override
-                public Object newInstance(Object constructorParameter) {
-                    return new DefectiveRsaSignature();
-                }
-            });
-        }
-    }
-
-    private static final class DefectiveRsaSignature extends SignatureSpi {
-        @Override
-        @SuppressWarnings("deprecation")
-        protected Object engineGetParameter(String param) {
-            return null;
-        }
-
-        @Override
-        protected void engineInitSign(PrivateKey privateKey) {
-        }
-
-        @Override
-        protected void engineInitVerify(PublicKey publicKey) {
-        }
-
-        @Override
-        @SuppressWarnings("deprecation")
-        protected void engineSetParameter(String param, Object value) {
-        }
-
-        @Override
-        protected byte[] engineSign() {
-            throw new ProviderException("quotes the key");
-        }
-
-        @Override
-        protected void engineUpdate(byte b) {
-        }
-
-        @Override
-        protected void engineUpdate(byte[] b, int off, int len) {
-        }
-
-        @Override
-        protected boolean engineVerify(byte[] sigBytes) {
-            return false;
-        }
-    }
-
-    /**
      * Connects to nothing and throws the given error, from {@link #connect} when it {@code isConnectError}, else from
      * {@link #startHandshake()}.
      */
@@ -4620,49 +4558,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
      */
     private static final class ScriptedSslContext extends SSLContext {
         private ScriptedSslContext(SocketSource source) throws GeneralSecurityException {
-            super(new ScriptedSslContextSpi(source), SSLContext.getDefault().getProvider(), "TLS");
-        }
-    }
-
-    private static final class ScriptedSslContextSpi extends SSLContextSpi {
-        private final SocketSource source;
-
-        private ScriptedSslContextSpi(SocketSource source) {
-            this.source = source;
-        }
-
-        @Override
-        protected SSLEngine engineCreateSSLEngine() {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        protected SSLEngine engineCreateSSLEngine(String host, int port) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        protected SSLSessionContext engineGetClientSessionContext() {
-            return null;
-        }
-
-        @Override
-        protected SSLSessionContext engineGetServerSessionContext() {
-            return null;
-        }
-
-        @Override
-        protected SSLServerSocketFactory engineGetServerSocketFactory() {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        protected SSLSocketFactory engineGetSocketFactory() {
-            return new ScriptedSslSocketFactory(source);
-        }
-
-        @Override
-        protected void engineInit(KeyManager[] km, TrustManager[] tm, SecureRandom sr) {
+            super(new ScriptedProvider.ScriptedSslContextSpi(new ScriptedSslSocketFactory(source)), SSLContext.getDefault().getProvider(), "TLS");
         }
     }
 

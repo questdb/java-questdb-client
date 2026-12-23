@@ -277,11 +277,15 @@ public final class CoordinatorDiscoveryConfig {
         }
 
         public Builder addEndpoint(String wssOrigin) {
-            return addEndpoint(CoordinatorEndpoint.parse(wssOrigin, null));
+            return addEndpoint(wssOrigin, null);
         }
 
         public Builder addEndpoint(String wssOrigin, String expectedTlsSan) {
-            return addEndpoint(CoordinatorEndpoint.parse(wssOrigin, expectedTlsSan));
+            try {
+                return addEndpoint(CoordinatorEndpoint.parse(wssOrigin, expectedTlsSan));
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("endpoint " + (endpoints.size() + 1) + ": " + e.getMessage());
+            }
         }
 
         public CoordinatorDiscoveryConfig build() {
@@ -355,7 +359,7 @@ public final class CoordinatorDiscoveryConfig {
 
         public static CoordinatorEndpoint parse(String wssOrigin, String expectedTlsSanOverride) {
             if (wssOrigin == null || wssOrigin.isEmpty() || !StrictMc1Json.isPrintableAsciiNoWs(wssOrigin)) {
-                throw new IllegalArgumentException("coordinator endpoint must be non-empty printable ASCII wss:// URI");
+                throw new IllegalArgumentException("coordinator endpoint must be a non-empty wss:// URI in printable ASCII without whitespace");
             }
             URI uri;
             try {
@@ -375,7 +379,10 @@ public final class CoordinatorDiscoveryConfig {
             String rawHost = uri.getHost();
             if (rawHost == null || rawHost.isEmpty()) {
                 throw new IllegalArgumentException(
-                        "coordinator endpoint has no valid host; the last part of a name with dots must start with a letter"
+                        "coordinator endpoint has no valid host and port: it takes wss://host or wss://host:port;"
+                                + " a host is an IPv4 address, an IPv6 address in brackets or a name; a name takes letters, digits,"
+                                + " '-' and '.', no part before a dot is empty, no part starts or ends with '-',"
+                                + " and the last part of a name with dots starts with a letter; a port is a number from 1 to 65535"
                 );
             }
             String host = (rawHost.startsWith("[") && rawHost.endsWith("]") && rawHost.length() > 2)
@@ -400,7 +407,7 @@ public final class CoordinatorDiscoveryConfig {
                 san = san.substring(1, san.length() - 1);
             }
             if (san.isEmpty() || !StrictMc1Json.isPrintableAsciiNoWs(san)) {
-                throw new IllegalArgumentException("expectedTlsSan must be non-empty printable ASCII");
+                throw new IllegalArgumentException("expectedTlsSan must be non-empty printable ASCII without whitespace");
             }
             return new CoordinatorEndpoint(host, port, path, san);
         }

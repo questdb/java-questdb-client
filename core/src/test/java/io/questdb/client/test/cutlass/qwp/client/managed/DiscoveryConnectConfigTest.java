@@ -51,10 +51,12 @@ import static io.questdb.client.test.cutlass.qwp.client.managed.LeafCertificateI
  */
 public class DiscoveryConnectConfigTest {
 
+    private static final String AUTHORITY_REFUSED = "invalid authority UUID (expected lower-case hex digits in groups of 8-4-4-4-12)";
     private static final String AUTH_UUID = "11111111-1111-4111-8111-111111111111";
     private static final String BAD_NAME = "malformed attribute syntax: attribute key must match [a-z][a-z0-9_]*";
     private static final String[] OPTIONS = {"addr", "cluster", "authority", "tls_roots", "tls_cert", "tls_key"};
     private static final String[] PATH_OPTIONS = {"tls_roots", "tls_cert", "tls_key"};
+    private static final String STALE_AFTER_REFUSED = "invalid stale_after_ms value (expected 1..=3600000, only digits, no zero in front)";
     private static final String[] VALUES = {"c1:9012", "prod", AUTH_UUID, "/ca", "/c", "/k"};
 
     @Test
@@ -185,6 +187,11 @@ public class DiscoveryConnectConfigTest {
                 "-----BEGIN CERTIFICATE-----xyz",
                 "foo-----END PRIVATE KEY-----bar"
         };
+        // The hint names the options that take a path, because the others do not.
+        for (String option : new String[]{"addr", "cluster", "tls_key", "extra_key"}) {
+            assertRefusedEverywhere(option, connectString(option, pemPayloads[2]), null, ErrorKind.INLINE_SECRET_FORBIDDEN, option,
+                    "inline secret or PEM material is forbidden in key '" + option + "'; tls_roots, tls_cert and tls_key take file paths");
+        }
         for (int i = 0; i < pemPayloads.length; i++) {
             String raw = "wss::addr=c1:9012;cluster=prod;authority=" + AUTH_UUID
                     + ";tls_roots=/ca;tls_cert=/c;tls_key=" + pemPayloads[i] + ";";
@@ -299,6 +306,18 @@ public class DiscoveryConnectConfigTest {
                 "coord_1:9012",
                 "user@c1:9012",
                 "1.2.3.999:9012",
+                "10.0.0.256:9012",
+                "1.2.3:9012",
+                "c1.2:9012",
+                "12:9012",
+                "c1.prod.:9012",
+                "c1..prod:9012",
+                "c1:90l2",
+                "c1:+9012",
+                repeat('a', 64) + ":9012",
+                repeat("a.", 126) + "ab:9012",
+                "[::ffff:10.0.0.1]:9012",
+                "2001:db8::1:9012",
                 "01.2.3.4:9012",
                 "::1:9012",
                 "[::1]",
@@ -322,6 +341,11 @@ public class DiscoveryConnectConfigTest {
                         ErrorKind.INVALID_ADDR, "addr", addressRefused(1));
             }
         }
+        // Each is as close to a rule of the text as an address may be.
+        for (String good : new String[]{"c1:1", "c1:65535", "10.0.0.255:9012", "0.0.0.0:9012", "1a:9012", "c1.2b:9012", "c--1.2-3:9012",
+                repeat('a', 63) + ":9012", repeat("a.", 126) + "a:9012", "[::1]:9012"}) {
+            Assert.assertEquals(good, DiscoveryConnectConfig.HostPort.parse(good).toString());
+        }
         Assert.assertEquals("c1.prod:9012", DiscoveryConnectConfig.HostPort.parse("C1.prod:9012").toString());
         Assert.assertEquals("[2001:db8::1]:9012", DiscoveryConnectConfig.HostPort.parse("[2001:DB8::1]:9012").toString());
         for (String nothing : new String[]{null, ""}) {
@@ -335,11 +359,10 @@ public class DiscoveryConnectConfigTest {
 
     @Test
     public void testStaleAfterMsAndUuidBounds() {
-        String[] badMs = {"0", "01", "3600001", "-1", "abc", "00", "999999999999999999999"};
+        String[] badMs = {"0", "01", "030000", "+5", "3600001", "-1", "abc", "00", "99999999999999999999", "999999999999999999999"};
         for (int i = 0; i < badMs.length; i++) {
-            String raw = "wss::addr=c1:9012;cluster=prod;authority=" + AUTH_UUID
-                    + ";tls_roots=/ca;tls_cert=/c;tls_key=/k;stale_after_ms=" + badMs[i] + ";";
-            assertFails(raw, ErrorKind.INVALID_STALE_AFTER_MS);
+            assertRefusedEverywhere(badMs[i], connectString("stale_after_ms", badMs[i]), null,
+                    ErrorKind.INVALID_STALE_AFTER_MS, "stale_after_ms", STALE_AFTER_REFUSED);
         }
 
         // Min (1) and max (3600000) accepted.
@@ -355,11 +378,8 @@ public class DiscoveryConnectConfigTest {
         Assert.assertEquals(Long.valueOf(3_600_000L), max.staleAfterMs());
 
         // Uppercase or malformed authority UUID rejected.
-        assertFails(
-                "wss::addr=c1:9012;cluster=prod;authority=11111111-1111-4111-8111-11111111111A;"
-                        + "tls_roots=/ca;tls_cert=/c;tls_key=/k;",
-                ErrorKind.INVALID_AUTHORITY
-        );
+        assertRefusedEverywhere("upper case", connectString("authority", "11111111-1111-4111-8111-11111111111A"), null,
+                ErrorKind.INVALID_AUTHORITY, null, AUTHORITY_REFUSED);
         assertFails(
                 "wss::addr=c1:9012;cluster=prod;authority=not-a-uuid;tls_roots=/ca;tls_cert=/c;tls_key=/k;",
                 ErrorKind.INVALID_AUTHORITY
@@ -551,7 +571,7 @@ public class DiscoveryConnectConfigTest {
                     "invalid path for key '" + option + "': path length must be 1..=1024 bytes");
             assertRefusedEverywhere("PEM on one line in " + option, connectString(option, onePemLine), pemBody,
                     ErrorKind.INLINE_SECRET_FORBIDDEN, option,
-                    "inline secret or PEM material is forbidden in key '" + option + "'; pass a file path");
+                    "inline secret or PEM material is forbidden in key '" + option + "'; tls_roots, tls_cert and tls_key take file paths");
             String pem = connectString(option, ca.keyPem());
             assertRefusedEverywhere("PEM in " + option, pem, pemBody, ErrorKind.CONTROL_CHARACTER, null,
                     "control character is forbidden in connect string, at position " + pem.indexOf('\n'));
@@ -572,9 +592,9 @@ public class DiscoveryConnectConfigTest {
             assertFailsWithoutSecret(form[0], () -> DiscoveryConnectConfig.HostPort.parse(key), key,
                     ErrorKind.INVALID_ADDR, "addr", addressRefused(1));
             assertRefusedEverywhere("authority, " + form[0], connectString("authority", key), key,
-                    ErrorKind.INVALID_AUTHORITY, null, "invalid authority UUID");
+                    ErrorKind.INVALID_AUTHORITY, null, AUTHORITY_REFUSED);
             assertRefusedEverywhere("stale_after_ms, " + form[0], connectString("stale_after_ms", key), key,
-                    ErrorKind.INVALID_STALE_AFTER_MS, "stale_after_ms", "invalid stale_after_ms value (expected 1..=3600000)");
+                    ErrorKind.INVALID_STALE_AFTER_MS, "stale_after_ms", STALE_AFTER_REFUSED);
         }
         String colons = hexKey(true).replaceAll("..(?=.)", "$0:");
         assertAddressRefused(colons, colons, 1);
@@ -648,7 +668,10 @@ public class DiscoveryConnectConfigTest {
 
     private static String addressRefused(int entry) {
         return "invalid coordinator address: entry " + entry + " of addr is not host:port or [ipv6]:port;"
-                + " a host takes letters, digits, '-' and '.', a port is a number from 1 to 65535";
+                + " a host is an IPv4 address or a name of up to 253 characters, a name has no dot at either end,"
+                + " each part between dots has 1 to 63 letters, digits or '-' and no '-' at either end, and the last part is not a number;"
+                + " an IPv6 address has no zone and is not IPv4-mapped; a port is a number from 1 to 65535, only digits;"
+                + " numbers have no extra zero in front";
     }
 
     private static void assertAddressRefused(String addr, String secret, int entry) {
@@ -740,9 +763,13 @@ public class DiscoveryConnectConfigTest {
     }
 
     private static String repeat(char c, int count) {
-        StringBuilder sb = new StringBuilder(count);
+        return repeat(String.valueOf(c), count);
+    }
+
+    private static String repeat(String text, int count) {
+        StringBuilder sb = new StringBuilder(text.length() * count);
         for (int i = 0; i < count; i++) {
-            sb.append(c);
+            sb.append(text);
         }
         return sb.toString();
     }
