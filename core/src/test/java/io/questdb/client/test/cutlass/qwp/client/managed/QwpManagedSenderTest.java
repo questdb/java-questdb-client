@@ -711,6 +711,34 @@ public class QwpManagedSenderTest {
     }
 
     @Test
+    public void testManagedRoundWatchesWithAClientThatKnowsNoDelay() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final StubDiscoveryClient discovery = new StubDiscoveryClient(new AtomicReference<ManagedDiscoveryClient.LookupResult>(
+                    ManagedDiscoveryClient.LookupResult.unavailable("authority_unavailable")));
+            final ManagedDiscoveryClient wrapper = new ManagedDiscoveryClient() {
+                @Override
+                public void close() {
+                }
+
+                @Override
+                public LookupResult lookupFresh(long timeoutMs) {
+                    return discovery.lookupFresh(timeoutMs);
+                }
+
+                @Override
+                public WatchHandle watch(ManagedCursor afterCursor, WatchListener listener) {
+                    return discovery.watch(afterCursor, listener);
+                }
+            };
+            try (QwpWebSocketSender sender = QwpWebSocketSender.createManagedForTesting(wrapper, 5_000L)) {
+                sender.setClientFactoryOverride(() -> null);
+                failRound(sender.newReconnectFactory());
+                assertCalls(discovery, "watch after=null delay=0", "lookup", "watch closed");
+            }
+        });
+    }
+
+    @Test
     public void testManagedSenderCloseEndsTheWatchOfItsRound() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final StubDiscoveryClient discovery = new StubDiscoveryClient(new AtomicReference<ManagedDiscoveryClient.LookupResult>(

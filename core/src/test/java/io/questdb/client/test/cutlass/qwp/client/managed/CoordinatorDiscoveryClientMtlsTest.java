@@ -259,6 +259,23 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     @Test
+    public void testAnswersPingsWhileItWaitsForTheLookupReply() throws Exception {
+        final ManagedBinding binding = bindingFor(NODE_A, 1L, 1L, 9443);
+        final AtomicReference<String> pong = new AtomicReference<>();
+        try (MockDiscoveryServer server = new MockDiscoveryServer(serverMtlsContext, true, session -> {
+            String requestId = requestIdOf(session.readClientTextFrame());
+            session.sendFrame(0xA, new byte[0]);
+            session.sendPing("are you there".getBytes(StandardCharsets.US_ASCII));
+            pong.set(new String(session.readClientFrame(0xA), StandardCharsets.US_ASCII));
+            session.sendText(lookupReplyJson(requestId, "active", cursor(1L, 5L), binding, "none"));
+        }); CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(server.address()))) {
+            ManagedDiscoveryClient.LookupResult res = client.lookupFresh(60_000L);
+            Assert.assertTrue("got " + res, res.isActive());
+            Assert.assertEquals("are you there", pong.get());
+        }
+    }
+
+    @Test
     public void testBusyCoordinatorIsAskedAgain() throws Exception {
         final ManagedBinding binding = bindingFor(NODE_A, 1L, 1L, 9443);
         final String active = lookupReplyJson("$ID", "active", cursor(1L, 5L), binding, "none");
