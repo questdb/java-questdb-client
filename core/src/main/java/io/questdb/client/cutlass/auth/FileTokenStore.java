@@ -39,6 +39,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
@@ -359,8 +360,8 @@ public final class FileTokenStore implements TokenStore {
         if (!Files.isDirectory(directory)) {
             return; // nothing is persisted yet; do not create the directory just to clear it
         }
-        // Interrupt-neutral, for the reason load() and save() are, and more sharply. Those two abandon file
-        // I/O; this one is a local DELETE whose entire purpose is to erase a secret, so there is nothing to
+        // Interrupt-neutral, for the reason load() and save() are, and more sharply. This one
+        // is a local DELETE whose entire purpose is to erase a secret, so there is nothing to
         // abandon on a cancellation and "we were cancelled" is not a reason to leave a plaintext refresh token
         // behind. Routed through inLock, a merely CARRIED interrupt flag - the standard state of a cancelled
         // or shutting-down thread, which is exactly where a sign-out runs - made inLock skip the action and
@@ -482,9 +483,9 @@ public final class FileTokenStore implements TokenStore {
                 // BEFORE acquiring the per-identity refresh lock. The action below commonly calls load() and
                 // save(), which briefly reacquire the directory lock while the identity lock is held; never
                 // holding the two file locks while acquiring each other keeps the cross-process order acyclic.
-                withDirectoryLock(isDirectoryTrusted -> null);
+                withDirectoryLock(isDirectoryTrusted -> null, true);
                 lock = lockFile(key);
-                nonce = acquireLock(lock, false);
+                nonce = acquireLock(lock, false, true);
             } catch (InterruptedException e) {
                 // Arrived DURING the poll, so it is a live cancellation rather than carried state. Consumed
                 // for the same reason as the process-lock wait above.
@@ -521,12 +522,6 @@ public final class FileTokenStore implements TokenStore {
                 return action.run();
             } finally {
                 if (nonce != null) {
-                    // Release under the same shield, and re-read the flag here rather than reusing the value
-                    // above: the interrupt that matters usually arrives DURING action.run() (close() breaking
-                    // a stuck credential pull). Without this, releaseLock's channel read throws
-                    // ClosedByInterruptException, the lock file survives its whole staleness window, and every
-                    // peer degrades to an unserialized refresh meanwhile.
-                    boolean wasInterruptedInSection = Thread.interrupted();
                     try {
                         releaseLock(lock, nonce);
                     } catch (RuntimeException e) {
@@ -541,10 +536,6 @@ public final class FileTokenStore implements TokenStore {
                         LOG.warn("could not release the OIDC token store lock; peer operations may be delayed "
                                 + "until it goes stale [error={}]",
                                 OidcDeviceAuth.sanitizeForDisplay(e.getMessage()));
-                    } finally {
-                        if (wasInterruptedInSection) {
-                            Thread.currentThread().interrupt();
-                        }
                     }
                 }
             }
@@ -556,107 +547,90 @@ public final class FileTokenStore implements TokenStore {
 
     @Override
     public PersistedToken load(TokenStoreKey key) {
-        // Every file operation below goes through FileChannel, an InterruptibleChannel: a thread that
-        // merely CARRIES a set interrupt flag makes the first read throw ClosedByInterruptException and
-        // closes the channel, and the flag survives. Two callers routinely arrive here with it set - an
-        // ILP producer on a pooled or managed thread, where interrupt is the standard cancellation
-        // signal, and the sender's own I/O thread, which close() interrupts to break a stuck credential
-        // pull. Neither means "abandon the token store", so clear the flag for the duration of the file
-        // I/O and restore it on the way out: the caller's cancellation signal survives intact, while the
-        // store's reads stop being collateral damage.
-        final boolean wasInterrupted = Thread.interrupted();
+        // An interrupt that is set on entry, or that lands anywhere below, is meant for a wait of the caller: an
+        // ILP producer on a pooled thread, or the I/O thread that close() interrupts to break a stuck
+        // credential pull. Neither means "abandon the token store", so every step runs to its end (see
+        // runToEnd) and the caller finds its flag still set.
+        //
+        // Assert the directory on the READ path too, not only on the write paths. adopt() rejects an
+        // entry carrying only a refresh token, but a COMPLETE planted entry - a dummy access token, the
+        // attacker's refresh token, and an expiry already in the past - takes the normal path and the
+        // next silent refresh presents their credential. Closing that needs the container checked as
+        // well as the artefact: a store directory another local user can write is one whose contents
+        // were never ours to trust. Fail closed - a null return is the documented outcome for any
+        // unusable entry and degrades to a refresh or an interactive sign-in.
         try {
-            // Assert the directory on the READ path too, not only on the write paths. adopt() rejects an
-            // entry carrying only a refresh token, but a COMPLETE planted entry - a dummy access token, the
-            // attacker's refresh token, and an expiry already in the past - takes the normal path and the
-            // next silent refresh presents their credential. Closing that needs the container checked as
-            // well as the artefact: a store directory another local user can write is one whose contents
-            // were never ours to trust. Fail closed - a null return is the documented outcome for any
-            // unusable entry and degrades to a refresh or an interactive sign-in.
-            try {
-                return withDirectoryLock(isDirectoryTrusted -> {
-                    if (!isDirectoryTrusted) {
-                        // The directory was WRITABLE by other local users before the recovery lock tightened
-                        // it, so this caller must not adopt anything from that exposure even though the sweep
-                        // has now completed. A later call may trust freshly written entries after the sentinel
-                        // is gone.
-                        return null;
-                    }
-                    Path file = tokenFile(key);
-                    byte[] bytes;
-                    try {
-                        bytes = readBounded(file);
-                    } catch (NoSuchFileException e) {
-                        return null;
-                    } catch (IOException e) {
-                        throw new OidcAuthException(e).put("could not read the OIDC token store file");
-                    }
-                    if (bytes == null) {
-                        return null;
-                    }
-                    return parseAndVerify(key, bytes);
-                });
-            } catch (IOException e) {
-                // THROW, do not return null. load()'s contract makes the two mean opposite things: null is
-                // the definitive "there is nothing here", which latches storeLoadAttempted and ends the
-                // reads for the life of the OidcDeviceAuth, while a throw reads as a transient fault and is
-                // retried under the store-load back-off. What directory preparation reports here is squarely
-                // transient - Files.createDirectories failing because a home directory is not mounted yet,
-                // EIO/ESTALE on an NFS home, a momentarily read-only or full filesystem - so answering null
-                // told every later call that a store holding a perfectly good refresh token was empty. The
-                // process then re-runs the interactive device flow, and for the headless getToken()
-                // consumer this persistence exists to serve, that is a hard failure with no recovery short
-                // of a restart. The sibling arm below already throws for readBounded's IOException, and
-                // save() lets this very exception propagate; only this path disagreed.
-                warnStoreDirIoFailureOnce(e);
-                throw new OidcAuthException(e).put("could not prepare the OIDC token store directory");
-            }
-        } finally {
-            if (wasInterrupted) {
-                Thread.currentThread().interrupt();
-            }
+            return withDirectoryLock(isDirectoryTrusted -> {
+                if (!isDirectoryTrusted) {
+                    // The directory was WRITABLE by other local users before the recovery lock tightened
+                    // it, so this caller must not adopt anything from that exposure even though the sweep
+                    // has now completed. A later call may trust freshly written entries after the sentinel
+                    // is gone.
+                    return null;
+                }
+                Path file = tokenFile(key);
+                byte[] bytes;
+                try {
+                    bytes = readBounded(file);
+                } catch (NoSuchFileException e) {
+                    return null;
+                } catch (IOException e) {
+                    throw new OidcAuthException(e).put("could not read the OIDC token store file");
+                }
+                if (bytes == null) {
+                    return null;
+                }
+                return parseAndVerify(key, bytes);
+            }, false);
+        } catch (IOException e) {
+            // THROW, do not return null. load()'s contract makes the two mean opposite things: null is
+            // the definitive "there is nothing here", which latches storeLoadAttempted and ends the
+            // reads for the life of the OidcDeviceAuth, while a throw reads as a transient fault and is
+            // retried under the store-load back-off. What directory preparation reports here is squarely
+            // transient - Files.createDirectories failing because a home directory is not mounted yet,
+            // EIO/ESTALE on an NFS home, a momentarily read-only or full filesystem - so answering null
+            // told every later call that a store holding a perfectly good refresh token was empty. The
+            // process then re-runs the interactive device flow, and for the headless getToken()
+            // consumer this persistence exists to serve, that is a hard failure with no recovery short
+            // of a restart. The sibling arm below already throws for readBounded's IOException, and
+            // save() lets this very exception propagate; only this path disagreed.
+            warnStoreDirIoFailureOnce(e);
+            throw new OidcAuthException(e).put("could not prepare the OIDC token store directory");
         }
     }
 
     @Override
     public void save(TokenStoreKey key, PersistedToken token) {
-        // interrupt-neutral for the same reason as load(): a carried interrupt flag would otherwise abort
-        // the write or the atomic rename half-way and leave the rotated refresh token unpersisted
-        final boolean wasInterrupted = Thread.interrupted();
+        // finishes in spite of an interrupt, like load(): giving up would leave the file with a refresh token
+        // that the provider has already replaced
+        byte[] content = serialize(key, token);
         try {
-            byte[] content = serialize(key, token);
-            try {
-                withDirectoryLock(isDirectoryTrusted -> {
-                    // withDirectoryLock has already discarded every untrusted entry when this verdict is
-                    // false. Write the fresh token only afterwards, while the same directory-wide lock is
-                    // still held, so a peer cannot arrive with the old verdict and sweep this completed save.
-                    sweepStaleTempFiles(key.hash());
-                    Path target = tokenFile(key);
-                    Path tmp = createTempFile(key.hash());
-                    boolean moved = false;
-                    try {
-                        writeAndFlush(tmp, content);
-                        replaceTarget(tmp, target);
-                        moved = true;
-                    } finally {
-                        if (!moved) {
-                            try {
-                                Files.deleteIfExists(tmp);
-                            } catch (IOException ignore) {
-                                // best-effort: never let the cleanup failure replace the write/rename failure
-                                // that is unwinding; sweepStaleTempFiles reclaims the orphan on a later save
-                            }
+            withDirectoryLock(isDirectoryTrusted -> {
+                // withDirectoryLock has already discarded every untrusted entry when this verdict is
+                // false. Write the fresh token only afterwards, while the same directory-wide lock is
+                // still held, so a peer cannot arrive with the old verdict and sweep this completed save.
+                sweepStaleTempFiles(key.hash());
+                Path target = tokenFile(key);
+                Path tmp = createTempFile(key.hash());
+                boolean moved = false;
+                try {
+                    writeAndFlush(tmp, content);
+                    replaceTarget(tmp, target);
+                    moved = true;
+                } finally {
+                    if (!moved) {
+                        try {
+                            Files.deleteIfExists(tmp);
+                        } catch (IOException ignore) {
+                            // best-effort: never let the cleanup failure replace the write/rename failure
+                            // that is unwinding; sweepStaleTempFiles reclaims the orphan on a later save
                         }
                     }
-                    return null;
-                });
-            } catch (IOException e) {
-                throw new OidcAuthException(e).put("could not persist the OIDC token to the token store");
-            }
-        } finally {
-            if (wasInterrupted) {
-                Thread.currentThread().interrupt();
-            }
+                }
+                return null;
+            }, false);
+        } catch (IOException e) {
+            throw new OidcAuthException(e).put("could not persist the OIDC token to the token store");
         }
     }
 
@@ -895,27 +869,30 @@ public final class FileTokenStore implements TokenStore {
         // the best-effort RuntimeException guard in OidcDeviceAuth.maybeLoadFromStore would not catch, so a bad
         // file would abort sign-in instead of degrading). Cap the buffer at the reported size (already bounded
         // by MAX_FILE_BYTES) plus one byte, so a file that grew past its reported size is rejected, not allocated.
-        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ)) {
-            long size = channel.size();
-            if (size <= 0 || size > MAX_FILE_BYTES) {
-                // an empty or implausibly large file is not a usable entry; ignore it rather than read it in
-                return null;
+        return runToEnd(() -> {
+            try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ)) {
+                long size = channel.size();
+                if (size <= 0 || size > MAX_FILE_BYTES) {
+                    // an empty or implausibly large file is not a usable entry; ignore it rather than read it in
+                    return null;
+                }
+                ByteBuffer buffer = ByteBuffer.allocate((int) size + 1);
+                while (buffer.hasRemaining() && channel.read(buffer) >= 0) {
+                    // read until EOF or the (size + 1)-byte buffer fills
+                }
+                int read = buffer.position();
+                if (read == 0 || read > size) {
+                    // empty, or grew past its reported size between the stat and the read: treat as corrupt/hostile
+                    return null;
+                }
+                byte[] bytes = new byte[read];
+                buffer.flip();
+                buffer.get(bytes);
+                return bytes;
             }
-            ByteBuffer buffer = ByteBuffer.allocate((int) size + 1);
-            while (buffer.hasRemaining() && channel.read(buffer) >= 0) {
-                // read until EOF or the (size + 1)-byte buffer fills
-            }
-            int read = buffer.position();
-            if (read == 0 || read > size) {
-                // empty, or grew past its reported size between the stat and the read: treat as corrupt/hostile
-                return null;
-            }
-            byte[] bytes = new byte[read];
-            buffer.flip();
-            buffer.get(bytes);
-            return bytes;
-        }
+        });
     }
+
     private static byte[] readLockHolder(Path lock) throws IOException {
         // read the lock's owner stamp with a hard cap rather than Files.readAllBytes: the <hash>.lock file
         // sits in the same attacker-writable directory as the token file, so an inflated lock would otherwise
@@ -924,24 +901,26 @@ public final class FileTokenStore implements TokenStore {
         // sign-in (the same reason readBounded caps the token file). A real owner stamp is a few hundred
         // bytes; anything past the cap is corrupt or hostile, so report it as unreadable (null) rather than
         // read it into memory. Returns the exact bytes present, or null for an empty/oversized lock.
-        try (FileChannel channel = FileChannel.open(lock, StandardOpenOption.READ)) {
-            long size = channel.size();
-            if (size <= 0 || size > MAX_LOCK_FILE_BYTES) {
-                return null;
+        return runToEnd(() -> {
+            try (FileChannel channel = FileChannel.open(lock, StandardOpenOption.READ)) {
+                long size = channel.size();
+                if (size <= 0 || size > MAX_LOCK_FILE_BYTES) {
+                    return null;
+                }
+                ByteBuffer buffer = ByteBuffer.allocate((int) size);
+                while (buffer.hasRemaining() && channel.read(buffer) >= 0) {
+                    // read until EOF or the buffer fills
+                }
+                int read = buffer.position();
+                if (read == 0) {
+                    return null;
+                }
+                byte[] bytes = new byte[read];
+                buffer.flip();
+                buffer.get(bytes);
+                return bytes;
             }
-            ByteBuffer buffer = ByteBuffer.allocate((int) size);
-            while (buffer.hasRemaining() && channel.read(buffer) >= 0) {
-                // read until EOF or the buffer fills
-            }
-            int read = buffer.position();
-            if (read == 0) {
-                return null;
-            }
-            byte[] bytes = new byte[read];
-            buffer.flip();
-            buffer.get(bytes);
-            return bytes;
-        }
+        });
     }
 
     private static boolean isLockOwner(Path lock, String nonce) throws IOException {
@@ -1000,20 +979,7 @@ public final class FileTokenStore implements TokenStore {
         AccessDeniedException lastDenied = null;
         for (int attempt = 0; attempt < REPLACE_MAX_ATTEMPTS; attempt++) {
             if (attempt > 0) {
-                try {
-                    // Thread.sleep, not Os.sleep, for the reason acquireLock's poll gives: Os.sleep catches
-                    // InterruptedException and keeps sleeping to its deadline WITHOUT re-asserting the flag, so
-                    // a cancellation aimed at this backoff was destroyed outright. save() only parks and restores
-                    // the flag it saw on ENTRY, so an interrupt arriving mid-save -- which is exactly what
-                    // PoolHousekeeper.stop()'s escalation delivers to break a credential pull -- vanished here and
-                    // the stop signal was lost. Re-assert it and abandon the retry: persistence is best-effort,
-                    // and lastDenied is non-null on every pass that reaches this (attempt > 0 only follows an
-                    // AccessDeniedException), so the throw below reports the denial as it would have anyway.
-                    Thread.sleep(REPLACE_RETRY_SLEEP_MILLIS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
+                sleepToEnd(REPLACE_RETRY_SLEEP_MILLIS);
                 // Tests clear a real permission denial before the next move attempt.
                 if (beforeRetryForTesting != null) {
                     beforeRetryForTesting.run();
@@ -1042,6 +1008,34 @@ public final class FileTokenStore implements TokenStore {
             return held;
         });
     }
+
+    /**
+     * Runs one short step of a file operation to its end, however many interrupts arrive meanwhile, and leaves the
+     * thread's interrupt flag set if there was one. A {@link FileChannel} closes itself when its thread is
+     * interrupted, or already was, so a step that gave up would lose the token it reads or writes to a signal that
+     * is meant for a wait of the caller. Each interrupt costs one repetition; any other failure surfaces at once.
+     * <p>
+     * {@code step} must be safe to repeat from the start.
+     */
+    private static <T> T runToEnd(FileStep<T> step) throws IOException {
+        boolean isInterrupted = false;
+        try {
+            while (true) {
+                try {
+                    return step.run();
+                } catch (ClosedByInterruptException | InterruptedException e) {
+                    // the channel leaves the flag set, which would fail the next attempt as well
+                    Thread.interrupted();
+                    isInterrupted = true;
+                }
+            }
+        } finally {
+            if (isInterrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
     private static byte[] serialize(TokenStoreKey key, PersistedToken token) {
         // a null value (an absent audience, or a token kind the grant did not return) is omitted rather than
         // written as JSON null: the JsonLexer reports a bare null and a quoted "null" identically, so omitting
@@ -1064,6 +1058,14 @@ public final class FileTokenStore implements TokenStore {
         putLongMember(sink, "token_ttl_millis", token.getTokenTtlMillis());
         sink.put('}');
         return sink.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static void sleepToEnd(long millis) throws IOException {
+        // not Os.sleep, which finishes too but drops the interrupt
+        runToEnd(() -> {
+            Thread.sleep(millis);
+            return null;
+        });
     }
 
     private static void warnNoPosixPermsOnce() {
@@ -1134,20 +1136,27 @@ public final class FileTokenStore implements TokenStore {
      * Because another local user can still remove or replace that lock while the directory is writable, the
      * owner nonce is re-read after the chmod. A lost lock aborts the operation; when the directory was
      * untrusted, the sentinel is reasserted after the chmod so the eventual owner must sweep before trusting.
+     *
+     * @param isInterruptible whether an interrupt ends the wait for the lock, as {@link #inLock} promises, instead
+     *                        of being kept for the caller until the operation is done
      */
-    private <T> T withDirectoryLock(DirectoryAction<T> action) throws IOException {
+    private <T> T withDirectoryLock(DirectoryAction<T> action, boolean isInterruptible) throws IOException {
         createDirectory();
 
         // Directory identities are normalized paths without NUL; per-identity keys append NUL + a 64-hex
         // fingerprint, so the two domains cannot collide in PROCESS_LOCKS.
         final String lockIdentity = lockNamespace;
         final ProcessLock processLock = retainProcessLock(lockIdentity);
-        try {
-            processLock.lock.lockInterruptibly();
-        } catch (InterruptedException e) {
-            releaseProcessLock(lockIdentity);
-            Thread.currentThread().interrupt();
-            throw new IOException("interrupted while waiting for the OIDC token store directory lock", e);
+        if (isInterruptible) {
+            try {
+                processLock.lock.lockInterruptibly();
+            } catch (InterruptedException e) {
+                releaseProcessLock(lockIdentity);
+                Thread.currentThread().interrupt();
+                throw new IOException("interrupted while waiting for the OIDC token store directory lock", e);
+            }
+        } else {
+            processLock.lock.lock();
         }
         try {
             final Path lock = directoryLockFile();
@@ -1155,7 +1164,7 @@ public final class FileTokenStore implements TokenStore {
             String nonce = null;
             try {
                 try {
-                    nonce = acquireLock(lock, true);
+                    nonce = acquireLock(lock, true, isInterruptible);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     throw new IOException("interrupted while waiting for the OIDC token store directory lock", e);
@@ -1197,15 +1206,7 @@ public final class FileTokenStore implements TokenStore {
                     heartbeat.close();
                 }
                 if (nonce != null) {
-                    // A live interrupt during the action must not strand the lock until its staleness window.
-                    final boolean wasInterrupted = Thread.interrupted();
-                    try {
-                        releaseLock(lock, nonce);
-                    } finally {
-                        if (wasInterrupted) {
-                            Thread.currentThread().interrupt();
-                        }
-                    }
+                    releaseLock(lock, nonce);
                 }
             }
         } finally {
@@ -1218,27 +1219,38 @@ public final class FileTokenStore implements TokenStore {
         // write the payload and force it to disk before the rename, so a crash between the write and the
         // atomic rename cannot leave the target pointing at unflushed (zero/partial) bytes - the temp file
         // is the durability point of the write-temp / flush / atomic-rename protocol
-        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
-            ByteBuffer buffer = ByteBuffer.wrap(content);
-            while (buffer.hasRemaining()) {
-                channel.write(buffer);
+        runToEnd(() -> {
+            try (FileChannel channel = FileChannel.open(file, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                ByteBuffer buffer = ByteBuffer.wrap(content);
+                while (buffer.hasRemaining()) {
+                    channel.write(buffer);
+                }
+                channel.force(true);
             }
-            channel.force(true);
-        }
+            return null;
+        });
     }
 
     private static void writeNewFile(Path file, byte[] content, FileAttribute<?>... attrs) throws IOException {
         // exclusive-create (CREATE_NEW = O_CREAT|O_EXCL) with the given perms and write the content in one
         // open; FileAlreadyExistsException is raised when the file already exists
-        try (FileChannel channel = FileChannel.open(file, EnumSet.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE), attrs)) {
-            ByteBuffer buffer = ByteBuffer.wrap(content);
-            while (buffer.hasRemaining()) {
-                channel.write(buffer);
+        runToEnd(() -> {
+            try (FileChannel channel = FileChannel.open(file, EnumSet.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE), attrs)) {
+                ByteBuffer buffer = ByteBuffer.wrap(content);
+                while (buffer.hasRemaining()) {
+                    channel.write(buffer);
+                }
+            } catch (ClosedByInterruptException e) {
+                // This attempt created the file. Left behind, it would block the next attempt, and as an empty lock
+                // every peer until its grace is over.
+                Files.deleteIfExists(file);
+                throw e;
             }
-        }
+            return null;
+        });
     }
 
-    private String acquireLock(Path lock, boolean isRequired) throws IOException, InterruptedException {
+    private String acquireLock(Path lock, boolean isRequired, boolean isInterruptible) throws IOException, InterruptedException {
         // returns the unique owner nonce stamped into the lock on success, or null if it could not be acquired
         // within the budget when isRequired is false. A required directory lock throws instead: proceeding
         // without it would let an untrusted-directory sweep delete another identity's completed save.
@@ -1282,8 +1294,13 @@ public final class FileTokenStore implements TokenStore {
                 // Thread.sleep, not Os.sleep: Os.sleep catches InterruptedException and keeps sleeping to its
                 // deadline WITHOUT re-asserting the flag, so a cancellation aimed at this poll was swallowed
                 // outright and the whole budget elapsed regardless. Propagate it and let inLock abandon the
-                // refresh - the budget can be tens of seconds, far past a QWP close()'s shutdown window.
-                Thread.sleep(LOCK_POLL_SLICE_MILLIS);
+                // refresh - the budget can be tens of seconds, far past a QWP close()'s shutdown window. load()
+                // and save() wait on: what they would abandon is the token itself.
+                if (isInterruptible) {
+                    Thread.sleep(LOCK_POLL_SLICE_MILLIS);
+                } else {
+                    sleepToEnd(LOCK_POLL_SLICE_MILLIS);
+                }
             } catch (IOException e) {
                 // Windows reports CREATE_NEW against a DIRECTORY at this name as AccessDeniedException rather
                 // than FileAlreadyExistsException, so the squatter recovery above is otherwise unreachable on
@@ -1976,6 +1993,11 @@ public final class FileTokenStore implements TokenStore {
         T run(boolean isDirectoryTrusted) throws IOException;
     }
 
+    @FunctionalInterface
+    private interface FileStep<T> {
+        T run() throws IOException, InterruptedException;
+    }
+
     private static final class DirectoryLockHeartbeat implements AutoCloseable {
         private final Path lock;
         private final String nonce;
@@ -1991,20 +2013,15 @@ public final class FileTokenStore implements TokenStore {
         }
 
         @Override
-        public void close() {
+        public void close() throws IOException {
             closed = true;
             thread.interrupt();
-            boolean interrupted = false;
-            try {
-                // Bound teardown too: a filesystem call stuck in the heartbeat must not turn a completed token
-                // operation into an unbounded close. The daemon checks closed again before renewing.
+            // Bound teardown too: a filesystem call stuck in the heartbeat must not turn a completed token
+            // operation into an unbounded close. The daemon checks closed again before renewing.
+            runToEnd(() -> {
                 thread.join(DIRECTORY_LOCK_HEARTBEAT_MILLIS);
-            } catch (InterruptedException e) {
-                interrupted = true;
-            }
-            if (interrupted) {
-                Thread.currentThread().interrupt();
-            }
+                return null;
+            });
         }
 
         private void run() {
