@@ -611,6 +611,20 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         }
     }
 
+    /**
+     * The most time that coordinator {@code i} gets for one ask, so that a silent one leaves enough for the others.
+     */
+    private static long shareMillis(LookupResult[] failures, int i, long remainingMs) {
+        int toAsk = countToAsk(failures);
+        if (failures[i] != null) {
+            // A busy coordinator answered a moment ago and is hardly silent now.
+            return toAsk > 1 ? remainingMs * 4L / 5L : remainingMs;
+        }
+        // The last one that was not asked yet leaves half to the busy ones, which are asked again after it.
+        int unasked = failures.length - i;
+        return remainingMs / Math.max(unasked, Math.min(toAsk, 2));
+    }
+
     private static String stripIpBrackets(String host) {
         if (host != null && host.length() >= 2 && host.charAt(0) == '[' && host.charAt(host.length() - 1) == ']') {
             return host.substring(1, host.length() - 1);
@@ -639,11 +653,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 recordTimeout(failures, i, lookupFailed(endpoint, "request_timeout", "was not tried, the lookup ran out of time first", null));
                 continue;
             }
-            // Slice remaining budget fairly across the endpoints still to ask so a dead voter
-            // cannot consume the entire lookup budget before healthy peers are tried. A busy one that
-            // was asked before keeps its slice too: it is asked again after the last endpoint.
-            int remainingEndpoints = countToAsk(failures);
-            long sliceMs = Math.max(1L, remainingMs / remainingEndpoints);
+            long sliceMs = Math.max(1L, shareMillis(failures, i, remainingMs));
             long attemptDeadlineNanos = nanoClock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(sliceMs);
 
             DiscoveryWsConnection conn = null;

@@ -2068,6 +2068,55 @@ public class CoordinatorDiscoveryClientMtlsTest {
         }
     }
 
+    /**
+     * One letter per coordinator, in the listed order: L leader, Q leader that is busy when it is asked first, B busy
+     * twice and a follower after that, F follower, S silent, H busy and then silent, R refused port.
+     */
+    @Test
+    public void testLookupShareOfTheLeaderInEveryOrder() throws Exception {
+        Object[][] rows = {
+                // the order, how many of the 60,000 ms the leader gets: with 100 ms less its answer still counts
+                {"L", 60_000L},
+                {"BL", 30_000L},
+                {"SL", 30_000L},
+                {"BBL", 30_000L},
+                {"BLB", 30_000L},
+                {"BLF", 30_000L},
+                {"BLS", 30_000L},
+                {"LBB", 20_000L},
+                {"BFL", 30_000L},
+                {"FBL", 30_000L},
+                {"SBL", 20_000L},
+                {"BSL", 15_000L},
+                {"BBBBL", 30_000L},
+                {"BBLBB", 20_000L},
+                // The leader is asked again after the last coordinator.
+                {"Q", 60_000L},
+                {"QF", 60_000L},
+                {"QS", 30_000L},
+                {"QFS", 30_000L},
+                {"QSS", 15_000L},
+                {"QB", 48_000L},
+                {"BQ", 48_000L},
+                {"QBB", 48_000L},
+                {"SQB", 32_000L},
+                {"QBS", 24_000L},
+                {"BQS", 24_000L},
+                {"QBBBS", 24_000L},
+                // A busy coordinator that goes silent does not keep the others from another chance.
+                {"HQ", 9_600L},
+                {"HQS", 4_800L},
+        };
+        for (Object[] row : rows) {
+            String order = (String) row[0];
+            long share = (Long) row[1];
+            ManagedDiscoveryClient.LookupResult inTime = lookupInOrder(order, share - 100L);
+            Assert.assertTrue(order + " in time: " + inTime, inTime.isActive());
+            ManagedDiscoveryClient.LookupResult late = lookupInOrder(order, share);
+            Assert.assertTrue(order + " too late: " + late, late.isUnavailable());
+        }
+    }
+
     @Test
     public void testLookupSharesTheTimeBetweenTheCoordinatorsStillToAsk() throws Exception {
         final List<Integer> timeouts = new ArrayList<>();
@@ -2095,13 +2144,13 @@ public class CoordinatorDiscoveryClientMtlsTest {
             Assert.assertTrue(client.lookupFresh(60_000L).isUnavailable());
             Assert.assertEquals(Arrays.asList(20_000, 30_000, 60_000), timeouts);
 
-            // The first and the last are busy at first. The first keeps a share while the second is asked, and only
-            // the two get one of the next attempt.
+            // The first and the last are busy at first, and only they are asked again: the first gets four fifths of the
+            // time while the other one waits, the other one all of it.
             timeouts.clear();
             sockets.set(0);
             realPorts.set(":" + busy1.port() + ":" + busy2.port());
             Assert.assertTrue(client.lookupFresh(60_000L).isUnavailable());
-            Assert.assertEquals(Arrays.asList(20_000, 30_000, 60_000), timeouts);
+            Assert.assertEquals(Arrays.asList(30_000, 48_000, 60_000), timeouts);
             Assert.assertEquals(5, sockets.get());
         }
     }
@@ -2817,9 +2866,6 @@ public class CoordinatorDiscoveryClientMtlsTest {
         }
     }
 
-    /**
-     * The coordinator can echo a configured value where a code belongs.
-     */
     @Test
     public void testSilentCoordinatorLeavesTimeToAskABusyOneAgain() throws Exception {
         final ManagedBinding binding = bindingFor(NODE_A, 1L, 1L, 9443);
@@ -2837,6 +2883,9 @@ public class CoordinatorDiscoveryClientMtlsTest {
         }
     }
 
+    /**
+     * The coordinator can echo a configured value where a code belongs.
+     */
     @Test
     public void testTextInPlaceOfACodeIsNotShown() throws Exception {
         final QwpManagedDiscoveryUnavailableException.Reason failed = QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED;
@@ -4546,6 +4595,73 @@ public class CoordinatorDiscoveryClientMtlsTest {
         Assert.assertTrue("got " + res, res.isActive());
         Assert.assertEquals(before + 1, handler.presented.size());
         return handler.presented.get(before);
+    }
+
+    /**
+     * One lookup of 60 s on a manual clock. Only silent coordinators, which use up their share, and the leader take time.
+     *
+     * @param order see {@link #testLookupShareOfTheLeaderInEveryOrder()}
+     */
+    private static ManagedDiscoveryClient.LookupResult lookupInOrder(String order, long leaderMillis) throws Exception {
+        final String busy = httpStatus(429);
+        final String follower = unavailableReply("authority_unavailable");
+        final String leader = lookupReplyJson("$ID", "active", cursor(1L, 5L), bindingFor(NODE_A, 1L, 1L, 9443), "none");
+        final ManualClock clock = new ManualClock();
+        // How often a coordinator answers before it goes silent.
+        final Map<Integer, Integer> answersLeft = new HashMap<>();
+        final SSLContext context = new ScriptedSslContext((tcp, host, port, autoClose) -> {
+            if (answersLeft.merge(port, -1, Integer::sum) >= 0) {
+                return clientMtlsContext.getSocketFactory().createSocket(tcp, host, port, autoClose);
+            }
+            return new FailingSslSocket(tcp, new SocketTimeoutException("Read timed out")) {
+                @Override
+                public void setSoTimeout(int timeout) {
+                    clock.advance(timeout, TimeUnit.MILLISECONDS);
+                }
+            };
+        });
+        final List<Closeable> coordinators = new ArrayList<>();
+        final String[] addresses = new String[order.length()];
+        try {
+            for (int i = 0; i < addresses.length; i++) {
+                final char kind = order.charAt(i);
+                if (kind == 'R') {
+                    ClosedPort refused = new ClosedPort();
+                    coordinators.add(refused);
+                    addresses[i] = refused.address();
+                } else if (kind == 'S') {
+                    ListeningPort silent = new ListeningPort();
+                    coordinators.add(silent);
+                    addresses[i] = silent.address();
+                    answersLeft.put(silent.port(), 0);
+                } else {
+                    final int leaderAsk = kind == 'L' ? 1 : kind == 'Q' ? 2 : Integer.MAX_VALUE;
+                    final String[] answers = kind == 'L' ? new String[]{leader}
+                            : kind == 'Q' ? new String[]{busy, leader}
+                            : kind == 'F' ? new String[]{follower}
+                            : new String[]{busy, busy, follower};
+                    ScriptedCoordinator coordinator = new ScriptedCoordinator(serverMtlsContext, answers) {
+                        @Override
+                        protected void writeRawUpgradeResponse(OutputStream out, String accept) throws IOException {
+                            if (super.asks.get() + 1 >= leaderAsk) {
+                                clock.advance(leaderMillis, TimeUnit.MILLISECONDS);
+                            }
+                            super.writeRawUpgradeResponse(out, accept);
+                        }
+                    };
+                    coordinators.add(coordinator);
+                    addresses[i] = coordinator.address();
+                    answersLeft.put(coordinator.port(), kind == 'H' ? 1 : Integer.MAX_VALUE);
+                }
+            }
+            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(context, addresses), clock)) {
+                return client.lookupFresh(60_000L);
+            }
+        } finally {
+            for (Closeable coordinator : coordinators) {
+                coordinator.close();
+            }
+        }
     }
 
     /**
