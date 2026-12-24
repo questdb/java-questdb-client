@@ -2151,6 +2151,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
 
     @Test
     public void testLookupSharesTheTimeBetweenTheCoordinatorsStillToAsk() throws Exception {
+        final ManualClock clock = new ManualClock();
         final List<Integer> timeouts = new ArrayList<>();
         final AtomicInteger sockets = new AtomicInteger();
         final AtomicInteger realSockets = new AtomicInteger();
@@ -2171,7 +2172,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
              ScriptedCoordinator busy1 = new ScriptedCoordinator(serverMtlsContext, httpStatus(429));
              ScriptedCoordinator busy2 = new ScriptedCoordinator(serverMtlsContext, httpStatus(429));
              CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
-                     configOf(context, busy1.address(), broken.address(), busy2.address()), new ManualClock())) {
+                     configOf(context, busy1.address(), broken.address(), busy2.address()), clock)) {
             // Every coordinator fails for good.
             Assert.assertTrue(client.lookupFresh(60_000L).isUnavailable());
             Assert.assertEquals(Arrays.asList(20_000, 30_000, 60_000), timeouts);
@@ -2184,6 +2185,14 @@ public class CoordinatorDiscoveryClientMtlsTest {
             Assert.assertTrue(client.lookupFresh(60_000L).isUnavailable());
             Assert.assertEquals(Arrays.asList(30_000, 48_000, 60_000), timeouts);
             Assert.assertEquals(5, sockets.get());
+
+            // A slow TCP connect uses up the share of the first one, because the kernel accepts it for a coordinator that
+            // hangs. All fail for good again.
+            timeouts.clear();
+            try (ScriptedDial ignored = new ScriptedDial(busy1.port(), () -> clock.advance(6, TimeUnit.SECONDS))) {
+                Assert.assertTrue(client.lookupFresh(60_000L).isUnavailable());
+            }
+            Assert.assertEquals(Arrays.asList(14_000, 27_000, 54_000), timeouts);
         }
     }
 
@@ -3503,26 +3512,37 @@ public class CoordinatorDiscoveryClientMtlsTest {
      */
     @Test
     public void testWatchLimitCoversTheWholeAttach() throws Exception {
-        // The attach delay and the time that each coordinator gets.
-        for (long[] row : new long[][]{{0L, 10_000L}, {1L, 2_000L}}) {
-            for (long early = 1L; early >= 0L; early--) {
+        final long[][] rows = {
+                // the attach delay, the limit, how long the TLS handshake, the answer to the upgrade and the snapshot take
+                {0L, 10_000L, 5_000L, 4_999L},
+                {0L, 10_000L, 2_500L, 2_500L, 4_999L},
+                {1L, 2_000L, 1_000L, 999L},
+                {1L, 2_000L, 500L, 500L, 999L},
+        };
+        for (long[] row : rows) {
+            for (boolean isSilent : new boolean[]{false, true}) {
+                final long[] stepMillis = Arrays.copyOfRange(row, 2, row.length);
+                if (isSilent) {
+                    stepMillis[stepMillis.length - 1] = Long.MAX_VALUE;
+                }
                 final ManualClock clock = new ManualClock();
-                final CountDownLatch thirdConnection = new CountDownLatch(3);
-                final long snapshotMillis = row[1] / 2L - early;
+                final BlockingQueue<Long> connectNanos = new LinkedBlockingQueue<>();
                 final SSLContext context = new ScriptedSslContext((tcp, host, port, autoClose) -> {
-                    thirdConnection.countDown();
-                    return new SlowSslSocket((SSLSocket) clientMtlsContext.getSocketFactory().createSocket(tcp, host, port, autoClose),
-                            clock, row[1] / 4L, row[1] / 4L, snapshotMillis);
+                    connectNanos.add(clock.getAsLong());
+                    return new SlowSslSocket(
+                            (SSLSocket) clientMtlsContext.getSocketFactory().createSocket(tcp, host, port, autoClose), clock, stepMillis);
                 });
                 RecordingWatchListener listener = new RecordingWatchListener();
                 try (MockDiscoveryServer coordinator = new MockDiscoveryServer(serverMtlsContext, true, new RecordingHandler());
                      CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(context, coordinator.address()), clock);
                      ManagedDiscoveryClient.WatchHandle ignored = client.watch(null, listener, row[0])) {
-                    if (early > 0L) {
-                        Assert.assertEquals("5 ACTIVE wss://127.0.0.1:9443", listener.events.poll(10, TimeUnit.SECONDS));
+                    if (isSilent) {
+                        Long first = connectNanos.poll(10, TimeUnit.SECONDS);
+                        Long second = connectNanos.poll(10, TimeUnit.SECONDS);
+                        Assert.assertNotNull(Arrays.toString(row), second);
+                        Assert.assertEquals(Arrays.toString(row), row[1], TimeUnit.NANOSECONDS.toMillis(second - first));
                     } else {
-                        Assert.assertTrue(thirdConnection.await(10, TimeUnit.SECONDS));
-                        Assert.assertEquals("limit " + row[1], 0, listener.events.size());
+                        Assert.assertEquals(Arrays.toString(row), "5 ACTIVE wss://127.0.0.1:9443", listener.events.poll(10, TimeUnit.SECONDS));
                     }
                 }
             }
