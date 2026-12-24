@@ -2105,8 +2105,10 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * within ~50ms; a drainer actively replaying frames is given a ~2.5s
          * grace window to finish, plus a 0.5s stop window — so
          * {@code close()} may take up to ~3s while orphan drainers are in
-         * flight (and a drainer parked in a host name lookup is abandoned to
-         * exit on its own daemon thread).
+         * flight. A drainer in a wait that nothing breaks, such as a host
+         * name lookup or a token provider's request to an identity provider,
+         * is then abandoned to exit on its own daemon thread, and its slot
+         * stays locked until it does.
          * Un-drained slots stay on disk and are re-adopted by the next
          * sender that enables {@code drain_orphans}.
          */

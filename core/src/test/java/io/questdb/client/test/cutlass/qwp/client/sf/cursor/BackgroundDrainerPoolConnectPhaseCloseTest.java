@@ -255,8 +255,8 @@ public class BackgroundDrainerPoolConnectPhaseCloseTest {
     }
 
     /**
-     * What breaks the connect may fail: a transport cannot shut down its
-     * traffic before its socket connects. The stop then still counts.
+     * What breaks the connect may fail: a custom transport need not support
+     * shutting down its traffic. The stop then still counts.
      */
     @Test
     public void testStopThatCannotBreakTheConnectStillStopsTheDrainer() throws Exception {

@@ -41,7 +41,6 @@ public class WebSocketClientWindows extends WebSocketClient {
     private final SelectFacade sf;
     private volatile int cancelDoorbell = -1;
     private FDSet fdSet;
-    private volatile boolean trafficClosed;
 
     public WebSocketClientWindows(HttpClientConfiguration configuration, SocketFactory socketFactory) {
         super(configuration, socketFactory);
@@ -74,7 +73,6 @@ public class WebSocketClientWindows extends WebSocketClient {
     public void closeTraffic() {
         super.closeTraffic();
         synchronized (cancelLock) {
-            trafficClosed = true;
             if (cancelDoorbell >= 0) {
                 Net.doorbellRing(cancelDoorbell);
             }
@@ -82,37 +80,16 @@ public class WebSocketClientWindows extends WebSocketClient {
     }
 
     @Override
-    public void disconnect() {
-        super.disconnect();
-        synchronized (cancelLock) {
-            if (trafficClosed && cancelDoorbell >= 0) {
-                // Allocate the replacement event before closing the old handle so a
-                // creation failure fails closed (leaving trafficClosed true and never
-                // masking an original connect/TLS exception during error cleanup).
-                int fresh = Net.doorbellCreate();
-                if (fresh >= 0) {
-                    Net.doorbellClose(cancelDoorbell);
-                    cancelDoorbell = fresh;
-                    trafficClosed = false;
-                }
-            }
-        }
-    }
-
-    @Override
     protected void ioWait(int timeout, int op) {
-        if (trafficClosed) {
-            throw new HttpClientException("socket traffic closed");
-        }
+        dieIfTrafficClosed();
         // On Windows, shutdown(SD_BOTH) + CancelIoEx does not reliably wake a thread parked
         // in Winsock select() when the peer is silent. Use WSAEventSelect + cancelDoorbell
         // for default READ waits so closeTraffic() cancels stalled TLS/upgrade waits promptly.
+        // A ring left over from before disconnect() ends one wait early; every caller then reads or waits again.
         int db = cancelDoorbell;
         if (op == IOOperation.READ && sf == SelectFacadeImpl.INSTANCE && db >= 0) {
             int n = Net.awaitReadableOrRing(socket.getFd(), db, timeout);
-            if (trafficClosed) {
-                throw new HttpClientException("socket traffic closed");
-            }
+            dieIfTrafficClosed();
             dieWaiting(n);
             return;
         }
@@ -129,9 +106,7 @@ public class WebSocketClientWindows extends WebSocketClient {
             writeAddr = fdSet.address();
         }
         int n = sf.select(readAddr, writeAddr, 0, timeout);
-        if (trafficClosed) {
-            throw new HttpClientException("socket traffic closed");
-        }
+        dieIfTrafficClosed();
         dieWaiting(n);
     }
 

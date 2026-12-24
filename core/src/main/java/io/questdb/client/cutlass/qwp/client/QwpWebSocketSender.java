@@ -2123,21 +2123,23 @@ public class QwpWebSocketSender implements Sender {
      * <ul>
      *   <li>bounded drain: up to {@code close_flush_timeout} when the server
      *       is slow or unreachable ({@code <= 0} opts out);</li>
-     *   <li>I/O loop stop: the shutdown-latch await is untimed, but the loop
-     *       exits promptly unless the I/O thread sits inside a blocking
-     *       native connect — bounded by {@code connect_timeout}, or, when
-     *       the default {@code 0} is in effect, by 15s with managed
-     *       discovery and by the OS SYN-retry deadline (60-130s on Linux)
-     *       otherwise. Background drainer walks never delay
-     *       this stop: they run lock-free on private round cursors and
-     *       never hold anything the foreground waits on (see
-     *       {@link #buildAndConnect});</li>
+     *   <li>I/O loop stop: normally immediate, also while the I/O thread
+     *       connects, because {@code close()} breaks a native connect and a
+     *       coordinator lookup. Bounded by 30s when the I/O thread sits in a
+     *       wait that nothing breaks, such as a host name lookup or a token
+     *       provider's request to an identity provider. {@code close()} then
+     *       throws, and the slot stays locked until the I/O thread exits.
+     *       Background drainer walks never delay this stop: they run
+     *       lock-free on private round cursors and never hold anything the
+     *       foreground waits on (see {@link #buildAndConnect});</li>
      *   <li>drainer pool: drainers still in their connect-retry phase are
      *       stop-signaled immediately, which also breaks a connect or a
      *       coordinator lookup that blocks (exit within ~50ms); drainers
      *       actively replaying frames get a 2.5s grace window plus a 0.5s
-     *       stop window — worst case ~3s, also when a drainer sits in a host
-     *       name lookup and must be abandoned to exit on its own;</li>
+     *       stop window — worst case ~3s, also when a drainer sits in a wait
+     *       that nothing breaks, such as a host name lookup or a token
+     *       provider's request to an identity provider, and must be abandoned
+     *       to exit on its own;</li>
      *   <li>SF manager stop: normally immediate, bounded by 5s when its worker
      *       is stuck in a filesystem operation. On timeout the slot remains
      *       locked rather than being exposed to a stale worker.</li>
@@ -4571,12 +4573,13 @@ public class QwpWebSocketSender implements Sender {
      * primary.
      * <p>
      * Background (drainer) connects: during an outage a drainer is routinely
-     * parked inside a blocking native connect. close() breaks it, but cannot
-     * break the host name lookup before it. The drainer pool then abandons the
-     * drainer (~3s into sender.close()), and the connect that follows the
-     * lookup holds the drainer's buffers and the slot lock until the OS
-     * deadline resolves it. A finite background deadline bounds that window to
-     * seconds. Exposed for unit tests.
+     * parked inside a blocking native connect. close() breaks it by shutting
+     * down the socket, but a shutdown that precedes the native connect by a
+     * moment does not end an untimed one, and a platform may ignore it. The
+     * drainer pool then abandons the drainer (~3s into sender.close()), which
+     * holds its buffers and the slot lock until the OS deadline resolves the
+     * connect. A finite background deadline bounds that window to seconds.
+     * Exposed for unit tests.
      */
     @TestOnly
     public static int effectiveConnectTimeoutMs(boolean isBounded, int configuredMs) {
@@ -4863,10 +4866,6 @@ public class QwpWebSocketSender implements Sender {
                     }
 
                     newClient.connect(host, port);
-                    if (cancellation != null && cancellation.isCancelled()) {
-                        // Cancelled before the client had a connection to break.
-                        throw new LineSenderException(ctx.abortMessage());
-                    }
                     if (attempt.isCancelled()) {
                         throw new QwpManagedDiscoveryUnavailableException(
                                 QwpManagedDiscoveryUnavailableException.Reason.CANCELLED,
@@ -5234,10 +5233,6 @@ public class QwpWebSocketSender implements Sender {
                     }
                 }
                 newClient.connect(ep.host, ep.port);
-                if (cancellation != null && cancellation.isCancelled()) {
-                    // Cancelled before the client had a connection to break.
-                    throw new LineSenderException(ctx.abortMessage());
-                }
                 int upgradeTimeoutMs = (int) Math.min(authTimeoutMs, Integer.MAX_VALUE);
                 // Present the header resolved once above for this handshake. On a failover to a later endpoint
                 // the same round's token is reused (a token is cluster-wide), so the provider is queried once

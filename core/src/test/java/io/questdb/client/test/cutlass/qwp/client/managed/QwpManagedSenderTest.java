@@ -29,6 +29,7 @@ import io.questdb.client.Sender;
 import io.questdb.client.SenderConnectionEvent;
 import io.questdb.client.cutlass.http.client.HttpClientException;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
+import io.questdb.client.cutlass.http.client.WebSocketClientFactory;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.qwp.client.DurableAckTiers;
 import io.questdb.client.cutlass.qwp.client.QwpManagedDiscoveryUnavailableException;
@@ -49,6 +50,7 @@ import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorWebSocketSendLoop;
 import io.questdb.client.network.PlainSocketFactory;
 import io.questdb.client.test.cutlass.qwp.client.managed.ManagedTestPki.CertAndKey;
+import io.questdb.client.test.tools.ConnectStepNetworkFacade;
 import io.questdb.client.test.tools.TestUtils;
 import io.questdb.client.test.tools.TestWebSocketClient;
 import org.junit.Assert;
@@ -1018,30 +1020,108 @@ public class QwpManagedSenderTest {
         }
     }
 
-    @Test
-    public void testStopBeforeTheConnectionExistsEndsTheConnectOfADrainer() throws Exception {
+    @Test(timeout = 120_000)
+    public void testStopBeforeTheConnectionExistsEndsTheConnect() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (ServerSocket silent = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
+                final StubDiscoveryClient discovery = new StubDiscoveryClient(new AtomicReference<ManagedDiscoveryClient.LookupResult>(
+                        ManagedDiscoveryClient.LookupResult.active(
+                                bindingAt(NODE_A, 1L, "wss://127.0.0.1:" + silent.getLocalPort()), cursorAt(10L))));
+                try (QwpWebSocketSender managed = QwpWebSocketSender.createManagedForTesting(discovery, 5_000L);
+                     QwpWebSocketSender fixed = QwpWebSocketSender.createForTesting("127.0.0.1", silent.getLocalPort())) {
+                    for (ConnectStepNetworkFacade.Step step : ConnectStepNetworkFacade.Step.values()) {
+                        for (int i = 0; i < 4; i++) {
+                            final QwpWebSocketSender sender = i % 2 == 0 ? managed : fixed;
+                            final boolean isBackground = i < 2;
+                            final String message = step + (sender == managed ? ", managed" : ", fixed")
+                                    + (isBackground ? ", background" : ", foreground");
+                            final ConnectStepNetworkFacade nf = new ConnectStepNetworkFacade(step);
+                            sender.setClientFactoryOverride(() -> WebSocketClientFactory.newPlainTextInstance(nf.newConfiguration()));
+                            final BackgroundDrainer[] ref = new BackgroundDrainer[1];
+                            ref[0] = new BackgroundDrainer(
+                                    "no-slot", 16_384L, 1L << 20,
+                                    isBackground
+                                            ? sender.newBackgroundReconnectFactory(() -> ref[0].isStopRequested())
+                                            : sender.newReconnectFactory(),
+                                    60_000L, 1L, 1L, DurableAckTiers.NONE, 0L);
+                            nf.hook = ref[0]::requestStop;
+                            Assert.assertNull(message, ref[0].connectWithDurableAckRetry());
+                            Assert.assertEquals(message, BackgroundDrainer.DrainOutcome.STOPPED, ref[0].outcome());
+                            Assert.assertEquals(message, 1, nf.sockets.get());
+                            Assert.assertEquals(message, step == ConnectStepNetworkFacade.Step.CONNECT ? 1 : 0, nf.connects.get());
+                            Assert.assertEquals(message + ": a stopped connect must not wait for an upgrade", 0, nf.sends.get());
+                            Assert.assertEquals(message, 0, nf.openAddrInfos.get());
+                            Assert.assertEquals(message, 0, nf.openSockets.get());
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test(timeout = 60_000)
+    public void testStopInterruptsTheCredentialPullOfADrainer() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final StubDiscoveryClient discovery = new StubDiscoveryClient(new AtomicReference<ManagedDiscoveryClient.LookupResult>(
-                    ManagedDiscoveryClient.LookupResult.active(bindingAt(NODE_A, 1L, "wss://127.0.0.1:9443"), cursorAt(10L))));
-            try (QwpWebSocketSender managed = QwpWebSocketSender.createManagedForTesting(discovery, 5_000L);
-                 QwpWebSocketSender fixed = QwpWebSocketSender.createForTesting("127.0.0.1", 9443)) {
-                for (QwpWebSocketSender sender : new QwpWebSocketSender[]{managed, fixed}) {
-                    final CountDownLatch inUpgrade = new CountDownLatch(1);
-                    final RecordingManagedClient client = new RecordingManagedClient(inUpgrade, false, null);
-                    sender.setClientFactoryOverride(() -> client);
-                    final BackgroundDrainer[] ref = new BackgroundDrainer[1];
+                    ManagedDiscoveryClient.LookupResult.unavailable("authority_unavailable")));
+            for (boolean isManaged : new boolean[]{true, false}) {
+                final Sender.LineSenderBuilder builder = Sender.builder(Sender.Transport.WEBSOCKET);
+                if (isManaged) {
+                    builder.managedDiscovery(discovery);
+                } else {
+                    builder.address("127.0.0.1:1");
+                }
+                final Thread drainerThread = Thread.currentThread();
+                final AtomicBoolean isInterrupted = new AtomicBoolean();
+                final AtomicInteger pulls = new AtomicInteger();
+                final BackgroundDrainer[] ref = new BackgroundDrainer[1];
+                try (Sender sender = builder
+                        .initialConnectMode(Sender.InitialConnectMode.ASYNC)
+                        .httpTokenProvider(() -> {
+                            // The I/O thread of the sender pulls too.
+                            if (Thread.currentThread() == drainerThread) {
+                                pulls.incrementAndGet();
+                                ref[0].requestStop();
+                                isInterrupted.set(Thread.interrupted());
+                            }
+                            return "token";
+                        })
+                        .build()) {
                     ref[0] = new BackgroundDrainer(
-                            "no-slot", 16_384L, 1L << 20, sender.newBackgroundReconnectFactory(() -> ref[0].isStopRequested()),
+                            "no-slot", 16_384L, 1L << 20,
+                            ((QwpWebSocketSender) sender).newBackgroundReconnectFactory(() -> ref[0].isStopRequested()),
                             60_000L, 1L, 1L, DurableAckTiers.NONE, 0L);
-                    client.onConnect = ref[0]::requestStop;
-                    try {
-                        Assert.assertNull(ref[0].connectWithDurableAckRetry());
-                    } finally {
-                        client.close();
+                    Assert.assertNull(ref[0].connectWithDurableAckRetry());
+                }
+                Assert.assertEquals("managed=" + isManaged, BackgroundDrainer.DrainOutcome.STOPPED, ref[0].outcome());
+                Assert.assertEquals("managed=" + isManaged, 1, pulls.get());
+                Assert.assertTrue("a stop must interrupt the credential pull, managed=" + isManaged, isInterrupted.get());
+            }
+        });
+    }
+
+    @Test(timeout = 60_000)
+    public void testWithdrawalBeforeTheConnectionExistsEndsTheConnect() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (ServerSocket silent = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
+                for (ConnectStepNetworkFacade.Step step : ConnectStepNetworkFacade.Step.values()) {
+                    final StubDiscoveryClient discovery = new StubDiscoveryClient(new AtomicReference<ManagedDiscoveryClient.LookupResult>(
+                            ManagedDiscoveryClient.LookupResult.active(
+                                    bindingAt(NODE_A, 1L, "wss://127.0.0.1:" + silent.getLocalPort()), cursorAt(10L))));
+                    final ConnectStepNetworkFacade nf = new ConnectStepNetworkFacade(step);
+                    nf.hook = () -> discovery.emitProjection(
+                            cursorAt(11L), ManagedDiscoveryClient.WatchProjection.noActive("failover"));
+                    try (QwpWebSocketSender sender = QwpWebSocketSender.createManagedForTesting(discovery, 5_000L)) {
+                        sender.setClientFactoryOverride(() -> WebSocketClientFactory.newPlainTextInstance(nf.newConfiguration()));
+                        Throwable failure = failRound(sender.newReconnectFactory());
+                        Assert.assertTrue(step + ": " + failure, failure instanceof QwpManagedDiscoveryUnavailableException);
+                        Assert.assertEquals(step.name(), QwpManagedDiscoveryUnavailableException.Reason.CANCELLED,
+                                ((QwpManagedDiscoveryUnavailableException) failure).getReason());
                     }
-                    Assert.assertEquals(BackgroundDrainer.DrainOutcome.STOPPED, ref[0].outcome());
-                    Assert.assertEquals("127.0.0.1", client.connectedHost);
-                    Assert.assertEquals("a stopped drainer must not wait for an upgrade", 1, inUpgrade.getCount());
+                    Assert.assertEquals(step.name(), step == ConnectStepNetworkFacade.Step.CONNECT ? 1 : 0, nf.connects.get());
+                    Assert.assertEquals(step.name(), 0, nf.sends.get());
+                    Assert.assertEquals(step.name(), 0, nf.openAddrInfos.get());
+                    Assert.assertEquals(step.name(), 0, nf.openSockets.get());
                 }
             }
         });
@@ -1255,7 +1335,6 @@ public class QwpManagedSenderTest {
         private volatile int connectedPort;
         private volatile boolean isDurableAckConfirmed = true;
         private volatile boolean isSchemaRequested;
-        private volatile Runnable onConnect;
         private volatile int rejectStatusCode;
 
         private RecordingManagedClient(
@@ -1286,10 +1365,6 @@ public class QwpManagedSenderTest {
         public void connect(CharSequence host, int port) {
             this.connectedHost = host.toString();
             this.connectedPort = port;
-            Runnable hook = onConnect;
-            if (hook != null) {
-                hook.run();
-            }
         }
 
         @Override

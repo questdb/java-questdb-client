@@ -128,9 +128,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * (see {@link ConnectCancellation}) makes the I/O thread unwind and count
      * the latch down within milliseconds, so this budget is never reached. It
      * only fires in the pathological, astronomically-rare TOCTOU window where
-     * {@code cancel()}'s {@code closeTraffic()} lands between the pre-connect
-     * guard and native fd creation, so it is a no-op and the connect blocks the
-     * full OS SYN-retry (~60-130s per endpoint, possibly across several).
+     * {@code cancel()}'s {@code closeTraffic()} lands between the client's last
+     * check and an untimed native connect: the shutdown then precedes the
+     * connect, which blocks the full OS SYN-retry (~60-130s).
      * <p>
      * {@code 30_000} ms is comfortably UNDER the sidecar's 120 s shutdown
      * deadline (~4x headroom) yet ~1000x a healthy close's millisecond latch
@@ -1656,8 +1656,8 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                     // connect cancellation makes the I/O thread unwind and count
                     // the latch down in milliseconds, so this await returns true
                     // almost always. The timeout branch fires only in the
-                    // pathological uninterruptible-connect TOCTOU window where
-                    // cancel()'s closeTraffic() was a no-op and the connect blocks
+                    // pathological uninterruptible-connect TOCTOU window (see
+                    // DEFAULT_CLOSE_SHUTDOWN_AWAIT_MILLIS) where the connect blocks
                     // the full OS SYN-retry -- guaranteeing close() still returns
                     // (bounded, comfortably under the sidecar's 120s deadline)
                     // rather than hanging on an untimed await.
@@ -4839,13 +4839,14 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         }
 
         /**
-         * Owner-thread hook from {@link #close()}: request cancellation, then
-         * break the traffic path of any in-flight connect so the I/O thread's
-         * connect walk unwinds. {@code cancelled} is written before reading
-         * {@code inFlight} to pair with {@link #publish(WebSocketClient)}. May
-         * throw when the transport cannot safely shut down traffic --
-         * {@code close()} maps that to its existing loud-fail, exactly as it
-         * does for the field client's {@code closeTraffic()}.
+         * Owner-thread hook from {@link #close()} and
+         * {@link BackgroundDrainer#requestStop()}: request cancellation, then
+         * break the traffic path of any in-flight connect so the connect walk
+         * unwinds. {@code cancelled} is written before reading {@code inFlight}
+         * to pair with {@link #publish(WebSocketClient)}. May throw when the
+         * transport cannot safely shut down traffic -- {@code close()} maps
+         * that to its existing loud-fail, exactly as it does for the field
+         * client's {@code closeTraffic()}; {@code requestStop()} logs it.
          */
         void cancel() {
             cancelled = true;
@@ -4863,10 +4864,13 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             // abort. Fires while the connect walk is inside its credential-pull window, which the walk enters
             // whenever it carries a cancellation -- including with no token provider configured, since it
             // publishes the marker before it looks at the supplier. That costs nothing: close() sets
-            // running=false before cancel(), so every path a late interrupt can reach is already winding down,
-            // and the I/O thread's exit is native frees plus a latch countdown, none of it interruptible.
-            // It does NOT cover a provider stalled in an OS-level TCP connect, which ignores interrupts --
-            // close() still loud-fails on its budget there, as it did before.
+            // running=false before cancel(), and requestStop() its stop flag, so every path a late interrupt can
+            // reach is already winding down. The I/O thread's exit is native frees plus a latch countdown, none of
+            // it interruptible. A stopped drainer starts no loop, but its thread still joins the worker of its
+            // engine on the way out: SegmentManager.close() sets the interrupt aside for that.
+            // It does NOT cover a provider in an OS-level wait, which ignores interrupts: a TCP connect, or
+            // OidcDeviceAuth waiting for the identity provider's answer. close() still loud-fails on its budget
+            // there, and the drainer pool abandons the drainer.
             // Interrupt BEFORE invoking cancelAction so Dekker pairing with
             // CoordinatorDiscoveryClient.connectAndUpgrade() holds strictly:
             //   lookup thread: activeLookupSocketsByThread.put(t, sock) -> t.isInterrupted()

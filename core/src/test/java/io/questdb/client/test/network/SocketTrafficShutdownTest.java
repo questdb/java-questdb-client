@@ -36,12 +36,14 @@ import io.questdb.client.network.Net;
 import io.questdb.client.network.NetworkFacade;
 import io.questdb.client.network.NetworkFacadeImpl;
 import io.questdb.client.network.PlainSocket;
+import io.questdb.client.network.PlainSocketFactory;
 import io.questdb.client.network.Socket;
 import io.questdb.client.network.SocketReadinessWaiter;
 import io.questdb.client.network.TlsSessionInitFailedException;
 import io.questdb.client.std.MemoryTag;
 import io.questdb.client.std.Os;
 import io.questdb.client.std.Unsafe;
+import io.questdb.client.test.tools.ConnectStepNetworkFacade;
 import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
@@ -724,6 +726,96 @@ public class SocketTrafficShutdownTest {
     }
 
     @Test(timeout = 30_000L)
+    public void testWebSocketClientCloseTrafficEndsAConnectAtEveryStep() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (ServerSocket listener = new ServerSocket()) {
+                listener.bind(new InetSocketAddress("127.0.0.1", 0));
+                for (ConnectStepNetworkFacade.Step step : ConnectStepNetworkFacade.Step.values()) {
+                    for (int i = 0; i < 4; i++) {
+                        final boolean isTls = i % 2 == 1;
+                        final int connectTimeoutMillis = i < 2 ? 0 : 5_000;
+                        final String message = step + ", tls=" + isTls + ", timeout=" + connectTimeoutMillis;
+                        final ConnectStepNetworkFacade nf = new ConnectStepNetworkFacade(step);
+                        try (WebSocketClient client = WebSocketClientFactory.newInstance(
+                                nf.newConfiguration(),
+                                isTls ? JavaTlsClientSocketFactory.INSECURE_NO_VALIDATION : PlainSocketFactory.INSTANCE)) {
+                            client.setConnectTimeout(connectTimeoutMillis);
+                            nf.hook = client::closeTraffic;
+                            assertTrafficClosed(message, client, listener.getLocalPort());
+                        }
+                        Assert.assertEquals(message, 1, nf.sockets.get());
+                        Assert.assertEquals(message, step == ConnectStepNetworkFacade.Step.SOCKET ? 0 : 1, nf.lookups.get());
+                        Assert.assertEquals(message, step == ConnectStepNetworkFacade.Step.CONNECT ? 1 : 0, nf.connects.get());
+                        Assert.assertEquals(message, 0, nf.sends.get());
+                        Assert.assertEquals(message, 0, nf.openAddrInfos.get());
+                        Assert.assertEquals(message, 0, nf.openSockets.get());
+                    }
+                }
+            }
+        });
+    }
+
+    /**
+     * The client remembers a closeTraffic() whose shutdown fails, too.
+     */
+    @Test(timeout = 30_000L)
+    public void testWebSocketClientCloseTrafficThatFailsEndsAConnect() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final ConnectStepNetworkFacade nf = new ConnectStepNetworkFacade(ConnectStepNetworkFacade.Step.LOOKUP);
+            nf.isShutdownFailing = true;
+            try (WebSocketClient client = WebSocketClientFactory.newPlainTextInstance(nf.newConfiguration())) {
+                nf.hook = () -> {
+                    try {
+                        client.closeTraffic();
+                        Assert.fail("closeTraffic() must report the failed shutdown");
+                    } catch (IllegalStateException expected) {
+                        Assert.assertEquals(1, nf.shutdowns.get());
+                    }
+                };
+                assertTrafficClosed("failed shutdown", client, 1);
+            }
+            Assert.assertEquals(0, nf.connects.get());
+            Assert.assertEquals(0, nf.openAddrInfos.get());
+            Assert.assertEquals(0, nf.openSockets.get());
+        });
+    }
+
+    @Test(timeout = 30_000L)
+    public void testWebSocketClientCloseTrafficHoldsUntilDisconnect() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (ServerSocket listener1 = new ServerSocket(); ServerSocket listener2 = new ServerSocket()) {
+                listener1.bind(new InetSocketAddress("127.0.0.1", 0));
+                listener2.bind(new InetSocketAddress("127.0.0.1", 0));
+                final ConnectStepNetworkFacade nf = new ConnectStepNetworkFacade(ConnectStepNetworkFacade.Step.SOCKET);
+                try (WebSocketClient client = WebSocketClientFactory.newPlainTextInstance(nf.newConfiguration())) {
+                    // Before the first connect.
+                    client.closeTraffic();
+                    assertTrafficClosed("new client", client, listener1.getLocalPort());
+                    assertTrafficClosed("after a failed connect", client, listener1.getLocalPort());
+                    Assert.assertEquals(0, nf.connects.get());
+
+                    client.disconnect();
+                    client.connect("127.0.0.1", listener1.getLocalPort());
+                    Assert.assertEquals(1, nf.connects.get());
+
+                    // connect() to another address drops the old connection on its own.
+                    client.closeTraffic();
+                    assertTrafficClosed("another address", client, listener2.getLocalPort());
+                    Assert.assertEquals(1, nf.connects.get());
+                    Assert.assertEquals(0, nf.openSockets.get());
+
+                    client.disconnect();
+                    client.connect("127.0.0.1", listener2.getLocalPort());
+                    Assert.assertEquals(2, nf.connects.get());
+                    Assert.assertEquals(1, nf.openSockets.get());
+                }
+                Assert.assertEquals(0, nf.openAddrInfos.get());
+                Assert.assertEquals(0, nf.openSockets.get());
+            }
+        });
+    }
+
+    @Test(timeout = 30_000L)
     public void testWebSocketClientDisconnectAllowsReconnectAfterCloseTraffic() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             CountDownLatch firstRequestReceived = new CountDownLatch(1);
@@ -978,6 +1070,17 @@ public class SocketTrafficShutdownTest {
                 state = (b == '\r') ? 1 : 0;
             }
         }
+    }
+
+    private static void assertTrafficClosed(String message, WebSocketClient client, int port) {
+        try {
+            client.connect("127.0.0.1", port);
+        } catch (HttpClientException e) {
+            Assert.assertEquals(message, "socket traffic closed", e.getMessage());
+            Assert.assertFalse(message, e.isTimeout());
+            return;
+        }
+        Assert.fail(message + ": connect() must fail");
     }
 
     private static void assertUnsupported(Runnable operation) {

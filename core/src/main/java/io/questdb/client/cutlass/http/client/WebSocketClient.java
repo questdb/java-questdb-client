@@ -194,6 +194,8 @@ public abstract class WebSocketClient implements QuietCloseable {
     // setQwpDurableAckTiers) is the early-fail signal.
     private boolean serverDurableAckEnabled;
     private boolean isServerQwpSchemaEnabled;
+    // Set by closeTraffic(), possibly from another thread, and cleared only by disconnect().
+    private volatile boolean isTrafficClosed;
     // Server's hard cap on ingest QWP message payload bytes, extracted from
     // X-QWP-Max-Batch-Size on the 101 upgrade response. 0 when the server did
     // not advertise the header (older builds), in which case the sender falls
@@ -355,7 +357,7 @@ public abstract class WebSocketClient implements QuietCloseable {
                 }
             }
 
-            disconnect();
+            disconnect0();
             sendBuffer.close();
             controlFrameBuffer.close();
 
@@ -376,8 +378,14 @@ public abstract class WebSocketClient implements QuietCloseable {
      * Shuts down socket traffic without releasing the descriptor or freeing
      * buffers that a concurrent I/O worker may still access. The owner must
      * call {@link #close()} after joining the worker to complete cleanup.
+     * <p>
+     * The client remembers the call: a {@link #connect} that has no socket
+     * yet, or not a connected one, fails when it gets there, and so does every
+     * later one until {@link #disconnect()}.
      */
     public void closeTraffic() {
+        // Before the shutdown, which does nothing without a socket and may throw.
+        isTrafficClosed = true;
         socket.closeTraffic();
     }
 
@@ -394,7 +402,7 @@ public abstract class WebSocketClient implements QuietCloseable {
 
         // Close existing connection if connecting to different host:port
         if (this.host != null && (!this.host.equals(host) || this.port != port)) {
-            disconnect();
+            disconnect0();
         }
 
         if (socket.isClosed()) {
@@ -407,20 +415,15 @@ public abstract class WebSocketClient implements QuietCloseable {
 
     /**
      * Disconnects the socket without closing the client.
-     * The client can be reconnected by calling connect() again.
+     * The client can be reconnected by calling connect() again, also after
+     * {@link #closeTraffic()}.
      * <p>
      * This method is NOT thread-safe. Only call it when no other thread
      * is using this client (e.g., after the I/O thread has stopped).
      */
     public void disconnect() {
-        Misc.free(socket);
-        upgraded = false;
-        isServerQwpSchemaEnabled = false;
-        host = null;
-        port = 0;
-        recvPos = 0;
-        recvReadPos = 0;
-        resetFragmentState();
+        disconnect0();
+        isTrafficClosed = false;
     }
 
     /**
@@ -1330,6 +1333,18 @@ public abstract class WebSocketClient implements QuietCloseable {
         return byteCount;
     }
 
+    // Unlike disconnect(), keeps a closeTraffic() in force.
+    private void disconnect0() {
+        Misc.free(socket);
+        upgraded = false;
+        isServerQwpSchemaEnabled = false;
+        host = null;
+        port = 0;
+        recvPos = 0;
+        recvReadPos = 0;
+        resetFragmentState();
+    }
+
     private void doConnect(CharSequence host, int port) {
         int fd = nf.socketTcp(true);
         if (fd < 0) {
@@ -1341,12 +1356,23 @@ public abstract class WebSocketClient implements QuietCloseable {
         }
 
         socket.of(fd);
+        // closeTraffic() found no socket until now, and its shutdown of one that is not connected need not end the
+        // connect.
+        if (isTrafficClosed) {
+            disconnect0();
+            dieIfTrafficClosed();
+        }
         nf.configureKeepAlive(fd);
 
         long addrInfo = nf.getAddrInfo(host, port);
         if (addrInfo == -1) {
-            disconnect();
+            disconnect0();
             throw new HttpClientException("could not resolve host [host=").put(host).put(']');
+        }
+        if (isTrafficClosed) {
+            nf.freeAddrInfo(addrInfo);
+            disconnect0();
+            dieIfTrafficClosed();
         }
 
         final int connectResult = connectTimeoutMillis > 0
@@ -1355,7 +1381,7 @@ public abstract class WebSocketClient implements QuietCloseable {
         if (connectResult != 0) {
             int errno = nf.errno();
             nf.freeAddrInfo(addrInfo);
-            disconnect();
+            disconnect0();
             if (connectResult == NetworkFacade.CONNECT_TIMEOUT) {
                 throw new HttpClientException("connect timed out [host=").put(host)
                         .put(", port=").put(port)
@@ -1366,10 +1392,14 @@ public abstract class WebSocketClient implements QuietCloseable {
                     .put(", errno=").put(errno).put(']');
         }
         nf.freeAddrInfo(addrInfo);
+        if (isTrafficClosed) {
+            disconnect0();
+            dieIfTrafficClosed();
+        }
 
         if (nf.configureNonBlocking(fd) < 0) {
             int errno = nf.errno();
-            disconnect();
+            disconnect0();
             throw new HttpClientException("could not configure non-blocking [fd=").put(fd)
                     .put(", errno=").put(errno).put(']');
         }
@@ -1390,7 +1420,7 @@ public abstract class WebSocketClient implements QuietCloseable {
                 socket.startTlsSession(peerIdentity, op -> ioWait(getRemainingTimeOrThrow(tlsHandshakeBudgetMillis, tlsHandshakeStartNanos), op));
             } catch (TlsSessionInitFailedException e) {
                 int errno = nf.errno();
-                disconnect();
+                disconnect0();
                 throw new HttpClientException("could not start TLS session [fd=").put(fd)
                         .put(", error=").put(e.getFlyweightMessage())
                         .put(", errno=").put(errno).put(']');
@@ -1399,7 +1429,7 @@ public abstract class WebSocketClient implements QuietCloseable {
                 // handshake budget is exhausted; any other error can also surface
                 // mid-handshake. Disconnect so the fd and native buffers do not
                 // leak, then propagate.
-                disconnect();
+                disconnect0();
                 throw t;
             }
         }
@@ -1962,6 +1992,12 @@ public abstract class WebSocketClient implements QuietCloseable {
             if (!qwpOwnedByHeaderValue.equals(echo)) {
                 throw new QwpOwnedByMismatchException(String.valueOf(host), port, qwpOwnedBy, echo);
             }
+        }
+    }
+
+    protected final void dieIfTrafficClosed() {
+        if (isTrafficClosed) {
+            throw new HttpClientException("socket traffic closed");
         }
     }
 
