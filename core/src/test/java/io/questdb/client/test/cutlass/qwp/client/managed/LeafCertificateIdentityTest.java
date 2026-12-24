@@ -804,8 +804,9 @@ public class LeafCertificateIdentityTest {
                 ca,
                 "multi-san",
                 new String[]{dns1},
-                // The second one exceeds the longest name that the client accepts.
-                new String[]{uri1, "spiffe://" + String.format("%01028d", 0)},
+                // The second one exceeds the longest name that the client accepts. Its length is in the
+                // path: newer JDKs refuse to parse a certificate with a host longer than 253 characters.
+                new String[]{uri1, "spiffe://prod.cluster/" + String.format("%01028d", 0)},
                 null
         );
 
