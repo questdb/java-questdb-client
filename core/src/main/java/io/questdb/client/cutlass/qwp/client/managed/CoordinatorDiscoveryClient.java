@@ -612,17 +612,17 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     }
 
     /**
-     * The most time that coordinator {@code i} gets for one ask, so that a silent one leaves enough for the others.
+     * How much of the time left in a lookup coordinator {@code i} may stay silent, so that enough is left for the others.
      */
-    private static long shareMillis(LookupResult[] failures, int i, long remainingMs) {
+    private static long shareNanos(LookupResult[] failures, int i, long remainingNanos) {
         int toAsk = countToAsk(failures);
         if (failures[i] != null) {
             // A busy coordinator answered a moment ago and is hardly silent now.
-            return toAsk > 1 ? remainingMs * 4L / 5L : remainingMs;
+            return toAsk > 1 ? remainingNanos - remainingNanos / 5L : remainingNanos;
         }
         // The last one that was not asked yet leaves half to the busy ones, which are asked again after it.
         int unasked = failures.length - i;
-        return remainingMs / Math.max(unasked, Math.min(toAsk, 2));
+        return remainingNanos / Math.max(unasked, Math.min(toAsk, 2));
     }
 
     private static String stripIpBrackets(String host) {
@@ -648,17 +648,17 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 return LookupResult.unavailable(closed.get() ? "client_closed" : "request_cancelled");
             }
             CoordinatorDiscoveryConfig.CoordinatorEndpoint endpoint = endpoints.get(i);
-            long remainingMs = remainingMillis(deadlineNanos);
-            if (remainingMs <= 0L) {
+            if (remainingMillis(deadlineNanos) <= 0L) {
                 recordTimeout(failures, i, lookupFailed(endpoint, "request_timeout", "was not tried, the lookup ran out of time first", null));
                 continue;
             }
-            long sliceMs = Math.max(1L, shareMillis(failures, i, remainingMs));
-            long attemptDeadlineNanos = nanoClock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(sliceMs);
+            final int asked = i;
+            LongSupplier shareDeadline = () -> shareDeadlineNanos(failures, asked, deadlineNanos);
 
             DiscoveryWsConnection conn = null;
             try {
-                conn = connectAndUpgrade(endpoint, attemptDeadlineNanos, null, null, activeLookupSockets);
+                conn = connectAndUpgrade(endpoint, shareDeadline, null, null, activeLookupSockets);
+                long replyDeadlineNanos = shareDeadline.getAsLong();
                 String requestId = UUID.randomUUID().toString().toLowerCase(Locale.ROOT);
                 String requestJson = encodeLookupRequest(requestId);
                 conn.sendText(requestJson);
@@ -667,7 +667,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     if (closed.get() || Thread.currentThread().isInterrupted()) {
                         return LookupResult.unavailable(closed.get() ? "client_closed" : "request_cancelled");
                     }
-                    long readLeftMs = remainingMillis(attemptDeadlineNanos);
+                    long readLeftMs = remainingMillis(replyDeadlineNanos);
                     if (readLeftMs <= 0L) {
                         recordTimeout(failures, i, lookupFailed(endpoint, "request_timeout", "did not answer the lookup in time", null));
                         break;
@@ -795,13 +795,19 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         return LookupResult.unavailable(first.reason(), first.isQuorumUnavailable(), text.toString(), cause);
     }
 
+    /**
+     * @param stepDeadline gives the deadline for the dial with the TLS handshake, and after the handshake the one for
+     *                     the whole answer to the upgrade. The dial alone starts no new step: the kernel accepts
+     *                     connections for a coordinator that hangs.
+     */
     private DiscoveryWsConnection connectAndUpgrade(
             CoordinatorDiscoveryConfig.CoordinatorEndpoint endpoint,
-            long deadlineNanos,
+            LongSupplier stepDeadline,
             AtomicReference<Socket> inFlightSocketRef,
             AtomicBoolean watchRunning,
             Set<Socket> trackedSockets
     ) throws IOException {
+        long deadlineNanos = stepDeadline.getAsLong();
         // Take the material once: the certificate and the identity header of one connection must match.
         final CoordinatorDiscoveryConfig.TlsMaterial tls = refreshTlsMaterial();
         long remainingMs = remainingMillis(deadlineNanos);
@@ -853,6 +859,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             verifyServerSan(socket.getSession(), endpoint.expectedTlsSan());
 
             step = ConnectStep.UPGRADE;
+            deadlineNanos = stepDeadline.getAsLong();
             byte[] keyRaw = new byte[16];
             rng.nextBytes(keyRaw);
             String secKey = Base64.getEncoder().encodeToString(keyRaw);
@@ -1118,6 +1125,17 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             return 0L;
         }
         return Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remNanos));
+    }
+
+    /**
+     * The deadline until which coordinator {@code i} may stay silent, counted from now and never after the end of the
+     * lookup. A lookup takes a new one at each sign of life: the TLS handshake is done, the upgrade is answered. A slow
+     * coordinator gets the time that it needs this way. A silent one costs a single share, and up to three when it goes
+     * silent after a sign of life. Pings and parts of an answer are none, or they could use up the whole lookup.
+     */
+    private long shareDeadlineNanos(LookupResult[] failures, int i, long lookupDeadlineNanos) {
+        long now = nanoClock.getAsLong();
+        return now + shareNanos(failures, i, lookupDeadlineNanos - now);
     }
 
     private String tlsFilesNote() {
@@ -1890,7 +1908,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 DiscoveryWsConnection conn = null;
                 try {
                     long attachDeadline = nanoClock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(attachTimeoutMs);
-                    conn = connectAndUpgrade(endpoint, attachDeadline, connectingSocket, running, null);
+                    conn = connectAndUpgrade(endpoint, () -> attachDeadline, connectingSocket, running, null);
                     activeConn = conn;
                     if (!running.get() || closed.get()) {
                         break;

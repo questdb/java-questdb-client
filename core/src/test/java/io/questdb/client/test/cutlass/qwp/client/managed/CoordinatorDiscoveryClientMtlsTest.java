@@ -1093,6 +1093,36 @@ public class CoordinatorDiscoveryClientMtlsTest {
         }
     }
 
+    /**
+     * The steps of an ask are the TLS handshake, the answer to the upgrade and the reply.
+     */
+    @Test
+    public void testEachSignOfLifeStartsANewShare() throws Exception {
+        assertLeaderShares(new Object[][]{
+                // the order as in testLookupShareOfTheLeaderInEveryOrder, how long each step of the leader takes, and how
+                // long the last one may take: the share of the 60,000 ms that are left by then
+                {"L", 60_000L},
+                {"L", 20_000L, 40_000L},
+                {"L", 20_000L, 10_000L, 30_000L},
+                {"LS", 30_000L},
+                {"LS", 20_000L, 20_000L},
+                {"LS", 20_000L, 10_000L, 15_000L},
+                {"LBB", 15_000L, 15_000L},
+                {"LBB", 15_000L, 6_000L, 13_000L},
+                {"SL", 10_000L, 5_000L, 15_000L},
+                {"BBL", 30_000L},
+                {"BBL", 10_000L, 25_000L},
+                {"BBL", 10_000L, 10_000L, 20_000L},
+                {"QS", 10_000L, 20_000L},
+                {"QS", 10_000L, 5_000L, 15_000L},
+                {"QB", 10_000L, 40_000L},
+                {"QB", 10_000L, 10_000L, 32_000L},
+                // A ping and a pong come before the reply. They start no new share.
+                {"LS", 0L, 0L, 10_000L, 10_000L, 10_000L},
+                {"LS", 10_000L, 5_000L, 10_000L, 10_000L, 2_500L},
+        });
+    }
+
     @Test
     public void testFinishedLookupsHoldNoSockets() throws Exception {
         final List<Socket> sockets = new ArrayList<>();
@@ -2070,62 +2100,53 @@ public class CoordinatorDiscoveryClientMtlsTest {
 
     /**
      * One letter per coordinator, in the listed order: L leader, Q leader that is busy when it is asked first, B busy
-     * twice and a follower after that, F follower, S silent, H busy and then silent, R refused port.
+     * twice and a follower after that, F follower, S silent, H busy and then silent, R refused port. Three go silent
+     * later, and each step before that takes 10,000 ms: T after the TLS handshake, U after the upgrade, E in the middle of
+     * its error response to the upgrade.
      */
     @Test
     public void testLookupShareOfTheLeaderInEveryOrder() throws Exception {
-        Object[][] rows = {
-                // the order, how many of the 60,000 ms the leader gets: with 100 ms less its answer still counts
-                {"L", 60_000L},
-                {"BL", 30_000L},
-                {"SL", 30_000L},
-                {"BBL", 30_000L},
-                {"BLB", 30_000L},
-                {"BLF", 30_000L},
-                {"BLS", 30_000L},
-                {"LBB", 20_000L},
-                {"BFL", 30_000L},
-                {"FBL", 30_000L},
-                {"SBL", 20_000L},
-                {"BSL", 15_000L},
-                {"BBBBL", 30_000L},
-                {"BBLBB", 20_000L},
+        assertLeaderShares(new Object[][]{
+                // the order, no time for the TLS handshake of the leader, how many of the 60,000 ms it gets for the upgrade
+                {"L", 0L, 60_000L},
+                {"BL", 0L, 30_000L},
+                {"SL", 0L, 30_000L},
+                {"BBL", 0L, 30_000L},
+                {"BLB", 0L, 30_000L},
+                {"BLF", 0L, 30_000L},
+                {"BLS", 0L, 30_000L},
+                {"LBB", 0L, 20_000L},
+                {"BFL", 0L, 30_000L},
+                {"FBL", 0L, 30_000L},
+                {"SBL", 0L, 20_000L},
+                {"BSL", 0L, 15_000L},
+                {"BBBBL", 0L, 30_000L},
+                {"BBLBB", 0L, 20_000L},
                 // The leader is asked again after the last coordinator.
-                {"Q", 60_000L},
-                {"QF", 60_000L},
-                {"QS", 30_000L},
-                {"QFS", 30_000L},
-                {"QSS", 15_000L},
-                {"QB", 48_000L},
-                {"BQ", 48_000L},
-                {"QBB", 48_000L},
-                {"SQB", 32_000L},
-                {"QBS", 24_000L},
-                {"BQS", 24_000L},
-                {"QBBBS", 24_000L},
+                {"Q", 0L, 60_000L},
+                {"QF", 0L, 60_000L},
+                {"QS", 0L, 30_000L},
+                {"QFS", 0L, 30_000L},
+                {"QSS", 0L, 15_000L},
+                {"QB", 0L, 48_000L},
+                {"BQ", 0L, 48_000L},
+                {"QBB", 0L, 48_000L},
+                {"SQB", 0L, 32_000L},
+                {"QBS", 0L, 24_000L},
+                {"BQS", 0L, 24_000L},
+                {"QBBBS", 0L, 24_000L},
+                // A coordinator that goes silent after a sign of life costs a new share of the time that is left then.
+                {"TL", 0L, 25_000L},
+                {"UL", 0L, 20_000L},
+                {"EL", 0L, 25_000L},
+                {"BTL", 0L, 12_500L},
+                {"QT", 0L, 25_000L},
+                {"QU", 0L, 20_000L},
+                {"QTT", 0L, 7_500L},
                 // A busy coordinator that goes silent does not keep the others from another chance.
-                {"HQ", 9_600L},
-                {"HQS", 4_800L},
-        };
-        // The lookups spend most of their time waiting for a follower to close and in the pauses before they ask again.
-        final ExecutorService pool = Executors.newFixedThreadPool(8);
-        try {
-            final List<Future<ManagedDiscoveryClient.LookupResult>> results = new ArrayList<>();
-            for (Object[] row : rows) {
-                final String order = (String) row[0];
-                final long share = (Long) row[1];
-                results.add(pool.submit(() -> lookupInOrder(order, share - 100L)));
-                results.add(pool.submit(() -> lookupInOrder(order, share)));
-            }
-            for (int i = 0; i < rows.length; i++) {
-                ManagedDiscoveryClient.LookupResult inTime = results.get(2 * i).get(60, TimeUnit.SECONDS);
-                Assert.assertTrue(rows[i][0] + " in time: " + inTime, inTime.isActive());
-                ManagedDiscoveryClient.LookupResult late = results.get(2 * i + 1).get(60, TimeUnit.SECONDS);
-                Assert.assertTrue(rows[i][0] + " too late: " + late, late.isUnavailable());
-            }
-        } finally {
-            pool.shutdownNow();
-        }
+                {"HQ", 0L, 9_600L},
+                {"HQS", 0L, 4_800L},
+        });
     }
 
     @Test
@@ -3477,6 +3498,37 @@ public class CoordinatorDiscoveryClientMtlsTest {
         }
     }
 
+    /**
+     * Its time does not start anew at a sign of life, unlike the share of a lookup.
+     */
+    @Test
+    public void testWatchLimitCoversTheWholeAttach() throws Exception {
+        // The attach delay and the time that each coordinator gets.
+        for (long[] row : new long[][]{{0L, 10_000L}, {1L, 2_000L}}) {
+            for (long early = 1L; early >= 0L; early--) {
+                final ManualClock clock = new ManualClock();
+                final CountDownLatch thirdConnection = new CountDownLatch(3);
+                final long snapshotMillis = row[1] / 2L - early;
+                final SSLContext context = new ScriptedSslContext((tcp, host, port, autoClose) -> {
+                    thirdConnection.countDown();
+                    return new SlowSslSocket((SSLSocket) clientMtlsContext.getSocketFactory().createSocket(tcp, host, port, autoClose),
+                            clock, row[1] / 4L, row[1] / 4L, snapshotMillis);
+                });
+                RecordingWatchListener listener = new RecordingWatchListener();
+                try (MockDiscoveryServer coordinator = new MockDiscoveryServer(serverMtlsContext, true, new RecordingHandler());
+                     CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(context, coordinator.address()), clock);
+                     ManagedDiscoveryClient.WatchHandle ignored = client.watch(null, listener, row[0])) {
+                    if (early > 0L) {
+                        Assert.assertEquals("5 ACTIVE wss://127.0.0.1:9443", listener.events.poll(10, TimeUnit.SECONDS));
+                    } else {
+                        Assert.assertTrue(thirdConnection.await(10, TimeUnit.SECONDS));
+                        Assert.assertEquals("limit " + row[1], 0, listener.events.size());
+                    }
+                }
+            }
+        }
+    }
+
     @Test
     public void testWatchMovesOnToTheNextCoordinator() throws Exception {
         RecordingWatchListener listener = new RecordingWatchListener();
@@ -4426,6 +4478,36 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     /**
+     * @param rows the arguments of {@link #lookupInOrder}. The leader is in time when its last step takes 1 ms less, and
+     *             too late when it takes all of it.
+     */
+    private static void assertLeaderShares(Object[][] rows) throws Exception {
+        // The lookups spend most of their time waiting for a follower to close and in the pauses before they ask again.
+        final ExecutorService pool = Executors.newFixedThreadPool(8);
+        try {
+            final List<Future<ManagedDiscoveryClient.LookupResult>> results = new ArrayList<>();
+            for (Object[] row : rows) {
+                for (long early = 1L; early >= 0L; early--) {
+                    final long[] stepMillis = new long[row.length - 1];
+                    for (int i = 0; i < stepMillis.length; i++) {
+                        stepMillis[i] = (Long) row[i + 1];
+                    }
+                    stepMillis[stepMillis.length - 1] -= early;
+                    results.add(pool.submit(() -> lookupInOrder((String) row[0], stepMillis)));
+                }
+            }
+            for (int i = 0; i < rows.length; i++) {
+                ManagedDiscoveryClient.LookupResult inTime = results.get(2 * i).get(60, TimeUnit.SECONDS);
+                Assert.assertTrue(Arrays.toString(rows[i]) + " in time: " + inTime, inTime.isActive());
+                ManagedDiscoveryClient.LookupResult late = results.get(2 * i + 1).get(60, TimeUnit.SECONDS);
+                Assert.assertTrue(Arrays.toString(rows[i]) + " too late: " + late, late.isUnavailable());
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /**
      * Runs a lookup against {@code server} alone. {@code {}} in {@code expectedMessage} stands for its address.
      */
     private static void assertLookupFails(
@@ -4609,27 +4691,38 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     /**
-     * One lookup of 60 s on a manual clock. Only silent coordinators, which use up their share, and the leader take time.
+     * One lookup of 60 s on a manual clock. Only the leader and the coordinators that go silent take time.
      *
-     * @param order see {@link #testLookupShareOfTheLeaderInEveryOrder()}
+     * @param order        see {@link #testLookupShareOfTheLeaderInEveryOrder()}
+     * @param leaderMillis see {@link SlowSslSocket}; with more than three steps a ping and a pong precede the reply
      */
-    private static ManagedDiscoveryClient.LookupResult lookupInOrder(String order, long leaderMillis) throws Exception {
+    private static ManagedDiscoveryClient.LookupResult lookupInOrder(String order, long... leaderMillis) throws Exception {
         final String busy = httpStatus(429);
         final String follower = unavailableReply("authority_unavailable");
         final String leader = lookupReplyJson("$ID", "active", cursor(1L, 5L), bindingFor(NODE_A, 1L, 1L, 9443), "none");
         final ManualClock clock = new ManualClock();
-        // How often a coordinator answers before it goes silent.
-        final Map<Integer, Integer> answersLeft = new HashMap<>();
+        final Map<Integer, Integer> asks = new HashMap<>();
+        final Map<Integer, Character> kinds = new HashMap<>();
         final SSLContext context = new ScriptedSslContext((tcp, host, port, autoClose) -> {
-            if (answersLeft.merge(port, -1, Integer::sum) >= 0) {
-                return clientMtlsContext.getSocketFactory().createSocket(tcp, host, port, autoClose);
+            SSLSocket socket = (SSLSocket) clientMtlsContext.getSocketFactory().createSocket(tcp, host, port, autoClose);
+            final int ask = asks.merge(port, 1, Integer::sum);
+            switch (kinds.get(port)) {
+                case 'E':
+                case 'U':
+                    return new SlowSslSocket(socket, clock, 10_000L, 10_000L, Long.MAX_VALUE);
+                case 'H':
+                    return ask == 1 ? socket : new SlowSslSocket(socket, clock, Long.MAX_VALUE);
+                case 'L':
+                    return new SlowSslSocket(socket, clock, leaderMillis);
+                case 'Q':
+                    return ask == 1 ? socket : new SlowSslSocket(socket, clock, leaderMillis);
+                case 'S':
+                    return new SlowSslSocket(socket, clock, Long.MAX_VALUE);
+                case 'T':
+                    return new SlowSslSocket(socket, clock, 10_000L, Long.MAX_VALUE);
+                default:
+                    return socket;
             }
-            return new FailingSslSocket(tcp, new SocketTimeoutException("Read timed out")) {
-                @Override
-                public void setSoTimeout(int timeout) {
-                    clock.advance(timeout, TimeUnit.MILLISECONDS);
-                }
-            };
         });
         final List<Closeable> coordinators = new ArrayList<>();
         final String[] addresses = new String[order.length()];
@@ -4644,25 +4737,26 @@ public class CoordinatorDiscoveryClientMtlsTest {
                     ListeningPort silent = new ListeningPort();
                     coordinators.add(silent);
                     addresses[i] = silent.address();
-                    answersLeft.put(silent.port(), 0);
+                    kinds.put(silent.port(), kind);
                 } else {
-                    final int leaderAsk = kind == 'L' ? 1 : kind == 'Q' ? 2 : Integer.MAX_VALUE;
                     final String[] answers = kind == 'L' ? new String[]{leader}
                             : kind == 'Q' ? new String[]{busy, leader}
-                            : kind == 'F' ? new String[]{follower}
-                            : new String[]{busy, busy, follower};
+                            : kind == 'B' || kind == 'H' ? new String[]{busy, busy, follower}
+                            : kind == 'E' ? new String[]{"HTTP/1.1 503 X\r\nContent-Length: 5\r\n\r\n"}
+                            : new String[]{follower};
                     ScriptedCoordinator coordinator = new ScriptedCoordinator(serverMtlsContext, answers) {
                         @Override
-                        protected void writeRawUpgradeResponse(OutputStream out, String accept) throws IOException {
-                            if (super.asks.get() + 1 >= leaderAsk) {
-                                clock.advance(leaderMillis, TimeUnit.MILLISECONDS);
+                        protected void handle(ServerSession session) throws IOException {
+                            if (leaderMillis.length > 3) {
+                                session.sendPing(new byte[0]);
+                                session.sendFrame(0xA, new byte[0]);
                             }
-                            super.writeRawUpgradeResponse(out, accept);
+                            super.handle(session);
                         }
                     };
                     coordinators.add(coordinator);
                     addresses[i] = coordinator.address();
-                    answersLeft.put(coordinator.port(), kind == 'H' ? 1 : Integer.MAX_VALUE);
+                    kinds.put(coordinator.port(), kind);
                 }
             }
             try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(context, addresses), clock)) {
@@ -5646,6 +5740,76 @@ public class CoordinatorDiscoveryClientMtlsTest {
         @Override
         public String[] getSupportedCipherSuites() {
             return new String[0];
+        }
+    }
+
+    /**
+     * Each step takes {@code stepMillis} on {@code clock} before {@code socket} does it for real: first the TLS handshake,
+     * then one read after the other. A step that takes at least the socket timeout uses it up and times out. Further reads
+     * take no time. The server must send what one read returns in one write.
+     */
+    private static final class SlowSslSocket extends FailingSslSocket {
+        private final ManualClock clock;
+        private final SSLSocket socket;
+        private final long[] stepMillis;
+        private int soTimeout;
+        private int step;
+
+        private SlowSslSocket(SSLSocket socket, ManualClock clock, long... stepMillis) {
+            super(socket, new SocketTimeoutException("Read timed out"));
+            this.socket = socket;
+            this.clock = clock;
+            this.stepMillis = stepMillis.clone();
+        }
+
+        @Override
+        public InputStream getInputStream() throws IOException {
+            final InputStream in = socket.getInputStream();
+            return new InputStream() {
+                @Override
+                public int read() {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public int read(byte[] dst, int off, int len) throws IOException {
+                    takeTime();
+                    return in.read(dst, off, len);
+                }
+            };
+        }
+
+        @Override
+        public OutputStream getOutputStream() throws IOException {
+            return socket.getOutputStream();
+        }
+
+        @Override
+        public SSLSession getSession() {
+            return socket.getSession();
+        }
+
+        @Override
+        public void setSoTimeout(int timeout) {
+            soTimeout = timeout;
+        }
+
+        @Override
+        public void startHandshake() throws IOException {
+            takeTime();
+            socket.startHandshake();
+        }
+
+        private void takeTime() throws IOException {
+            if (step == stepMillis.length) {
+                return;
+            }
+            if (stepMillis[step] >= soTimeout) {
+                clock.advance(soTimeout, TimeUnit.MILLISECONDS);
+                stepMillis[step] -= soTimeout;
+                throw new SocketTimeoutException("Read timed out");
+            }
+            clock.advance(stepMillis[step++], TimeUnit.MILLISECONDS);
         }
     }
 
