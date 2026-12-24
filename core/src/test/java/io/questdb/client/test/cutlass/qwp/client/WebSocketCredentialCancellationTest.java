@@ -252,7 +252,7 @@ public class WebSocketCredentialCancellationTest {
                         try {
                             Assert.assertTrue("the orphan drainer must reach its initial credential pull",
                                     drainerPullStarted.await(30, TimeUnit.SECONDS));
-                            awaitBlockedInGetToken("qdb-orphan-drainer");
+                            awaitBlockedOnTheRefreshLock("qdb-orphan-drainer");
 
                             long startNanos = System.nanoTime();
                             sender.close();
@@ -282,19 +282,19 @@ public class WebSocketCredentialCancellationTest {
     }
 
     /**
-     * Waits until the thread sits in a wait inside {@link OidcDeviceAuth#getToken()}. A pull that fails at once
-     * never gets there: its thread waits in the retry backoff instead.
+     * Waits until the thread polls for the refresh lock of the token store. A pull that fails at once never gets there.
+     * Any other wait in the pull is no proof: reading the store waits for a moment too.
      */
-    private static void awaitBlockedInGetToken(String threadName) throws Exception {
+    private static void awaitBlockedOnTheRefreshLock(String threadName) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         while (System.nanoTime() < deadline) {
             for (Map.Entry<Thread, StackTraceElement[]> thread : Thread.getAllStackTraces().entrySet()) {
-                Thread.State state = thread.getKey().getState();
-                if (threadName.equals(thread.getKey().getName())
-                        && (state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING)) {
-                    for (StackTraceElement frame : thread.getValue()) {
-                        if (OidcDeviceAuth.class.getName().equals(frame.getClassName())
-                                && "getToken".equals(frame.getMethodName())) {
+                if (threadName.equals(thread.getKey().getName()) && thread.getKey().getState() == Thread.State.TIMED_WAITING) {
+                    StackTraceElement[] frames = thread.getValue();
+                    for (int i = 1; i < frames.length; i++) {
+                        if (FileTokenStore.class.getName().equals(frames[i].getClassName())
+                                && "inLock".equals(frames[i].getMethodName())
+                                && "acquireLock".equals(frames[i - 1].getMethodName())) {
                             return;
                         }
                     }
@@ -302,7 +302,7 @@ public class WebSocketCredentialCancellationTest {
             }
             Thread.sleep(5L);
         }
-        throw new AssertionError(threadName + " never blocked in OidcDeviceAuth.getToken()");
+        throw new AssertionError(threadName + " never waited for the refresh lock");
     }
 
     private static OidcDeviceAuth authFor(MockOidcServer idp, FileTokenStore store) {

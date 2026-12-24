@@ -1029,7 +1029,7 @@ public class QwpManagedSenderTest {
                                 bindingAt(NODE_A, 1L, "wss://127.0.0.1:" + silent.getLocalPort()), cursorAt(10L))));
                 try (QwpWebSocketSender managed = QwpWebSocketSender.createManagedForTesting(discovery, 5_000L);
                      QwpWebSocketSender fixed = QwpWebSocketSender.createForTesting("127.0.0.1", silent.getLocalPort())) {
-                    for (ConnectStepNetworkFacade.Step step : ConnectStepNetworkFacade.Step.values()) {
+                    for (ConnectStepNetworkFacade.Step step : ConnectStepNetworkFacade.UNCONNECTED_STEPS) {
                         for (int i = 0; i < 4; i++) {
                             final QwpWebSocketSender sender = i % 2 == 0 ? managed : fixed;
                             final boolean isBackground = i < 2;
@@ -1104,7 +1104,7 @@ public class QwpManagedSenderTest {
     public void testWithdrawalBeforeTheConnectionExistsEndsTheConnect() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (ServerSocket silent = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
-                for (ConnectStepNetworkFacade.Step step : ConnectStepNetworkFacade.Step.values()) {
+                for (ConnectStepNetworkFacade.Step step : ConnectStepNetworkFacade.UNCONNECTED_STEPS) {
                     final StubDiscoveryClient discovery = new StubDiscoveryClient(new AtomicReference<ManagedDiscoveryClient.LookupResult>(
                             ManagedDiscoveryClient.LookupResult.active(
                                     bindingAt(NODE_A, 1L, "wss://127.0.0.1:" + silent.getLocalPort()), cursorAt(10L))));

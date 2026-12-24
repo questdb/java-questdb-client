@@ -730,7 +730,7 @@ public class SocketTrafficShutdownTest {
         TestUtils.assertMemoryLeak(() -> {
             try (ServerSocket listener = new ServerSocket()) {
                 listener.bind(new InetSocketAddress("127.0.0.1", 0));
-                for (ConnectStepNetworkFacade.Step step : ConnectStepNetworkFacade.Step.values()) {
+                for (ConnectStepNetworkFacade.Step step : ConnectStepNetworkFacade.UNCONNECTED_STEPS) {
                     for (int i = 0; i < 4; i++) {
                         final boolean isTls = i % 2 == 1;
                         final int connectTimeoutMillis = i < 2 ? 0 : 5_000;
@@ -827,16 +827,27 @@ public class SocketTrafficShutdownTest {
         TestUtils.assertMemoryLeak(() -> {
             try (ServerSocket silent = new ServerSocket()) {
                 silent.bind(new InetSocketAddress("127.0.0.1", 0));
-                for (String failure : new String[]{
-                        "could not resolve host", "could not connect", "could not start TLS session", "timed out"
-                }) {
-                    final ConnectStepNetworkFacade nf = new ConnectStepNetworkFacade(
-                            failure.equals("could not resolve host") ? ConnectStepNetworkFacade.Step.LOOKUP : ConnectStepNetworkFacade.Step.CONNECT);
-                    final boolean isTls = failure.equals("could not start TLS session") || failure.equals("timed out");
+                final Object[][] rows = {
+                        // the failure, and the step at which closeTraffic() comes
+                        {"could not resolve host", ConnectStepNetworkFacade.Step.LOOKUP},
+                        {"could not connect", ConnectStepNetworkFacade.Step.CONNECT},
+                        {"could not configure non-blocking", ConnectStepNetworkFacade.Step.NON_BLOCKING},
+                        {"could not start TLS session", ConnectStepNetworkFacade.Step.SEND},
+                        // closeTraffic() fails here, so the handshake waits for the silent server.
+                        {"timed out", ConnectStepNetworkFacade.Step.SEND},
+                };
+                for (Object[] row : rows) {
+                    final String failure = (String) row[0];
+                    final ConnectStepNetworkFacade nf = new ConnectStepNetworkFacade((ConnectStepNetworkFacade.Step) row[1]);
+                    nf.isLookupFailing = failure.equals("could not resolve host");
+                    nf.isNonBlockingFailing = failure.equals("could not configure non-blocking");
+                    nf.isShutdownFailing = failure.equals("timed out");
+                    final boolean isTls = row[1] == ConnectStepNetworkFacade.Step.SEND;
                     try (WebSocketClient client = WebSocketClientFactory.newInstance(
                             nf.newConfiguration(),
                             isTls ? JavaTlsClientSocketFactory.INSECURE_NO_VALIDATION : PlainSocketFactory.INSTANCE)) {
-                        final Runnable stop = () -> {
+                        client.setConnectTimeout(nf.isShutdownFailing ? 200 : 10_000);
+                        nf.hook = () -> {
                             try {
                                 client.closeTraffic();
                                 Assert.assertFalse(failure, nf.isShutdownFailing);
@@ -844,16 +855,7 @@ public class SocketTrafficShutdownTest {
                                 Assert.assertTrue(failure, nf.isShutdownFailing);
                             }
                         };
-                        if (isTls) {
-                            nf.sendHook = stop;
-                            // Without the shutdown the handshake waits for the silent server.
-                            nf.isShutdownFailing = failure.equals("timed out");
-                            client.setConnectTimeout(nf.isShutdownFailing ? 200 : 10_000);
-                        } else {
-                            nf.hook = stop;
-                            nf.isLookupFailing = failure.equals("could not resolve host");
-                        }
-                        final int port = isTls ? silent.getLocalPort() : 1;
+                        final int port = failure.equals("could not connect") ? 1 : silent.getLocalPort();
                         try {
                             client.connect("127.0.0.1", port);
                             Assert.fail(failure + ": connect() must fail");
@@ -865,8 +867,6 @@ public class SocketTrafficShutdownTest {
                         Assert.assertEquals(failure, 0, nf.openSockets.get());
 
                         nf.hook = null;
-                        nf.sendHook = null;
-                        nf.isLookupFailing = false;
                         assertTrafficClosed(failure, client, port);
                     }
                 }

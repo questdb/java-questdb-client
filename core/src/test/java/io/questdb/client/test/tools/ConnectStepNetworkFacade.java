@@ -32,11 +32,15 @@ import io.questdb.client.network.NetworkFacadeImpl;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * The real network with a hook at one step of a TCP connect. The hook runs on
+ * The real network with a hook at one step of a connect. The hook runs on
  * the connecting thread, right before the client learns that the step is done.
  * Counts the steps and what they acquire.
  */
 public final class ConnectStepNetworkFacade extends NetworkFacadeImpl {
+    /**
+     * The steps at which the client has no connection yet that a shutdown could break.
+     */
+    public static final Step[] UNCONNECTED_STEPS = {Step.SOCKET, Step.LOOKUP, Step.CONNECT};
     public final AtomicInteger connects = new AtomicInteger();
     public final AtomicInteger lookups = new AtomicInteger();
     public final AtomicInteger openAddrInfos = new AtomicInteger();
@@ -47,11 +51,8 @@ public final class ConnectStepNetworkFacade extends NetworkFacadeImpl {
     private final Step step;
     public volatile Runnable hook;
     public volatile boolean isLookupFailing;
+    public volatile boolean isNonBlockingFailing;
     public volatile boolean isShutdownFailing;
-    /**
-     * Runs after each send.
-     */
-    public volatile Runnable sendHook;
 
     public ConnectStepNetworkFacade(Step step) {
         this.step = step;
@@ -61,6 +62,13 @@ public final class ConnectStepNetworkFacade extends NetworkFacadeImpl {
     public int close(int fd) {
         openSockets.decrementAndGet();
         return super.close(fd);
+    }
+
+    @Override
+    public int configureNonBlocking(int fd) {
+        int result = isNonBlockingFailing ? -1 : super.configureNonBlocking(fd);
+        runHookAt(Step.NON_BLOCKING);
+        return result;
     }
 
     @Override
@@ -109,10 +117,7 @@ public final class ConnectStepNetworkFacade extends NetworkFacadeImpl {
     public int sendRaw(int fd, long buffer, int bufferLen) {
         sends.incrementAndGet();
         int result = super.sendRaw(fd, buffer, bufferLen);
-        Runnable hook = this.sendHook;
-        if (hook != null) {
-            hook.run();
-        }
+        runHookAt(Step.SEND);
         return result;
     }
 
@@ -139,6 +144,6 @@ public final class ConnectStepNetworkFacade extends NetworkFacadeImpl {
     }
 
     public enum Step {
-        SOCKET, LOOKUP, CONNECT
+        SOCKET, LOOKUP, CONNECT, NON_BLOCKING, SEND
     }
 }
