@@ -24,12 +24,15 @@
 
 package io.questdb.client.network;
 
+import io.questdb.client.std.MemoryTag;
+import io.questdb.client.std.Unsafe;
 import org.slf4j.Logger;
 
 public class PlainSocket implements Socket {
     private final Logger log;
     private final NetworkFacade nf;
     private volatile int fd = -1;
+    private long probeBuf;
 
     public PlainSocket(NetworkFacade nf, Logger log) {
         this.nf = nf;
@@ -38,9 +41,15 @@ public class PlainSocket implements Socket {
 
     @Override
     public synchronized void close() {
-        if (fd != -1) {
-            nf.close(fd, log);
-            fd = -1;
+        try {
+            if (fd != -1) {
+                nf.close(fd, log);
+                fd = -1;
+            }
+        } finally {
+            if (probeBuf != 0) {
+                probeBuf = Unsafe.free(probeBuf, 1, MemoryTag.NATIVE_DEFAULT);
+            }
         }
     }
 
@@ -61,6 +70,17 @@ public class PlainSocket implements Socket {
     @Override
     public boolean isClosed() {
         return fd == -1;
+    }
+
+    @Override
+    public synchronized boolean isPeerClosed() {
+        if (fd == -1) {
+            return true;
+        }
+        if (probeBuf == 0) {
+            probeBuf = Unsafe.malloc(1, MemoryTag.NATIVE_DEFAULT);
+        }
+        return nf.testConnection(fd, probeBuf, 1);
     }
 
     @Override

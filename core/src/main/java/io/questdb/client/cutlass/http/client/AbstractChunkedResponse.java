@@ -43,6 +43,7 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
     private static final int STATE_CHUNK_DATA = 1;
     private static final int STATE_CHUNK_DATA_END = 2;
     private static final int STATE_CHUNK_SIZE = 0;
+    private static final int STATE_DONE = 3;
     private final long bufHi;
     private final long bufLo;
     private final DirectUtf8String chunkSize = new DirectUtf8String();
@@ -66,6 +67,9 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
     public AbstractChunkedResponse(long bufLo, long bufHi, int defaultTimeout) {
         this.bufLo = bufLo;
         this.bufHi = bufHi;
+        this.dataLo = bufLo;
+        this.dataHi = bufLo;
+        this.dataAddr = bufLo;
         this.defaultTimeout = defaultTimeout;
     }
 
@@ -78,6 +82,7 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
     public void begin(long lo, long hi) {
         this.dataLo = lo;
         this.dataHi = hi;
+        this.dataAddr = lo;
         this.state = STATE_CHUNK_SIZE;
         this.receive = hi == lo;
         size = 0;
@@ -97,6 +102,9 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
 
     @Override
     public Fragment recv(int timeout) {
+        if (state == STATE_DONE) {
+            return null;
+        }
         // A positive timeout bounds the whole call, not each socket read. This loop re-reads while a
         // chunk-size line (or the chunk-data-end CRLF) is incomplete, so without one shared deadline a server
         // dribbling those bytes - one per timeout window - would run a single recv() for (line length) x
@@ -115,11 +123,14 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
             if (bounded) {
                 callTimeout = timeout - (int) ((System.nanoTime() - startNanos) / 1_000_000L);
                 if (callTimeout <= 0) {
-                    throw new HttpClientException("timed out reading the chunked response body");
+                    throw new HttpClientException("timed out reading the chunked response body").flagAsTimeout();
                 }
             }
             if (receive || dataLo == dataHi) {
                 compactBuffer();
+                if (dataHi == bufHi) {
+                    throw new HttpClientException("malformed chunk size");
+                }
                 dataHi += recvOrDie(dataHi, bufHi, callTimeout);
             }
             long p; // moving data pointer for scanning buffer
@@ -226,14 +237,16 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
                     // we have to have two bytes here
                     if (dataLo < dataHi && (dataHi - dataLo) >= CRLF_LEN) {
                         if (getByte(dataLo) == '\r' && getByte(dataLo + 1) == '\n') {
-                            state = STATE_CHUNK_SIZE;
                             dataLo += CRLF_LEN;
                             receive = false;
                             // we had to consume the tail CRLF after the last chunk
                             // not to leave garbage in the recv buffer
                             if (size == 0) {
+                                state = STATE_DONE;
+                                onResponseComplete(dataLo < dataHi);
                                 return null;
                             }
+                            state = STATE_CHUNK_SIZE;
                             break;
                         } else {
                             throw new HttpClientException("malformed chunk");
@@ -288,6 +301,9 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
             i++;
         }
         return n - i > MAX_CHUNK_SIZE_HEX_DIGITS;
+    }
+
+    protected void onResponseComplete(boolean hasTrailingBytes) {
     }
 
     /**
