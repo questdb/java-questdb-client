@@ -828,20 +828,20 @@ public class SocketTrafficShutdownTest {
             try (ServerSocket silent = new ServerSocket()) {
                 silent.bind(new InetSocketAddress("127.0.0.1", 0));
                 final Object[][] rows = {
-                        // the failure, and the step at which closeTraffic() comes
-                        {"could not resolve host", ConnectStepNetworkFacade.Step.LOOKUP},
-                        {"could not connect", ConnectStepNetworkFacade.Step.CONNECT},
-                        {"could not configure non-blocking", ConnectStepNetworkFacade.Step.NON_BLOCKING},
-                        {"could not start TLS session", ConnectStepNetworkFacade.Step.SEND},
-                        // closeTraffic() fails here, so the handshake waits for the silent server.
-                        {"timed out", ConnectStepNetworkFacade.Step.SEND},
+                        // the failure, the step at which closeTraffic() comes, and whether its shutdown fails
+                        {"could not resolve host", ConnectStepNetworkFacade.Step.LOOKUP, false},
+                        {"could not connect", ConnectStepNetworkFacade.Step.CONNECT, false},
+                        {"could not configure non-blocking", ConnectStepNetworkFacade.Step.NON_BLOCKING, false},
+                        {"could not start TLS session", ConnectStepNetworkFacade.Step.SEND, false},
+                        // The handshake waits for the silent server. The Windows client looks for the stop before each wait.
+                        {Os.type == Os.WINDOWS ? "socket traffic closed" : "timed out", ConnectStepNetworkFacade.Step.SEND, true},
                 };
                 for (Object[] row : rows) {
                     final String failure = (String) row[0];
                     final ConnectStepNetworkFacade nf = new ConnectStepNetworkFacade((ConnectStepNetworkFacade.Step) row[1]);
                     nf.isLookupFailing = failure.equals("could not resolve host");
                     nf.isNonBlockingFailing = failure.equals("could not configure non-blocking");
-                    nf.isShutdownFailing = failure.equals("timed out");
+                    nf.isShutdownFailing = (boolean) row[2];
                     final boolean isTls = row[1] == ConnectStepNetworkFacade.Step.SEND;
                     try (WebSocketClient client = WebSocketClientFactory.newInstance(
                             nf.newConfiguration(),

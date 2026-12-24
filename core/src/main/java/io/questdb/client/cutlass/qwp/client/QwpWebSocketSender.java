@@ -2150,7 +2150,7 @@ public class QwpWebSocketSender implements Sender {
         if (!closed) {
             closed = true;
             // Interrupt-neutral for the duration, the same shape QwpQueryClient.close() and
-            // FileTokenStore.load()/save() use. PoolHousekeeper.stop() interrupts a housekeeper blocked in
+            // FileTokenStore.clear() use. PoolHousekeeper.stop() interrupts a housekeeper blocked in
             // a pooled credential pull, while SenderPool's provider-free private driver may interrupt an
             // unexpected overrun in a direct recovery operation. The interrupted thread can then run
             // senderPool.reapIdle() or a startup-recovery step's finally, both of which close a delegate.

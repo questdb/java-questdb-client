@@ -127,10 +127,11 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * exit path. In the common case the round-2 in-flight connect cancellation
      * (see {@link ConnectCancellation}) makes the I/O thread unwind and count
      * the latch down within milliseconds, so this budget is never reached. It
-     * only fires in the pathological, astronomically-rare TOCTOU window where
-     * {@code cancel()}'s {@code closeTraffic()} lands between the client's last
-     * check and an untimed native connect: the shutdown then precedes the
-     * connect, which blocks the full OS SYN-retry (~60-130s).
+     * fires when the I/O thread sits in a wait that nothing breaks: a host name
+     * lookup, a token provider's request to an identity provider, or, very
+     * rarely, an untimed native connect that starts just after
+     * {@code cancel()}'s {@code closeTraffic()} and blocks for the full OS
+     * SYN-retry (~60-130s).
      * <p>
      * {@code 30_000} ms is comfortably UNDER the sidecar's 120 s shutdown
      * deadline (~4x headroom) yet ~1000x a healthy close's millisecond latch
@@ -1655,10 +1656,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                     // Bounded backstop: never wait forever. The round-2 in-flight
                     // connect cancellation makes the I/O thread unwind and count
                     // the latch down in milliseconds, so this await returns true
-                    // almost always. The timeout branch fires only in the
-                    // pathological uninterruptible-connect TOCTOU window (see
-                    // DEFAULT_CLOSE_SHUTDOWN_AWAIT_MILLIS) where the connect blocks
-                    // the full OS SYN-retry -- guaranteeing close() still returns
+                    // almost always. The timeout branch fires when that thread sits in
+                    // a wait that nothing breaks (see
+                    // DEFAULT_CLOSE_SHUTDOWN_AWAIT_MILLIS), guaranteeing close() still returns
                     // (bounded, comfortably under the sidecar's 120s deadline)
                     // rather than hanging on an untimed await.
                     if (!shutdownLatch.await(shutdownAwaitTimeoutMillis, TimeUnit.MILLISECONDS)) {

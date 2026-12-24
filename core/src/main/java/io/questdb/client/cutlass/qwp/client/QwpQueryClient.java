@@ -672,7 +672,7 @@ public class QwpQueryClient implements QuietCloseable {
         // afterwards with the flag still set.
         //
         // Clear it for the duration and restore it in the finally -- the interrupt-neutral shape
-        // FileTokenStore.load()/save() already use, and bounded by shutdownJoinMs. The timeout branch
+        // FileTokenStore.clear() already uses, and bounded by shutdownJoinMs. The timeout branch
         // below is unaffected: with the flag cleared the join really waits, so a genuinely stuck I/O
         // thread still takes the leak-rather-than-SIGSEGV path, and an interrupt delivered DURING the
         // wait still means "we could not join" and still returns.

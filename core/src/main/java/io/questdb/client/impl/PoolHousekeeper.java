@@ -97,7 +97,8 @@ final class PoolHousekeeper {
                 // recovery builds exist to eliminate.
                 //
                 // Interrupt and re-join. The waits this is aimed at are interruptible: acquireForGetToken
-                // polls a timed tryLock, and FileTokenStore's two lock waits abandon and re-assert the flag.
+                // polls a timed tryLock, and FileTokenStore.inLock()'s waits abandon and re-assert the flag. Its load()
+                // and save() keep waiting for the directory lock, bounded by the lock acquire budget.
                 // The pull then throws, the step's caller swallows it (recovery is best-effort), and the
                 // loop reaches its stop check and releases the flock on its own.
                 //
