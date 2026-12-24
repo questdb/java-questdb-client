@@ -59,6 +59,7 @@ public class ResponseTest {
                 rsp.recv(); // no-arg: delegates to recv(defaultTimeout=50)
                 Assert.fail("expected the no-arg recv to time out under a positive default timeout");
             } catch (HttpClientException e) {
+                Assert.assertTrue(e.isTimeout());
                 Assert.assertTrue(e.getMessage(), e.getMessage().contains("timed out"));
             }
         } finally {
@@ -100,8 +101,65 @@ public class ResponseTest {
                 rsp.recv(50);
                 Assert.fail("expected recv to time out when no application bytes arrive");
             } catch (HttpClientException e) {
+                Assert.assertTrue(e.isTimeout());
                 Assert.assertTrue(e.getMessage(), e.getMessage().contains("timed out"));
             }
+        } finally {
+            Unsafe.free(mem, memSize, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    @Test
+    public void testRecvClampsTrailingBytesAndNotifiesComplete() {
+        final long memSize = 64;
+        final long mem = Unsafe.malloc(memSize, MemoryTag.NATIVE_DEFAULT);
+        try {
+            final int[] completed = new int[1];
+            final boolean[] trailing = new boolean[1];
+            final AbstractResponse rsp = new AbstractResponse(mem, mem + memSize, -1) {
+                @Override
+                protected void onResponseComplete(boolean hasTrailingBytes) {
+                    completed[0]++;
+                    trailing[0] = hasTrailingBytes;
+                }
+
+                @Override
+                protected int recvOrDie(long bufLo, long bufHi, int timeout) {
+                    throw new AssertionError("unexpected recv");
+                }
+            };
+
+            final String payload = "helloEXTRA";
+            for (int i = 0; i < payload.length(); i++) {
+                Unsafe.getUnsafe().putByte(mem + i, (byte) payload.charAt(i));
+            }
+            rsp.begin(mem, mem + payload.length(), 5);
+            Assert.assertEquals(0, completed[0]);
+            Fragment f = rsp.recv(1_000);
+            Assert.assertNotNull(f);
+            StringSink sink = new StringSink();
+            for (long p = f.lo(); p < f.hi(); p++) {
+                sink.put((char) Unsafe.getUnsafe().getByte(p));
+            }
+            TestUtils.assertEquals("hello", sink);
+            Assert.assertEquals(1, completed[0]);
+            Assert.assertTrue(trailing[0]);
+            Assert.assertNull(rsp.recv(1_000));
+
+            // Zero-length response completes immediately on begin(), flagging any trailing bytes.
+            completed[0] = 0;
+            trailing[0] = false;
+            rsp.begin(mem, mem, 0);
+            Assert.assertEquals(1, completed[0]);
+            Assert.assertFalse(trailing[0]);
+            Assert.assertNull(rsp.recv(1_000));
+
+            completed[0] = 0;
+            trailing[0] = false;
+            rsp.begin(mem, mem + 3, 0);
+            Assert.assertEquals(1, completed[0]);
+            Assert.assertTrue(trailing[0]);
+            Assert.assertNull(rsp.recv(1_000));
         } finally {
             Unsafe.free(mem, memSize, MemoryTag.NATIVE_DEFAULT);
         }

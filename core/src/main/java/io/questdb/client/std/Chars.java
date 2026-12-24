@@ -80,6 +80,10 @@ public final class Chars {
         return equalsCharsIgnoreCase(l, r, ll);
     }
 
+    public static boolean equalsIgnoreCaseNc(@NotNull CharSequence l, @Nullable CharSequence r) {
+        return r != null && equalsIgnoreCase(l, r);
+    }
+
     public static boolean equalsLowerCaseAscii(@NotNull CharSequence l, @NotNull CharSequence r) {
         int ll = l.length();
         if (ll != r.length()) {

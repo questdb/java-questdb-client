@@ -200,9 +200,7 @@ public class ChunkedResponseTest {
             final AbstractChunkedResponse rsp = new AbstractChunkedResponse(mem, mem + memSize, 50) { // positive default
                 @Override
                 protected int recvOrDie(long bufLo, long bufHi, int timeout) {
-                    if (bufLo >= bufHi) {
-                        return 0; // buffer full of a CRLF-less chunk size: no forward progress
-                    }
+                    Os.sleep(5); // server dribbling one byte per 5ms
                     Unsafe.getUnsafe().putByte(bufLo, (byte) '0'); // a hex digit, never the terminating CR
                     return 1;
                 }
@@ -212,6 +210,7 @@ public class ChunkedResponseTest {
                 rsp.recv(); // no-arg: delegates to recv(defaultTimeout=50)
                 Assert.fail("expected the no-arg recv to time out on a dribbled, never-terminated chunk size");
             } catch (HttpClientException e) {
+                Assert.assertTrue(e.isTimeout());
                 Assert.assertTrue(e.getMessage(), e.getMessage().contains("timed out"));
             }
         } finally {
@@ -347,9 +346,7 @@ public class ChunkedResponseTest {
             final AbstractChunkedResponse rsp = new AbstractChunkedResponse(mem, mem + memSize, -1) {
                 @Override
                 protected int recvOrDie(long bufLo, long bufHi, int timeout) {
-                    if (bufLo >= bufHi) {
-                        return 0; // buffer full of a CRLF-less chunk size: no forward progress
-                    }
+                    Os.sleep(5); // server dribbling one byte per 5ms
                     Unsafe.getUnsafe().putByte(bufLo, (byte) '0'); // a hex digit, never the terminating CR
                     return 1;
                 }
@@ -359,11 +356,150 @@ public class ChunkedResponseTest {
                 rsp.recv(50);
                 Assert.fail("expected recv to time out on a dribbled, never-terminated chunk size");
             } catch (HttpClientException e) {
+                Assert.assertTrue(e.isTimeout());
                 Assert.assertTrue(e.getMessage(), e.getMessage().contains("timed out"));
             }
         } finally {
             Unsafe.free(mem, memSize, MemoryTag.NATIVE_DEFAULT);
         }
+    }
+
+    @Test(timeout = 30_000)
+    public void testOversizedChunkSizeLineIsRejected() {
+        final long memSize = 64;
+        final long mem = Unsafe.malloc(memSize, MemoryTag.NATIVE_DEFAULT);
+        try {
+            final AbstractChunkedResponse rsp = new AbstractChunkedResponse(mem, mem + memSize, -1) {
+                @Override
+                protected int recvOrDie(long bufLo, long bufHi, int timeout) {
+                    int n = (int) (bufHi - bufLo);
+                    Assert.assertTrue("recvOrDie must not be called with full buffer", n > 0);
+                    for (int i = 0; i < n; i++) {
+                        Unsafe.getUnsafe().putByte(bufLo + i, (byte) '1');
+                    }
+                    return n;
+                }
+            };
+            rsp.begin(mem, mem);
+            try {
+                rsp.recv();
+                Assert.fail("expected oversized chunk-size line to be rejected");
+            } catch (HttpClientException e) {
+                TestUtils.assertContains(e.getMessage(), "malformed chunk size");
+            }
+        } finally {
+            Unsafe.free(mem, memSize, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    @Test
+    public void testTrailingBytesAfterTerminalChunkNotifyComplete() {
+        final long memSize = 64;
+        final long mem = Unsafe.malloc(memSize, MemoryTag.NATIVE_DEFAULT);
+        try {
+            final int[] completed = new int[1];
+            final boolean[] trailing = new boolean[1];
+            final AbstractChunkedResponse rsp = new AbstractChunkedResponse(mem, mem + memSize, -1) {
+                @Override
+                protected void onResponseComplete(boolean hasTrailingBytes) {
+                    completed[0]++;
+                    trailing[0] = hasTrailingBytes;
+                }
+
+                @Override
+                protected int recvOrDie(long bufLo, long bufHi, int timeout) {
+                    throw new AssertionError("unexpected recv");
+                }
+            };
+
+            final String withTrailing = "2\r\nok\r\n0\r\n\r\nEXTRA";
+            for (int i = 0; i < withTrailing.length(); i++) {
+                Unsafe.getUnsafe().putByte(mem + i, (byte) withTrailing.charAt(i));
+            }
+            rsp.begin(mem, mem + withTrailing.length());
+            Fragment f = rsp.recv();
+            Assert.assertNotNull(f);
+            Assert.assertEquals(2, f.hi() - f.lo());
+            Assert.assertEquals(0, completed[0]);
+            Assert.assertNull(rsp.recv());
+            Assert.assertEquals(1, completed[0]);
+            Assert.assertTrue(trailing[0]);
+
+            completed[0] = 0;
+            trailing[0] = false;
+            final String clean = "2\r\nok\r\n0\r\n\r\n";
+            for (int i = 0; i < clean.length(); i++) {
+                Unsafe.getUnsafe().putByte(mem + i, (byte) clean.charAt(i));
+            }
+            rsp.begin(mem, mem + clean.length());
+            Assert.assertNotNull(rsp.recv());
+            Assert.assertNull(rsp.recv());
+            Assert.assertEquals(1, completed[0]);
+            Assert.assertFalse(trailing[0]);
+        } finally {
+            Unsafe.free(mem, memSize, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    @Test
+    public void testRecvAfterCompletionReturnsNullWithoutReadingAgain() {
+        final long memSize = 64;
+        final long mem = Unsafe.malloc(memSize, MemoryTag.NATIVE_DEFAULT);
+        try {
+            final int[] completed = new int[1];
+            final AbstractChunkedResponse rsp = new AbstractChunkedResponse(mem, mem + memSize, 1_000) {
+                @Override
+                protected void onResponseComplete(boolean hasTrailingBytes) {
+                    completed[0]++;
+                }
+
+                @Override
+                protected int recvOrDie(long bufLo, long bufHi, int timeout) {
+                    throw new AssertionError("recvOrDie must not be called after terminal chunk");
+                }
+            };
+
+            beginWith(rsp, mem, "2\r\nok\r\n0\r\n\r\n");
+            Fragment f = rsp.recv();
+            Assert.assertNotNull(f);
+            Assert.assertEquals(2, f.hi() - f.lo());
+            Assert.assertNull(rsp.recv());
+            Assert.assertNull(rsp.recv());
+            Assert.assertNull(rsp.recv(1_000));
+            Assert.assertEquals(1, completed[0]);
+
+            completed[0] = 0;
+            beginWith(rsp, mem, "2\r\nok\r\n0\r\n\r\nEXTRA");
+            Assert.assertNotNull(rsp.recv());
+            Assert.assertNull(rsp.recv());
+            Assert.assertNull(rsp.recv());
+            Assert.assertNull(rsp.recv(1_000));
+            Assert.assertEquals(1, completed[0]);
+
+            completed[0] = 0;
+            beginWith(rsp, mem, "0\r\n\r\n");
+            Assert.assertNull(rsp.recv());
+            Assert.assertNull(rsp.recv());
+            Assert.assertEquals(1, completed[0]);
+
+            completed[0] = 0;
+            beginWith(rsp, mem, "3\r\nabc\r\n0\r\n\r\n");
+            Fragment reused = rsp.recv();
+            Assert.assertNotNull(reused);
+            Assert.assertEquals(3, reused.hi() - reused.lo());
+            Assert.assertNull(rsp.recv());
+            Assert.assertNull(rsp.recv());
+            Assert.assertEquals(1, completed[0]);
+        } finally {
+            Unsafe.free(mem, memSize, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    private static void beginWith(AbstractChunkedResponse rsp, long mem, String wire) {
+        for (int i = 0; i < wire.length(); i++) {
+            Unsafe.getUnsafe().putByte(mem + i, (byte) wire.charAt(i));
+        }
+        rsp.begin(mem, mem + wire.length());
     }
 
     @Test

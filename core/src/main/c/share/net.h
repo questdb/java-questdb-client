@@ -18,6 +18,14 @@ extern "C" {
 
 /*
  * Class:     io_questdb_client_network_Net
+ * Method:    close0
+ * Signature: (I)I
+ */
+JNIEXPORT jint JNICALL Java_io_questdb_client_network_Net_close0
+        (JNIEnv *, jclass, jint);
+
+/*
+ * Class:     io_questdb_client_network_Net
  * Method:    configureNonBlocking
  * Signature: (I)I
  */

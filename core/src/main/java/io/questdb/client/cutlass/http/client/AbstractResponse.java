@@ -37,6 +37,8 @@ public abstract class AbstractResponse implements Response, Fragment {
     public AbstractResponse(long bufLo, long bufHi, int defaultTimeout) {
         this.bufLo = bufLo;
         this.bufHi = bufHi;
+        this.dataLo = bufLo;
+        this.dataHi = bufLo;
         this.defaultTimeout = defaultTimeout;
     }
 
@@ -46,6 +48,9 @@ public abstract class AbstractResponse implements Response, Fragment {
         this.contentLength = contentLength;
         this.bytesReceived = 0;
         this.receive = (lo == hi);
+        if (contentLength <= 0) {
+            onResponseComplete(hi > lo);
+        }
     }
 
     @Override
@@ -80,21 +85,32 @@ public abstract class AbstractResponse implements Response, Fragment {
                 if (bounded) {
                     callTimeout = timeout - (int) ((System.nanoTime() - startNanos) / 1_000_000L);
                     if (callTimeout <= 0) {
-                        throw new HttpClientException("timed out reading the response body");
+                        throw new HttpClientException("timed out reading the response body").flagAsTimeout();
                     }
                 }
                 len = recvOrDie(dataHi, bufHi, callTimeout);
             }
             dataHi += len;
         }
+        final long bodyBytesLeft = contentLength - bytesReceived;
+        final boolean hasTrailingBytes = dataHi - dataLo > bodyBytesLeft;
+        if (hasTrailingBytes) {
+            dataHi = dataLo + bodyBytesLeft;
+        }
         bytesReceived += dataHi - dataLo;
         receive = true;
+        if (bytesReceived >= contentLength) {
+            onResponseComplete(hasTrailingBytes);
+        }
         return this;
     }
 
     @Override
     public Fragment recv() {
         return recv(defaultTimeout);
+    }
+
+    protected void onResponseComplete(boolean hasTrailingBytes) {
     }
 
     protected abstract int recvOrDie(long bufLo, long bufHi, int timeout);

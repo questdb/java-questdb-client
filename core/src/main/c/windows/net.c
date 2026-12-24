@@ -230,6 +230,17 @@ JNIEXPORT jint JNICALL Java_io_questdb_client_network_Net_configureNonBlocking
     return res;
 }
 
+JNIEXPORT jint JNICALL Java_io_questdb_client_network_Net_close0
+        (JNIEnv *e, jclass cl, jint fd) {
+    // CloseHandle() would leave Winsock's state for the handle value behind, and
+    // Windows reuses handle values.
+    if (closesocket((SOCKET) fd) == SOCKET_ERROR) {
+        SaveLastError();
+        return -1;
+    }
+    return 0;
+}
+
 JNIEXPORT jint JNICALL Java_io_questdb_client_network_Net_shutdown
         (JNIEnv *e, jclass cl, jint fd) {
     // Unlike POSIX, a Winsock shutdown() does not unblock a recv() that is

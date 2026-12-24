@@ -67,7 +67,7 @@ public class WebSocketClientOsx extends WebSocketClient {
         // 1 = always one FD, we are a single threaded network client
         if (kqueue.register(1) != 0) {
             throw new HttpClientException("could not register with kqueue [op=").put(op)
-                    .put(", errno=").errno(nf.errno())
+                    .put(", errno=").put(nf.errno())
                     .put(']');
         }
         dieWaiting(kqueue.poll(timeout));
