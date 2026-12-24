@@ -2107,13 +2107,24 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 {"HQ", 9_600L},
                 {"HQS", 4_800L},
         };
-        for (Object[] row : rows) {
-            String order = (String) row[0];
-            long share = (Long) row[1];
-            ManagedDiscoveryClient.LookupResult inTime = lookupInOrder(order, share - 100L);
-            Assert.assertTrue(order + " in time: " + inTime, inTime.isActive());
-            ManagedDiscoveryClient.LookupResult late = lookupInOrder(order, share);
-            Assert.assertTrue(order + " too late: " + late, late.isUnavailable());
+        // The lookups spend most of their time waiting for a follower to close and in the pauses before they ask again.
+        final ExecutorService pool = Executors.newFixedThreadPool(8);
+        try {
+            final List<Future<ManagedDiscoveryClient.LookupResult>> results = new ArrayList<>();
+            for (Object[] row : rows) {
+                final String order = (String) row[0];
+                final long share = (Long) row[1];
+                results.add(pool.submit(() -> lookupInOrder(order, share - 100L)));
+                results.add(pool.submit(() -> lookupInOrder(order, share)));
+            }
+            for (int i = 0; i < rows.length; i++) {
+                ManagedDiscoveryClient.LookupResult inTime = results.get(2 * i).get(60, TimeUnit.SECONDS);
+                Assert.assertTrue(rows[i][0] + " in time: " + inTime, inTime.isActive());
+                ManagedDiscoveryClient.LookupResult late = results.get(2 * i + 1).get(60, TimeUnit.SECONDS);
+                Assert.assertTrue(rows[i][0] + " too late: " + late, late.isUnavailable());
+            }
+        } finally {
+            pool.shutdownNow();
         }
     }
 
