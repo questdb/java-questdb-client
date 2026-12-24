@@ -46,7 +46,12 @@ public final class ConnectStepNetworkFacade extends NetworkFacadeImpl {
     public final AtomicInteger sockets = new AtomicInteger();
     private final Step step;
     public volatile Runnable hook;
+    public volatile boolean isLookupFailing;
     public volatile boolean isShutdownFailing;
+    /**
+     * Runs after each send.
+     */
+    public volatile Runnable sendHook;
 
     public ConnectStepNetworkFacade(Step step) {
         this.step = step;
@@ -83,8 +88,10 @@ public final class ConnectStepNetworkFacade extends NetworkFacadeImpl {
     @Override
     public long getAddrInfo(CharSequence host, int port) {
         lookups.incrementAndGet();
-        openAddrInfos.incrementAndGet();
-        long addrInfo = super.getAddrInfo(host, port);
+        long addrInfo = isLookupFailing ? -1 : super.getAddrInfo(host, port);
+        if (addrInfo != -1) {
+            openAddrInfos.incrementAndGet();
+        }
         runHookAt(Step.LOOKUP);
         return addrInfo;
     }
@@ -101,7 +108,12 @@ public final class ConnectStepNetworkFacade extends NetworkFacadeImpl {
     @Override
     public int sendRaw(int fd, long buffer, int bufferLen) {
         sends.incrementAndGet();
-        return super.sendRaw(fd, buffer, bufferLen);
+        int result = super.sendRaw(fd, buffer, bufferLen);
+        Runnable hook = this.sendHook;
+        if (hook != null) {
+            hook.run();
+        }
+        return result;
     }
 
     @Override

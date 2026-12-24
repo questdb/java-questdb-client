@@ -742,13 +742,17 @@ public class SocketTrafficShutdownTest {
                             client.setConnectTimeout(connectTimeoutMillis);
                             nf.hook = client::closeTraffic;
                             assertTrafficClosed(message, client, listener.getLocalPort());
+                            Assert.assertEquals(message, 1, nf.sockets.get());
+                            Assert.assertEquals(message, step == ConnectStepNetworkFacade.Step.SOCKET ? 0 : 1, nf.lookups.get());
+                            Assert.assertEquals(message, step == ConnectStepNetworkFacade.Step.CONNECT ? 1 : 0, nf.connects.get());
+                            Assert.assertEquals(message, 0, nf.sends.get());
+                            Assert.assertEquals(message, 0, nf.openAddrInfos.get());
+                            // The client is still open here and must not need close() to give the socket back.
+                            Assert.assertEquals(message, 0, nf.openSockets.get());
+
+                            nf.hook = null;
+                            assertTrafficClosed(message + ", again", client, listener.getLocalPort());
                         }
-                        Assert.assertEquals(message, 1, nf.sockets.get());
-                        Assert.assertEquals(message, step == ConnectStepNetworkFacade.Step.SOCKET ? 0 : 1, nf.lookups.get());
-                        Assert.assertEquals(message, step == ConnectStepNetworkFacade.Step.CONNECT ? 1 : 0, nf.connects.get());
-                        Assert.assertEquals(message, 0, nf.sends.get());
-                        Assert.assertEquals(message, 0, nf.openAddrInfos.get());
-                        Assert.assertEquals(message, 0, nf.openSockets.get());
                     }
                 }
             }
@@ -811,6 +815,61 @@ public class SocketTrafficShutdownTest {
                 }
                 Assert.assertEquals(0, nf.openAddrInfos.get());
                 Assert.assertEquals(0, nf.openSockets.get());
+            }
+        });
+    }
+
+    /**
+     * A connect can fail for its own reason right after closeTraffic(). The client still remembers the call.
+     */
+    @Test(timeout = 30_000L)
+    public void testWebSocketClientCloseTrafficOutlastsAFailedConnect() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (ServerSocket silent = new ServerSocket()) {
+                silent.bind(new InetSocketAddress("127.0.0.1", 0));
+                for (String failure : new String[]{
+                        "could not resolve host", "could not connect", "could not start TLS session", "timed out"
+                }) {
+                    final ConnectStepNetworkFacade nf = new ConnectStepNetworkFacade(
+                            failure.equals("could not resolve host") ? ConnectStepNetworkFacade.Step.LOOKUP : ConnectStepNetworkFacade.Step.CONNECT);
+                    final boolean isTls = failure.equals("could not start TLS session") || failure.equals("timed out");
+                    try (WebSocketClient client = WebSocketClientFactory.newInstance(
+                            nf.newConfiguration(),
+                            isTls ? JavaTlsClientSocketFactory.INSECURE_NO_VALIDATION : PlainSocketFactory.INSTANCE)) {
+                        final Runnable stop = () -> {
+                            try {
+                                client.closeTraffic();
+                                Assert.assertFalse(failure, nf.isShutdownFailing);
+                            } catch (IllegalStateException e) {
+                                Assert.assertTrue(failure, nf.isShutdownFailing);
+                            }
+                        };
+                        if (isTls) {
+                            nf.sendHook = stop;
+                            // Without the shutdown the handshake waits for the silent server.
+                            nf.isShutdownFailing = failure.equals("timed out");
+                            client.setConnectTimeout(nf.isShutdownFailing ? 200 : 10_000);
+                        } else {
+                            nf.hook = stop;
+                            nf.isLookupFailing = failure.equals("could not resolve host");
+                        }
+                        final int port = isTls ? silent.getLocalPort() : 1;
+                        try {
+                            client.connect("127.0.0.1", port);
+                            Assert.fail(failure + ": connect() must fail");
+                        } catch (HttpClientException e) {
+                            Assert.assertTrue(failure + ", got: " + e.getMessage(), e.getMessage().contains(failure));
+                        }
+                        Assert.assertEquals(failure, 1, nf.shutdowns.get());
+                        Assert.assertEquals(failure, 0, nf.openAddrInfos.get());
+                        Assert.assertEquals(failure, 0, nf.openSockets.get());
+
+                        nf.hook = null;
+                        nf.sendHook = null;
+                        nf.isLookupFailing = false;
+                        assertTrafficClosed(failure, client, port);
+                    }
+                }
             }
         });
     }
