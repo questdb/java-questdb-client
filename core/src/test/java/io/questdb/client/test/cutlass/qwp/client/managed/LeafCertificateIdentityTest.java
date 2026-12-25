@@ -84,14 +84,14 @@ public class LeafCertificateIdentityTest {
     private static final String AUTH_UUID = "11111111-1111-4111-8111-111111111111";
     private static final boolean IS_WINDOWS = File.separatorChar == '\\';
     private static final String JVM_HINT = "; check its security providers and java.security settings";
-    private static final String KEY_MISMATCH = "the private key in tls_key does not match the first certificate in tls_cert";
-    private static final String NO_CHAIN = "the certificates in tls_cert do not form a chain; tls_cert takes the client certificate first,"
+    private static final String KEY_MISMATCH = "the private key in discovery_tls_key does not match the first certificate in discovery_tls_cert";
+    private static final String NO_CHAIN = "the certificates in discovery_tls_cert do not form a chain; discovery_tls_cert takes the client certificate first,"
             + " then the certificate of its issuer, and so on, each one once";
     private static final String NO_PATH = "this JVM cannot use it as a path; one with characters outside ASCII needs a UTF-8 locale";
-    private static final String NO_SAN = "the first certificate in tls_cert contains 0 valid DNS/URI SANs; it must be the client"
+    private static final String NO_SAN = "the first certificate in discovery_tls_cert contains 0 valid DNS/URI SANs; it must be the client"
             + " certificate, with a DNS or URI SAN";
-    private static final String UNKNOWN_IDENTITY = "the value of identity does not match any valid DNS or URI SAN of the first"
-            + " certificate in tls_cert";
+    private static final String UNKNOWN_IDENTITY = "the value of discovery_identity does not match any valid DNS or URI SAN of the first"
+            + " certificate in discovery_tls_cert";
     private static final String UNREADABLE_CERTIFICATE = "this JVM cannot read the certificates in it: the file is damaged or in a form"
             + " the JVM does not support; keytool -printcert -v -file <file> shows the reason";
 
@@ -186,17 +186,17 @@ public class LeafCertificateIdentityTest {
                 pem.append(pair.certPem());
             }
             Path path = ManagedTestPki.writePem(dir, i + ".pem", pem.toString());
-            assertEntryPointsRefuse("chain " + i, connectString(caPath, path, keyPath), secret, ErrorKind.CERT_LOAD_FAILED, "tls_cert", NO_CHAIN);
+            assertEntryPointsRefuse("chain " + i, connectString(caPath, path, keyPath), secret, ErrorKind.CERT_LOAD_FAILED, "discovery_tls_cert", NO_CHAIN);
         }
 
         // The client takes the first certificate for its own, so it reports what that one lacks.
         String issuerFirst = connectString(caPath, ManagedTestPki.writePem(dir, "issuer-first.pem", ca.certPem() + leaf.certPem()), keyPath);
-        assertEntryPointsRefuse("issuer first", issuerFirst, secret, ErrorKind.NO_VALID_SAN, "identity", NO_SAN);
+        assertEntryPointsRefuse("issuer first", issuerFirst, secret, ErrorKind.NO_VALID_SAN, "discovery_identity", NO_SAN);
         assertEntryPointsRefuse("issuer first, identity", issuerFirst + "discovery_identity=client.test;", secret,
-                ErrorKind.IDENTITY_NOT_IN_CERT_SANS, "identity", UNKNOWN_IDENTITY);
+                ErrorKind.IDENTITY_NOT_IN_CERT_SANS, "discovery_identity", UNKNOWN_IDENTITY);
         assertFailsWithoutSecret("issuer first, no identity check",
                 () -> LeafCertificateIdentity.buildMtlsSslContext(roots, Arrays.asList(ca.cert, leaf.cert), leaf.privateKey),
-                secret, ErrorKind.KEY_LOAD_FAILED, "tls_key", KEY_MISMATCH);
+                secret, ErrorKind.KEY_LOAD_FAILED, "discovery_tls_key", KEY_MISMATCH);
     }
 
     @Test
@@ -231,7 +231,7 @@ public class LeafCertificateIdentityTest {
                         algorithm + ", " + layouts[i][0],
                         connectString(caPath, certPath, keyPath),
                         ErrorKind.KEY_LOAD_FAILED,
-                        "tls_key",
+                        "discovery_tls_key",
                         layouts[i][2].replace("%s", keyPath.toString()),
                         layouts[i][1],
                         leaf
@@ -244,7 +244,7 @@ public class LeafCertificateIdentityTest {
         PrivateKey dsa = KeyPairGenerator.getInstance("DSA").generateKeyPair().getPrivate();
         Path dsaPath = ManagedTestPki.writePem(dir, "dsa.key", ManagedTestPki.toPem("PRIVATE KEY", dsa.getEncoded()));
         assertEntryPointsRefuse("DSA", connectString(caPath, leaf.writeCert(dir, "client.pem"), dsaPath),
-                Base64.getEncoder().encodeToString(dsa.getEncoded()), ErrorKind.KEY_LOAD_FAILED, "tls_key",
+                Base64.getEncoder().encodeToString(dsa.getEncoded()), ErrorKind.KEY_LOAD_FAILED, "discovery_tls_key",
                 "failed to decode private key [" + dsaPath + "]: it is damaged, in another format than its BEGIN line names,"
                         + " or of a kind that this client or this JVM does not support");
     }
@@ -320,10 +320,10 @@ public class LeafCertificateIdentityTest {
         // The hex of the PEM file exceeds the 256 characters of an identity.
         for (String[] form : Arrays.copyOf(keyForms(leaf), 4)) {
             String key = form[1];
-            assertEntryPointsRefuse(form[0], good + "discovery_identity=" + key + ';', key, ErrorKind.IDENTITY_NOT_IN_CERT_SANS, "identity", UNKNOWN_IDENTITY);
-            assertFailsWithoutSecret(form[0], () -> id.resolveIdentity(key), key, ErrorKind.IDENTITY_NOT_IN_CERT_SANS, "identity", UNKNOWN_IDENTITY);
+            assertEntryPointsRefuse(form[0], good + "discovery_identity=" + key + ';', key, ErrorKind.IDENTITY_NOT_IN_CERT_SANS, "discovery_identity", UNKNOWN_IDENTITY);
+            assertFailsWithoutSecret(form[0], () -> id.resolveIdentity(key), key, ErrorKind.IDENTITY_NOT_IN_CERT_SANS, "discovery_identity", UNKNOWN_IDENTITY);
             assertFailsWithoutSecret(form[0], () -> LeafCertificateIdentity.resolveFromPemFile(certPath.toString(), key), key,
-                    ErrorKind.IDENTITY_NOT_IN_CERT_SANS, "identity", UNKNOWN_IDENTITY);
+                    ErrorKind.IDENTITY_NOT_IN_CERT_SANS, "discovery_identity", UNKNOWN_IDENTITY);
         }
     }
 
@@ -411,7 +411,7 @@ public class LeafCertificateIdentityTest {
                     loadWrongOrder.run();
                 } else {
                     assertFailsWithoutSecret(name + ", wrong order", loadWrongOrder, secret, ErrorKind.CERT_LOAD_FAILED,
-                            NO_CHAIN.equals(row[3]) ? "tls_cert" : null, (String) row[3]);
+                            NO_CHAIN.equals(row[3]) ? "discovery_tls_cert" : null, (String) row[3]);
                 }
             } finally {
                 Security.setProperty("keystore.type", defaultType);
@@ -592,7 +592,7 @@ public class LeafCertificateIdentityTest {
         CertAndKey leaf = ManagedTestPki.issueLeaf(ca, "client", new String[]{"client.test"}, null, null);
         String good = connectString(ca.writeCert(dir, "ca.pem"), leaf.writeCert(dir, "client.pem"), leaf.writeKey(dir, "client.key"));
         String secret = keyForms(leaf)[0][1];
-        String unchecked = "cannot check that the private key in tls_key matches the certificate in tls_cert: ";
+        String unchecked = "cannot check that the private key in discovery_tls_key matches the certificate in discovery_tls_cert: ";
         ScriptedProvider provider = new ScriptedProvider("SHA256withECDSA").withTlsContext();
         Security.insertProviderAt(provider, 1);
         try {
@@ -610,7 +610,7 @@ public class LeafCertificateIdentityTest {
             for (Object[] row : signatures) {
                 provider.failingStep = (String) row[0];
                 provider.failure = (Exception) row[1];
-                assertEntryPointsRefuse(row[0] + ", " + row[2], good, secret, ErrorKind.KEY_LOAD_FAILED, "tls_key", (String) row[2]);
+                assertEntryPointsRefuse(row[0] + ", " + row[2], good, secret, ErrorKind.KEY_LOAD_FAILED, "discovery_tls_key", (String) row[2]);
             }
 
             provider.isSignatureGood = true;
@@ -632,7 +632,7 @@ public class LeafCertificateIdentityTest {
                     row[1],
                     () -> LeafCertificateIdentity.buildMtlsSslContext(
                             Collections.singletonList(ca.cert), Collections.singletonList(leaf.cert), new UnusableKey(row[0])),
-                    secret, ErrorKind.KEY_LOAD_FAILED, "tls_key", unchecked + row[1]
+                    secret, ErrorKind.KEY_LOAD_FAILED, "discovery_tls_key", unchecked + row[1]
             );
         }
     }
@@ -673,8 +673,8 @@ public class LeafCertificateIdentityTest {
                     Collections.singletonList(nameless), Arrays.asList(nameless, ca.cert), Arrays.asList(leaf.cert, nameless))) {
                 assertFailsWithoutSecret(chain.size() + " certificates, issuer " + isIssuer,
                         () -> LeafCertificateIdentity.buildMtlsSslContext(Collections.singletonList(ca.cert), chain, leaf.privateKey),
-                        secret, ErrorKind.CERT_LOAD_FAILED, "tls_cert",
-                        "this JVM cannot read the issuer or subject name of a certificate in tls_cert");
+                        secret, ErrorKind.CERT_LOAD_FAILED, "discovery_tls_cert",
+                        "this JVM cannot read the issuer or subject name of a certificate in discovery_tls_cert");
             }
         }
     }
@@ -685,7 +685,7 @@ public class LeafCertificateIdentityTest {
                 () -> LeafCertificateIdentity.extractFromCertificate(new UnreadableSanCertificate(null)),
                 ErrorKind.CERT_LOAD_FAILED
         );
-        Assert.assertEquals("tls_cert", e.getDetailKey());
+        Assert.assertEquals("discovery_tls_cert", e.getDetailKey());
         Assert.assertEquals("failed to parse certificate Subject Alternative Names", e.getMessage());
         Assert.assertNull(e.getCause());
     }
@@ -789,11 +789,11 @@ public class LeafCertificateIdentityTest {
 
         String noSanConnect = "wss::discovery=127.0.0.1:9012;discovery_cluster=prod;discovery_authority=" + AUTH_UUID
                 + ";discovery_tls_roots=" + caPath + ";discovery_tls_cert=" + noSanPath + ";discovery_tls_key=" + noSanKey + ";";
-        assertEntryPointsRefuse("no SAN", noSanConnect, null, ErrorKind.NO_VALID_SAN, "identity", NO_SAN);
+        assertEntryPointsRefuse("no SAN", noSanConnect, null, ErrorKind.NO_VALID_SAN, "discovery_identity", NO_SAN);
 
         String ipOnlyConnect = "wss::discovery=127.0.0.1:9012;discovery_cluster=prod;discovery_authority=" + AUTH_UUID
                 + ";discovery_tls_roots=" + caPath + ";discovery_tls_cert=" + ipOnlyPath + ";discovery_tls_key=" + ipOnlyKey + ";";
-        assertEntryPointsRefuse("IP SAN", ipOnlyConnect, null, ErrorKind.NO_VALID_SAN, "identity", NO_SAN);
+        assertEntryPointsRefuse("IP SAN", ipOnlyConnect, null, ErrorKind.NO_VALID_SAN, "discovery_identity", NO_SAN);
     }
 
     @Test
@@ -820,8 +820,8 @@ public class LeafCertificateIdentityTest {
                 + ";discovery_tls_roots=" + caPath + ";discovery_tls_cert=" + certPath + ";discovery_tls_key=" + keyPath + ";";
 
         // Omitting identity fails closed with AMBIGUOUS_SAN requiring identity=<san>;.
-        assertEntryPointsRefuse("two SANs", base, null, ErrorKind.AMBIGUOUS_SAN, "identity",
-                "the first certificate in tls_cert contains 2 valid DNS/URI SANs; explicit identity=<san>; is required");
+        assertEntryPointsRefuse("two SANs", base, null, ErrorKind.AMBIGUOUS_SAN, "discovery_identity",
+                "the first certificate in discovery_tls_cert contains 2 valid DNS/URI SANs; explicit discovery_identity=<san>; is required");
 
         // Explicit matching DNS SAN succeeds.
         try (ManagedDiscoveryClient c = ManagedDiscoveryClient.fromConfig(base + "discovery_identity=" + dns1 + ";")) {
@@ -1008,9 +1008,9 @@ public class LeafCertificateIdentityTest {
     private static void assertKeysDoNotMatch(CertAndKey ca, CertAndKey one, CertAndKey other) {
         String name = one.cert.getSubjectX500Principal() + " and " + other.cert.getSubjectX500Principal();
         assertFailsWithoutSecret(name, () -> buildContext(ca, one, other), keyForms(other)[0][1],
-                ErrorKind.KEY_LOAD_FAILED, "tls_key", KEY_MISMATCH);
+                ErrorKind.KEY_LOAD_FAILED, "discovery_tls_key", KEY_MISMATCH);
         assertFailsWithoutSecret(name + ", swapped", () -> buildContext(ca, other, one), keyForms(one)[0][1],
-                ErrorKind.KEY_LOAD_FAILED, "tls_key", KEY_MISMATCH);
+                ErrorKind.KEY_LOAD_FAILED, "discovery_tls_key", KEY_MISMATCH);
     }
 
     /**
@@ -1018,15 +1018,15 @@ public class LeafCertificateIdentityTest {
      */
     private static void assertLoadersRefuse(String name, String value, String secret, String reason) {
         assertFailsWithoutSecret("key loader, " + name, () -> LeafCertificateIdentity.loadPrivateKey(value), secret,
-                ErrorKind.KEY_LOAD_FAILED, "tls_key", readFailure("tls_key", reason));
-        for (String option : new String[]{"tls_roots", "tls_cert"}) {
+                ErrorKind.KEY_LOAD_FAILED, "discovery_tls_key", readFailure("discovery_tls_key", reason));
+        for (String option : new String[]{"discovery_tls_roots", "discovery_tls_cert"}) {
             assertFailsWithoutSecret("certificate loader, " + name, () -> LeafCertificateIdentity.loadCertificateChain(value, option), secret,
                     ErrorKind.CERT_LOAD_FAILED, option, readFailure(option, reason));
         }
         assertFailsWithoutSecret("identity loader, " + name, () -> LeafCertificateIdentity.resolveFromPemFile(value, null), secret,
-                ErrorKind.CERT_LOAD_FAILED, "tls_cert", readFailure("tls_cert", reason));
+                ErrorKind.CERT_LOAD_FAILED, "discovery_tls_cert", readFailure("discovery_tls_cert", reason));
         assertFailsWithoutSecret("context loader, " + name, () -> LeafCertificateIdentity.buildMtlsSslContext(value, value, value), secret,
-                ErrorKind.CERT_LOAD_FAILED, "tls_roots", readFailure("tls_roots", reason));
+                ErrorKind.CERT_LOAD_FAILED, "discovery_tls_roots", readFailure("discovery_tls_roots", reason));
     }
 
     /**

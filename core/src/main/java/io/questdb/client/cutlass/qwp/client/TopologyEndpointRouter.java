@@ -33,12 +33,13 @@ import io.questdb.client.cutlass.qwp.client.managed.ManagedCursor;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedProtocolException;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
@@ -54,8 +55,12 @@ import java.util.concurrent.ThreadLocalRandom;
  *
  * <p>Ranking lattice (lexicographic):
  * <ol>
- *   <li>Local observed {@link HostState} ({@code HEALTHY > UNKNOWN > TRANSIENT_REJECT > TRANSPORT_ERROR > TOPOLOGY_REJECT})</li>
- *   <li>Coordinator {@code readReady} ({@code true > false})</li>
+ *   <li>Penalty class: non-penalized ({@code HEALTHY}, {@code UNKNOWN}) ahead of penalized
+ *       ({@code TRANSIENT_REJECT > TRANSPORT_ERROR > TOPOLOGY_REJECT})</li>
+ *   <li>Coordinator {@code readReady} ({@code true > false}) within non-penalized servers so a
+ *       {@code read_ready=false} server never outranks a {@code read_ready=true} peer</li>
+ *   <li>Local observed {@link HostState} ({@code HEALTHY > UNKNOWN} within non-penalized;
+ *       {@code TRANSIENT_REJECT > TRANSPORT_ERROR > TOPOLOGY_REJECT} within penalized)</li>
  *   <li>{@link ZoneTier} relative to client {@code zone=} ({@code SAME > UNKNOWN > OTHER}; collapsed to {@code SAME}
  *       when {@code zone} is unset, or when {@code target=primary} and {@code zone_policy=prefer})</li>
  *   <li>Role preference for {@code target=any}: {@code REPLICA > PRIMARY}</li>
@@ -68,16 +73,24 @@ public final class TopologyEndpointRouter {
     public static final String ZONE_POLICY_PREFER = "prefer";
     public static final String ZONE_POLICY_STRICT = "strict";
 
-    private final Set<ServerKey> attemptedThisRound = new HashSet<ServerKey>();
     private final String clientZone; // nullable
+    private final Map<ServerKey, RankedEntry> entryByKey = new HashMap<ServerKey, RankedEntry>();
     private final Map<ServerKey, ServerHealth> healthByKey = new HashMap<ServerKey, ServerHealth>();
     private final Object lock = new Object();
+    private final Comparator<RankedEntry> rankComparator = new Comparator<RankedEntry>() {
+        @Override
+        public int compare(RankedEntry a, RankedEntry b) {
+            return compareEntriesLocked(a, b);
+        }
+    };
     private final boolean strictZonePolicy;
     private final String target;
     private final Random workerRandom;
     private ManagedCursor currentCursor;
-    private DiscoverySnapshot currentSnapshot;
     private List<RankedEntry> currentEntries = new ArrayList<RankedEntry>();
+    private DiscoverySnapshot currentSnapshot;
+    private boolean entriesSorted = true;
+    private int nextPickIndex;
     private long successEpoch;
 
     public TopologyEndpointRouter(String target, String clientZone, String zonePolicy) {
@@ -106,8 +119,12 @@ public final class TopologyEndpointRouter {
      */
     public void beginRound(boolean forgetClassifications) {
         synchronized (lock) {
-            attemptedThisRound.clear();
+            for (int i = 0, n = currentEntries.size(); i < n; i++) {
+                currentEntries.get(i).attempted = false;
+            }
+            nextPickIndex = 0;
             if (!forgetClassifications) {
+                entriesSorted = false;
                 return;
             }
             ServerKey stickyKey = null;
@@ -117,9 +134,8 @@ public final class TopologyEndpointRouter {
                 if (!entry.server.readReady()) {
                     continue;
                 }
-                ServerHealth health = healthByKey.get(entry.key);
-                if (health != null
-                        && health.state == HostState.HEALTHY
+                ServerHealth health = entry.health;
+                if (health.state == HostState.HEALTHY
                         && effectiveZoneTier(entry.server, health) == ZoneTier.SAME
                         && health.lastSuccessEpoch > bestEpoch) {
                     bestEpoch = health.lastSuccessEpoch;
@@ -131,45 +147,7 @@ public final class TopologyEndpointRouter {
                     e.getValue().state = HostState.UNKNOWN;
                 }
             }
-        }
-    }
-
-    /**
-     * Checks whether {@code connectedServer} is still valid in the latest topology snapshot:
-     * still present with identical {@code (nodeId, generation, endpointRevision, qwpOrigin, tlsIdentity)},
-     * still matches {@code target}, still {@code readReady == true}, and still satisfies
-     * {@code zone_policy=strict} when enabled.
-     */
-    public boolean isConnectedServerStillValid(DiscoveryServer connectedServer) {
-        if (connectedServer == null) {
-            return false;
-        }
-        synchronized (lock) {
-            if (currentSnapshot == null) {
-                return true;
-            }
-            List<DiscoveryServer> servers = currentSnapshot.servers();
-            for (int i = 0, n = servers.size(); i < n; i++) {
-                DiscoveryServer s = servers.get(i);
-                if (s.nodeId().equals(connectedServer.nodeId()) && s.generation() == connectedServer.generation()) {
-                    if (s.endpointRevision() != connectedServer.endpointRevision()
-                            || !s.qwpOrigin().equals(connectedServer.qwpOrigin())
-                            || !s.tlsIdentity().equals(connectedServer.tlsIdentity())) {
-                        return false;
-                    }
-                    if (!matchesTargetRole(s.role())) {
-                        return false;
-                    }
-                    if (!s.readReady()) {
-                        return false;
-                    }
-                    if (strictZonePolicy && !isStrictSameZone(s, healthByKey.get(ServerKey.of(s)))) {
-                        return false;
-                    }
-                    return true;
-                }
-            }
-            return false;
+            entriesSorted = false;
         }
     }
 
@@ -192,6 +170,167 @@ public final class TopologyEndpointRouter {
     }
 
     /**
+     * Checks whether {@code connectedServer} is still valid in the latest topology snapshot:
+     * still present with identical {@code (nodeId, generation, endpointRevision, qwpOrigin, tlsIdentity)},
+     * still matches {@code target}, still satisfies {@code zone_policy=strict} when enabled, and:
+     * <ul>
+     *   <li>If {@code connectedServer} was {@code readReady == true} when connected, it must still be
+     *       {@code readReady == true} (invalidating immediately on {@code read_ready: true -> false}).</li>
+     *   <li>If {@code connectedServer} was a {@code readReady == false} fallback connection, it stays
+     *       valid while no non-penalized eligible {@code readReady == true} server is available (avoiding
+     *       immediate disconnect/reconnect thrashing), and invalidates once a ready peer becomes available.</li>
+     * </ul>
+     */
+    public boolean isConnectedServerStillValid(DiscoveryServer connectedServer) {
+        if (connectedServer == null) {
+            return false;
+        }
+        synchronized (lock) {
+            if (currentSnapshot == null) {
+                return true;
+            }
+            for (int i = 0, n = currentEntries.size(); i < n; i++) {
+                RankedEntry entry = currentEntries.get(i);
+                DiscoveryServer s = entry.server;
+                if (s.nodeId().equals(connectedServer.nodeId()) && s.generation() == connectedServer.generation()) {
+                    if (s.endpointRevision() != connectedServer.endpointRevision()
+                            || !s.qwpOrigin().equals(connectedServer.qwpOrigin())
+                            || !s.tlsIdentity().equals(connectedServer.tlsIdentity())) {
+                        return false;
+                    }
+                    if (!matchesTargetRole(s.role())) {
+                        return false;
+                    }
+                    if (strictZonePolicy && !isStrictSameZone(s, entry.health)) {
+                        return false;
+                    }
+                    if (s.readReady()) {
+                        return true;
+                    }
+                    // Current server is read_ready=false:
+                    // If it was read_ready=true at connect time, shift traffic off it immediately.
+                    if (connectedServer.readReady()) {
+                        return false;
+                    }
+                    // Connected on a read_ready=false fallback server: stay connected unless a
+                    // non-penalized eligible read_ready=true server is now available.
+                    return !hasNonPenalizedEligibleReadyServerLocked();
+                }
+            }
+            return false;
+        }
+    }
+
+    /**
+     * Picks the highest-priority eligible server not yet attempted in the current round, or
+     * {@code null} when the round is exhausted or no eligible server exists.
+     */
+    public DiscoveryServer pickNext() {
+        synchronized (lock) {
+            int n = currentEntries.size();
+            if (n == 0) {
+                return null;
+            }
+            if (!entriesSorted) {
+                Collections.sort(currentEntries, rankComparator);
+                entriesSorted = true;
+                nextPickIndex = 0;
+            }
+            while (nextPickIndex < n) {
+                RankedEntry entry = currentEntries.get(nextPickIndex);
+                if (entry.attempted || !isEligibleLocked(entry)) {
+                    nextPickIndex++;
+                    continue;
+                }
+                return entry.server;
+            }
+            return null;
+        }
+    }
+
+    public void recordMidStreamFailure(DiscoveryServer server) {
+        if (server == null) {
+            return;
+        }
+        synchronized (lock) {
+            ServerHealth h = findHealthLocked(server);
+            if (h != null && h.state == HostState.HEALTHY) {
+                h.state = HostState.TRANSPORT_ERROR;
+                entriesSorted = false;
+                nextPickIndex = 0;
+            }
+        }
+    }
+
+    public void recordObservedZone(DiscoveryServer server, String zoneId) {
+        if (server == null || zoneId == null) {
+            return;
+        }
+        String trimmed = zoneId.trim();
+        if (trimmed.isEmpty()) {
+            return;
+        }
+        synchronized (lock) {
+            ServerHealth h = getOrCreateHealthLocked(server);
+            h.observedZone = trimmed;
+            entriesSorted = false;
+            nextPickIndex = 0;
+        }
+    }
+
+    public void recordRoleReject(DiscoveryServer server, boolean isTransient) {
+        if (server == null) {
+            return;
+        }
+        synchronized (lock) {
+            RankedEntry entry = findEntryLocked(server);
+            ServerHealth h = entry != null ? entry.health : getOrCreateHealthLocked(server);
+            h.state = isTransient ? HostState.TRANSIENT_REJECT : HostState.TOPOLOGY_REJECT;
+            if (entry != null) {
+                entry.attempted = true;
+            }
+        }
+    }
+
+    public void recordSuccess(DiscoveryServer server) {
+        if (server == null) {
+            return;
+        }
+        synchronized (lock) {
+            RankedEntry entry = findEntryLocked(server);
+            ServerHealth h = entry != null ? entry.health : getOrCreateHealthLocked(server);
+            h.state = HostState.HEALTHY;
+            h.lastSuccessEpoch = ++successEpoch;
+            if (entry != null) {
+                entry.attempted = true;
+            }
+        }
+    }
+
+    public void recordTransportError(DiscoveryServer server) {
+        if (server == null) {
+            return;
+        }
+        synchronized (lock) {
+            RankedEntry entry = findEntryLocked(server);
+            ServerHealth h = entry != null ? entry.health : getOrCreateHealthLocked(server);
+            h.state = HostState.TRANSPORT_ERROR;
+            if (entry != null) {
+                entry.attempted = true;
+            }
+        }
+    }
+
+    public void reseedWorkerRandomForTest(long seed) {
+        synchronized (lock) {
+            workerRandom.setSeed(seed);
+            if (currentSnapshot != null) {
+                rebuildEntriesLocked(currentSnapshot);
+            }
+        }
+    }
+
+    /**
      * Counts how many servers in the current snapshot satisfy both {@code target} and
      * {@code zone_policy}.
      */
@@ -207,7 +346,7 @@ public final class TopologyEndpointRouter {
                 RankedEntry entry = currentEntries.get(i);
                 if (matchesTargetRole(entry.server.role())) {
                     targetMatched++;
-                    if (!strictZonePolicy || isStrictSameZone(entry.server, healthByKey.get(entry.key))) {
+                    if (!strictZonePolicy || isStrictSameZone(entry.server, entry.health)) {
                         eligible++;
                     }
                 }
@@ -217,133 +356,19 @@ public final class TopologyEndpointRouter {
     }
 
     /**
-     * Picks the highest-priority eligible server not yet attempted in the current round, or
-     * {@code null} when the round is exhausted or no eligible server exists.
-     */
-    public DiscoveryServer pickNext() {
-        synchronized (lock) {
-            RankedEntry best = null;
-            int bestStateRank = Integer.MAX_VALUE;
-            int bestReadyRank = Integer.MAX_VALUE;
-            int bestZoneRank = Integer.MAX_VALUE;
-            int bestRoleRank = Integer.MAX_VALUE;
-            int bestTieBreak = Integer.MAX_VALUE;
-
-            for (int i = 0, n = currentEntries.size(); i < n; i++) {
-                RankedEntry entry = currentEntries.get(i);
-                if (attemptedThisRound.contains(entry.key)) {
-                    continue;
-                }
-                if (!matchesTargetRole(entry.server.role())) {
-                    continue;
-                }
-                ServerHealth health = healthByKey.get(entry.key);
-                if (strictZonePolicy && !isStrictSameZone(entry.server, health)) {
-                    continue;
-                }
-                int stateRank = stateRank(health != null ? health.state : HostState.UNKNOWN);
-                int readyRank = entry.server.readReady() ? 0 : 1;
-                int zoneRank = zoneRank(effectiveZoneTier(entry.server, health));
-                int roleRank = roleRank(entry.server.role());
-                int tieBreak = entry.workerOrder;
-
-                if (isBetter(
-                        stateRank, readyRank, zoneRank, roleRank, tieBreak,
-                        bestStateRank, bestReadyRank, bestZoneRank, bestRoleRank, bestTieBreak
-                )) {
-                    best = entry;
-                    bestStateRank = stateRank;
-                    bestReadyRank = readyRank;
-                    bestZoneRank = zoneRank;
-                    bestRoleRank = roleRank;
-                    bestTieBreak = tieBreak;
-                }
-            }
-            return best == null ? null : best.server;
-        }
-    }
-
-    public void recordMidStreamFailure(DiscoveryServer server) {
-        if (server == null) {
-            return;
-        }
-        ServerKey key = ServerKey.of(server);
-        synchronized (lock) {
-            ServerHealth h = healthByKey.get(key);
-            if (h != null && h.state == HostState.HEALTHY) {
-                h.state = HostState.TRANSPORT_ERROR;
-            }
-        }
-    }
-
-    public void recordRoleReject(DiscoveryServer server, boolean isTransient) {
-        if (server == null) {
-            return;
-        }
-        ServerKey key = ServerKey.of(server);
-        synchronized (lock) {
-            ServerHealth h = getOrCreateHealthLocked(key);
-            h.state = isTransient ? HostState.TRANSIENT_REJECT : HostState.TOPOLOGY_REJECT;
-            attemptedThisRound.add(key);
-        }
-    }
-
-    public void recordSuccess(DiscoveryServer server) {
-        if (server == null) {
-            return;
-        }
-        ServerKey key = ServerKey.of(server);
-        synchronized (lock) {
-            ServerHealth h = getOrCreateHealthLocked(key);
-            h.state = HostState.HEALTHY;
-            h.lastSuccessEpoch = ++successEpoch;
-            attemptedThisRound.add(key);
-        }
-    }
-
-    public void recordTransportError(DiscoveryServer server) {
-        if (server == null) {
-            return;
-        }
-        ServerKey key = ServerKey.of(server);
-        synchronized (lock) {
-            ServerHealth h = getOrCreateHealthLocked(key);
-            h.state = HostState.TRANSPORT_ERROR;
-            attemptedThisRound.add(key);
-        }
-    }
-
-    public void recordObservedZone(DiscoveryServer server, String zoneId) {
-        if (server == null || zoneId == null) {
-            return;
-        }
-        String trimmed = zoneId.trim();
-        if (trimmed.isEmpty()) {
-            return;
-        }
-        ServerKey key = ServerKey.of(server);
-        synchronized (lock) {
-            ServerHealth h = getOrCreateHealthLocked(key);
-            h.observedZone = trimmed;
-        }
-    }
-
-    public void reseedWorkerRandomForTest(long seed) {
-        synchronized (lock) {
-            workerRandom.setSeed(seed);
-            if (currentSnapshot != null) {
-                rebuildEntriesLocked(currentSnapshot);
-            }
-        }
-    }
-
-    /**
-     * Updates the router's topology snapshot if {@code cursor} is strictly newer than (or equal to)
-     * the currently installed cursor. Ignores stale out-of-order lookups without regressing cursor.
+     * Updates the router's topology snapshot if {@code cursor} is strictly newer than the
+     * currently installed cursor. Enforces Raft committed-history integrity: throws
+     * {@link ManagedProtocolException} on conflicting canonical topology at a duplicate cursor
+     * ({@code CONFLICTING_HISTORY}) or on a lower-index cursor from a forked Raft term/leader,
+     * while returning {@code false} for benign duplicate or valid historical-prefix cursors.
      *
-     * @return {@code true} if the snapshot was installed or updated; {@code false} if superseded by a newer cursor
+     * @return {@code true} if the snapshot was installed or updated; {@code false} if duplicate or superseded
      */
     public boolean updateTopology(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+        return updateTopologyWithOutcome(cursor, snapshot) == UpdateOutcome.UPDATED;
+    }
+
+    UpdateOutcome updateTopologyWithOutcome(ManagedCursor cursor, DiscoverySnapshot snapshot) {
         if (cursor == null || snapshot == null) {
             throw new IllegalArgumentException("cursor and snapshot cannot be null");
         }
@@ -351,17 +376,25 @@ public final class TopologyEndpointRouter {
             if (currentCursor != null) {
                 try {
                     ManagedCursor.Relation rel = currentCursor.validateProgressionTo(cursor);
-                    if (rel == ManagedCursor.Relation.DUPLICATE
-                            && currentSnapshot != null
-                            && currentSnapshot.sameCanonicalTopology(snapshot)) {
-                        return false;
+                    if (rel == ManagedCursor.Relation.DUPLICATE) {
+                        if (currentSnapshot != null && !currentSnapshot.sameCanonicalTopology(snapshot)) {
+                            throw new ManagedProtocolException(
+                                    ManagedProtocolException.Kind.CONFLICTING_HISTORY,
+                                    "conflicting discovery topology at duplicate cursor index "
+                                            + Long.toUnsignedString(cursor.index())
+                            );
+                        }
+                        return UpdateOutcome.DUPLICATE;
                     }
                 } catch (ManagedProtocolException e) {
                     if (e.getKind() == ManagedProtocolException.Kind.INDEX_REGRESSION
                             || (e.getKind() == ManagedProtocolException.Kind.DATABASE_REGRESSION
                             && cursor.databaseId() == null
                             && Long.compareUnsigned(cursor.index(), currentCursor.index()) < 0)) {
-                        return false;
+                        // Verify historical prefix consistency (term/leader/authority must legally
+                        // precede currentCursor; otherwise propagate the Raft history fork error).
+                        verifyHistoricalPrefix(cursor, currentCursor);
+                        return UpdateOutcome.STALE_IGNORED;
                     }
                     throw e;
                 }
@@ -369,27 +402,12 @@ public final class TopologyEndpointRouter {
             currentCursor = cursor;
             currentSnapshot = snapshot;
             rebuildEntriesLocked(snapshot);
-            return true;
+            return UpdateOutcome.UPDATED;
         }
     }
 
-    private static boolean isBetter(
-            int s1, int r1, int z1, int role1, int tie1,
-            int s2, int r2, int z2, int role2, int tie2
-    ) {
-        if (s1 != s2) {
-            return s1 < s2;
-        }
-        if (r1 != r2) {
-            return r1 < r2;
-        }
-        if (z1 != z2) {
-            return z1 < z2;
-        }
-        if (role1 != role2) {
-            return role1 < role2;
-        }
-        return tie1 < tie2;
+    private static boolean isPenalized(HostState state) {
+        return state != HostState.HEALTHY && state != HostState.UNKNOWN;
     }
 
     private static int stateRank(HostState state) {
@@ -408,6 +426,16 @@ public final class TopologyEndpointRouter {
         }
     }
 
+    private static void verifyHistoricalPrefix(ManagedCursor older, ManagedCursor newer) {
+        ManagedCursor.Relation rel = older.validateProgressionTo(newer);
+        if (rel != ManagedCursor.Relation.NEWER) {
+            throw new ManagedProtocolException(
+                    ManagedProtocolException.Kind.CONFLICTING_HISTORY,
+                    "stale cursor does not form a valid historical prefix of current cursor"
+            );
+        }
+    }
+
     private static int zoneRank(ZoneTier tier) {
         switch (tier) {
             case SAME:
@@ -418,6 +446,50 @@ public final class TopologyEndpointRouter {
             default:
                 return 2;
         }
+    }
+
+    private int compareEntriesLocked(RankedEntry a, RankedEntry b) {
+        HostState stA = a.health.state;
+        HostState stB = b.health.state;
+        int penA = isPenalized(stA) ? 1 : 0;
+        int penB = isPenalized(stB) ? 1 : 0;
+        if (penA != penB) {
+            return penA < penB ? -1 : 1;
+        }
+        int readyA = a.server.readReady() ? 0 : 1;
+        int readyB = b.server.readReady() ? 0 : 1;
+        if (penA == 0) {
+            // Non-penalized servers: readReady=true strictly outranks readReady=false, then HEALTHY > UNKNOWN.
+            if (readyA != readyB) {
+                return readyA < readyB ? -1 : 1;
+            }
+            int sA = stateRank(stA);
+            int sB = stateRank(stB);
+            if (sA != sB) {
+                return sA < sB ? -1 : 1;
+            }
+        } else {
+            // Penalized servers: TRANSIENT_REJECT > TRANSPORT_ERROR > TOPOLOGY_REJECT, then readReady.
+            int sA = stateRank(stA);
+            int sB = stateRank(stB);
+            if (sA != sB) {
+                return sA < sB ? -1 : 1;
+            }
+            if (readyA != readyB) {
+                return readyA < readyB ? -1 : 1;
+            }
+        }
+        int zA = zoneRank(effectiveZoneTier(a.server, a.health));
+        int zB = zoneRank(effectiveZoneTier(b.server, b.health));
+        if (zA != zB) {
+            return zA < zB ? -1 : 1;
+        }
+        int roleA = roleRank(a.server.role());
+        int roleB = roleRank(b.server.role());
+        if (roleA != roleB) {
+            return roleA < roleB ? -1 : 1;
+        }
+        return Integer.compare(a.workerOrder, b.workerOrder);
     }
 
     private ZoneTier effectiveZoneTier(DiscoveryServer server, ServerHealth health) {
@@ -436,13 +508,58 @@ public final class TopologyEndpointRouter {
         return effectiveZone.equalsIgnoreCase(clientZone) ? ZoneTier.SAME : ZoneTier.OTHER;
     }
 
-    private ServerHealth getOrCreateHealthLocked(ServerKey key) {
+    private RankedEntry findEntryLocked(DiscoveryServer server) {
+        for (int i = 0, n = currentEntries.size(); i < n; i++) {
+            RankedEntry e = currentEntries.get(i);
+            DiscoveryServer s = e.server;
+            if (s == server || (s.generation() == server.generation()
+                    && s.endpointRevision() == server.endpointRevision()
+                    && s.nodeId().equals(server.nodeId()))) {
+                return e;
+            }
+        }
+        return null;
+    }
+
+    private ServerHealth findHealthLocked(DiscoveryServer server) {
+        RankedEntry entry = findEntryLocked(server);
+        if (entry != null) {
+            return entry.health;
+        }
+        return healthByKey.get(ServerKey.of(server));
+    }
+
+    private ServerHealth getOrCreateHealthLocked(DiscoveryServer server) {
+        RankedEntry entry = findEntryLocked(server);
+        if (entry != null) {
+            return entry.health;
+        }
+        ServerKey key = ServerKey.of(server);
         ServerHealth h = healthByKey.get(key);
         if (h == null) {
             h = new ServerHealth();
             healthByKey.put(key, h);
         }
         return h;
+    }
+
+    private boolean hasNonPenalizedEligibleReadyServerLocked() {
+        for (int i = 0, n = currentEntries.size(); i < n; i++) {
+            RankedEntry entry = currentEntries.get(i);
+            if (entry.server.readReady()
+                    && !isPenalized(entry.health.state)
+                    && isEligibleLocked(entry)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isEligibleLocked(RankedEntry entry) {
+        if (!matchesTargetRole(entry.server.role())) {
+            return false;
+        }
+        return !strictZonePolicy || isStrictSameZone(entry.server, entry.health);
     }
 
     private boolean isStrictSameZone(DiscoveryServer server, ServerHealth health) {
@@ -483,13 +600,33 @@ public final class TopologyEndpointRouter {
         }
 
         List<RankedEntry> nextEntries = new ArrayList<RankedEntry>(n);
+        Map<ServerKey, RankedEntry> prevByKey = new HashMap<ServerKey, RankedEntry>(entryByKey);
+        entryByKey.clear();
         for (int i = 0; i < n; i++) {
             DiscoveryServer s = servers.get(i);
             ServerKey key = ServerKey.of(s);
             activeKeys.add(key);
-            nextEntries.add(new RankedEntry(key, s, permutation[i]));
+            ServerHealth health = healthByKey.get(key);
+            if (health == null) {
+                health = new ServerHealth();
+                healthByKey.put(key, health);
+            }
+            RankedEntry prev = prevByKey.get(key);
+            // If readReady transitioned true -> false for a HEALTHY server, demote HEALTHY -> UNKNOWN
+            // so traffic shifts cleanly onto read_ready=true peers.
+            if (prev != null && prev.server.readReady() && !s.readReady() && health.state == HostState.HEALTHY) {
+                health.state = HostState.UNKNOWN;
+            }
+            RankedEntry entry = new RankedEntry(key, s, health, permutation[i]);
+            if (prev != null) {
+                entry.attempted = prev.attempted;
+            }
+            nextEntries.add(entry);
+            entryByKey.put(key, entry);
         }
         currentEntries = nextEntries;
+        entriesSorted = false;
+        nextPickIndex = 0;
 
         // Prune local health records for servers removed from the topology.
         Iterator<ServerKey> it = healthByKey.keySet().iterator();
@@ -498,7 +635,6 @@ public final class TopologyEndpointRouter {
                 it.remove();
             }
         }
-        attemptedThisRound.retainAll(activeKeys);
     }
 
     private int roleRank(DiscoveryServerRole role) {
@@ -506,6 +642,12 @@ public final class TopologyEndpointRouter {
             return role == DiscoveryServerRole.REPLICA ? 0 : 1;
         }
         return 0;
+    }
+
+    enum UpdateOutcome {
+        UPDATED,
+        DUPLICATE,
+        STALE_IGNORED
     }
 
     public static final class EligibilitySummary {
@@ -521,13 +663,16 @@ public final class TopologyEndpointRouter {
     }
 
     private static final class RankedEntry {
+        final ServerHealth health;
         final ServerKey key;
         final DiscoveryServer server;
         final int workerOrder;
+        boolean attempted;
 
-        private RankedEntry(ServerKey key, DiscoveryServer server, int workerOrder) {
+        private RankedEntry(ServerKey key, DiscoveryServer server, ServerHealth health, int workerOrder) {
             this.key = key;
             this.server = server;
+            this.health = health;
             this.workerOrder = workerOrder;
         }
     }
@@ -541,12 +686,17 @@ public final class TopologyEndpointRouter {
     public static final class ServerKey {
         private final long endpointRevision;
         private final long generation;
+        private final int hashCode;
         private final String nodeId;
 
         private ServerKey(String nodeId, long generation, long endpointRevision) {
             this.nodeId = nodeId;
             this.generation = generation;
             this.endpointRevision = endpointRevision;
+            int h = nodeId.hashCode();
+            h = 31 * h + (int) (generation ^ (generation >>> 32));
+            h = 31 * h + (int) (endpointRevision ^ (endpointRevision >>> 32));
+            this.hashCode = h;
         }
 
         static ServerKey of(DiscoveryServer server) {
@@ -569,7 +719,7 @@ public final class TopologyEndpointRouter {
 
         @Override
         public int hashCode() {
-            return Objects.hash(nodeId, Long.valueOf(generation), Long.valueOf(endpointRevision));
+            return hashCode;
         }
     }
 }

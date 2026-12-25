@@ -163,8 +163,8 @@ public final class CoordinatorWatchStateMachine {
                     "watch event requires non-null previous_cursor, cursor, and payload"
             );
         }
-        validateCoherence(cursor, snapshot);
-        validateCursorScope(previousCursor);
+        validateCoherenceReadOnly(cursor, snapshot);
+        validateCursorScopeReadOnly(previousCursor);
 
         final ManagedCursor.Relation stepRel;
         try {
@@ -215,6 +215,7 @@ public final class CoordinatorWatchStateMachine {
             if (currentStreamId == null) {
                 currentStreamId = streamId;
             }
+            commitObservedPins(cursor, snapshot);
             return EventAction.IGNORED_DUPLICATE;
         }
 
@@ -233,6 +234,7 @@ public final class CoordinatorWatchStateMachine {
             return EventAction.RESNAPSHOT_REQUIRED;
         }
 
+        commitObservedPins(cursor, snapshot);
         currentStreamId = streamId;
         currentCursor = cursor;
         currentSnapshot = snapshot;
@@ -251,7 +253,7 @@ public final class CoordinatorWatchStateMachine {
             DiscoverySnapshot snapshot,
             long nowNanos
     ) {
-        validateCoherence(cursor, snapshot);
+        validateCoherenceReadOnly(cursor, snapshot);
         if (currentCursor != null) {
             ManagedCursor.Relation rel = currentCursor.validateProgressionTo(cursor);
             if (rel == ManagedCursor.Relation.DUPLICATE
@@ -265,6 +267,7 @@ public final class CoordinatorWatchStateMachine {
                 );
             }
         }
+        commitObservedPins(cursor, snapshot);
         this.currentCursor = cursor;
         this.currentSnapshot = snapshot;
         this.lastCommittedSnapshot = snapshot;
@@ -278,12 +281,15 @@ public final class CoordinatorWatchStateMachine {
         if (afterCursor == null) {
             throw new IllegalArgumentException("afterCursor cannot be null");
         }
-        validateCursorScope(afterCursor);
+        validateCursorScopeReadOnly(afterCursor);
         if (currentCursor != null) {
             ManagedCursor.Relation rel = currentCursor.validateProgressionTo(afterCursor);
             if (rel != ManagedCursor.Relation.DUPLICATE) {
                 this.lastCommittedSnapshot = null;
             }
+        }
+        if (expectedAuthorityId == null && observedAuthorityId == null) {
+            observedAuthorityId = afterCursor.authorityId();
         }
         this.currentCursor = afterCursor;
         this.currentSnapshot = null;
@@ -305,7 +311,7 @@ public final class CoordinatorWatchStateMachine {
             ManagedCursor snapshotCursor,
             DiscoverySnapshot snapshot
     ) {
-        validateCoherence(snapshotCursor, snapshot);
+        validateCoherenceReadOnly(snapshotCursor, snapshot);
         if (currentCursor != null) {
             ManagedCursor.Relation rel = currentCursor.validateProgressionTo(snapshotCursor);
             if (rel == ManagedCursor.Relation.DUPLICATE
@@ -319,6 +325,25 @@ public final class CoordinatorWatchStateMachine {
                 );
             }
         }
+        commitObservedPins(snapshotCursor, snapshot);
+    }
+
+    private void commitObservedPins(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+        if (expectedAuthorityId == null && observedAuthorityId == null) {
+            observedAuthorityId = cursor.authorityId();
+        }
+        if (snapshot.primary().kind() == PrimaryProjection.Kind.ACTIVE) {
+            ManagedBinding binding = snapshot.primary().binding();
+            if (expectedCluster == null && observedCluster == null) {
+                observedCluster = binding.scope().cluster();
+            }
+            String ns = binding.scope().storageNamespace();
+            if (expectedStorageNamespace == null
+                    && observedStorageNamespace == null
+                    && !CoordinatorDiscoveryConfig.UNBOUND_STORAGE_NAMESPACE.equals(ns)) {
+                observedStorageNamespace = ns;
+            }
+        }
     }
 
     private void discardViewForResnapshot() {
@@ -328,14 +353,14 @@ public final class CoordinatorWatchStateMachine {
         this.viewStale = true;
     }
 
-    private void validateCoherence(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+    private void validateCoherenceReadOnly(ManagedCursor cursor, DiscoverySnapshot snapshot) {
         if (cursor == null || snapshot == null) {
             throw new ManagedProtocolException(
                     ManagedProtocolException.Kind.INVALID_JSON,
                     "cursor and snapshot cannot be null"
             );
         }
-        validateCursorScope(cursor);
+        validateCursorScopeReadOnly(cursor);
         if (cursor.databaseId() == null && !snapshot.servers().isEmpty()) {
             throw new ManagedProtocolException(
                     ManagedProtocolException.Kind.DATABASE_MISMATCH,
@@ -365,9 +390,7 @@ public final class CoordinatorWatchStateMachine {
                             "binding cluster does not match discovery cluster"
                     );
                 }
-            } else if (observedCluster == null) {
-                observedCluster = binding.scope().cluster();
-            } else if (!observedCluster.equals(binding.scope().cluster())) {
+            } else if (observedCluster != null && !observedCluster.equals(binding.scope().cluster())) {
                 throw new ManagedProtocolException(
                         ManagedProtocolException.Kind.SCOPE_MISMATCH,
                         "binding cluster drifted unexpectedly"
@@ -381,11 +404,7 @@ public final class CoordinatorWatchStateMachine {
                             "binding storage_namespace does not match discovery scope"
                     );
                 }
-            } else if (observedStorageNamespace == null) {
-                if (!CoordinatorDiscoveryConfig.UNBOUND_STORAGE_NAMESPACE.equals(ns)) {
-                    observedStorageNamespace = ns;
-                }
-            } else if (!observedStorageNamespace.equals(ns)) {
+            } else if (observedStorageNamespace != null && !observedStorageNamespace.equals(ns)) {
                 throw new ManagedProtocolException(
                         ManagedProtocolException.Kind.SCOPE_MISMATCH,
                         "binding storage_namespace drifted unexpectedly"
@@ -406,7 +425,7 @@ public final class CoordinatorWatchStateMachine {
         }
     }
 
-    private void validateCursorScope(ManagedCursor cursor) {
+    private void validateCursorScopeReadOnly(ManagedCursor cursor) {
         if (expectedAuthorityId != null) {
             if (!expectedAuthorityId.equals(cursor.authorityId())) {
                 throw new ManagedProtocolException(
@@ -414,9 +433,7 @@ public final class CoordinatorWatchStateMachine {
                         "cursor authority_id does not match configured authority"
                 );
             }
-        } else if (observedAuthorityId == null) {
-            observedAuthorityId = cursor.authorityId();
-        } else if (!observedAuthorityId.equals(cursor.authorityId())) {
+        } else if (observedAuthorityId != null && !observedAuthorityId.equals(cursor.authorityId())) {
             throw new ManagedProtocolException(
                     ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
                     "cursor authority_id drifted from pinned authority"

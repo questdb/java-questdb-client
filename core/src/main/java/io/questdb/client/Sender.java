@@ -173,6 +173,20 @@ public interface Sender extends Closeable, ArraySender<Sender> {
     }
 
     /**
+     * Create a Sender builder from a configuration string using a pre-constructed shared
+     * {@link ManagedDiscoveryClient} (e.g. owned by {@code QuestDBImpl}'s {@code SharedDiscoveryHub}).
+     * Skips redundant disk PEM loading during config parsing so pool growth and SF recovery remain
+     * resilient across live discovery certificate rotations while still preserving effective
+     * {@code tls_roots} fallback from {@code discovery_tls_roots}.
+     */
+    static LineSenderBuilder builder(CharSequence configurationString, ManagedDiscoveryClient sharedDiscoveryClient) {
+        if (sharedDiscoveryClient == null) {
+            return builder(configurationString);
+        }
+        return new LineSenderBuilder().fromConfig(configurationString, sharedDiscoveryClient, false);
+    }
+
+    /**
      * Construct a Builder object to create a new Sender instance with a specific transport.
      * <p>
      * HTTP transport is suitable for most use-cases. It provides stronger transactional guarantees and better feedback
@@ -2594,7 +2608,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             }
             DiscoveryConnectConfig parsed = DiscoveryConnectConfig.parse(connectString);
             // Fail closed immediately on unreadable PEM files, 0 SANs, >1 SANs without explicit
-            // identity=<san>;, or mismatched explicit identity before any socket is opened.
+            // discovery_identity=<san>;, or mismatched explicit identity before any socket is opened.
             CoordinatorDiscoveryConfig.fromConnectString(parsed, managedStorageNamespace, managedDatabaseId);
             this.protocol = PROTOCOL_WEBSOCKET;
             this.managedDiscoveryConnectConfig = parsed;
@@ -4390,6 +4404,14 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * @see #fromConfig(CharSequence)
          */
         private LineSenderBuilder fromConfig(CharSequence configurationString) {
+            return fromConfig(configurationString, null, true);
+        }
+
+        private LineSenderBuilder fromConfig(
+                CharSequence configurationString,
+                ManagedDiscoveryClient sharedDiscoveryClient,
+                boolean validateDiscoveryPem
+        ) {
             if (Chars.isBlank(configurationString)) {
                 throw new LineSenderException("configuration string cannot be empty nor null");
             }
@@ -4434,7 +4456,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             }
 
             if (protocol == PROTOCOL_WEBSOCKET) {
-                return fromConfigWebSocket(configurationString);
+                return fromConfigWebSocket(configurationString, sharedDiscoveryClient, validateDiscoveryPem);
             }
 
             String tcpToken = null;
@@ -4949,7 +4971,11 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * last-write-wins. {@link ConfigView}'s {@link IllegalArgumentException}s
          * surface as {@link LineSenderException} to keep the Sender contract.
          */
-        private LineSenderBuilder fromConfigWebSocket(CharSequence configurationString) {
+        private LineSenderBuilder fromConfigWebSocket(
+                CharSequence configurationString,
+                ManagedDiscoveryClient sharedDiscoveryClient,
+                boolean validateDiscoveryPem
+        ) {
             try {
                 ConfigString cs = ConfigString.parse(configurationString);
                 ConfigView view = new ConfigView(cs);
@@ -5197,14 +5223,18 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 throw new LineSenderException(e.getMessage());
             }
             if (managedDiscoveryConnectConfig != null) {
-                // Fail closed at config time: verify coordinator endpoints, TLS roots, client cert/key, and SAN identity.
-                // Run outside the catch(IllegalArgumentException) block so CoordinatorDiscoveryConfig's own
-                // IllegalArgumentException / ManagedDiscoveryConfigException propagate with their exact types.
-                CoordinatorDiscoveryConfig.fromConnectString(
-                        managedDiscoveryConnectConfig,
-                        managedStorageNamespace,
-                        managedDatabaseId
-                );
+                if (sharedDiscoveryClient != null) {
+                    useSharedManagedDiscovery(sharedDiscoveryClient);
+                } else if (validateDiscoveryPem) {
+                    // Fail closed at config time: verify coordinator endpoints, TLS roots, client cert/key, and SAN identity.
+                    // Run outside the catch(IllegalArgumentException) block so CoordinatorDiscoveryConfig's own
+                    // IllegalArgumentException / ManagedDiscoveryConfigException propagate with their exact types.
+                    CoordinatorDiscoveryConfig.fromConnectString(
+                            managedDiscoveryConnectConfig,
+                            managedStorageNamespace,
+                            managedDatabaseId
+                    );
+                }
             }
             return this;
         }
@@ -5269,8 +5299,12 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * {@link LineSenderException} on any malformed key or value.
          */
         static void validateWsConfigString(CharSequence configurationString) {
+            validateWsConfigString(configurationString, true);
+        }
+
+        static void validateWsConfigString(CharSequence configurationString, boolean validateDiscoveryPem) {
             LineSenderBuilder builder = new LineSenderBuilder();
-            builder.fromConfig(configurationString);
+            builder.fromConfig(configurationString, null, validateDiscoveryPem);
             builder.configureDefaults();
             builder.validateParameters();
         }

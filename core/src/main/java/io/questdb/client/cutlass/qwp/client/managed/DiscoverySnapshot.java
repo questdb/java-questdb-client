@@ -191,8 +191,9 @@ public final class DiscoverySnapshot {
             parsedServers.add(DiscoveryServer.fromJsonMap(itemMap));
         }
         DiscoverySnapshot snap = new DiscoverySnapshot(primary, parsedServers);
-        // Enforce MAX_DISCOVERY_TOPOLOGY_JSON_BYTES (64,512 bytes) matching managed_types::DiscoveryTopology::validate().
-        int encodedLen = StrictMc1Json.encodeCanonical(snap.toJsonMap()).length();
+        // Enforce MAX_DISCOVERY_TOPOLOGY_JSON_BYTES (64,512 bytes) matching managed_types::DiscoveryTopology::validate(),
+        // computed directly without allocating an intermediate JSON AST or 64 KiB String.
+        int encodedLen = computeCanonicalJsonUtf8Length(primary, parsedServers);
         if (encodedLen > ManagedDiscoveryClient.MAX_DISCOVERY_TOPOLOGY_JSON_BYTES) {
             throw new ManagedProtocolException(
                     ManagedProtocolException.Kind.MESSAGE_TOO_LARGE,
@@ -279,5 +280,103 @@ public final class DiscoverySnapshot {
     @Override
     public String toString() {
         return "DiscoverySnapshot{primary=" + primary + ", servers=" + servers.size() + '}';
+    }
+
+    /**
+     * Computes the exact UTF-8 byte length of {@code StrictMc1Json.encodeCanonical(toJsonMap())}
+     * with zero heap allocations.
+     */
+    public static int computeCanonicalJsonUtf8Length(PrimaryProjection primary, List<DiscoveryServer> servers) {
+        // {"primary":<primary>,"servers":[<s0>,<s1>,...]}
+        // Fixed wrapper bytes: {"primary": (11) + ,"servers":[ (12) + ]} (2) = 25.
+        int len = 25 + primaryCanonicalJsonUtf8Length(primary);
+        int n = servers.size();
+        if (n > 1) {
+            len += n - 1;
+        }
+        for (int i = 0; i < n; i++) {
+            len += serverCanonicalJsonUtf8Length(servers.get(i));
+        }
+        return len;
+    }
+
+    private static int jsonStringUtf8Length(String s) {
+        int len = 2; // opening and closing quotes
+        for (int i = 0, n = s.length(); i < n; i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"':
+                case '\\':
+                case '\b':
+                case '\f':
+                case '\n':
+                case '\r':
+                case '\t':
+                    len += 2;
+                    break;
+                default:
+                    if (c < 0x20) {
+                        len += 6;
+                    } else if (c < 0x80) {
+                        len += 1;
+                    } else if (c < 0x800) {
+                        len += 2;
+                    } else if (Character.isHighSurrogate(c)
+                            && i + 1 < n
+                            && Character.isLowSurrogate(s.charAt(i + 1))) {
+                        len += 4;
+                        i++;
+                    } else {
+                        len += 3;
+                    }
+                    break;
+            }
+        }
+        return len;
+    }
+
+    private static int primaryCanonicalJsonUtf8Length(PrimaryProjection primary) {
+        PrimaryProjection.Kind kind = primary.kind();
+        if (kind == PrimaryProjection.Kind.ACTIVE) {
+            // {"binding":<canonicalJson>,"outcome":"active"} -> 11 + bindingLen + 20 = 31 + bindingLen
+            return 31 + primary.binding().canonicalJson().length();
+        }
+        if (kind == PrimaryProjection.Kind.NO_ACTIVE) {
+            // {"outcome":"no_active","reason":<jsonString>} -> 32 + reasonLen + 1 = 33 + reasonLen
+            return 33 + jsonStringUtf8Length(primary.reason());
+        }
+        // {"outcome":"binding_refused","reason":<jsonString>} -> 38 + reasonLen + 1 = 39 + reasonLen
+        return 39 + jsonStringUtf8Length(primary.reason());
+    }
+
+    private static int serverCanonicalJsonUtf8Length(DiscoveryServer s) {
+        // {"endpoint_revision":<str>,"generation":<str>,"node_id":<str>,"qwp_origin":<str>,
+        //  "read_ready":<bool>,"role":<str>,"tls_identity":<str>,"zone":<null|str>}
+        // Fixed structural bytes: 21+14+11+14+14+8+16+8+1 = 107.
+        int len = 107;
+        len += 2 + unsignedDecimalLength(s.endpointRevision());
+        len += 2 + unsignedDecimalLength(s.generation());
+        len += jsonStringUtf8Length(s.nodeId());
+        len += jsonStringUtf8Length(s.qwpOrigin());
+        len += s.readReady() ? 4 : 5;
+        len += 2 + s.role().wireValue().length();
+        len += jsonStringUtf8Length(s.tlsIdentity());
+        String zone = s.zone();
+        len += zone == null ? 4 : jsonStringUtf8Length(zone);
+        return len;
+    }
+
+    private static int unsignedDecimalLength(long v) {
+        if (v < 0L) {
+            // 10^19 = 10_000_000_000_000_000_000UL = -8446744073709551616L
+            return Long.compareUnsigned(v, -8446744073709551616L) >= 0 ? 20 : 19;
+        }
+        int digits = 1;
+        long x = v;
+        while (x >= 10L) {
+            x /= 10L;
+            digits++;
+        }
+        return digits;
     }
 }

@@ -122,8 +122,8 @@ public final class LeafCertificateIdentity {
             String tlsCertPath,
             String tlsKeyPath
     ) {
-        List<X509Certificate> roots = loadCertificateChain(tlsRootsPath, "tls_roots");
-        List<X509Certificate> clientChain = loadCertificateChain(tlsCertPath, "tls_cert");
+        List<X509Certificate> roots = loadCertificateChain(tlsRootsPath, "discovery_tls_roots");
+        List<X509Certificate> clientChain = loadCertificateChain(tlsCertPath, "discovery_tls_cert");
         PrivateKey clientKey = loadPrivateKey(tlsKeyPath);
         return buildMtlsSslContext(roots, clientChain, clientKey);
     }
@@ -240,21 +240,21 @@ public final class LeafCertificateIdentity {
         if (roots == null || roots.isEmpty()) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.CERT_LOAD_FAILED,
-                    "tls_roots",
-                    "no CA certificates found in tls_roots"
+                    "discovery_tls_roots",
+                    "no CA certificates found in discovery_tls_roots"
             );
         }
         if (clientChain == null || clientChain.isEmpty()) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.CERT_LOAD_FAILED,
-                    "tls_cert",
-                    "no leaf certificate found in tls_cert"
+                    "discovery_tls_cert",
+                    "no leaf certificate found in discovery_tls_cert"
             );
         }
         if (clientKey == null) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.KEY_LOAD_FAILED,
-                    "tls_key",
+                    "discovery_tls_key",
                     "missing private key"
             );
         }
@@ -268,7 +268,7 @@ public final class LeafCertificateIdentity {
         if (leaf == null) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.CERT_LOAD_FAILED,
-                    "tls_cert",
+                    "discovery_tls_cert",
                     "leaf certificate is null"
             );
         }
@@ -280,7 +280,7 @@ public final class LeafCertificateIdentity {
         } catch (GeneralSecurityException e) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.CERT_LOAD_FAILED,
-                    "tls_cert",
+                    "discovery_tls_cert",
                     "failed to parse certificate Subject Alternative Names"
             );
         }
@@ -323,7 +323,7 @@ public final class LeafCertificateIdentity {
      * or SEC1 {@code EC PRIVATE KEY}).
      */
     public static PrivateKey loadPrivateKey(String path) {
-        byte[] bytes = readFileBytes(path, "tls_key", ErrorKind.KEY_LOAD_FAILED, false);
+        byte[] bytes = readFileBytes(path, "discovery_tls_key", ErrorKind.KEY_LOAD_FAILED, false);
         return parsePemPrivateKey(bytes, path);
     }
 
@@ -381,7 +381,7 @@ public final class LeafCertificateIdentity {
         if (pemBytes == null || pemBytes.length == 0) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.KEY_LOAD_FAILED,
-                    "tls_key",
+                    "discovery_tls_key",
                     "empty PEM private key [" + sourceDesc + "]"
             );
         }
@@ -390,7 +390,7 @@ public final class LeafCertificateIdentity {
         if (block == null) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.KEY_LOAD_FAILED,
-                    "tls_key",
+                    "discovery_tls_key",
                     "no supported PEM private key block found in [" + sourceDesc + "]"
             );
         }
@@ -408,7 +408,7 @@ public final class LeafCertificateIdentity {
         } else {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.KEY_LOAD_FAILED,
-                    "tls_key",
+                    "discovery_tls_key",
                     "unsupported PEM private key type '" + block.label + "' in [" + sourceDesc + "]"
             );
         }
@@ -432,7 +432,7 @@ public final class LeafCertificateIdentity {
         }
         throw new ManagedDiscoveryConfigException(
                 ErrorKind.KEY_LOAD_FAILED,
-                "tls_key",
+                "discovery_tls_key",
                 "failed to decode private key [" + sourceDesc + "]: it is damaged, in another format than its BEGIN line names,"
                         + " or of a kind that this client or this JVM does not support"
         );
@@ -442,7 +442,7 @@ public final class LeafCertificateIdentity {
      * Load the leaf certificate from {@code tlsCertPath} and resolve/verify {@code X-QuestDB-Identity}.
      */
     public static String resolveFromPemFile(String tlsCertPath, String explicitIdentity) {
-        List<X509Certificate> chain = loadCertificateChain(tlsCertPath, "tls_cert");
+        List<X509Certificate> chain = loadCertificateChain(tlsCertPath, "discovery_tls_cert");
         LeafCertificateIdentity leafId = extractFromCertificate(chain.get(0));
         return leafId.resolveIdentity(explicitIdentity);
     }
@@ -454,7 +454,7 @@ public final class LeafCertificateIdentity {
     /**
      * Resolves {@code X-QuestDB-Identity} from this leaf certificate's SANs.
      *
-     * @param explicitIdentity explicit {@code identity=...} selector from the connect string, or {@code null} when omitted
+     * @param explicitIdentity explicit {@code discovery_identity=...} selector from the connect string, or {@code null} when omitted
      * @return the {@code X-QuestDB-Identity} value to present on {@code WSS /v1/discovery}, spelled as in the certificate
      * @throws ManagedDiscoveryConfigException if the identity cannot be unambiguously resolved or is absent from the cert SANs
      */
@@ -469,8 +469,8 @@ public final class LeafCertificateIdentity {
                     if (match != null) {
                         throw new ManagedDiscoveryConfigException(
                                 ErrorKind.AMBIGUOUS_SAN,
-                                "identity",
-                                "explicit identity '" + explicitIdentity + "' matches several DNS SANs that differ only in letter case;"
+                                "discovery_identity",
+                                "explicit discovery_identity '" + explicitIdentity + "' matches several DNS SANs that differ only in letter case;"
                                         + " spell it as in the leaf certificate"
                         );
                     }
@@ -482,8 +482,8 @@ public final class LeafCertificateIdentity {
             }
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.IDENTITY_NOT_IN_CERT_SANS,
-                    "identity",
-                    "the value of identity does not match any valid DNS or URI SAN of the first certificate in tls_cert"
+                    "discovery_identity",
+                    "the value of discovery_identity does not match any valid DNS or URI SAN of the first certificate in discovery_tls_cert"
             );
         }
 
@@ -491,15 +491,15 @@ public final class LeafCertificateIdentity {
         if (total == 0) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.NO_VALID_SAN,
-                    "identity",
-                    "the first certificate in tls_cert contains 0 valid DNS/URI SANs; it must be the client certificate, with a DNS or URI SAN"
+                    "discovery_identity",
+                    "the first certificate in discovery_tls_cert contains 0 valid DNS/URI SANs; it must be the client certificate, with a DNS or URI SAN"
             );
         }
         if (total > 1) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.AMBIGUOUS_SAN,
-                    "identity",
-                    "the first certificate in tls_cert contains " + total + " valid DNS/URI SANs; explicit identity=<san>; is required"
+                    "discovery_identity",
+                    "the first certificate in discovery_tls_cert contains " + total + " valid DNS/URI SANs; explicit discovery_identity=<san>; is required"
             );
         }
         if (!uriSans.isEmpty()) {
@@ -548,8 +548,8 @@ public final class LeafCertificateIdentity {
         if (!isChain) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.CERT_LOAD_FAILED,
-                    "tls_cert",
-                    "the certificates in tls_cert do not form a chain; tls_cert takes the client certificate first,"
+                    "discovery_tls_cert",
+                    "the certificates in discovery_tls_cert do not form a chain; discovery_tls_cert takes the client certificate first,"
                             + " then the certificate of its issuer, and so on, each one once"
             );
         }
@@ -581,15 +581,15 @@ public final class LeafCertificateIdentity {
         } catch (Exception e) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.KEY_LOAD_FAILED,
-                    "tls_key",
-                    "cannot check that the private key in tls_key matches the certificate in tls_cert: " + e.getClass().getName()
+                    "discovery_tls_key",
+                    "cannot check that the private key in discovery_tls_key matches the certificate in discovery_tls_cert: " + e.getClass().getName()
             );
         }
         if (!isMatch) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.KEY_LOAD_FAILED,
-                    "tls_key",
-                    "the private key in tls_key does not match the first certificate in tls_cert"
+                    "discovery_tls_key",
+                    "the private key in discovery_tls_key does not match the first certificate in discovery_tls_cert"
             );
         }
     }
@@ -607,8 +607,8 @@ public final class LeafCertificateIdentity {
         } catch (RuntimeException e) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.CERT_LOAD_FAILED,
-                    "tls_cert",
-                    "this JVM cannot read the issuer or subject name of a certificate in tls_cert"
+                    "discovery_tls_cert",
+                    "this JVM cannot read the issuer or subject name of a certificate in discovery_tls_cert"
             );
         }
     }
@@ -733,7 +733,7 @@ public final class LeafCertificateIdentity {
             if (endIdx < 0) {
                 throw new ManagedDiscoveryConfigException(
                         ErrorKind.KEY_LOAD_FAILED,
-                        "tls_key",
+                        "discovery_tls_key",
                         "the PEM private key block in [" + sourceDesc + "] has no END line that matches its BEGIN line"
                 );
             }
@@ -744,7 +744,7 @@ public final class LeafCertificateIdentity {
             } catch (IllegalArgumentException e) {
                 throw new ManagedDiscoveryConfigException(
                         ErrorKind.KEY_LOAD_FAILED,
-                        "tls_key",
+                        "discovery_tls_key",
                         "the PEM private key block in [" + sourceDesc + "] is not plain base64; an encrypted key is not supported"
                 );
             }
@@ -845,7 +845,7 @@ public final class LeafCertificateIdentity {
             if (curveOidTlv == null) {
                 throw new ManagedDiscoveryConfigException(
                         ErrorKind.KEY_LOAD_FAILED,
-                        "tls_key",
+                        "discovery_tls_key",
                         "SEC1 EC private key missing named curve OID [" + sourceDesc + "]"
                 );
             }
@@ -869,7 +869,7 @@ public final class LeafCertificateIdentity {
         } catch (Exception e) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.KEY_LOAD_FAILED,
-                    "tls_key",
+                    "discovery_tls_key",
                     "failed to wrap SEC1 EC private key [" + sourceDesc + "]: it is damaged or not in SEC1 format"
             );
         }

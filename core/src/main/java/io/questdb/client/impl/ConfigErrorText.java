@@ -39,7 +39,9 @@ public final class ConfigErrorText {
     private static final int MAX_NAME_LENGTH = 45;
     // Every number and keyword that an option takes is shorter, and so is a port.
     private static final int MAX_VALUE_LENGTH = 30;
-    private static final String[] SECRET_OPTIONS = {"token", "password", "pass", "tls_roots_password", "tls_key"};
+    private static final String[] SECRET_OPTIONS = {
+            "token", "password", "pass", "tls_roots_password", "discovery_tls_key", "tls_key"
+    };
 
     private ConfigErrorText() {
     }

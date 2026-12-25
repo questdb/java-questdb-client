@@ -97,6 +97,8 @@ public final class TestC5DiscoveryServer implements Closeable {
     private final Set<String> allowedSans = Collections.synchronizedSet(new HashSet<>());
     private final String authorityId;
     private final AtomicInteger lookupCount = new AtomicInteger();
+    private volatile boolean skipAuthorityValidation;
+    private volatile Runnable onLookupHook;
     private final AtomicInteger refusedSessionCount = new AtomicInteger();
     private final AtomicInteger refusedWatchCount = new AtomicInteger();
     private final boolean requireMtls;
@@ -274,6 +276,14 @@ public final class TestC5DiscoveryServer implements Closeable {
                 w.sendEvent(streamId, prev, cursor, shuffleForEgress(state.snapshot()));
             }
         }
+    }
+
+    public void setSkipAuthorityValidation(boolean skip) {
+        this.skipAuthorityValidation = skip;
+    }
+
+    public void setOnLookupHook(Runnable hook) {
+        this.onLookupHook = hook;
     }
 
     public void setState(ManagedCursor cursor, DiscoverySnapshot snapshot) {
@@ -571,7 +581,7 @@ public final class TestC5DiscoveryServer implements Closeable {
             lastUpgradeHeaders = Collections.unmodifiableMap(new LinkedHashMap<>(headers));
 
             String authHeader = headers.get("x-questdb-authority");
-            if (authHeader != null && !authorityId.equals(authHeader)) {
+            if (!skipAuthorityValidation && authHeader != null && !authorityId.equals(authHeader)) {
                 writeHttpError(out, 409, "authority_mismatch");
                 socket.close();
                 return;
@@ -635,7 +645,7 @@ public final class TestC5DiscoveryServer implements Closeable {
 
             // Validate optional authority_id / cluster pins if provided in the Wave-T request payload.
             Object reqAuth = payload.get("authority_id");
-            if (reqAuth instanceof String && !authorityId.equals(reqAuth)) {
+            if (!skipAuthorityValidation && reqAuth instanceof String && !authorityId.equals(reqAuth)) {
                 sendServerFrame(out, 0x1, encodeRefusedReply(reqId, "authority_mismatch").getBytes(StandardCharsets.UTF_8));
                 socket.close();
                 return;
@@ -670,6 +680,10 @@ public final class TestC5DiscoveryServer implements Closeable {
                         "authority_id", "cluster", "database_id", "storage_namespace"
                 );
                 lookupCount.incrementAndGet();
+                Runnable hook = this.onLookupHook;
+                if (hook != null) {
+                    hook.run();
+                }
                 String reply = encodeLookupReply(reqId);
                 sendServerFrame(out, 0x1, reply.getBytes(StandardCharsets.UTF_8));
                 socket.setSoTimeout(500);

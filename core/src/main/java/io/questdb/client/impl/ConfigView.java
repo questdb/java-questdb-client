@@ -70,8 +70,10 @@ public final class ConfigView {
 
     private final ObjList<String> normKeys = new ObjList<>();
     private final ObjList<String> normValues = new ObjList<>();
+    private final ConfigString source;
 
     public ConfigView(ConfigString cs) {
+        this.source = cs;
         for (int i = 0, n = cs.size(); i < n; i++) {
             String raw = cs.key(i);
             ConfigSchema.KeySpec spec = ConfigSchema.spec(raw);
@@ -93,6 +95,13 @@ public final class ConfigView {
      */
     public static String relocatedHint(String key) {
         return RELOCATED_HINTS.get(key);
+    }
+
+    /**
+     * Returns the underlying parsed {@link ConfigString} backing this view.
+     */
+    public ConfigString source() {
+        return source;
     }
 
     /**

@@ -1376,7 +1376,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
 
             // It is no new reason either, after which the old one would be logged again.
             pki.second.writeKey(dir, "client.key");
-            assertWarnings(lookup, "the private key in tls_key does not match the first certificate in tls_cert");
+            assertWarnings(lookup, "the private key in discovery_tls_key does not match the first certificate in discovery_tls_cert");
             assertWarnings(interruptedLookup);
             assertWarnings(lookup);
         }
@@ -3104,7 +3104,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
         final QwpManagedDiscoveryUnavailableException.Reason failed = QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED;
         final QwpManagedDiscoveryUnavailableException.Reason quorum = QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE;
         final QwpManagedDiscoveryUnavailableException.Reason refused = QwpManagedDiscoveryUnavailableException.Reason.REFUSED;
-        final String mismatch = "; the TLS files on disk are unusable: the private key in tls_key does not match the first certificate in tls_cert";
+        final String mismatch = "; the TLS files on disk are unusable: the private key in discovery_tls_key does not match the first certificate in discovery_tls_cert";
         final String dropped = " closed the connection without an answer, it may have rejected the client certificate: <jdk>";
         final String eof = "ConnectFailedException <- EOFException";
         final String handshake = "ConnectFailedException <- SSLHandshakeException";
@@ -3243,8 +3243,8 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 Security.insertProviderAt(defective, 1);
                 try {
                     assertUnavailable(client.lookupFresh(60_000L), failed, "authority_unavailable",
-                            failure + "; the TLS files on disk are unusable: cannot check that the private key in tls_key matches"
-                                    + " the certificate in tls_cert: java.security.ProviderException" + NO_FALLBACK, eof);
+                            failure + "; the TLS files on disk are unusable: cannot check that the private key in discovery_tls_key matches"
+                                    + " the certificate in discovery_tls_cert: java.security.ProviderException" + NO_FALLBACK, eof);
                 } finally {
                     Security.removeProvider(defective.getName());
                 }
@@ -3311,7 +3311,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
     public void testUnusableTlsFilesWarnOnChangeAndAtMostEveryFiveSeconds() throws Exception {
         final RotationPki pki = new RotationPki();
         final Path dir = tmp.newFolder("tls-warnings").toPath();
-        final String mismatch = "the private key in tls_key does not match the first certificate in tls_cert";
+        final String mismatch = "the private key in discovery_tls_key does not match the first certificate in discovery_tls_cert";
         final String missing = "failed to read discovery_tls_cert from '" + dir.resolve("client.pem") + "': " + dir.resolve("client.pem");
         final BlockingQueue<Boolean> connections = new LinkedBlockingQueue<>();
         final RecordingHandler handler = new RecordingHandler();

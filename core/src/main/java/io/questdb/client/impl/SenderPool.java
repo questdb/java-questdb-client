@@ -574,7 +574,9 @@ public final class SenderPool implements AutoCloseable {
         // bad config fails at construction even when minSize == 0) and tells
         // us whether SF is on and, if so, the base slot id to derive
         // per-sender ids from.
-        Sender.LineSenderBuilder probe = Sender.builder(configurationString);
+        Sender.LineSenderBuilder probe = sharedDiscoveryClient != null
+                ? Sender.builder(configurationString, sharedDiscoveryClient)
+                : Sender.builder(configurationString);
         if (tokenProvider != null) {
             // Validate fixed-config credentials vs. the provider even when the
             // pool is fully lazy and no sender is built yet.
@@ -1767,12 +1769,27 @@ public final class SenderPool implements AutoCloseable {
             // and second join; restore it only once the shutdown protocol has completed.
             boolean callerWasInterrupted = Thread.interrupted();
             try {
+                if (sharedDiscoveryClient != null) {
+                    try {
+                        sharedDiscoveryClient.abortInFlightLookup(startupRecoveryThread);
+                    } catch (Throwable ignored) {
+                        // Best-effort abort of any blocking discovery socket.
+                    }
+                }
                 callerWasInterrupted |= PoolHousekeeper.joinIgnoringCallerInterrupts(
                         startupRecoveryThread, PoolHousekeeper.STOP_TIMEOUT_MILLIS);
                 if (startupRecoveryThread.isAlive()) {
                     // The closed flag reaches the driver only between operations. Interrupt an overrun and
-                    // spend a second bounded join giving its finally/close path time to release the slot flock.
+                    // abort any in-flight discovery socket, then spend a second bounded join giving its
+                    // finally/close path time to release the slot flock.
                     startupRecoveryThread.interrupt();
+                    if (sharedDiscoveryClient != null) {
+                        try {
+                            sharedDiscoveryClient.abortInFlightLookup(startupRecoveryThread);
+                        } catch (Throwable ignored) {
+                            // Best-effort abort.
+                        }
+                    }
                     callerWasInterrupted |= PoolHousekeeper.joinIgnoringCallerInterrupts(
                             startupRecoveryThread, PoolHousekeeper.STOP_TIMEOUT_MILLIS);
                 }
@@ -2144,16 +2161,12 @@ public final class SenderPool implements AutoCloseable {
                 || e.getServerStatusByte() != SenderError.NO_STATUS_BYTE;
     }
 
-    private Sender.LineSenderBuilder applySharedDiscovery(Sender.LineSenderBuilder builder) {
-        if (sharedDiscoveryClient != null) {
-            builder.useSharedManagedDiscovery(sharedDiscoveryClient);
-        }
-        return builder;
-    }
-
     private Sender buildManagedSlotSender(int slotIndex, boolean forRecovery) {
+        Sender.LineSenderBuilder baseBuilder = sharedDiscoveryClient != null
+                ? Sender.builder(configurationString, sharedDiscoveryClient)
+                : Sender.builder(configurationString);
         if (!storeAndForward) {
-            return applyUserCallbacks(applyTokenProvider(applySharedDiscovery(applySegmentBudget(Sender.builder(configurationString))))).build();
+            return applyUserCallbacks(applyTokenProvider(applySegmentBudget(baseBuilder))).build();
         }
         // Give this pooled sender its own slot dir <sf_dir>/<base>-<index>
         // so concurrent SF senders sharing one sf_dir never collide on
@@ -2176,7 +2189,7 @@ public final class SenderPool implements AutoCloseable {
         // per-sender drainer is an additional path that only runs when
         // drain_orphans=on; foreign leftovers under other names are drained
         // only by that path.
-        Sender.LineSenderBuilder builder = applySharedDiscovery(applySegmentBudget(Sender.builder(configurationString)))
+        Sender.LineSenderBuilder builder = applySegmentBudget(baseBuilder)
                 .senderId(slotBaseId + "-" + slotIndex)
                 .orphanDrainExcludeManagedSlots(slotBaseId, maxSize);
         if (forRecovery) {

@@ -62,6 +62,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -117,6 +118,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     // The TCP sockets below TLS: closing one ends the dial and the handshake at once with every TLS provider.
     private final Set<Socket> activeLookupSockets =
             Collections.newSetFromMap(new ConcurrentHashMap<Socket, Boolean>());
+    private final ConcurrentHashMap<Thread, LookupAbortHandle> activeLookupAbortsByThread =
+            new ConcurrentHashMap<Thread, LookupAbortHandle>();
     private final ConcurrentHashMap<Thread, Socket> activeLookupSocketsByThread =
             new ConcurrentHashMap<Thread, Socket>();
     private final Set<LiveWatchHandle> activeWatches =
@@ -126,14 +129,11 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     private final CountDownLatch closeRequested = new CountDownLatch(1);
     private final CoordinatorDiscoveryConfig config;
     private final LongSupplier nanoClock;
-    private final AtomicReference<String> pinnedAuthorityId;
-    private final AtomicReference<String> pinnedCluster;
-    private final AtomicReference<String> pinnedDatabaseId;
-    private final AtomicReference<String> pinnedStorageNamespace;
     private final SecureRandom rng = new SecureRandom();
     private final Object scopePinLock = new Object();
     private final Object tlsMaterialLock = new Object();
     private final Object watchLifecycleLock = new Object();
+    private volatile ScopePins scopePins;
     private volatile CoordinatorDiscoveryConfig.TlsMaterial tlsMaterial;
     // Why the TLS files on disk are not in use, or null when they are.
     private volatile String tlsReloadFailure;
@@ -155,10 +155,12 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         this.config = config;
         this.nanoClock = nanoClock;
         this.tlsMaterial = config.tlsMaterial();
-        this.pinnedAuthorityId = new AtomicReference<String>(config.expectedAuthorityId());
-        this.pinnedCluster = new AtomicReference<String>(config.expectedCluster());
-        this.pinnedStorageNamespace = new AtomicReference<String>(config.expectedStorageNamespace());
-        this.pinnedDatabaseId = new AtomicReference<String>(config.expectedDatabaseId());
+        this.scopePins = new ScopePins(
+                config.expectedAuthorityId(),
+                config.expectedCluster(),
+                config.expectedStorageNamespace(),
+                config.expectedDatabaseId()
+        );
     }
 
     /**
@@ -194,6 +196,10 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         if (thread == null) {
             return;
         }
+        LookupAbortHandle abortHandle = activeLookupAbortsByThread.get(thread);
+        if (abortHandle != null) {
+            abortHandle.abort();
+        }
         Socket s = activeLookupSocketsByThread.get(thread);
         if (s != null) {
             try {
@@ -213,7 +219,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
      * first verified discovery response is received in unpinned one-way TLS mode.
      */
     public String pinnedAuthorityId() {
-        return pinnedAuthorityId.get();
+        return scopePins.authorityId;
     }
 
     /**
@@ -235,6 +241,9 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             activeWatches.clear();
         }
         closeRequested.countDown();
+        for (LookupAbortHandle h : activeLookupAbortsByThread.values()) {
+            h.abort();
+        }
         for (Socket s : activeLookupSockets) {
             try {
                 s.close();
@@ -256,26 +265,43 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         }
         long effectiveTimeoutMs = Math.max(1L, timeoutMs);
         long deadlineNanos = nanoClock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(effectiveTimeoutMs);
-        // One failure per coordinator, in the listed order. Null until the coordinator was asked.
-        LookupResult[] failures = new LookupResult[config.endpoints().size()];
-        long backoffMs = MIN_BUSY_BACKOFF_MILLIS;
-        while (true) {
-            LookupResult result = askCoordinators(failures, deadlineNanos);
-            if (result != null) {
-                return result;
+        final Thread currentThread = Thread.currentThread();
+        final LookupAbortHandle abortHandle = new LookupAbortHandle();
+        final LookupAbortHandle previousHandle = activeLookupAbortsByThread.put(currentThread, abortHandle);
+        try {
+            // One failure per coordinator, in the listed order. Null until the coordinator was asked.
+            LookupResult[] failures = new LookupResult[config.endpoints().size()];
+            long backoffMs = MIN_BUSY_BACKOFF_MILLIS;
+            while (true) {
+                LookupResult result = askCoordinators(failures, deadlineNanos, abortHandle);
+                if (result != null) {
+                    return result;
+                }
+                if (abortHandle.isAborted()) {
+                    List<LookupResult> recorded = collectNonNullFailures(failures);
+                    return recorded.isEmpty()
+                            ? LookupResult.unavailable("request_cancelled")
+                            : combineFailures(recorded);
+                }
+                // Clients that start together are refused together, the jitter spreads out their next attempts.
+                long pauseMs = backoffMs / 2L + ThreadLocalRandom.current().nextLong(backoffMs);
+                if (countToAsk(failures) == 0 || remainingMillis(deadlineNanos) <= pauseMs) {
+                    return combineFailures(Arrays.asList(failures));
+                }
+                try {
+                    abortHandle.awaitPause(pauseMs);
+                } catch (InterruptedException e) {
+                    // askCoordinators() ends the lookup, as it does when the client was closed.
+                    currentThread.interrupt();
+                }
+                backoffMs = Math.min(backoffMs * 2L, MAX_BUSY_BACKOFF_MILLIS);
             }
-            // Clients that start together are refused together, the jitter spreads out their next attempts.
-            long pauseMs = backoffMs / 2L + ThreadLocalRandom.current().nextLong(backoffMs);
-            if (countToAsk(failures) == 0 || remainingMillis(deadlineNanos) <= pauseMs) {
-                return combineFailures(Arrays.asList(failures));
+        } finally {
+            if (previousHandle == null) {
+                activeLookupAbortsByThread.remove(currentThread, abortHandle);
+            } else {
+                activeLookupAbortsByThread.put(currentThread, previousHandle);
             }
-            try {
-                closeRequested.await(pauseMs, TimeUnit.MILLISECONDS);
-            } catch (InterruptedException e) {
-                // askCoordinators() ends the lookup, as it does when the client was closed.
-                Thread.currentThread().interrupt();
-            }
-            backoffMs = Math.min(backoffMs * 2L, MAX_BUSY_BACKOFF_MILLIS);
         }
     }
 
@@ -656,7 +682,11 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
      * @param failures one entry per coordinator, updated with the answers that name no primary
      * @return the outcome of the lookup, or {@code null} when no coordinator decided it
      */
-    private LookupResult askCoordinators(LookupResult[] failures, long deadlineNanos) {
+    private LookupResult askCoordinators(
+            LookupResult[] failures,
+            long deadlineNanos,
+            LookupAbortHandle abortHandle
+    ) {
         List<CoordinatorDiscoveryConfig.CoordinatorEndpoint> endpoints = config.endpoints();
         for (int i = 0, n = endpoints.size(); i < n; i++) {
             if (!isToAsk(failures[i])) {
@@ -664,6 +694,9 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             }
             if (closed.get() || Thread.currentThread().isInterrupted()) {
                 return LookupResult.unavailable(closed.get() ? "client_closed" : "request_cancelled");
+            }
+            if (abortHandle.isAborted()) {
+                return null;
             }
             CoordinatorDiscoveryConfig.CoordinatorEndpoint endpoint = endpoints.get(i);
             if (remainingMillis(deadlineNanos) <= 0L) {
@@ -682,7 +715,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 conn.sendText(requestJson);
 
                 while (true) {
-                    if (closed.get() || Thread.currentThread().isInterrupted()) {
+                    if (closed.get() || abortHandle.isAborted() || Thread.currentThread().isInterrupted()) {
                         return LookupResult.unavailable(closed.get() ? "client_closed" : "request_cancelled");
                     }
                     long readLeftMs = remainingMillis(replyDeadlineNanos);
@@ -767,6 +800,9 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                                 : "dropped the connection before answering: " + e.getMessage(),
                         e
                 );
+                if (abortHandle.isAborted()) {
+                    return null;
+                }
             } finally {
                 if (conn != null) {
                     activeLookupSockets.remove(conn.tcpSocket);
@@ -783,6 +819,16 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
      * {@code authority_unavailable} just like a coordinator without a quorum, so such replies decide the outcome only
      * when all coordinators gave one.
      */
+    private static List<LookupResult> collectNonNullFailures(LookupResult[] failures) {
+        List<LookupResult> out = new ArrayList<LookupResult>(failures.length);
+        for (int i = 0; i < failures.length; i++) {
+            if (failures[i] != null) {
+                out.add(failures[i]);
+            }
+        }
+        return out;
+    }
+
     private LookupResult combineFailures(List<LookupResult> failures) {
         // health() shows only the start of the text: what went wrong for the client itself comes first.
         failures.sort(Comparator.comparing(LookupResult::isQuorumUnavailable));
@@ -846,6 +892,10 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             }
             if (isLookup) {
                 activeLookupSocketsByThread.put(currentThread, tcpSocket);
+                LookupAbortHandle abortHandle = activeLookupAbortsByThread.get(currentThread);
+                if (abortHandle != null && abortHandle.isAborted()) {
+                    throw new IOException("CoordinatorDiscoveryClient lookup aborted");
+                }
             }
             if (closed.get()
                     || (watchRunning != null && !watchRunning.get())
@@ -883,7 +933,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             String secKey = Base64.getEncoder().encodeToString(keyRaw);
             String expectedAccept = computeWebSocketAccept(secKey);
             String reqId = UUID.randomUUID().toString().toLowerCase(Locale.ROOT);
-            String expectedAuthority = pinnedAuthorityId.get();
+            String expectedAuthority = scopePins.authorityId;
 
             StringBuilder req = new StringBuilder(384);
             req.append("GET ").append(endpoint.path()).append(" HTTP/1.1\r\n")
@@ -1039,25 +1089,26 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     }
 
     private String encodeLookupRequest(String requestId) {
+        ScopePins pins = this.scopePins;
         Map<String, Object> payload = new LinkedHashMap<String, Object>(4);
-        payload.put("authority_id", pinnedAuthorityId.get());
-        payload.put("cluster", pinnedCluster.get());
-        payload.put("database_id", pinnedDatabaseId.get());
-        payload.put("storage_namespace", pinnedStorageNamespace.get());
+        payload.put("authority_id", pins.authorityId);
+        payload.put("cluster", pins.cluster);
+        payload.put("database_id", pins.databaseId);
+        payload.put("storage_namespace", pins.storageNamespace);
         return encodeEnvelope(requestId, payload);
     }
 
-    private String encodeWatchSubscribeRequest(String requestId, ManagedCursor resumeAfter) {
-        String effectiveDatabaseId = pinnedDatabaseId.get();
+    private String encodeWatchSubscribeRequest(String requestId, ManagedCursor resumeAfter, ScopePins pins) {
+        String effectiveDatabaseId = pins.databaseId;
         if (effectiveDatabaseId == null && resumeAfter != null) {
             effectiveDatabaseId = resumeAfter.databaseId();
         }
         Map<String, Object> payload = new LinkedHashMap<String, Object>(5);
-        payload.put("authority_id", pinnedAuthorityId.get());
-        payload.put("cluster", pinnedCluster.get());
+        payload.put("authority_id", pins.authorityId);
+        payload.put("cluster", pins.cluster);
         payload.put("database_id", effectiveDatabaseId);
         payload.put("resume_after", resumeAfter == null ? null : resumeAfter.toJsonMap());
-        payload.put("storage_namespace", pinnedStorageNamespace.get());
+        payload.put("storage_namespace", pins.storageNamespace);
         return encodeEnvelope(requestId, payload);
     }
 
@@ -1148,8 +1199,17 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     }
 
     private void validateAndPinCoherence(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+        validateCoherenceInternal(cursor, snapshot, true);
+    }
+
+    private void validateCoherenceWithoutPinning(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+        validateCoherenceInternal(cursor, snapshot, false);
+    }
+
+    private void validateCoherenceInternal(ManagedCursor cursor, DiscoverySnapshot snapshot, boolean commitPins) {
         synchronized (scopePinLock) {
-            String expectedAuth = pinnedAuthorityId.get();
+            ScopePins pins = this.scopePins;
+            String expectedAuth = pins.authorityId;
             if (expectedAuth != null) {
                 if (!expectedAuth.equals(cursor.authorityId())) {
                     throw new ManagedProtocolException(
@@ -1158,7 +1218,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     );
                 }
             }
-            String expectedDb = pinnedDatabaseId.get();
+            String expectedDb = pins.databaseId;
             if (expectedDb != null && cursor.databaseId() != null && !expectedDb.equals(cursor.databaseId())) {
                 throw new ManagedProtocolException(
                         ManagedProtocolException.Kind.DATABASE_MISMATCH,
@@ -1189,7 +1249,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                             "binding authority_id does not match pinned authority"
                     );
                 }
-                String expectedCluster = pinnedCluster.get();
+                String expectedCluster = pins.cluster;
                 if (expectedCluster != null && !expectedCluster.equals(binding.scope().cluster())) {
                     throw new ManagedProtocolException(
                             ManagedProtocolException.Kind.SCOPE_MISMATCH,
@@ -1198,7 +1258,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 }
                 bindingCluster = binding.scope().cluster();
 
-                String expectedNs = pinnedStorageNamespace.get();
+                String expectedNs = pins.storageNamespace;
                 String ns = binding.scope().storageNamespace();
                 if (expectedNs != null && !expectedNs.equals(ns)) {
                     throw new ManagedProtocolException(
@@ -1223,31 +1283,31 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 }
             }
 
-            // All checks passed: atomically pin any previously unpinned identity fields for client lifetime.
-            if (expectedAuth == null) {
-                pinnedAuthorityId.compareAndSet(null, cursor.authorityId());
-            }
-            if (bindingCluster != null) {
-                pinnedCluster.compareAndSet(null, bindingCluster);
-            }
-            if (bindingNs != null) {
-                pinnedStorageNamespace.compareAndSet(null, bindingNs);
-            }
-            if (cursor.databaseId() != null) {
-                pinnedDatabaseId.compareAndSet(null, cursor.databaseId());
+            if (commitPins) {
+                String nextAuth = expectedAuth != null ? expectedAuth : cursor.authorityId();
+                String nextCluster = pins.cluster != null ? pins.cluster : bindingCluster;
+                String nextNs = pins.storageNamespace != null ? pins.storageNamespace : bindingNs;
+                String nextDb = expectedDb != null ? expectedDb : cursor.databaseId();
+                if (!Objects.equals(nextAuth, pins.authorityId)
+                        || !Objects.equals(nextCluster, pins.cluster)
+                        || !Objects.equals(nextNs, pins.storageNamespace)
+                        || !Objects.equals(nextDb, pins.databaseId)) {
+                    this.scopePins = new ScopePins(nextAuth, nextCluster, nextNs, nextDb);
+                }
             }
         }
     }
 
     private void validateCursorAgainstPins(ManagedCursor cursor) {
-        String expectedAuth = pinnedAuthorityId.get();
+        ScopePins pins = this.scopePins;
+        String expectedAuth = pins.authorityId;
         if (expectedAuth != null && !expectedAuth.equals(cursor.authorityId())) {
             throw new ManagedProtocolException(
                     ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
                     "cursor authority_id does not match configured authority"
             );
         }
-        String expectedDb = pinnedDatabaseId.get();
+        String expectedDb = pins.databaseId;
         if (expectedDb != null && cursor.databaseId() != null && !expectedDb.equals(cursor.databaseId())) {
             throw new ManagedProtocolException(
                     ManagedProtocolException.Kind.DATABASE_MISMATCH,
@@ -1925,11 +1985,12 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             this.afterCursor = afterCursor;
             this.attachDelayMillis = attachDelayMillis;
             this.listener = listener;
+            ScopePins pins = scopePins;
             this.stateMachine = new CoordinatorWatchStateMachine(
-                    pinnedAuthorityId.get(),
-                    pinnedCluster.get(),
-                    pinnedStorageNamespace.get(),
-                    pinnedDatabaseId.get(),
+                    pins.authorityId,
+                    pins.cluster,
+                    pins.storageNamespace,
+                    pins.databaseId,
                     config.staleThresholdMillis()
             );
         }
@@ -2011,12 +2072,13 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     // When expectedDatabaseId is pinned and resumeCursor is pre-init (databaseId == null),
                     // attach fresh (resume_after=null) so C5 strict cursor-scope validation never rejects
                     // a pinned database_id alongside a null resume_after.database_id.
+                    ScopePins pins = scopePins;
                     ManagedCursor effectiveResumeCursor = (resumeCursor != null
-                            && pinnedDatabaseId.get() != null
+                            && pins.databaseId != null
                             && resumeCursor.databaseId() == null)
                             ? null
                             : resumeCursor;
-                    conn.sendText(encodeWatchSubscribeRequest(reqId, effectiveResumeCursor));
+                    conn.sendText(encodeWatchSubscribeRequest(reqId, effectiveResumeCursor, pins));
 
                     // Wait for initial attach frame (snapshot / resnapshot_required / unavailable / refused).
                     boolean attached = false;
@@ -2184,14 +2246,16 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                         "X-QuestDB-Authority header does not match watch snapshot cursor authority_id"
                 );
             }
-            validateAndPinCoherence(cursor, snapshot);
+            validateCoherenceWithoutPinning(cursor, snapshot);
             long now = System.nanoTime();
             if (attachResumeCursor != null && !attachResumeCursor.equals(cursor)) {
                 stateMachine.prepareResume(attachResumeCursor, now);
                 stateMachine.validateResumeAttachSnapshot(cursor, snapshot);
+                validateAndPinCoherence(cursor, snapshot);
                 return true;
             }
             stateMachine.onSnapshot(cursor, snapshot, now);
+            validateAndPinCoherence(cursor, snapshot);
             listener.onProjection(cursor, snapshot);
             return true;
         }
@@ -2237,14 +2301,16 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                             "X-QuestDB-Authority header does not match watch event cursor authority_id"
                     );
                 }
-                validateAndPinCoherence(cursor, snapshot);
+                validateCoherenceWithoutPinning(cursor, snapshot);
                 CoordinatorWatchStateMachine.EventAction action =
                         stateMachine.onEvent(streamId, prev, cursor, snapshot, System.nanoTime());
                 if (action == CoordinatorWatchStateMachine.EventAction.DELIVERED) {
+                    validateAndPinCoherence(cursor, snapshot);
                     listener.onProjection(cursor, snapshot);
                     return true;
                 }
                 if (action == CoordinatorWatchStateMachine.EventAction.IGNORED_DUPLICATE) {
+                    validateAndPinCoherence(cursor, snapshot);
                     return true;
                 }
                 notifyResnapshotOnce("stream_continuity_broken");
@@ -2262,6 +2328,39 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 resnapshotNotified = true;
                 listener.onResnapshotRequired(reason);
             }
+        }
+    }
+
+    private static final class LookupAbortHandle {
+        private volatile boolean aborted;
+
+        synchronized void abort() {
+            aborted = true;
+            notifyAll();
+        }
+
+        synchronized void awaitPause(long millis) throws InterruptedException {
+            if (!aborted && millis > 0L) {
+                wait(millis);
+            }
+        }
+
+        boolean isAborted() {
+            return aborted;
+        }
+    }
+
+    private static final class ScopePins {
+        final String authorityId;
+        final String cluster;
+        final String databaseId;
+        final String storageNamespace;
+
+        private ScopePins(String authorityId, String cluster, String storageNamespace, String databaseId) {
+            this.authorityId = authorityId;
+            this.cluster = cluster;
+            this.storageNamespace = storageNamespace;
+            this.databaseId = databaseId;
         }
     }
 

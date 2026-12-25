@@ -268,6 +268,71 @@ public class DiscoveryTopologyAndSnapshotTest {
         assertProtocolError(() -> new DiscoverySnapshot(PrimaryProjection.noActive("none"), tooMany));
     }
 
+    @Test
+    public void testDiscoverySnapshot64512ByteCapAndDirectCanonicalLengthParity() {
+        // 1. Verify computeCanonicalJsonUtf8Length matches StrictMc1Json.encodeCanonicalBytes byte-for-byte
+        //    across ACTIVE, NO_ACTIVE, BINDING_REFUSED, null/non-null zones, readReady true/false,
+        //    escaped characters, and max unsigned 64-bit counters.
+        ManagedBinding binding = makeBinding(NODE_A, Long.parseUnsignedLong("18446744073709551615"), 42L,
+                "wss://qdb-a.internal:9443/write/v4", "qdb-a.internal");
+        DiscoveryServer p = new DiscoveryServer(
+                NODE_A, Long.parseUnsignedLong("18446744073709551615"), 42L,
+                DiscoveryServerRole.PRIMARY, "wss://qdb-a.internal:9443/write/v4", "qdb-a.internal", "eu-west-1a", true);
+        DiscoveryServer rNullZone = new DiscoveryServer(
+                NODE_B, Long.parseUnsignedLong("10000000000000000000"), Long.parseUnsignedLong("9999999999999999999"),
+                DiscoveryServerRole.REPLICA, "wss://qdb-b.internal:9443/read/v1", "qdb-b.internal", null, false);
+        DiscoveryServer rEscaped = new DiscoveryServer(
+                NODE_C, 1L, 1L,
+                DiscoveryServerRole.REPLICA, "wss://qdb-c.internal:9443/read/v1", "qdb-c.internal", "az-1_b.0", true);
+
+        DiscoverySnapshot[] samples = new DiscoverySnapshot[]{
+                new DiscoverySnapshot(PrimaryProjection.active(binding), Arrays.asList(p, rNullZone, rEscaped)),
+                DiscoverySnapshot.noActive("failover_in_progress", Arrays.asList(rNullZone, rEscaped)),
+                DiscoverySnapshot.noActive("none"),
+                DiscoverySnapshot.bindingRefused("storage_conflict")
+        };
+        for (int i = 0; i < samples.length; i++) {
+            DiscoverySnapshot sample = samples[i];
+            int expectedBytes = StrictMc1Json.encodeCanonicalBytes(sample.toJsonMap()).length;
+            int computedBytes = DiscoverySnapshot.computeCanonicalJsonUtf8Length(sample.primary(), sample.servers());
+            Assert.assertEquals("sample " + i, expectedBytes, computedBytes);
+            // Round-trip fromJsonMap accepts snapshots well under 64,512 bytes.
+            DiscoverySnapshot parsed = DiscoverySnapshot.fromJsonMap(sample.toJsonMap());
+            Assert.assertTrue(sample.sameCanonicalTopology(parsed));
+        }
+
+        // 2. Construct <= 128 servers (32 servers) whose canonical JSON exceeds MAX_DISCOVERY_TOPOLOGY_JSON_BYTES (64,512).
+        StringBuilder pathPad = new StringBuilder(1_900);
+        pathPad.append('/');
+        for (int i = 0; i < 1_899; i++) {
+            pathPad.append('a');
+        }
+        List<DiscoveryServer> oversized = new ArrayList<>(32);
+        for (int i = 0; i < 32; i++) {
+            String uuid = String.format(Locale.ROOT, "00000000-0000-4000-8000-%012d", i + 1);
+            oversized.add(new DiscoveryServer(
+                    uuid, 1L, 1L, DiscoveryServerRole.REPLICA,
+                    "wss://r" + i + ".internal:9000" + pathPad,
+                    "r" + i + ".internal",
+                    "eu-west-1a",
+                    true
+            ));
+        }
+        DiscoverySnapshot overSnap = DiscoverySnapshot.noActive("none", oversized);
+        int exactBytes = StrictMc1Json.encodeCanonicalBytes(overSnap.toJsonMap()).length;
+        Assert.assertTrue("expected > 64512 bytes, got " + exactBytes,
+                exactBytes > io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient.MAX_DISCOVERY_TOPOLOGY_JSON_BYTES);
+        Assert.assertEquals(exactBytes,
+                DiscoverySnapshot.computeCanonicalJsonUtf8Length(overSnap.primary(), overSnap.servers()));
+        try {
+            DiscoverySnapshot.fromJsonMap(overSnap.toJsonMap());
+            Assert.fail("expected MESSAGE_TOO_LARGE when canonical JSON exceeds 64,512 bytes");
+        } catch (ManagedProtocolException expected) {
+            Assert.assertEquals(ManagedProtocolException.Kind.MESSAGE_TOO_LARGE, expected.getKind());
+            Assert.assertTrue(expected.getMessage().contains("64512"));
+        }
+    }
+
     private static void assertConfigError(String raw, ErrorKind expectedKind) {
         try {
             DiscoveryConnectConfig.parse(raw);

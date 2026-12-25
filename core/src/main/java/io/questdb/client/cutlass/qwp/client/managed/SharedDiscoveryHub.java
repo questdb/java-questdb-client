@@ -27,7 +27,9 @@ package io.questdb.client.cutlass.qwp.client.managed;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -42,9 +44,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * into both {@code SenderPool} and {@code QueryClientPool}:
  * <ul>
  *   <li>{@code lookupFresh(timeoutMs)} delegates directly to the underlying client (preserving
- *       strict {@code D-36} write freshness) and updates the cached latest watch view.</li>
+ *       strict {@code D-36} write freshness) and atomically updates the cached latest watch view.</li>
  *   <li>{@code watch(...)} registers a lightweight in-process fan-out listener without opening
- *       additional WebSocket watch streams to the coordinator.</li>
+ *       additional WebSocket watch streams to the coordinator, delivering strictly serialized,
+ *       non-torn, monotonic {@code (cursor, snapshot)} projections and replaying active staleness
+ *       to late-attaching subscribers.</li>
  *   <li>{@code close()} on the shared view is a no-op; {@link #close()} on this hub tears down
  *       the shared watch handle and underlying client after both pools have closed.</li>
  * </ul>
@@ -53,16 +57,16 @@ public final class SharedDiscoveryHub implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(SharedDiscoveryHub.class);
 
-    private final AtomicBoolean closed = new AtomicBoolean(false);
     private final ManagedDiscoveryClient delegate;
     private final boolean ownsDelegate;
     private final ManagedDiscoveryClient sharedView;
     private final Object stateLock = new Object();
-    private final CopyOnWriteArrayList<ManagedDiscoveryClient.WatchListener> subscribers =
-            new CopyOnWriteArrayList<ManagedDiscoveryClient.WatchListener>();
+    private final List<SubscriberEntry> subscribers = new ArrayList<SubscriberEntry>();
     private final ManagedDiscoveryClient.WatchHandle underlyingWatch;
-    private volatile ManagedCursor latestCursor;
-    private volatile DiscoverySnapshot latestSnapshot;
+    private volatile boolean closed;
+    private PublishedState latestState;
+    private long staleSinceNanos;
+    private boolean viewStale;
 
     public SharedDiscoveryHub(DiscoveryConnectConfig connectConfig) {
         this(
@@ -97,10 +101,18 @@ public final class SharedDiscoveryHub implements AutoCloseable {
 
     @Override
     public void close() {
-        if (!closed.compareAndSet(false, true)) {
-            return;
+        synchronized (stateLock) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            for (int i = 0, n = subscribers.size(); i < n; i++) {
+                subscribers.get(i).removed = true;
+            }
+            subscribers.clear();
+            latestState = null;
+            viewStale = false;
         }
-        subscribers.clear();
         try {
             if (underlyingWatch != null) {
                 underlyingWatch.close();
@@ -125,71 +137,123 @@ public final class SharedDiscoveryHub implements AutoCloseable {
         return delegate;
     }
 
-    private void recordLatestIfNewer(ManagedCursor cursor, DiscoverySnapshot snapshot) {
-        synchronized (stateLock) {
-            if (latestCursor != null) {
-                try {
-                    ManagedCursor.Relation rel = latestCursor.validateProgressionTo(cursor);
-                    if (rel == ManagedCursor.Relation.DUPLICATE) {
-                        return;
+    private static boolean isBenignOlderCursor(ManagedCursor older, ManagedCursor newer) {
+        try {
+            return older.validateProgressionTo(newer) == ManagedCursor.Relation.NEWER;
+        } catch (ManagedProtocolException e) {
+            return false;
+        }
+    }
+
+    private UpdateOutcome recordLatestLocked(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+        if (latestState != null) {
+            ManagedCursor currentCursor = latestState.cursor;
+            try {
+                ManagedCursor.Relation rel = currentCursor.validateProgressionTo(cursor);
+                if (rel == ManagedCursor.Relation.DUPLICATE) {
+                    if (latestState.snapshot.sameCanonicalTopology(snapshot)) {
+                        return UpdateOutcome.DUPLICATE_SAME;
                     }
-                } catch (ManagedProtocolException e) {
-                    if (e.getKind() == ManagedProtocolException.Kind.INDEX_REGRESSION
-                            || (e.getKind() == ManagedProtocolException.Kind.DATABASE_REGRESSION
-                            && cursor.databaseId() == null
-                            && Long.compareUnsigned(cursor.index(), latestCursor.index()) < 0)) {
-                        return;
-                    }
-                    // Let downstream subscribers/fencers handle any genuine history fork.
-                    return;
+                    // Conflicting canonical topology at duplicate cursor: do not overwrite cache,
+                    // let downstream subscribers/fencers handle the history fork.
+                    return UpdateOutcome.HISTORY_FORK;
                 }
+            } catch (ManagedProtocolException e) {
+                if ((e.getKind() == ManagedProtocolException.Kind.INDEX_REGRESSION
+                        || (e.getKind() == ManagedProtocolException.Kind.DATABASE_REGRESSION
+                        && cursor.databaseId() == null
+                        && Long.compareUnsigned(cursor.index(), currentCursor.index()) < 0))
+                        && isBenignOlderCursor(cursor, currentCursor)) {
+                    return UpdateOutcome.STALE_IGNORED;
+                }
+                // Genuine history fork (term regression, leader conflict, authority/db mismatch):
+                // do not overwrite cache; forward to downstream subscribers/fencers.
+                return UpdateOutcome.HISTORY_FORK;
             }
-            latestCursor = cursor;
-            latestSnapshot = snapshot;
+        }
+        latestState = new PublishedState(cursor, snapshot);
+        return UpdateOutcome.UPDATED;
+    }
+
+    private enum UpdateOutcome {
+        UPDATED,
+        DUPLICATE_SAME,
+        STALE_IGNORED,
+        HISTORY_FORK
+    }
+
+    private static final class PublishedState {
+        final ManagedCursor cursor;
+        final DiscoverySnapshot snapshot;
+
+        private PublishedState(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+            this.cursor = cursor;
+            this.snapshot = snapshot;
         }
     }
 
     private final class HubWatchListener implements ManagedDiscoveryClient.WatchListener {
         @Override
         public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
-            if (closed.get()) {
+            if (cursor == null || snapshot == null) {
                 return;
             }
-            recordLatestIfNewer(cursor, snapshot);
-            for (ManagedDiscoveryClient.WatchListener subscriber : subscribers) {
-                try {
-                    subscriber.onProjection(cursor, snapshot);
-                } catch (Throwable t) {
-                    LOG.warn("shared discovery subscriber onProjection failed: {}", t.getMessage());
+            final SubscriberEntry[] targets;
+            final boolean isHistoryFork;
+            final boolean recoveredFromStale;
+            synchronized (stateLock) {
+                if (closed) {
+                    return;
                 }
+                UpdateOutcome outcome = recordLatestLocked(cursor, snapshot);
+                if (outcome == UpdateOutcome.STALE_IGNORED) {
+                    return;
+                }
+                boolean wasStale = viewStale;
+                if (outcome == UpdateOutcome.UPDATED || outcome == UpdateOutcome.DUPLICATE_SAME) {
+                    viewStale = false;
+                }
+                // Only fan out a duplicate-same watch projection when it transitions the hub back
+                // from stale -> fresh so downstream health trackers recover discoveryDegraded.
+                if (outcome == UpdateOutcome.DUPLICATE_SAME && !wasStale) {
+                    return;
+                }
+                isHistoryFork = outcome == UpdateOutcome.HISTORY_FORK;
+                recoveredFromStale = outcome == UpdateOutcome.DUPLICATE_SAME && wasStale;
+                targets = subscribers.toArray(new SubscriberEntry[subscribers.size()]);
+            }
+            for (int i = 0; i < targets.length; i++) {
+                targets[i].deliverProjection(cursor, snapshot, isHistoryFork, recoveredFromStale);
             }
         }
 
         @Override
         public void onResnapshotRequired(String reason) {
-            if (closed.get()) {
-                return;
-            }
-            for (ManagedDiscoveryClient.WatchListener subscriber : subscribers) {
-                try {
-                    subscriber.onResnapshotRequired(reason);
-                } catch (Throwable t) {
-                    LOG.warn("shared discovery subscriber onResnapshotRequired failed: {}", t.getMessage());
+            final SubscriberEntry[] targets;
+            synchronized (stateLock) {
+                if (closed) {
+                    return;
                 }
+                targets = subscribers.toArray(new SubscriberEntry[subscribers.size()]);
+            }
+            for (int i = 0; i < targets.length; i++) {
+                targets[i].deliverResnapshotRequired(reason);
             }
         }
 
         @Override
         public void onViewStale(long silenceMillis) {
-            if (closed.get()) {
-                return;
-            }
-            for (ManagedDiscoveryClient.WatchListener subscriber : subscribers) {
-                try {
-                    subscriber.onViewStale(silenceMillis);
-                } catch (Throwable t) {
-                    LOG.warn("shared discovery subscriber onViewStale failed: {}", t.getMessage());
+            final SubscriberEntry[] targets;
+            synchronized (stateLock) {
+                if (closed) {
+                    return;
                 }
+                viewStale = true;
+                staleSinceNanos = System.nanoTime() - TimeUnit.MILLISECONDS.toNanos(Math.max(0L, silenceMillis));
+                targets = subscribers.toArray(new SubscriberEntry[subscribers.size()]);
+            }
+            for (int i = 0; i < targets.length; i++) {
+                targets[i].deliverViewStale(silenceMillis);
             }
         }
     }
@@ -207,12 +271,16 @@ public final class SharedDiscoveryHub implements AutoCloseable {
 
         @Override
         public LookupResult lookupFresh(long timeoutMs) {
-            if (closed.get()) {
+            if (closed) {
                 return LookupResult.unavailable("client_closed");
             }
             LookupResult result = delegate.lookupFresh(timeoutMs);
             if (result != null && result.isOk()) {
-                recordLatestIfNewer(result.cursor(), result.snapshot());
+                synchronized (stateLock) {
+                    if (!closed) {
+                        recordLatestLocked(result.cursor(), result.snapshot());
+                    }
+                }
             }
             return result;
         }
@@ -232,22 +300,29 @@ public final class SharedDiscoveryHub implements AutoCloseable {
             if (listener == null) {
                 throw new IllegalArgumentException("listener cannot be null");
             }
-            if (closed.get()) {
-                throw new IllegalStateException("SharedDiscoveryHub is closed");
-            }
-            subscribers.add(listener);
-            // Replay current cached watch snapshot if already available (and newer than afterCursor).
-            ManagedCursor cur = latestCursor;
-            DiscoverySnapshot snap = latestSnapshot;
-            if (cur != null && snap != null) {
-                boolean shouldDeliver = afterCursor == null || afterCursor.isStrictlyOlderThan(cur);
-                if (shouldDeliver) {
-                    try {
-                        listener.onProjection(cur, snap);
-                    } catch (Throwable t) {
-                        LOG.warn("shared discovery initial replay failed: {}", t.getMessage());
-                    }
+            final SubscriberEntry entry = new SubscriberEntry(afterCursor, listener);
+            final PublishedState initialSnapshot;
+            final boolean initialStale;
+            final long initialStaleMillis;
+            synchronized (stateLock) {
+                if (closed) {
+                    throw new IllegalStateException("SharedDiscoveryHub is closed");
                 }
+                subscribers.add(entry);
+                initialSnapshot = latestState;
+                initialStale = viewStale || (underlyingWatch != null && underlyingWatch.isViewStale());
+                if (initialStale && viewStale) {
+                    long elapsedNanos = System.nanoTime() - staleSinceNanos;
+                    initialStaleMillis = elapsedNanos <= 0L ? 0L : TimeUnit.NANOSECONDS.toMillis(elapsedNanos);
+                } else {
+                    initialStaleMillis = 0L;
+                }
+            }
+            if (initialSnapshot != null) {
+                entry.deliverProjection(initialSnapshot.cursor, initialSnapshot.snapshot, false, false);
+            }
+            if (initialStale) {
+                entry.deliverViewStale(initialStaleMillis);
             }
             return new WatchHandle() {
                 private final AtomicBoolean handleClosed = new AtomicBoolean(false);
@@ -255,7 +330,10 @@ public final class SharedDiscoveryHub implements AutoCloseable {
                 @Override
                 public void close() {
                     if (handleClosed.compareAndSet(false, true)) {
-                        subscribers.remove(listener);
+                        entry.removed = true;
+                        synchronized (stateLock) {
+                            subscribers.remove(entry);
+                        }
                     }
                 }
 
@@ -264,6 +342,98 @@ public final class SharedDiscoveryHub implements AutoCloseable {
                     return underlyingWatch != null && underlyingWatch.isViewStale();
                 }
             };
+        }
+    }
+
+    private final class SubscriberEntry {
+        private final ManagedCursor afterCursor;
+        private final Object deliveryLock = new Object();
+        private final ManagedDiscoveryClient.WatchListener listener;
+        private ManagedCursor lastDeliveredCursor;
+        private DiscoverySnapshot lastDeliveredSnapshot;
+        private boolean lastDeliveredStale;
+        private volatile boolean removed;
+
+        private SubscriberEntry(ManagedCursor afterCursor, ManagedDiscoveryClient.WatchListener listener) {
+            this.afterCursor = afterCursor;
+            this.listener = listener;
+        }
+
+        private void deliverProjection(
+                ManagedCursor cursor,
+                DiscoverySnapshot snapshot,
+                boolean isHistoryFork,
+                boolean allowDuplicateOnStaleRecovery
+        ) {
+            synchronized (deliveryLock) {
+                if (closed || removed) {
+                    return;
+                }
+                if (!isHistoryFork && afterCursor != null && !afterCursor.isStrictlyOlderThan(cursor)) {
+                    return;
+                }
+                if (!isHistoryFork && lastDeliveredCursor != null) {
+                    try {
+                        ManagedCursor.Relation rel = lastDeliveredCursor.validateProgressionTo(cursor);
+                        if (rel == ManagedCursor.Relation.DUPLICATE) {
+                            if (lastDeliveredSnapshot != null
+                                    && lastDeliveredSnapshot.sameCanonicalTopology(snapshot)
+                                    && !(allowDuplicateOnStaleRecovery && lastDeliveredStale)) {
+                                return;
+                            }
+                        }
+                    } catch (ManagedProtocolException e) {
+                        if ((e.getKind() == ManagedProtocolException.Kind.INDEX_REGRESSION
+                                || (e.getKind() == ManagedProtocolException.Kind.DATABASE_REGRESSION
+                                && cursor.databaseId() == null
+                                && Long.compareUnsigned(cursor.index(), lastDeliveredCursor.index()) < 0))
+                                && isBenignOlderCursor(cursor, lastDeliveredCursor)) {
+                            return;
+                        }
+                        // Genuine history fork: forward to subscriber/fencer.
+                    }
+                }
+                if (!isHistoryFork) {
+                    lastDeliveredCursor = cursor;
+                    lastDeliveredSnapshot = snapshot;
+                    lastDeliveredStale = false;
+                }
+                try {
+                    listener.onProjection(cursor, snapshot);
+                } catch (Throwable t) {
+                    LOG.warn("shared discovery subscriber onProjection failed: {}", t.getMessage());
+                }
+            }
+        }
+
+        private void deliverResnapshotRequired(String reason) {
+            synchronized (deliveryLock) {
+                if (closed || removed) {
+                    return;
+                }
+                try {
+                    listener.onResnapshotRequired(reason);
+                } catch (Throwable t) {
+                    LOG.warn("shared discovery subscriber onResnapshotRequired failed: {}", t.getMessage());
+                }
+            }
+        }
+
+        private void deliverViewStale(long silenceMillis) {
+            synchronized (deliveryLock) {
+                if (closed || removed) {
+                    return;
+                }
+                if (lastDeliveredStale) {
+                    return;
+                }
+                lastDeliveredStale = true;
+                try {
+                    listener.onViewStale(silenceMillis);
+                } catch (Throwable t) {
+                    LOG.warn("shared discovery subscriber onViewStale failed: {}", t.getMessage());
+                }
+            }
         }
     }
 }

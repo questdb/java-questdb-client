@@ -86,10 +86,12 @@ final class TestManagedQwpQueryServer implements Closeable {
     private final AtomicInteger writeFramesReceived = new AtomicInteger();
     private final AtomicInteger writeHandshakes = new AtomicInteger();
 
+    private volatile int batchCountPerQuery = 1;
     private volatile Runnable beforeQueryReplyHook;
     private volatile String expectedAuthorizationHeader;
     private volatile String expectedBinding;
     private volatile boolean rejectConnections;
+    private volatile String rejectReadUpgrade421Role;
     private volatile byte role;
     private volatile String zoneId;
 
@@ -175,6 +177,14 @@ final class TestManagedQwpQueryServer implements Closeable {
 
     void setExpectedBinding(String binding) {
         this.expectedBinding = binding;
+    }
+
+    void setBatchCountPerQuery(int batchCountPerQuery) {
+        this.batchCountPerQuery = Math.max(1, batchCountPerQuery);
+    }
+
+    void setRejectReadUpgrade421Role(String roleHeader) {
+        this.rejectReadUpgrade421Role = roleHeader;
     }
 
     void setRejectConnections(boolean reject) {
@@ -370,6 +380,15 @@ final class TestManagedQwpQueryServer implements Closeable {
 
             if (path.startsWith("/read")) {
                 readHandshakes.incrementAndGet();
+                String reject421Role = rejectReadUpgrade421Role;
+                if (reject421Role != null) {
+                    out.write(("HTTP/1.1 421 Misdirected Request\r\n"
+                            + "X-QuestDB-Role: " + reject421Role + "\r\n"
+                            + "Content-Length: 0\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                    sock.close();
+                    return;
+                }
                 String resp = "HTTP/1.1 101 Switching Protocols\r\n"
                         + "Upgrade: websocket\r\n"
                         + "Connection: Upgrade\r\n"
@@ -455,8 +474,11 @@ final class TestManagedQwpQueryServer implements Closeable {
                 if (hook != null) {
                     hook.run();
                 }
-                conn.sendBinary(QwpEgressFrames.resultBatchOfLongs(req.requestId, 0L, nodeMarkerValue));
-                conn.sendBinary(QwpEgressFrames.resultEnd(req.requestId, 1L, 1L).toFrame());
+                int batches = batchCountPerQuery;
+                for (int b = 0; b < batches; b++) {
+                    conn.sendBinary(QwpEgressFrames.resultBatchOfLongs(req.requestId, b, nodeMarkerValue));
+                }
+                conn.sendBinary(QwpEgressFrames.resultEnd(req.requestId, batches, batches).toFrame());
             } catch (SocketTimeoutException ignored) {
             }
         }

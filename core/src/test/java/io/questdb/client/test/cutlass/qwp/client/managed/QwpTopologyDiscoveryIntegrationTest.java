@@ -68,6 +68,7 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -155,6 +156,7 @@ public class QwpTopologyDiscoveryIntegrationTest {
                 }
 
                 // 3. In-memory authority pinning: after learning AUTH_ID from c5, rogueVoter with AUTH_ID_OTHER is rejected!
+                // 3a. Standard voter rejecting mismatched X-QuestDB-Authority header with HTTP 409.
                 String mixedVoters = "wss::discovery=127.0.0.1:" + c5.getPort() + ",127.0.0.1:" + rogueVoter.getPort()
                         + ";discovery_tls_roots=" + discCaPath + ";";
                 try (CoordinatorDiscoveryClient disc = ManagedDiscoveryClient.fromConfig(mixedVoters)) {
@@ -163,11 +165,37 @@ public class QwpTopologyDiscoveryIntegrationTest {
                     Assert.assertTrue(ok.isOk());
                     Assert.assertEquals(AUTH_ID, disc.pinnedAuthorityId());
 
-                    // Take c5 down; second lookup falls over to rogueVoter which has AUTH_ID_OTHER -> rejected!
+                    // Take c5 down; second lookup falls over to rogueVoter which rejects X-QuestDB-Authority with 409.
                     c5.close();
                     ManagedDiscoveryClient.LookupResult second = disc.lookupFresh(3_000L);
-                    Assert.assertTrue("expected refusal/unavailable against mismatched authority voter, got " + second,
-                            second.isRefused() || second.isUnavailable());
+                    Assert.assertTrue("expected refusal against mismatched authority voter, got " + second,
+                            second.isRefused());
+                    Assert.assertEquals("authority_mismatch", second.errorCode());
+                }
+
+                // 3b. Rogue voter ignoring X-QuestDB-Authority header and returning a reply body with drifted
+                //     cursor.authority_id=AUTH_ID_OTHER: client-side validateAndPinCoherence() MUST reject it!
+                try (TestC5DiscoveryServer goodVoter2 = new TestC5DiscoveryServer(discSrv, null, false, AUTH_ID)) {
+                    goodVoter2.setState(cursor(AUTH_ID, 1L), DiscoverySnapshot.noActive("none", Collections.singletonList(srvR1)));
+                    rogueVoter.setSkipAuthorityValidation(true);
+                    int rogueLookupsBefore = rogueVoter.lookupCount();
+                    String bodyDriftVoters = "wss::discovery=127.0.0.1:" + goodVoter2.getPort() + ",127.0.0.1:" + rogueVoter.getPort()
+                            + ";discovery_tls_roots=" + discCaPath + ";";
+                    try (CoordinatorDiscoveryClient disc = ManagedDiscoveryClient.fromConfig(bodyDriftVoters)) {
+                        ManagedDiscoveryClient.LookupResult ok = disc.lookupFresh(3_000L);
+                        Assert.assertTrue(ok.isOk());
+                        Assert.assertEquals(AUTH_ID, disc.pinnedAuthorityId());
+
+                        goodVoter2.close();
+                        ManagedDiscoveryClient.LookupResult drifted = disc.lookupFresh(3_000L);
+                        Assert.assertTrue("expected client-side rejection on drifted body authority_id, got " + drifted,
+                                drifted.isUnavailable());
+                        Assert.assertTrue("rogueVoter must have sent the drifted body",
+                                rogueVoter.lookupCount() > rogueLookupsBefore);
+                        Assert.assertNotNull(drifted.failure());
+                        Assert.assertTrue("expected pinned authority mismatch diagnostic, got: " + drifted.failure(),
+                                drifted.failure().contains("does not match pinned authority"));
+                    }
                 }
             }
         });
@@ -349,19 +377,33 @@ public class QwpTopologyDiscoveryIntegrationTest {
                     }
                 }
 
-                // 2. SERVER_INFO role mismatch (node promoted to PRIMARY while topology still listed it as REPLICA)
-                //    triggers lookupFresh() refresh and routes cleanly to real replica r2!
+                // 2. SERVER_INFO role mismatch (node promoted to PRIMARY while initial snapshot ONLY listed it as REPLICA)
+                //    MUST trigger one-shot lookupFresh() refresh to discover newly published replica r2!
                 CertAndKey staleRoleCert = ManagedTestPki.issueLeaf(ca, "r1", new String[]{"r1.internal"}, null, new String[]{"127.0.0.1"});
                 try (TestManagedQwpQueryServer promotedNode = new TestManagedQwpQueryServer(
                         staleRoleCert, "prod", NODE_R1, QwpEgressMsgKind.ROLE_PRIMARY, "eu-west-1a", 60L, "t")) {
                     DiscoveryServer staleEntry = replica(NODE_R1, 1L, 1L, promotedNode.getPort(), "r1.internal", "eu-west-1a", true);
                     DiscoveryServer realReplica = replica(NODE_R2, 1L, 1L, r2.getPort(), "r2.internal", "eu-west-1a", true);
-                    c5.setState(cursor(AUTH_ID, 2L), DiscoverySnapshot.noActive("none", Arrays.asList(staleEntry, realReplica)));
-
+                    // Lookup #1 returns ONLY staleEntry (no r2 yet); lookup #2 (triggered by SERVER_INFO mismatch) returns realReplica.
+                    c5.setState(cursor(AUTH_ID, 2L), DiscoverySnapshot.noActive("none", Collections.singletonList(staleEntry)));
+                    int lookupsBefore = c5.lookupCount();
+                    final AtomicInteger refreshStep = new AtomicInteger(0);
+                    c5.setOnLookupHook(() -> {
+                        if (refreshStep.incrementAndGet() >= 2) {
+                            c5.setState(cursor(AUTH_ID, 3L), DiscoverySnapshot.noActive("none", Collections.singletonList(realReplica)));
+                        }
+                    });
                     try (QwpQueryClient qc = QwpQueryClient.fromConfig(cfg)) {
                         qc.connect();
                         Assert.assertEquals(51L, executeSingleLong(qc, "SELECT 1"));
                         Assert.assertEquals(0, promotedNode.queryCount());
+                        Assert.assertTrue("promotedNode must have been dialed and rejected on SERVER_INFO",
+                                promotedNode.readHandshakes() >= 1);
+                        Assert.assertTrue("SERVER_INFO role mismatch must trigger second lookupFresh()",
+                                c5.lookupCount() - lookupsBefore >= 2);
+                        Assert.assertEquals(NODE_R2, qc.getConnectedDiscoveryServer().nodeId());
+                    } finally {
+                        c5.setOnLookupHook(null);
                     }
                 }
             }

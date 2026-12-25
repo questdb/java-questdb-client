@@ -206,9 +206,11 @@ public final class QuestDBBuilder {
         // string drives both. A malformed config therefore fails here even when
         // a pool min is 0 and nothing connects.
         boolean tls = "wss".equals(cs.schema());
-        Sender.LineSenderBuilder.validateWsConfigString(config);
-        QwpQueryClient.validateConfig(cs, view, tls);
         DiscoveryConnectConfig discoveryConfig = DiscoveryConnectConfig.fromConfigView(cs, view, tls);
+        // When discovery is enabled, SharedDiscoveryHub loads and validates the discovery PEM files
+        // once in QuestDBImpl; skip redundant disk PEM loading during Sender syntax validation.
+        Sender.LineSenderBuilder.validateWsConfigString(config, discoveryConfig == null);
+        QwpQueryClient.validateConfig(cs, view, tls);
 
         // lazy_connect: tolerate a down server at startup without disabling
         // reads. The ingest side connects asynchronously (writes buffer until the

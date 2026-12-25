@@ -654,8 +654,8 @@ public class ManagedConnectStringMtlsIntegrationTest {
                     assertLookupLogs(client, key);
 
                     cluster.writeClient(stranger);
-                    assertLookupLogs(client, key, unusable + "the value of identity does not match any valid DNS or URI SAN of the first"
-                            + " certificate in tls_cert");
+                    assertLookupLogs(client, key, unusable + "the value of discovery_identity does not match any valid DNS or URI SAN of the first"
+                            + " certificate in discovery_tls_cert");
 
                     // Only the exceptions of this package are known not to quote the files.
                     Provider defective = new DefectiveCertificateProvider("quotes " + key);

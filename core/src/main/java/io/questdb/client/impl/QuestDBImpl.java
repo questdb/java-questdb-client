@@ -205,7 +205,20 @@ public final class QuestDBImpl implements QuestDB {
                     queryConfig, queryMin, queryMax, acquireTimeoutMillis,
                     idleTimeoutMillis, maxLifetimeMillis, connectHook, null, tokenProvider, sharedClient);
             builtQueryPool.closeQueryTimeoutMillis(queryCloseTimeoutMillis);
-            builtHousekeeper = new PoolHousekeeper(builtSenderPool, builtQueryPool, housekeeperIntervalMillis);
+            final ManagedDiscoveryClient discoveryForAbort = sharedClient;
+            final PoolHousekeeper[] hkRef = new PoolHousekeeper[1];
+            builtHousekeeper = new PoolHousekeeper(
+                    builtSenderPool,
+                    builtQueryPool,
+                    housekeeperIntervalMillis,
+                    discoveryForAbort == null ? null : () -> {
+                        PoolHousekeeper hk = hkRef[0];
+                        if (hk != null) {
+                            discoveryForAbort.abortInFlightLookup(hk.thread());
+                        }
+                    }
+            );
+            hkRef[0] = builtHousekeeper;
             builtHousekeeper.start();
         } catch (Throwable e) {
             // Catch Throwable, not just RuntimeException: this orchestrator is the
@@ -281,6 +294,13 @@ public final class QuestDBImpl implements QuestDB {
         // recovery drain (C1 fix #1). This only raises the flag; full pool
         // teardown still happens in senderPool.close() further down.
         senderPool.markClosing();
+        if (sharedDiscoveryHub != null && housekeeper != null) {
+            try {
+                sharedDiscoveryHub.sharedClient().abortInFlightLookup(housekeeper.thread());
+            } catch (Throwable ignored) {
+                // Best-effort abort of any blocking discovery lookup on the housekeeper thread.
+            }
+        }
         // Independently guarded so a Throwable from one teardown step cannot skip
         // the rest. senderPool is closed last and owns the flock/mmap/I/O-thread
         // resources, so it must run even if housekeeper.stop()/queryPool.close()

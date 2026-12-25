@@ -1126,6 +1126,15 @@ public final class DiscoveryConnectConfig {
                 );
             }
         }
+        try {
+            io.questdb.client.impl.ConfigErrorText.checkSeparated(key, raw);
+        } catch (IllegalArgumentException e) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.INVALID_PATH,
+                    key,
+                    e.getMessage()
+            );
+        }
         return raw;
     }
 
