@@ -129,6 +129,107 @@ public final class LeafCertificateIdentity {
     }
 
     /**
+     * Build a server-authenticated one-way TLS 1.3 {@link SSLContext} (no client certificate).
+     * When {@code roots} is non-null, trusts exclusively those CA certificates (never falling back
+     * to ambient OS trust roots); when {@code roots} is {@code null}, uses the JVM's default trust
+     * roots (for public or enterprise CAs).
+     */
+    public static SSLContext buildOneWayTlsSslContext(List<X509Certificate> roots) {
+        return buildTlsSslContext(roots, null, null);
+    }
+
+    /**
+     * Build a TLS 1.3 {@link SSLContext} supporting both one-way TLS (when {@code clientChain}
+     * and {@code clientKey} are both {@code null}) and mutual TLS (when both are supplied).
+     * When {@code roots} is {@code null}, uses the JVM's default trust roots; when {@code roots}
+     * is non-null, anchors trust exclusively on {@code roots} (rejecting an empty list).
+     */
+    public static SSLContext buildTlsSslContext(
+            List<X509Certificate> roots,
+            List<X509Certificate> clientChain,
+            PrivateKey clientKey
+    ) {
+        if (roots != null && roots.isEmpty()) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.CERT_LOAD_FAILED,
+                    "discovery_tls_roots",
+                    "no CA certificates found in discovery_tls_roots"
+            );
+        }
+        boolean mtls = clientChain != null || clientKey != null;
+        if (mtls) {
+            if (clientChain == null || clientChain.isEmpty()) {
+                throw new ManagedDiscoveryConfigException(
+                        ErrorKind.CERT_LOAD_FAILED,
+                        "discovery_tls_cert",
+                        "no leaf certificate found in discovery_tls_cert"
+                );
+            }
+            if (clientKey == null) {
+                throw new ManagedDiscoveryConfigException(
+                        ErrorKind.KEY_LOAD_FAILED,
+                        "discovery_tls_key",
+                        "missing private key"
+                );
+            }
+            checkKeyMatchesCertificate(clientChain.get(0), clientKey);
+            checkNamesAreReadable(clientChain);
+        }
+        String trustStoreType = KeyStore.getDefaultType();
+        String step = "trusted certificates in a key store of type " + trustStoreType;
+        try {
+            KeyStore trustStore = null;
+            if (roots != null) {
+                trustStore = KeyStore.getInstance(trustStoreType);
+                trustStore.load(null, null);
+                for (int i = 0; i < roots.size(); i++) {
+                    trustStore.setCertificateEntry("root-" + i, roots.get(i));
+                }
+            }
+            String trustAlgorithm = TrustManagerFactory.getDefaultAlgorithm();
+            step = "trust manager factory " + trustAlgorithm + " (ssl.TrustManagerFactory.algorithm)";
+            TrustManagerFactory tmf = TrustManagerFactory.getInstance(trustAlgorithm);
+            tmf.init(trustStore);
+
+            javax.net.ssl.KeyManager[] keyManagers = null;
+            if (mtls) {
+                step = "client certificate and key in a key store of type PKCS12";
+                char[] ephemeralPass = new char[0];
+                KeyStore keyStore;
+                try {
+                    keyStore = createKeyStore("PKCS12", ephemeralPass, clientChain, clientKey);
+                } catch (Exception e) {
+                    // A JVM limited to the algorithms that FIPS approves has no PKCS12, or one that cannot protect a key.
+                    String keyStoreType = KeyStore.getDefaultType();
+                    if (e instanceof ManagedDiscoveryConfigException || "PKCS12".equalsIgnoreCase(keyStoreType)) {
+                        throw e;
+                    }
+                    step += " or " + keyStoreType;
+                    keyStore = createKeyStore(keyStoreType, ephemeralPass, clientChain, clientKey);
+                }
+                String keyAlgorithm = KeyManagerFactory.getDefaultAlgorithm();
+                step = "key manager factory " + keyAlgorithm + " (ssl.KeyManagerFactory.algorithm)";
+                KeyManagerFactory kmf = KeyManagerFactory.getInstance(keyAlgorithm);
+                kmf.init(keyStore, ephemeralPass);
+                keyManagers = kmf.getKeyManagers();
+            }
+
+            step = "TLSv1.3 context";
+            SSLContext ctx = SSLContext.getInstance("TLSv1.3");
+            ctx.init(keyManagers, tmf.getTrustManagers(), new SecureRandom());
+            return ctx;
+        } catch (ManagedDiscoveryConfigException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.CERT_LOAD_FAILED,
+                    "this JVM cannot set up the " + step + ": " + e.getClass().getName()
+                            + "; check its security providers and java.security settings"
+            );
+        }
+    }
+
+    /**
      * Build a TLS 1.3 mutual-TLS {@link SSLContext} from already-loaded certificates and private key.
      */
     public static SSLContext buildMtlsSslContext(
@@ -157,53 +258,7 @@ public final class LeafCertificateIdentity {
                     "missing private key"
             );
         }
-        checkKeyMatchesCertificate(clientChain.get(0), clientKey);
-        checkNamesAreReadable(clientChain);
-        String trustStoreType = KeyStore.getDefaultType();
-        String step = "trusted certificates in a key store of type " + trustStoreType;
-        try {
-            KeyStore trustStore = KeyStore.getInstance(trustStoreType);
-            trustStore.load(null, null);
-            for (int i = 0; i < roots.size(); i++) {
-                trustStore.setCertificateEntry("root-" + i, roots.get(i));
-            }
-            String trustAlgorithm = TrustManagerFactory.getDefaultAlgorithm();
-            step = "trust manager factory " + trustAlgorithm + " (ssl.TrustManagerFactory.algorithm)";
-            TrustManagerFactory tmf = TrustManagerFactory.getInstance(trustAlgorithm);
-            tmf.init(trustStore);
-
-            step = "client certificate and key in a key store of type PKCS12";
-            char[] ephemeralPass = new char[0];
-            KeyStore keyStore;
-            try {
-                keyStore = createKeyStore("PKCS12", ephemeralPass, clientChain, clientKey);
-            } catch (Exception e) {
-                // A JVM limited to the algorithms that FIPS approves has no PKCS12, or one that cannot protect a key.
-                String keyStoreType = KeyStore.getDefaultType();
-                if (e instanceof ManagedDiscoveryConfigException || "PKCS12".equalsIgnoreCase(keyStoreType)) {
-                    throw e;
-                }
-                step += " or " + keyStoreType;
-                keyStore = createKeyStore(keyStoreType, ephemeralPass, clientChain, clientKey);
-            }
-            String keyAlgorithm = KeyManagerFactory.getDefaultAlgorithm();
-            step = "key manager factory " + keyAlgorithm + " (ssl.KeyManagerFactory.algorithm)";
-            KeyManagerFactory kmf = KeyManagerFactory.getInstance(keyAlgorithm);
-            kmf.init(keyStore, ephemeralPass);
-
-            step = "TLSv1.3 context";
-            SSLContext ctx = SSLContext.getInstance("TLSv1.3");
-            ctx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), new SecureRandom());
-            return ctx;
-        } catch (ManagedDiscoveryConfigException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new ManagedDiscoveryConfigException(
-                    ErrorKind.CERT_LOAD_FAILED,
-                    "this JVM cannot set up the " + step + ": " + e.getClass().getName()
-                            + "; check its security providers and java.security settings"
-            );
-        }
+        return buildTlsSslContext(roots, clientChain, clientKey);
     }
 
     /**

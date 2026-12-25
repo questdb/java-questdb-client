@@ -41,6 +41,7 @@ import io.questdb.client.cutlass.qwp.client.managed.ManagedProtocolException;
 public final class QwpConnectionHealthTracker {
     private static final int MAX_CAUSE_DEPTH = 16;
     private final Object lock = new Object();
+    private boolean discoveryDegraded;
     private long failedRounds;
     private long lastConnectedAt = ConnectionHealth.NONE;
     private ConnectionHealth.Failure lastFailure;
@@ -67,7 +68,9 @@ public final class QwpConnectionHealthTracker {
                 return failure(ConnectionHealth.FailureClass.AUTH_REJECTED,
                         ((QwpAuthFailedException) t).getStatusCode(), t, nowMillis);
             }
-            if (t instanceof QwpRoleMismatchException || t instanceof QwpIngressRoleRejectedException) {
+            if (t instanceof QwpRoleMismatchException
+                    || t instanceof QwpNoEligibleServerException
+                    || t instanceof QwpIngressRoleRejectedException) {
                 return failure(ConnectionHealth.FailureClass.ROLE_REJECTED, 0, t, nowMillis);
             }
             if (t instanceof QwpManagedHandshakeRefusedException) {
@@ -215,8 +218,41 @@ public final class QwpConnectionHealthTracker {
         }
     }
 
+    /**
+     * Marks coordinator discovery degraded (e.g., read path fell back to last-known topology during
+     * coordinator quorum loss or watch silence exceeded stale threshold) while preserving the
+     * underlying data connection's {@link ConnectionHealth.State}.
+     */
+    public void discoveryDegraded(Throwable failure) {
+        final long now = System.currentTimeMillis();
+        final ConnectionHealth.Failure classified = failure != null ? classify(failure, now) : null;
+        synchronized (lock) {
+            if (state == ConnectionHealth.State.CLOSED) {
+                return;
+            }
+            discoveryDegraded = true;
+            if (classified != null) {
+                lastFailure = classified;
+            }
+            publish();
+        }
+    }
+
+    /**
+     * Clears the discovery-degraded flag once fresh coordinator topology is observed again.
+     */
+    public void discoveryHealthy() {
+        synchronized (lock) {
+            if (state == ConnectionHealth.State.CLOSED || !discoveryDegraded) {
+                return;
+            }
+            discoveryDegraded = false;
+            publish();
+        }
+    }
+
     // caller holds lock
     private void publish() {
-        snapshot = new ConnectionHealth(state, lastConnectedAt, outageSince, failedRounds, lastFailure);
+        snapshot = new ConnectionHealth(state, lastConnectedAt, outageSince, failedRounds, lastFailure, discoveryDegraded);
     }
 }

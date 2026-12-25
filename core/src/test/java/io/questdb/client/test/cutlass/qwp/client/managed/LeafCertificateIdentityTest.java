@@ -108,9 +108,9 @@ public class LeafCertificateIdentityTest {
                 + " address, an IPv6 address in brackets or a name; a name takes letters, digits, '-' and '.', no part before a dot is"
                 + " empty, no part starts or ends with '-', and the last part of a name with dots starts with a letter;"
                 + " a port is a number from 1 to 65535";
-        String raw = good.replace("addr=127.0.0.1:9012", "addr=c1:9012,db.1a:9012,c3:9012");
+        String raw = good.replace("discovery=127.0.0.1:9012", "discovery=c1:9012,db.1a:9012,c3:9012");
         RuntimeException e = assertFailsWithoutSecret(raw, () -> Sender.builder(raw), null,
-                "entry 2 of addr: the last part of a name with dots must start with a letter");
+                "entry 2 of discovery: the last part of a name with dots must start with a letter");
         Assert.assertEquals(IllegalArgumentException.class, e.getClass());
         // A name without dots may start with a digit, as a container id does.
         Assert.assertEquals("1a", CoordinatorDiscoveryConfig.fromConnectString(good.replace("127.0.0.1", "1a")).endpoints().get(0).host());
@@ -192,7 +192,7 @@ public class LeafCertificateIdentityTest {
         // The client takes the first certificate for its own, so it reports what that one lacks.
         String issuerFirst = connectString(caPath, ManagedTestPki.writePem(dir, "issuer-first.pem", ca.certPem() + leaf.certPem()), keyPath);
         assertEntryPointsRefuse("issuer first", issuerFirst, secret, ErrorKind.NO_VALID_SAN, "identity", NO_SAN);
-        assertEntryPointsRefuse("issuer first, identity", issuerFirst + "identity=client.test;", secret,
+        assertEntryPointsRefuse("issuer first, identity", issuerFirst + "discovery_identity=client.test;", secret,
                 ErrorKind.IDENTITY_NOT_IN_CERT_SANS, "identity", UNKNOWN_IDENTITY);
         assertFailsWithoutSecret("issuer first, no identity check",
                 () -> LeafCertificateIdentity.buildMtlsSslContext(roots, Arrays.asList(ca.cert, leaf.cert), leaf.privateKey),
@@ -273,15 +273,17 @@ public class LeafCertificateIdentityTest {
 
         String[] selectors = {
                 "",
-                "identity=QWP-Client-1.Prod.Internal;",
-                "identity=qwp-client-1.prod.internal;",
-                "identity=QWP-CLIENT-1.PROD.INTERNAL;"
+                "discovery_identity=QWP-Client-1.Prod.Internal;",
+                "discovery_identity=qwp-client-1.prod.internal;",
+                "discovery_identity=QWP-CLIENT-1.PROD.INTERNAL;"
         };
         // The server compares the identity byte for byte and allows only the certificate's spelling.
         try (TestC5DiscoveryServer coordinator = new TestC5DiscoveryServer(server, ca, AUTH_UUID, san)) {
             for (int i = 0; i < selectors.length; i++) {
-                String connectStr = "wss::addr=127.0.0.1:" + coordinator.getPort() + ";cluster=prod;authority=" + AUTH_UUID
-                        + ";tls_roots=" + caPath + ";tls_cert=" + certPath + ";tls_key=" + keyPath + ";" + selectors[i];
+                String connectStr = "wss::discovery=127.0.0.1:" + coordinator.getPort()
+                        + ";discovery_cluster=prod;discovery_authority=" + AUTH_UUID
+                        + ";discovery_tls_roots=" + caPath + ";discovery_tls_cert=" + certPath + ";discovery_tls_key=" + keyPath
+                        + ";" + selectors[i];
                 try (ManagedDiscoveryClient client = ManagedDiscoveryClient.fromConfig(connectStr)) {
                     Assert.assertEquals(selectors[i], san, client.resolvedIdentity());
                     ManagedDiscoveryClient.LookupResult res = client.lookupFresh(5_000L);
@@ -318,7 +320,7 @@ public class LeafCertificateIdentityTest {
         // The hex of the PEM file exceeds the 256 characters of an identity.
         for (String[] form : Arrays.copyOf(keyForms(leaf), 4)) {
             String key = form[1];
-            assertEntryPointsRefuse(form[0], good + "identity=" + key + ';', key, ErrorKind.IDENTITY_NOT_IN_CERT_SANS, "identity", UNKNOWN_IDENTITY);
+            assertEntryPointsRefuse(form[0], good + "discovery_identity=" + key + ';', key, ErrorKind.IDENTITY_NOT_IN_CERT_SANS, "identity", UNKNOWN_IDENTITY);
             assertFailsWithoutSecret(form[0], () -> id.resolveIdentity(key), key, ErrorKind.IDENTITY_NOT_IN_CERT_SANS, "identity", UNKNOWN_IDENTITY);
             assertFailsWithoutSecret(form[0], () -> LeafCertificateIdentity.resolveFromPemFile(certPath.toString(), key), key,
                     ErrorKind.IDENTITY_NOT_IN_CERT_SANS, "identity", UNKNOWN_IDENTITY);
@@ -534,9 +536,9 @@ public class LeafCertificateIdentityTest {
                 String message = layouts[i][2].replace("%s", path.toString());
                 String layout = algorithm + ", " + layouts[i][0];
                 assertFailsWithoutKeyMaterial(layout, connectString(caPath, path, keyPath),
-                        ErrorKind.CERT_LOAD_FAILED, "tls_cert", message, layouts[i][1], leaf);
+                        ErrorKind.CERT_LOAD_FAILED, "discovery_tls_cert", message, layouts[i][1], leaf);
                 assertFailsWithoutKeyMaterial(layout, connectString(path, certPath, keyPath),
-                        ErrorKind.CERT_LOAD_FAILED, "tls_roots", message, layouts[i][1], leaf);
+                        ErrorKind.CERT_LOAD_FAILED, "discovery_tls_roots", message, layouts[i][1], leaf);
             }
         }
     }
@@ -742,8 +744,8 @@ public class LeafCertificateIdentityTest {
         Assert.assertEquals("QWP-Client-1.Prod.Internal", id.resolveIdentity(null));
         Assert.assertEquals("QWP-Client-1.Prod.Internal", LeafCertificateIdentity.resolveFromPemFile(certPath.toString(), null));
 
-        String connectStr = "wss::addr=127.0.0.1:9012;cluster=prod;authority=" + AUTH_UUID
-                + ";tls_roots=" + caPath + ";tls_cert=" + certPath + ";tls_key=" + keyPath + ";";
+        String connectStr = "wss::discovery=127.0.0.1:9012;discovery_cluster=prod;discovery_authority=" + AUTH_UUID
+                + ";discovery_tls_roots=" + caPath + ";discovery_tls_cert=" + certPath + ";discovery_tls_key=" + keyPath + ";";
         try (ManagedDiscoveryClient client = ManagedDiscoveryClient.fromConfig(connectStr)) {
             Assert.assertEquals("QWP-Client-1.Prod.Internal", client.resolvedIdentity());
         }
@@ -765,8 +767,8 @@ public class LeafCertificateIdentityTest {
         LeafCertificateIdentity id = LeafCertificateIdentity.extractFromCertificate(leaf.cert);
         Assert.assertEquals(spiffe, id.resolveIdentity(null));
 
-        String connectStr = "wss::addr=127.0.0.1:9012;cluster=prod;authority=" + AUTH_UUID
-                + ";tls_roots=" + caPath + ";tls_cert=" + certPath + ";tls_key=" + keyPath + ";";
+        String connectStr = "wss::discovery=127.0.0.1:9012;discovery_cluster=prod;discovery_authority=" + AUTH_UUID
+                + ";discovery_tls_roots=" + caPath + ";discovery_tls_cert=" + certPath + ";discovery_tls_key=" + keyPath + ";";
         try (ManagedDiscoveryClient client = ManagedDiscoveryClient.fromConfig(connectStr)) {
             Assert.assertEquals(spiffe, client.resolvedIdentity());
         }
@@ -785,12 +787,12 @@ public class LeafCertificateIdentityTest {
         Path ipOnlyPath = ipOnlySan.writeCert(dir, "ip-only.pem");
         Path ipOnlyKey = ipOnlySan.writeKey(dir, "ip-only.key");
 
-        String noSanConnect = "wss::addr=127.0.0.1:9012;cluster=prod;authority=" + AUTH_UUID
-                + ";tls_roots=" + caPath + ";tls_cert=" + noSanPath + ";tls_key=" + noSanKey + ";";
+        String noSanConnect = "wss::discovery=127.0.0.1:9012;discovery_cluster=prod;discovery_authority=" + AUTH_UUID
+                + ";discovery_tls_roots=" + caPath + ";discovery_tls_cert=" + noSanPath + ";discovery_tls_key=" + noSanKey + ";";
         assertEntryPointsRefuse("no SAN", noSanConnect, null, ErrorKind.NO_VALID_SAN, "identity", NO_SAN);
 
-        String ipOnlyConnect = "wss::addr=127.0.0.1:9012;cluster=prod;authority=" + AUTH_UUID
-                + ";tls_roots=" + caPath + ";tls_cert=" + ipOnlyPath + ";tls_key=" + ipOnlyKey + ";";
+        String ipOnlyConnect = "wss::discovery=127.0.0.1:9012;discovery_cluster=prod;discovery_authority=" + AUTH_UUID
+                + ";discovery_tls_roots=" + caPath + ";discovery_tls_cert=" + ipOnlyPath + ";discovery_tls_key=" + ipOnlyKey + ";";
         assertEntryPointsRefuse("IP SAN", ipOnlyConnect, null, ErrorKind.NO_VALID_SAN, "identity", NO_SAN);
     }
 
@@ -814,36 +816,36 @@ public class LeafCertificateIdentityTest {
         Path certPath = multi.writeCert(dir, "multi.pem");
         Path keyPath = multi.writeKey(dir, "multi.key");
 
-        String base = "wss::addr=127.0.0.1:9012;cluster=prod;authority=" + AUTH_UUID
-                + ";tls_roots=" + caPath + ";tls_cert=" + certPath + ";tls_key=" + keyPath + ";";
+        String base = "wss::discovery=127.0.0.1:9012;discovery_cluster=prod;discovery_authority=" + AUTH_UUID
+                + ";discovery_tls_roots=" + caPath + ";discovery_tls_cert=" + certPath + ";discovery_tls_key=" + keyPath + ";";
 
         // Omitting identity fails closed with AMBIGUOUS_SAN requiring identity=<san>;.
         assertEntryPointsRefuse("two SANs", base, null, ErrorKind.AMBIGUOUS_SAN, "identity",
                 "the first certificate in tls_cert contains 2 valid DNS/URI SANs; explicit identity=<san>; is required");
 
         // Explicit matching DNS SAN succeeds.
-        try (ManagedDiscoveryClient c = ManagedDiscoveryClient.fromConfig(base + "identity=" + dns1 + ";")) {
+        try (ManagedDiscoveryClient c = ManagedDiscoveryClient.fromConfig(base + "discovery_identity=" + dns1 + ";")) {
             Assert.assertEquals(dns1, c.resolvedIdentity());
         }
 
         // Explicit matching URI SAN succeeds.
-        try (ManagedDiscoveryClient c = ManagedDiscoveryClient.fromConfig(base + "identity=" + uri1 + ";")) {
+        try (ManagedDiscoveryClient c = ManagedDiscoveryClient.fromConfig(base + "discovery_identity=" + uri1 + ";")) {
             Assert.assertEquals(uri1, c.resolvedIdentity());
         }
 
         // Explicit identity absent from cert SANs fails closed before opening any socket.
         assertConfigFails(
-                () -> ManagedDiscoveryClient.fromConfig(base + "identity=other.prod.internal;"),
+                () -> ManagedDiscoveryClient.fromConfig(base + "discovery_identity=other.prod.internal;"),
                 ErrorKind.IDENTITY_NOT_IN_CERT_SANS
         );
         assertConfigFails(
-                () -> Sender.builder(base + "identity=other.prod.internal;"),
+                () -> Sender.builder(base + "discovery_identity=other.prod.internal;"),
                 ErrorKind.IDENTITY_NOT_IN_CERT_SANS
         );
 
         // URI SAN matching is case-sensitive.
         assertConfigFails(
-                () -> ManagedDiscoveryClient.fromConfig(base + "identity=spiffe://PROD.cluster/ns/ingest/sa/client-a;"),
+                () -> ManagedDiscoveryClient.fromConfig(base + "discovery_identity=spiffe://PROD.cluster/ns/ingest/sa/client-a;"),
                 ErrorKind.IDENTITY_NOT_IN_CERT_SANS
         );
     }
@@ -1040,11 +1042,11 @@ public class LeafCertificateIdentityTest {
             String reason
     ) {
         assertEntryPointsRefuse(name, connectString(value, cert, key), secret,
-                ErrorKind.CERT_LOAD_FAILED, "tls_roots", readFailure("tls_roots", reason));
+                ErrorKind.CERT_LOAD_FAILED, "discovery_tls_roots", readFailure("discovery_tls_roots", reason));
         assertEntryPointsRefuse(name, connectString(roots, value, key), secret,
-                ErrorKind.CERT_LOAD_FAILED, "tls_cert", readFailure("tls_cert", reason));
+                ErrorKind.CERT_LOAD_FAILED, "discovery_tls_cert", readFailure("discovery_tls_cert", reason));
         assertEntryPointsRefuse(name, connectString(roots, cert, value), secret,
-                ErrorKind.KEY_LOAD_FAILED, "tls_key", readFailure("tls_key", reason));
+                ErrorKind.KEY_LOAD_FAILED, "discovery_tls_key", readFailure("discovery_tls_key", reason));
         assertLoadersRefuse(name, value, secret, reason);
     }
 
@@ -1057,8 +1059,8 @@ public class LeafCertificateIdentityTest {
     }
 
     private static String connectString(Object roots, Object cert, Object key) {
-        return "wss::addr=127.0.0.1:9012;cluster=prod;authority=" + AUTH_UUID
-                + ";tls_roots=" + roots + ";tls_cert=" + cert + ";tls_key=" + key + ";";
+        return "wss::discovery=127.0.0.1:9012;discovery_cluster=prod;discovery_authority=" + AUTH_UUID
+                + ";discovery_tls_roots=" + roots + ";discovery_tls_cert=" + cert + ";discovery_tls_key=" + key + ";";
     }
 
     /**

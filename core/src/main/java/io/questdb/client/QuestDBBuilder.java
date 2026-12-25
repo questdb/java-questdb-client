@@ -25,6 +25,7 @@
 package io.questdb.client;
 
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryConnectConfig;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainerListener;
 import io.questdb.client.impl.ConfigErrorText;
 import io.questdb.client.impl.ConfigString;
@@ -204,8 +205,10 @@ public final class QuestDBBuilder {
         // side applies the keys it owns and silently ignores the rest, so one
         // string drives both. A malformed config therefore fails here even when
         // a pool min is 0 and nothing connects.
+        boolean tls = "wss".equals(cs.schema());
         Sender.LineSenderBuilder.validateWsConfigString(config);
-        QwpQueryClient.validateConfig(view, "wss".equals(cs.schema()));
+        QwpQueryClient.validateConfig(cs, view, tls);
+        DiscoveryConnectConfig discoveryConfig = DiscoveryConnectConfig.fromConfigView(cs, view, tls);
 
         // lazy_connect: tolerate a down server at startup without disabling
         // reads. The ingest side connects asynchronously (writes buffer until the
@@ -243,7 +246,8 @@ public final class QuestDBBuilder {
                 httpTokenProvider,
                 errorHandler,
                 connectionListener,
-                drainerListener
+                drainerListener,
+                discoveryConfig
         );
     }
 

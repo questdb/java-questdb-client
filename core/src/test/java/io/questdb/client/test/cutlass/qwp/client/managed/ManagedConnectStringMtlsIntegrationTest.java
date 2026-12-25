@@ -32,18 +32,21 @@ import io.questdb.client.cutlass.qwp.client.QwpManagedDiscoveryUnavailableExcept
 import io.questdb.client.cutlass.qwp.client.QwpManagedHandshakeRefusedException;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryClient;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryServer;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryServerRole;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoverySnapshot;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedBinding;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedCursor;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient.LookupResult;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient.WatchHandle;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient.WatchListener;
-import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient.WatchProjection;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryConfigException;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedGrantRef;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedIncarnation;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedIntentRef;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedScope;
+import io.questdb.client.cutlass.qwp.client.managed.PrimaryProjection;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.OrphanScanner;
 import io.questdb.client.std.ObjList;
 import io.questdb.client.test.cutlass.qwp.client.managed.ManagedTestPki.CertAndKey;
@@ -299,7 +302,7 @@ public class ManagedConnectStringMtlsIntegrationTest {
                  TestManagedQwpServer primary = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t")) {
                 cluster.publish(primary);
 
-                String[] defects = {"tls_roots", "tls_cert", "tls_key", "database_id", "storage_namespace"};
+                String[] defects = {"discovery_tls_roots", "discovery_tls_cert", "discovery_tls_key", "database_id", "storage_namespace"};
                 for (boolean isStoreAndForward : new boolean[]{true, false}) {
                     for (String defect : defects) {
                         String message = defect + ", store and forward: " + isStoreAndForward;
@@ -325,7 +328,7 @@ public class ManagedConnectStringMtlsIntegrationTest {
                                         "expectedDatabaseId must be a 36-char lowercase hyphenated UUID", e.getMessage());
                             } else if ("storage_namespace".equals(defect)) {
                                 Assert.assertEquals(
-                                        "scope.storage_namespace must have format sha256:<64 lowercase hex>", e.getMessage());
+                                        "expectedStorageNamespace must have format sha256:<64 lowercase hex>", e.getMessage());
                             } else {
                                 Assert.assertTrue(message + ": " + e, e instanceof ManagedDiscoveryConfigException);
                                 Assert.assertEquals(message, defect, ((ManagedDiscoveryConfigException) e).getDetailKey());
@@ -398,7 +401,7 @@ public class ManagedConnectStringMtlsIntegrationTest {
                  TestManagedQwpServer primaryB = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t")) {
                 cluster.publish(primaryA);
                 String connectString = cluster.connectString()
-                        .replace("addr=", "addr=127.0.0.1:" + silentCoordinator.port() + ",");
+                        .replace("discovery=", "discovery=127.0.0.1:" + silentCoordinator.port() + ",");
                 try (Sender sender = Sender.builder(connectString).build()) {
                     cluster.publish(stalled.port());
                     primaryA.disconnectAllClients();
@@ -444,15 +447,15 @@ public class ManagedConnectStringMtlsIntegrationTest {
             try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, ca, AUTH_ID, spiffeSan)) {
                 ManagedBinding b1 = bindingFor(1L, 1L, NODE_A, 1L, 1L, "wss://127.0.0.1:19443/write/v4", "qdb-a.managed.test");
                 ManagedCursor c1 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 10L);
-                c5.setState(c1, LookupResult.active(b1, c1));
+                c5.setState(c1, lookupActive(b1, c1));
 
                 // Identity omitted -> auto-extracted from single SPIFFE URI SAN.
-                String wssConnect = "wss::addr=127.0.0.1:" + c5.getPort()
-                        + ";cluster=prod;authority=" + AUTH_ID
-                        + ";tls_roots=" + caPath
-                        + ";tls_cert=" + clientCertPath
-                        + ";tls_key=" + clientKeyPath
-                        + ";stale_after_ms=300;";
+                String wssConnect = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_cluster=prod;discovery_authority=" + AUTH_ID
+                        + ";discovery_tls_roots=" + caPath
+                        + ";discovery_tls_cert=" + clientCertPath
+                        + ";discovery_tls_key=" + clientKeyPath
+                        + ";discovery_stale_after_ms=300;";
 
                 try (CoordinatorDiscoveryClient client = ManagedDiscoveryClient.fromConfig(wssConnect)) {
                     Assert.assertEquals(spiffeSan, client.resolvedIdentity());
@@ -471,15 +474,15 @@ public class ManagedConnectStringMtlsIntegrationTest {
                     c5.setQuorumUnavailable(false);
 
                     // 3. Watch: snapshot -> Ping/Pong does NOT reset staleness -> live event -> resnapshot.
-                    BlockingQueue<WatchProjection> projections = new LinkedBlockingQueue<>();
+                    BlockingQueue<DiscoverySnapshot> projections = new LinkedBlockingQueue<>();
                     BlockingQueue<String> resnapshots = new LinkedBlockingQueue<>();
                     CountDownLatch staleLatch = new CountDownLatch(1);
                     AtomicLong observedSilence = new AtomicLong(-1L);
 
                     try (WatchHandle watch = client.watch(null, new WatchListener() {
                         @Override
-                        public void onProjection(ManagedCursor cursor, WatchProjection projection) {
-                            projections.offer(projection);
+                        public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                            projections.offer(snapshot);
                         }
 
                         @Override
@@ -493,10 +496,10 @@ public class ManagedConnectStringMtlsIntegrationTest {
                             staleLatch.countDown();
                         }
                     })) {
-                        WatchProjection snap = projections.poll(3, TimeUnit.SECONDS);
+                        DiscoverySnapshot snap = projections.poll(3, TimeUnit.SECONDS);
                         Assert.assertNotNull(snap);
-                        Assert.assertEquals(WatchProjection.Kind.ACTIVE, snap.kind());
-                        Assert.assertEquals(b1, snap.binding());
+                        Assert.assertEquals(PrimaryProjection.Kind.ACTIVE, snap.primary().kind());
+                        Assert.assertEquals(b1, snap.primary().binding());
 
                         // Send periodic WS Pings every 70ms for 450ms -> silence MUST still exceed 300ms!
                         for (int i = 0; i < 6; i++) {
@@ -511,12 +514,12 @@ public class ManagedConnectStringMtlsIntegrationTest {
                         // Push new committed discovery event -> delivered & refreshes staleness!
                         ManagedBinding b2 = bindingFor(2L, 2L, NODE_B, 1L, 2L, "wss://127.0.0.1:19444/write/v4", "qdb-b.managed.test");
                         ManagedCursor c2 = new ManagedCursor(AUTH_ID, DB_ID, 2L, 2L, 20L);
-                        c5.setState(c2, LookupResult.active(b2, c2));
+                        c5.setState(c2, lookupActive(b2, c2));
 
-                        WatchProjection ev = projections.poll(3, TimeUnit.SECONDS);
+                        DiscoverySnapshot ev = projections.poll(3, TimeUnit.SECONDS);
                         Assert.assertNotNull(ev);
-                        Assert.assertEquals(WatchProjection.Kind.ACTIVE, ev.kind());
-                        Assert.assertEquals(b2, ev.binding());
+                        Assert.assertEquals(PrimaryProjection.Kind.ACTIVE, ev.primary().kind());
+                        Assert.assertEquals(b2, ev.primary().binding());
 
                         // Explicit ResnapshotRequired triggers listener callback.
                         c5.sendResnapshotToAllWatches("watch_lagged");
@@ -529,7 +532,7 @@ public class ManagedConnectStringMtlsIntegrationTest {
                     BlockingQueue<String> revResnapshots = new LinkedBlockingQueue<>();
                     try (WatchHandle watch2 = client.watch(null, new WatchListener() {
                         @Override
-                        public void onProjection(ManagedCursor cursor, WatchProjection projection) {
+                        public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
                             watch2Attached.countDown();
                         }
 
@@ -636,14 +639,14 @@ public class ManagedConnectStringMtlsIntegrationTest {
                  TestManagedQwpServer primary = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t")) {
                 cluster.publish(primary);
                 String unusable = "WARN managed discovery cannot use the TLS files on disk, keeping the last good set: ";
-                Path cert = cluster.dir.resolve("tls_cert.pem");
-                String loaded = "INFO managed discovery loaded rotated TLS files [tls_cert=" + cert + ']';
+                Path cert = cluster.dir.resolve("discovery_tls_cert.pem");
+                String loaded = "INFO managed discovery loaded rotated TLS files [discovery_tls_cert=" + cert + ']';
                 CertAndKey next = ManagedTestPki.issueLeaf(cluster.ca, "sender", new String[]{Cluster.CLIENT_NAME}, null, null);
                 CertAndKey stranger = ManagedTestPki.issueLeaf(cluster.ca, "sender", new String[]{"other.managed.test"}, null, null);
                 String key = LeafCertificateIdentityTest.keyForms(next)[0][1];
 
                 try (ManagedDiscoveryClient client = ManagedDiscoveryClient.fromConfig(
-                        cluster.connectString() + "identity=" + Cluster.CLIENT_NAME + ';')) {
+                        cluster.connectString() + "discovery_identity=" + Cluster.CLIENT_NAME + ';')) {
                     assertLookupLogs(client, key);
 
                     cluster.writeClient(next);
@@ -671,7 +674,7 @@ public class ManagedConnectStringMtlsIntegrationTest {
                     assertLookupLogs(client, key);
 
                     // Files were read through these paths before, so they are paths and may be shown.
-                    for (String option : new String[]{"tls_roots", "tls_cert", "tls_key"}) {
+                    for (String option : new String[]{"discovery_tls_roots", "discovery_tls_cert", "discovery_tls_key"}) {
                         Path path = cluster.dir.resolve(option + ".pem");
                         byte[] content = Files.readAllBytes(path);
                         Files.delete(path);
@@ -691,8 +694,8 @@ public class ManagedConnectStringMtlsIntegrationTest {
             try (Cluster cluster = new Cluster(tmp.newFolder("reload-events").toPath());
                  TestManagedQwpServer primary = cluster.newPrimary(new String[]{PRIMARY_NAME}, "t")) {
                 cluster.publish(primary);
-                Path cert = cluster.dir.resolve("tls_cert.pem");
-                Path key = cluster.dir.resolve("tls_key.pem");
+                Path cert = cluster.dir.resolve("discovery_tls_cert.pem");
+                Path key = cluster.dir.resolve("discovery_tls_key.pem");
                 try (Sender sender = cluster.senderBuilder(null)
                         .reconnectInitialBackoffMillis(50)
                         .reconnectMaxBackoffMillis(200)
@@ -757,7 +760,7 @@ public class ManagedConnectStringMtlsIntegrationTest {
                 );
                 primaryA.setExpectedBinding(bindingA.base64UrlBinding());
                 ManagedCursor c1 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 10L);
-                c5.setState(c1, LookupResult.active(bindingA, c1));
+                c5.setState(c1, lookupActive(bindingA, c1));
 
                 ManagedBinding bindingB = bindingFor(
                         2L, 2L, NODE_B, 1L, 2L,
@@ -766,13 +769,13 @@ public class ManagedConnectStringMtlsIntegrationTest {
                 );
                 primaryB.setExpectedBinding(bindingB.base64UrlBinding());
 
-                // Configured SOLELY via symmetric wss:: connect string (identity omitted -> auto-extracted!).
-                String wssConnect = "wss::addr=127.0.0.1:" + c5.getPort()
-                        + ";cluster=prod;authority=" + AUTH_ID
-                        + ";tls_roots=" + caPath
-                        + ";tls_cert=" + clientCertPath
-                        + ";tls_key=" + clientKeyPath
-                        + ";stale_after_ms=500;";
+                // Configured SOLELY via unified wss::discovery= connect string (identity omitted -> auto-extracted!).
+                String wssConnect = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_cluster=prod;discovery_authority=" + AUTH_ID
+                        + ";discovery_tls_roots=" + caPath
+                        + ";discovery_tls_cert=" + clientCertPath
+                        + ";discovery_tls_key=" + clientKeyPath
+                        + ";discovery_stale_after_ms=500;";
 
                 try (Sender sender = Sender.builder(wssConnect)
                         .reconnectInitialBackoffMillis(50)
@@ -841,7 +844,7 @@ public class ManagedConnectStringMtlsIntegrationTest {
 
                     // 4. Failover handover: publish Primary B before clearing quorum loss -> fresh lookup + replay fsn3!
                     ManagedCursor c2 = new ManagedCursor(AUTH_ID, DB_ID, 2L, 2L, 20L);
-                    c5.setState(c2, LookupResult.active(bindingB, c2));
+                    c5.setState(c2, lookupActive(bindingB, c2));
                     c5.setQuorumUnavailable(false);
 
                     Assert.assertTrue("un-ACKed batch must replay and reach durable ACK on Primary B",
@@ -884,13 +887,13 @@ public class ManagedConnectStringMtlsIntegrationTest {
                 );
                 primary.setExpectedBinding(binding.base64UrlBinding());
                 ManagedCursor c1 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 5L);
-                c5.setState(c1, LookupResult.active(binding, c1));
+                c5.setState(c1, lookupActive(binding, c1));
 
-                String wssConnect = "wss::addr=127.0.0.1:" + c5.getPort()
-                        + ";cluster=prod;authority=" + AUTH_ID
-                        + ";tls_roots=" + caPath
-                        + ";tls_cert=" + certPath
-                        + ";tls_key=" + keyPath + ";";
+                String wssConnect = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_cluster=prod;discovery_authority=" + AUTH_ID
+                        + ";discovery_tls_roots=" + caPath
+                        + ";discovery_tls_cert=" + certPath
+                        + ";discovery_tls_key=" + keyPath + ";";
 
                 try (Sender sender = Sender.fromConfig(wssConnect)) {
                     sender.table("metrics").longColumn("val", 42).at(1_000_000L, ChronoUnit.MICROS);
@@ -970,13 +973,13 @@ public class ManagedConnectStringMtlsIntegrationTest {
                         "qdb-a.managed.test"
                 );
                 ManagedCursor c1 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 10L);
-                c5.setState(c1, LookupResult.active(bindingLegacy, c1));
+                c5.setState(c1, lookupActive(bindingLegacy, c1));
 
-                String wssConnect = "wss::addr=127.0.0.1:" + c5.getPort()
-                        + ";cluster=prod;authority=" + AUTH_ID
-                        + ";tls_roots=" + caPath
-                        + ";tls_cert=" + certPath
-                        + ";tls_key=" + keyPath + ";";
+                String wssConnect = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_cluster=prod;discovery_authority=" + AUTH_ID
+                        + ";discovery_tls_roots=" + caPath
+                        + ";discovery_tls_cert=" + certPath
+                        + ";discovery_tls_key=" + keyPath + ";";
 
                 try {
                     Sender.fromConfig(wssConnect).close();
@@ -1002,7 +1005,7 @@ public class ManagedConnectStringMtlsIntegrationTest {
                 );
                 reusedServer.setOverrideEchoBinding(bindingStale.base64UrlBinding());
                 ManagedCursor c2 = new ManagedCursor(AUTH_ID, DB_ID, 2L, 2L, 11L);
-                c5.setState(c2, LookupResult.active(bindingCurrent, c2));
+                c5.setState(c2, lookupActive(bindingCurrent, c2));
 
                 try {
                     Sender.fromConfig(wssConnect).close();
@@ -1044,7 +1047,7 @@ public class ManagedConnectStringMtlsIntegrationTest {
                 );
                 primaryA.setExpectedBinding(bindingA.base64UrlBinding());
                 ManagedCursor c1 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 10L);
-                c5.setState(c1, LookupResult.active(bindingA, c1));
+                c5.setState(c1, lookupActive(bindingA, c1));
 
                 ManagedBinding bindingB = bindingFor(
                         2L, 2L, NODE_B, 1L, 2L,
@@ -1053,12 +1056,12 @@ public class ManagedConnectStringMtlsIntegrationTest {
                 );
                 primaryB.setExpectedBinding(bindingB.base64UrlBinding());
 
-                String wssConnect = "wss::addr=127.0.0.1:" + c5.getPort()
-                        + ";cluster=prod;authority=" + AUTH_ID
-                        + ";tls_roots=" + caPath
-                        + ";tls_cert=" + certPath
-                        + ";tls_key=" + keyPath
-                        + ";stale_after_ms=500;";
+                String wssConnect = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_cluster=prod;discovery_authority=" + AUTH_ID
+                        + ";discovery_tls_roots=" + caPath
+                        + ";discovery_tls_cert=" + certPath
+                        + ";discovery_tls_key=" + keyPath
+                        + ";discovery_stale_after_ms=500;";
 
                 try (Sender sender = Sender.builder(wssConnect)
                         .reconnectInitialBackoffMillis(50)
@@ -1086,7 +1089,7 @@ public class ManagedConnectStringMtlsIntegrationTest {
 
                     long cancelStartNanos = System.nanoTime();
                     ManagedCursor c2 = new ManagedCursor(AUTH_ID, DB_ID, 2L, 2L, 20L);
-                    c5.setState(c2, LookupResult.active(bindingB, c2));
+                    c5.setState(c2, lookupActive(bindingB, c2));
 
                     Assert.assertTrue("batch must complete on Primary B well before Primary A's 10s stall",
                             sender.awaitAckedFsn(fsn, 5_000L));
@@ -1179,6 +1182,23 @@ public class ManagedConnectStringMtlsIntegrationTest {
         );
     }
 
+    private static LookupResult lookupActive(ManagedBinding binding, ManagedCursor cursor) {
+        DiscoveryServer primaryServer = new DiscoveryServer(
+                binding.grant().owner().nodeId(),
+                binding.grant().owner().generation(),
+                binding.endpointRevision(),
+                DiscoveryServerRole.PRIMARY,
+                binding.qwpOrigin(),
+                binding.tlsIdentity(),
+                null,
+                true
+        );
+        return LookupResult.ok(
+                new DiscoverySnapshot(PrimaryProjection.active(binding), Collections.singletonList(primaryServer)),
+                cursor
+        );
+    }
+
     /**
      * A coordinator, a CA and one sender's PEM files, named after their connect string keys.
      */
@@ -1193,9 +1213,9 @@ public class ManagedConnectStringMtlsIntegrationTest {
             this.dir = dir;
             ca = ManagedTestPki.createCa("ca");
             CertAndKey client = ManagedTestPki.issueLeaf(ca, "sender", new String[]{CLIENT_NAME}, null, null);
-            ca.writeCert(dir, "tls_roots.pem");
-            client.writeCert(dir, "tls_cert.pem");
-            client.writeKey(dir, "tls_key.pem");
+            ca.writeCert(dir, "discovery_tls_roots.pem");
+            client.writeCert(dir, "discovery_tls_cert.pem");
+            client.writeKey(dir, "discovery_tls_key.pem");
             c5 = new TestC5DiscoveryServer(
                     ManagedTestPki.issueLeaf(ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"}),
                     ca, AUTH_ID, CLIENT_NAME);
@@ -1207,11 +1227,11 @@ public class ManagedConnectStringMtlsIntegrationTest {
         }
 
         private String connectString() {
-            return "wss::addr=127.0.0.1:" + c5.getPort()
-                    + ";cluster=prod;authority=" + AUTH_ID
-                    + ";tls_roots=" + dir.resolve("tls_roots.pem")
-                    + ";tls_cert=" + dir.resolve("tls_cert.pem")
-                    + ";tls_key=" + dir.resolve("tls_key.pem") + ";";
+            return "wss::discovery=127.0.0.1:" + c5.getPort()
+                    + ";discovery_cluster=prod;discovery_authority=" + AUTH_ID
+                    + ";discovery_tls_roots=" + dir.resolve("discovery_tls_roots.pem")
+                    + ";discovery_tls_cert=" + dir.resolve("discovery_tls_cert.pem")
+                    + ";discovery_tls_key=" + dir.resolve("discovery_tls_key.pem") + ";";
         }
 
         private ManagedBinding nextBinding(int port) {
@@ -1235,7 +1255,7 @@ public class ManagedConnectStringMtlsIntegrationTest {
 
         private void publish(ManagedBinding binding) {
             ManagedCursor cursor = new ManagedCursor(AUTH_ID, DB_ID, epoch, epoch, 10L * epoch);
-            c5.setState(cursor, LookupResult.active(binding, cursor));
+            c5.setState(cursor, lookupActive(binding, cursor));
         }
 
         private Sender.LineSenderBuilder senderBuilder(Path sfDir) {
@@ -1244,8 +1264,8 @@ public class ManagedConnectStringMtlsIntegrationTest {
         }
 
         private void writeClient(CertAndKey client) throws Exception {
-            client.writeCert(dir, "tls_cert.pem");
-            client.writeKey(dir, "tls_key.pem");
+            client.writeCert(dir, "discovery_tls_cert.pem");
+            client.writeKey(dir, "discovery_tls_key.pem");
         }
     }
 
@@ -1304,7 +1324,7 @@ public class ManagedConnectStringMtlsIntegrationTest {
 
     private static final class IgnoringWatchListener implements WatchListener {
         @Override
-        public void onProjection(ManagedCursor cursor, WatchProjection projection) {
+        public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
         }
 
         @Override

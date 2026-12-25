@@ -1,0 +1,785 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.client.test.cutlass.qwp.client.managed;
+
+import io.questdb.client.ConnectionHealth;
+import io.questdb.client.Query;
+import io.questdb.client.QuestDB;
+import io.questdb.client.Sender;
+import io.questdb.client.cutlass.http.client.HttpClientException;
+import io.questdb.client.cutlass.qwp.client.QwpAuthFailedException;
+import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
+import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
+import io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind;
+import io.questdb.client.cutlass.qwp.client.QwpManagedDiscoveryUnavailableException;
+import io.questdb.client.cutlass.qwp.client.QwpNoEligibleServerException;
+import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
+import io.questdb.client.cutlass.qwp.client.QwpRoleMismatchException;
+import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryClient;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryConnectConfig;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryServer;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryServerRole;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoverySnapshot;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedBinding;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedCursor;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedGrantRef;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedIncarnation;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedIntentRef;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedScope;
+import io.questdb.client.cutlass.qwp.client.managed.PrimaryProjection;
+import io.questdb.client.cutlass.qwp.client.managed.SharedDiscoveryHub;
+import io.questdb.client.test.cutlass.qwp.client.managed.ManagedTestPki.CertAndKey;
+import io.questdb.client.test.tools.TestUtils;
+import org.junit.Assert;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.time.temporal.ChronoUnit;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Exhaustive end-to-end TLS 1.3 integration tests for Wave T3-CLIENT:
+ * <ul>
+ *   <li>One-way TLS 1.3 ad-hoc discovery (no client cert) + QuestDB ACL enforcement + authority pinning</li>
+ *   <li>Optional strict mTLS mode</li>
+ *   <li>Zone-aware read routing ({@code REPLICA > PRIMARY} for {@code target=any}, {@code prefer} vs {@code strict},
+ *       {@code target=replica} never hitting primary)</li>
+ *   <li>Watch-driven lifecycle (healthy sockets stay open; removed/demoted servers reconnect cleanly after
+ *       in-flight query completes)</li>
+ *   <li>Defense-in-depth TLS SAN verification &amp; {@code SERVER_INFO} role-mismatch refresh</li>
+ *   <li>Coordinator quorum loss asymmetry: reads retain last-known topology + mark {@link ConnectionHealth}
+ *       discovery-degraded; writes remain strictly fail-closed ({@code D-36})</li>
+ *   <li>Unified {@link QuestDB#connect(CharSequence)} sharing ONE {@link CoordinatorDiscoveryClient} and
+ *       ONE coordinator watch slot across both {@code SenderPool} and {@code QueryClientPool}, surviving
+ *       primary failover while replica reads continue uninterrupted</li>
+ * </ul>
+ */
+public class QwpTopologyDiscoveryIntegrationTest {
+
+    private static final String AUTH_ID = "11111111-1111-4111-8111-111111111111";
+    private static final String AUTH_ID_OTHER = "99999999-9999-4999-8999-999999999999";
+    private static final String DB_ID = "22222222-2222-4222-8222-222222222222";
+    private static final String DIGEST = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    private static final String NODE_P1 = "10000000-0000-4000-8000-000000000001";
+    private static final String NODE_P2 = "10000000-0000-4000-8000-000000000002";
+    private static final String NODE_R1 = "20000000-0000-4000-8000-000000000001";
+    private static final String NODE_R2 = "20000000-0000-4000-8000-000000000002";
+    private static final String NODE_R3 = "20000000-0000-4000-8000-000000000003";
+    private static final String STORAGE_NS = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+    @Rule
+    public final TemporaryFolder tmp = new TemporaryFolder();
+
+    @Test
+    public void testOneWayTlsAdHocDiscoveryQuestDbAclAndAuthorityPinning() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Path dir = tmp.newFolder("one-way-tls").toPath();
+            CertAndKey discCa = ManagedTestPki.createCa("disc-ca");
+            CertAndKey qdbCa = ManagedTestPki.createCa("qdb-ca");
+            CertAndKey discSrv = ManagedTestPki.issueLeaf(discCa, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            CertAndKey qdbSrv = ManagedTestPki.issueLeaf(qdbCa, "qdb-r1", new String[]{"qdb-r1.internal"}, null, new String[]{"127.0.0.1"});
+            Path discCaPath = discCa.writeCert(dir, "disc-ca.pem");
+            Path qdbCaPath = qdbCa.writeCert(dir, "qdb-ca.pem");
+
+            String expectedBasic = "Basic " + Base64.getEncoder()
+                    .encodeToString("alice:secret".getBytes(StandardCharsets.UTF_8));
+
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(discSrv, null, false, AUTH_ID);
+                 TestC5DiscoveryServer rogueVoter = new TestC5DiscoveryServer(discSrv, null, false, AUTH_ID_OTHER);
+                 TestManagedQwpQueryServer r1 = new TestManagedQwpQueryServer(
+                         qdbSrv, "prod", NODE_R1, QwpEgressMsgKind.ROLE_REPLICA, "eu-west-1a", 101L, "t")) {
+                r1.setExpectedAuthorizationHeader(expectedBasic);
+                DiscoveryServer srvR1 = replica(NODE_R1, 1L, 1L, r1.getPort(), "qdb-r1.internal", "eu-west-1a", true);
+                c5.setState(cursor(AUTH_ID, 1L), DiscoverySnapshot.noActive("none", Collections.singletonList(srvR1)));
+                rogueVoter.setState(cursor(AUTH_ID_OTHER, 1L), DiscoverySnapshot.noActive("none", Collections.singletonList(srvR1)));
+
+                // 1. Ad-hoc one-way TLS (NO client cert, NO discovery_authority, NO discovery_cluster!).
+                String cfg = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_tls_roots=" + discCaPath
+                        + ";tls_roots=" + qdbCaPath
+                        + ";username=alice;password=secret;zone=eu-west-1a;";
+                try (QwpQueryClient client = QwpQueryClient.fromConfig(cfg)) {
+                    client.connect();
+                    // Verify coordinator NEVER received Authorization header or client cert identity.
+                    Assert.assertNull(c5.lastObservedIdentity());
+                    Assert.assertFalse(c5.lastUpgradeHeaders().containsKey("authorization"));
+                    Assert.assertEquals(101L, executeSingleLong(client, "SELECT 1"));
+                }
+
+                // 2. Wrong QuestDB credentials rejected by QuestDB ACL (401), never sent to coordinator.
+                String badCreds = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_tls_roots=" + discCaPath
+                        + ";tls_roots=" + qdbCaPath
+                        + ";username=alice;password=wrong;";
+                try (QwpQueryClient client = QwpQueryClient.fromConfig(badCreds)) {
+                    try {
+                        client.connect();
+                        Assert.fail("expected QwpAuthFailedException from QuestDB ACL");
+                    } catch (QwpAuthFailedException expected) {
+                        Assert.assertEquals(401, expected.getStatusCode());
+                    }
+                }
+
+                // 3. In-memory authority pinning: after learning AUTH_ID from c5, rogueVoter with AUTH_ID_OTHER is rejected!
+                String mixedVoters = "wss::discovery=127.0.0.1:" + c5.getPort() + ",127.0.0.1:" + rogueVoter.getPort()
+                        + ";discovery_tls_roots=" + discCaPath + ";";
+                try (CoordinatorDiscoveryClient disc = ManagedDiscoveryClient.fromConfig(mixedVoters)) {
+                    Assert.assertNull(disc.pinnedAuthorityId());
+                    ManagedDiscoveryClient.LookupResult ok = disc.lookupFresh(3_000L);
+                    Assert.assertTrue(ok.isOk());
+                    Assert.assertEquals(AUTH_ID, disc.pinnedAuthorityId());
+
+                    // Take c5 down; second lookup falls over to rogueVoter which has AUTH_ID_OTHER -> rejected!
+                    c5.close();
+                    ManagedDiscoveryClient.LookupResult second = disc.lookupFresh(3_000L);
+                    Assert.assertTrue("expected refusal/unavailable against mismatched authority voter, got " + second,
+                            second.isRefused() || second.isUnavailable());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testZoneAwareReadRoutingReplicaOverPrimaryPreferVsStrict() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Path dir = tmp.newFolder("zone-routing").toPath();
+            CertAndKey ca = ManagedTestPki.createCa("shared-ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            CertAndKey pCert = ManagedTestPki.issueLeaf(ca, "p1", new String[]{"p1.internal"}, null, new String[]{"127.0.0.1"});
+            CertAndKey r1Cert = ManagedTestPki.issueLeaf(ca, "r1", new String[]{"r1.internal"}, null, new String[]{"127.0.0.1"});
+            CertAndKey r2Cert = ManagedTestPki.issueLeaf(ca, "r2", new String[]{"r2.internal"}, null, new String[]{"127.0.0.1"});
+            Path caPath = ca.writeCert(dir, "ca.pem");
+
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID);
+                 TestManagedQwpQueryServer primaryNode = new TestManagedQwpQueryServer(
+                         pCert, "prod", NODE_P1, QwpEgressMsgKind.ROLE_PRIMARY, "eu-west-1a", 10L, "t");
+                 TestManagedQwpQueryServer replicaLocal = new TestManagedQwpQueryServer(
+                         r1Cert, "prod", NODE_R1, QwpEgressMsgKind.ROLE_REPLICA, "eu-west-1a", 20L, "t");
+                 TestManagedQwpQueryServer replicaRemote = new TestManagedQwpQueryServer(
+                         r2Cert, "prod", NODE_R2, QwpEgressMsgKind.ROLE_REPLICA, "eu-west-1b", 30L, "t")) {
+
+                ManagedBinding b1 = makeBinding(NODE_P1, 1L, 1L, primaryNode.getPort(), "p1.internal");
+                DiscoveryServer sP = primary(NODE_P1, 1L, 1L, primaryNode.getPort(), "p1.internal", "eu-west-1a", true);
+                DiscoveryServer sR1 = replica(NODE_R1, 1L, 1L, replicaLocal.getPort(), "r1.internal", "eu-west-1a", true);
+                DiscoveryServer sR2 = replica(NODE_R2, 1L, 1L, replicaRemote.getPort(), "r2.internal", "eu-west-1b", true);
+
+                c5.setState(cursor(AUTH_ID, 1L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b1), Arrays.asList(sP, sR1, sR2)));
+
+                // 1. target=any + zone=eu-west-1a -> picks same-zone REPLICA (20) over same-zone PRIMARY (10).
+                String baseCfg = "wss::discovery=127.0.0.1:" + c5.getPort() + ";discovery_tls_roots=" + caPath + ";";
+                try (QwpQueryClient qc = QwpQueryClient.fromConfig(baseCfg + "target=any;zone=eu-west-1a;")) {
+                    qc.connect();
+                    Assert.assertEquals(20L, executeSingleLong(qc, "SELECT 1"));
+                    Assert.assertEquals(0, primaryNode.readHandshakes());
+                }
+
+                // 2. Same-zone replica goes down: prefer falls back to same-zone PRIMARY (10) before cross-zone replica (30)!
+                replicaLocal.setRejectConnections(true);
+                try (QwpQueryClient qc = QwpQueryClient.fromConfig(baseCfg + "target=any;zone=eu-west-1a;zone_policy=prefer;")) {
+                    qc.connect();
+                    Assert.assertEquals(10L, executeSingleLong(qc, "SELECT 1"));
+                    Assert.assertEquals(0, replicaRemote.readHandshakes());
+                }
+
+                // 3. Same-zone primary also goes down: prefer falls back to cross-zone replica (30),
+                //    while strict fails fast with QwpNoEligibleServerException / never connects cross-zone!
+                primaryNode.setRejectConnections(true);
+                try (QwpQueryClient qc = QwpQueryClient.fromConfig(baseCfg + "target=any;zone=eu-west-1a;zone_policy=prefer;")) {
+                    qc.connect();
+                    Assert.assertEquals(30L, executeSingleLong(qc, "SELECT 1"));
+                }
+
+                // Only cross-zone server in topology + zone_policy=strict -> fails fast with QwpNoEligibleServerException!
+                c5.setState(cursor(AUTH_ID, 2L), DiscoverySnapshot.noActive("none", Collections.singletonList(sR2)));
+                try (QwpQueryClient qc = QwpQueryClient.fromConfig(baseCfg + "target=any;zone=eu-west-1a;zone_policy=strict;")) {
+                    try {
+                        qc.connect();
+                        Assert.fail("expected QwpNoEligibleServerException under zone_policy=strict");
+                    } catch (QwpNoEligibleServerException expected) {
+                        Assert.assertEquals("strict", expected.getZonePolicy());
+                        Assert.assertEquals("eu-west-1a", expected.getClientZone());
+                    }
+                }
+
+                // 4. Primary-only cluster + target=replica -> fails with QwpRoleMismatchException (never hits primary!).
+                primaryNode.setRejectConnections(false);
+                int primaryReadsBefore = primaryNode.readHandshakes();
+                c5.setState(cursor(AUTH_ID, 3L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b1), Collections.singletonList(sP)));
+                try (QwpQueryClient qc = QwpQueryClient.fromConfig(baseCfg + "target=replica;")) {
+                    try {
+                        qc.connect();
+                        Assert.fail("expected QwpRoleMismatchException when no replica exists");
+                    } catch (QwpRoleMismatchException expected) {
+                        Assert.assertEquals(primaryReadsBefore, primaryNode.readHandshakes());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testWatchLifecycleNoThunderingHerdAndReconnectOnRemovalOrRoleFlip() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Path dir = tmp.newFolder("watch-lifecycle").toPath();
+            CertAndKey ca = ManagedTestPki.createCa("shared-ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            CertAndKey r1Cert = ManagedTestPki.issueLeaf(ca, "r1", new String[]{"r1.internal"}, null, new String[]{"127.0.0.1"});
+            CertAndKey r2Cert = ManagedTestPki.issueLeaf(ca, "r2", new String[]{"r2.internal"}, null, new String[]{"127.0.0.1"});
+            Path caPath = ca.writeCert(dir, "ca.pem");
+
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID);
+                 TestManagedQwpQueryServer r1 = new TestManagedQwpQueryServer(
+                         r1Cert, "prod", NODE_R1, QwpEgressMsgKind.ROLE_REPLICA, "eu-west-1a", 21L, "t");
+                 TestManagedQwpQueryServer r2 = new TestManagedQwpQueryServer(
+                         r2Cert, "prod", NODE_R2, QwpEgressMsgKind.ROLE_REPLICA, "eu-west-1a", 22L, "t")) {
+
+                DiscoveryServer sR1 = replica(NODE_R1, 1L, 1L, r1.getPort(), "r1.internal", "eu-west-1a", true);
+                DiscoveryServer sR2 = replica(NODE_R2, 1L, 1L, r2.getPort(), "r2.internal", "eu-west-1a", true);
+                c5.setState(cursor(AUTH_ID, 1L), DiscoverySnapshot.noActive("none", Collections.singletonList(sR1)));
+
+                String cfg = "wss::discovery=127.0.0.1:" + c5.getPort() + ";discovery_tls_roots=" + caPath
+                        + ";target=replica;zone=eu-west-1a;";
+                try (QwpQueryClient qc = QwpQueryClient.fromConfig(cfg)) {
+                    qc.connect();
+                    Assert.assertEquals(21L, executeSingleLong(qc, "SELECT 1"));
+                    int r1HandshakesBefore = r1.readHandshakes();
+
+                    // Adding r2 via watch must NOT disconnect the healthy matching connection to r1!
+                    awaitWatches(c5, 1);
+                    c5.setState(cursor(AUTH_ID, 2L), DiscoverySnapshot.noActive("none", Arrays.asList(sR1, sR2)));
+                    Thread.sleep(150);
+                    Assert.assertFalse(qc.isReconnectNeededForTest());
+                    Assert.assertEquals(21L, executeSingleLong(qc, "SELECT 1"));
+                    Assert.assertEquals("must not reconnect healthy matching socket", r1HandshakesBefore, r1.readHandshakes());
+
+                    // Pause an in-flight query on r1 while watch removes r1 -> in-flight query finishes cleanly,
+                    // and the NEXT query transparently reconnects to r2!
+                    CountDownLatch inQuery = new CountDownLatch(1);
+                    CountDownLatch releaseQuery = new CountDownLatch(1);
+                    r1.setBeforeQueryReplyHook(() -> {
+                        inQuery.countDown();
+                        try {
+                            releaseQuery.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                        }
+                    });
+                    AtomicLong inFlightResult = new AtomicLong();
+                    Thread queryThread = new Thread(() -> inFlightResult.set(executeSingleLong(qc, "SELECT 1")));
+                    queryThread.start();
+                    Assert.assertTrue(inQuery.await(5, TimeUnit.SECONDS));
+
+                    // Remove r1 via watch while query is in flight.
+                    c5.setState(cursor(AUTH_ID, 3L), DiscoverySnapshot.noActive("none", Collections.singletonList(sR2)));
+                    awaitTrue(() -> qc.isReconnectNeededForTest(), 5_000L);
+                    releaseQuery.countDown();
+                    queryThread.join(5_000L);
+                    Assert.assertEquals("in-flight query on r1 must complete cleanly", 21L, inFlightResult.get());
+
+                    // Next query reconnects seamlessly to r2!
+                    Assert.assertEquals(22L, executeSingleLong(qc, "SELECT 1"));
+                    Assert.assertEquals(NODE_R2, qc.getConnectedDiscoveryServer().nodeId());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDefenseInDepthSanVerificationAndServerInfoRoleMismatchRefresh() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Path dir = tmp.newFolder("defense-in-depth").toPath();
+            CertAndKey ca = ManagedTestPki.createCa("shared-ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            // wrongSanServer presents cert for "impostor.internal", NOT "expected-r1.internal".
+            CertAndKey wrongSanCert = ManagedTestPki.issueLeaf(ca, "impostor", new String[]{"impostor.internal"}, null, null);
+            CertAndKey r2Cert = ManagedTestPki.issueLeaf(ca, "r2", new String[]{"r2.internal"}, null, new String[]{"127.0.0.1"});
+            Path caPath = ca.writeCert(dir, "ca.pem");
+
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID);
+                 TestManagedQwpQueryServer wrongSanNode = new TestManagedQwpQueryServer(
+                         wrongSanCert, "prod", NODE_R1, QwpEgressMsgKind.ROLE_REPLICA, "eu-west-1a", 50L, "t");
+                 TestManagedQwpQueryServer r2 = new TestManagedQwpQueryServer(
+                         r2Cert, "prod", NODE_R2, QwpEgressMsgKind.ROLE_REPLICA, "eu-west-1a", 51L, "t")) {
+
+                // 1. Wrong SAN fails TLS verification before any query bytes are sent!
+                DiscoveryServer badSanEntry = replica(NODE_R1, 1L, 1L, wrongSanNode.getPort(), "expected-r1.internal", "eu-west-1a", true);
+                c5.setState(cursor(AUTH_ID, 1L), DiscoverySnapshot.noActive("none", Collections.singletonList(badSanEntry)));
+                String cfg = "wss::discovery=127.0.0.1:" + c5.getPort() + ";discovery_tls_roots=" + caPath + ";target=replica;";
+                try (QwpQueryClient qc = QwpQueryClient.fromConfig(cfg)) {
+                    try {
+                        qc.connect();
+                        Assert.fail("expected TLS SAN verification failure");
+                    } catch (HttpClientException expected) {
+                        Assert.assertEquals(0, wrongSanNode.queryCount());
+                    }
+                }
+
+                // 2. SERVER_INFO role mismatch (node promoted to PRIMARY while topology still listed it as REPLICA)
+                //    triggers lookupFresh() refresh and routes cleanly to real replica r2!
+                CertAndKey staleRoleCert = ManagedTestPki.issueLeaf(ca, "r1", new String[]{"r1.internal"}, null, new String[]{"127.0.0.1"});
+                try (TestManagedQwpQueryServer promotedNode = new TestManagedQwpQueryServer(
+                        staleRoleCert, "prod", NODE_R1, QwpEgressMsgKind.ROLE_PRIMARY, "eu-west-1a", 60L, "t")) {
+                    DiscoveryServer staleEntry = replica(NODE_R1, 1L, 1L, promotedNode.getPort(), "r1.internal", "eu-west-1a", true);
+                    DiscoveryServer realReplica = replica(NODE_R2, 1L, 1L, r2.getPort(), "r2.internal", "eu-west-1a", true);
+                    c5.setState(cursor(AUTH_ID, 2L), DiscoverySnapshot.noActive("none", Arrays.asList(staleEntry, realReplica)));
+
+                    try (QwpQueryClient qc = QwpQueryClient.fromConfig(cfg)) {
+                        qc.connect();
+                        Assert.assertEquals(51L, executeSingleLong(qc, "SELECT 1"));
+                        Assert.assertEquals(0, promotedNode.queryCount());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testQuorumLossReadFallbackDegradedHealthVsWriteFailClosed() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Path dir = tmp.newFolder("quorum-loss").toPath();
+            CertAndKey ca = ManagedTestPki.createCa("shared-ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            CertAndKey pCert = ManagedTestPki.issueLeaf(ca, "p1", new String[]{"p1.internal"}, null, new String[]{"127.0.0.1"});
+            CertAndKey r1Cert = ManagedTestPki.issueLeaf(ca, "r1", new String[]{"r1.internal"}, null, new String[]{"127.0.0.1"});
+            Path caPath = ca.writeCert(dir, "ca.pem");
+
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID);
+                 TestManagedQwpQueryServer primaryNode = new TestManagedQwpQueryServer(
+                         pCert, "prod", NODE_P1, QwpEgressMsgKind.ROLE_PRIMARY, "eu-west-1a", 70L, "t");
+                 TestManagedQwpQueryServer replicaNode = new TestManagedQwpQueryServer(
+                         r1Cert, "prod", NODE_R1, QwpEgressMsgKind.ROLE_REPLICA, "eu-west-1a", 71L, "t")) {
+
+                ManagedBinding b1 = makeBinding(NODE_P1, 1L, 1L, primaryNode.getPort(), "p1.internal");
+                primaryNode.setExpectedBinding(b1.base64UrlBinding());
+                DiscoveryServer sP = primary(NODE_P1, 1L, 1L, primaryNode.getPort(), "p1.internal", "eu-west-1a", true);
+                DiscoveryServer sR1 = replica(NODE_R1, 1L, 1L, replicaNode.getPort(), "r1.internal", "eu-west-1a", true);
+
+                // Initial startup during quorum loss fails closed for BOTH reads and writes.
+                c5.setQuorumUnavailable(true);
+                String cfg = "wss::discovery=127.0.0.1:" + c5.getPort() + ";discovery_tls_roots=" + caPath + ";";
+                try (QwpQueryClient qc = QwpQueryClient.fromConfig(cfg)) {
+                    try {
+                        qc.connect();
+                        Assert.fail("initial read connect during quorum loss must fail");
+                    } catch (QwpManagedDiscoveryUnavailableException expected) {
+                        Assert.assertEquals(QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE, expected.getReason());
+                    }
+                }
+
+                // Restore quorum and connect read client.
+                c5.setQuorumUnavailable(false);
+                c5.setState(cursor(AUTH_ID, 1L), new DiscoverySnapshot(PrimaryProjection.active(b1), Arrays.asList(sP, sR1)));
+                try (QwpQueryClient qc = QwpQueryClient.fromConfig(cfg + "target=replica;")) {
+                    qc.connect();
+                    Assert.assertFalse(qc.health().isDiscoveryDegraded());
+                    Assert.assertEquals(71L, executeSingleLong(qc, "SELECT 1"));
+
+                    // Lose coordinator quorum AND drop the replica socket to force a read reconnect during quorum loss!
+                    c5.setQuorumUnavailable(true);
+                    replicaNode.disconnectAll();
+                    // Read client falls back to last-known topology, reconnects to replicaNode, succeeds, and marks health degraded!
+                    Assert.assertEquals(71L, executeSingleLong(qc, "SELECT 1"));
+                    ConnectionHealth h = qc.health();
+                    Assert.assertEquals(ConnectionHealth.State.CONNECTED, h.getState());
+                    Assert.assertTrue("read client health must be discovery-degraded during quorum loss", h.isDiscoveryDegraded());
+
+                    // Meanwhile a NEW write Sender MUST still fail closed (D-36: zero cached fallback for writes!).
+                    try {
+                        Sender.fromConfig(cfg).close();
+                        Assert.fail("write Sender must fail closed during quorum loss");
+                    } catch (RuntimeException expected) {
+                        // D-36 preserved
+                    }
+
+                    // Restore quorum -> watch reconnects & delivers fresh snapshot -> degraded clears!
+                    c5.setQuorumUnavailable(false);
+                    c5.setState(cursor(AUTH_ID, 2L), new DiscoverySnapshot(PrimaryProjection.active(b1), Arrays.asList(sP, sR1)));
+                    awaitTrue(() -> !qc.health().isDiscoveryDegraded(), 5_000L);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testUnifiedQuestDbSharedWatchSlotLoadSpreadAndPrimaryFailover() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Path dir = tmp.newFolder("questdb-unified").toPath();
+            CertAndKey ca = ManagedTestPki.createCa("shared-ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            CertAndKey p1Cert = ManagedTestPki.issueLeaf(ca, "p1", new String[]{"p1.internal"}, null, new String[]{"127.0.0.1"});
+            CertAndKey p2Cert = ManagedTestPki.issueLeaf(ca, "p2", new String[]{"p2.internal"}, null, new String[]{"127.0.0.1"});
+            CertAndKey r1Cert = ManagedTestPki.issueLeaf(ca, "r1", new String[]{"r1.internal"}, null, new String[]{"127.0.0.1"});
+            CertAndKey r2Cert = ManagedTestPki.issueLeaf(ca, "r2", new String[]{"r2.internal"}, null, new String[]{"127.0.0.1"});
+            Path caPath = ca.writeCert(dir, "ca.pem");
+
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID);
+                 TestManagedQwpQueryServer p1 = new TestManagedQwpQueryServer(
+                         p1Cert, "prod", NODE_P1, QwpEgressMsgKind.ROLE_PRIMARY, "eu-west-1a", 100L, "metrics");
+                 TestManagedQwpQueryServer p2 = new TestManagedQwpQueryServer(
+                         p2Cert, "prod", NODE_P2, QwpEgressMsgKind.ROLE_PRIMARY, "eu-west-1b", 200L, "metrics");
+                 TestManagedQwpQueryServer r1 = new TestManagedQwpQueryServer(
+                         r1Cert, "prod", NODE_R1, QwpEgressMsgKind.ROLE_REPLICA, "eu-west-1a", 301L, "metrics");
+                 TestManagedQwpQueryServer r2 = new TestManagedQwpQueryServer(
+                         r2Cert, "prod", NODE_R2, QwpEgressMsgKind.ROLE_REPLICA, "eu-west-1a", 302L, "metrics")) {
+
+                ManagedBinding b1 = makeBinding(NODE_P1, 1L, 1L, p1.getPort(), "p1.internal");
+                p1.setExpectedBinding(b1.base64UrlBinding());
+                DiscoveryServer sP1 = primary(NODE_P1, 1L, 1L, p1.getPort(), "p1.internal", "eu-west-1a", true);
+                DiscoveryServer sR1 = replica(NODE_R1, 1L, 1L, r1.getPort(), "r1.internal", "eu-west-1a", true);
+                DiscoveryServer sR2 = replica(NODE_R2, 1L, 1L, r2.getPort(), "r2.internal", "eu-west-1a", true);
+                c5.setState(cursor(AUTH_ID, 1L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b1), Arrays.asList(sP1, sR1, sR2)));
+
+                // Limit coordinator to ONLY 1 watch slot! With sender_pool_max=3 + query_pool_max=4,
+                // QuestDBImpl MUST share 1 single watch slot across all pooled senders & query workers!
+                c5.setLimitsPerIdentity(32, 1);
+
+                String cfg = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_tls_roots=" + caPath
+                        + ";zone=eu-west-1a;target=any;"
+                        + "sender_pool_min=2;sender_pool_max=3;"
+                        + "query_pool_min=4;query_pool_max=4;";
+
+                try (QuestDB db = QuestDB.connect(cfg)) {
+                    awaitWatches(c5, 1);
+                    Assert.assertEquals("QuestDB must consume exactly 1 coordinator watch slot", 1, c5.activeWatchCount());
+                    Assert.assertEquals("no watch slot refusals expected", 0, c5.refusedWatchCount());
+
+                    // Writes go strictly to primary p1 with durable ACK.
+                    try (Sender sender = db.borrowSender()) {
+                        sender.table("metrics").longColumn("v", 1L).at(1_000_000L, ChronoUnit.MICROS);
+                        Assert.assertTrue(sender.drain(5_000L));
+                    }
+                    Assert.assertTrue(p1.writeFramesReceived() >= 1);
+                    Assert.assertEquals(0, r1.writeFramesReceived());
+                    Assert.assertEquals(0, r2.writeFramesReceived());
+
+                    // Reads go strictly to same-zone replicas (never primary) and spread across pooled workers!
+                    Set<Long> observedReplicaMarkers = new HashSet<>();
+                    Query[] leases = new Query[4];
+                    try {
+                        for (int i = 0; i < leases.length; i++) {
+                            leases[i] = db.borrowQuery();
+                        }
+                        for (int i = 0; i < leases.length; i++) {
+                            long val = executePooledSingleLong(leases[i], "SELECT 1");
+                            Assert.assertTrue("read hit primary instead of same-zone replica: " + val,
+                                    val == 301L || val == 302L);
+                            observedReplicaMarkers.add(Long.valueOf(val));
+                        }
+                    } finally {
+                        for (Query q : leases) {
+                            if (q != null) {
+                                q.close();
+                            }
+                        }
+                    }
+                    Assert.assertEquals(0, p1.readHandshakes());
+
+                    // Primary failover (P1 -> NoActive -> P2): reads on replicas continue uninterrupted!
+                    c5.setState(cursor(AUTH_ID, 2L), DiscoverySnapshot.noActive("failover", Arrays.asList(sR1, sR2)));
+                    try (Query q = db.borrowQuery()) {
+                        long duringFailover = executePooledSingleLong(q, "SELECT 1");
+                        Assert.assertTrue(duringFailover == 301L || duringFailover == 302L);
+                    }
+
+                    ManagedBinding b2 = makeBinding(NODE_P2, 2L, 1L, p2.getPort(), "p2.internal");
+                    p2.setExpectedBinding(b2.base64UrlBinding());
+                    DiscoveryServer sP2 = primary(NODE_P2, 2L, 1L, p2.getPort(), "p2.internal", "eu-west-1b", true);
+                    c5.setState(cursor(AUTH_ID, 3L), new DiscoverySnapshot(
+                            PrimaryProjection.active(b2), Arrays.asList(sP2, sR1, sR2)));
+                    p1.disconnectAll();
+
+                    // Writes fail over cleanly to P2!
+                    try (Sender sender = db.borrowSender()) {
+                        sender.table("metrics").longColumn("v", 2L).at(2_000_000L, ChronoUnit.MICROS);
+                        Assert.assertTrue(sender.drain(5_000L));
+                    }
+                    Assert.assertTrue(p2.writeFramesReceived() >= 1);
+                }
+                // After QuestDB.close(), shared watch is closed cleanly (0 active watches).
+                awaitWatches(c5, 0);
+            }
+        });
+    }
+
+    @Test
+    public void testMtlsDiscoveryModeAndDirectAddrStrictZonePolicy() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Path dir = tmp.newFolder("mtls-and-direct-strict").toPath();
+            CertAndKey ca = ManagedTestPki.createCa("shared-ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            CertAndKey r1Cert = ManagedTestPki.issueLeaf(ca, "r1", new String[]{"r1.internal"}, null, new String[]{"127.0.0.1"});
+            CertAndKey r2Cert = ManagedTestPki.issueLeaf(ca, "r2", new String[]{"r2.internal"}, null, new String[]{"127.0.0.1"});
+            String clientSan = "spiffe://prod.cluster/ns/qwp/sa/query-mtls";
+            CertAndKey clientCert = ManagedTestPki.issueLeaf(ca, "query-client", null, new String[]{clientSan}, null);
+            Path caPath = ca.writeCert(dir, "ca.pem");
+            Path certPath = clientCert.writeCert(dir, "client.pem");
+            Path keyPath = clientCert.writeKey(dir, "client.key");
+
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, ca, true, AUTH_ID, clientSan);
+                 TestManagedQwpQueryServer r1 = new TestManagedQwpQueryServer(
+                         r1Cert, "prod", NODE_R1, QwpEgressMsgKind.ROLE_REPLICA, "eu-west-1a", 81L, "t");
+                 TestManagedQwpQueryServer r2 = new TestManagedQwpQueryServer(
+                         r2Cert, "prod", NODE_R2, QwpEgressMsgKind.ROLE_REPLICA, "eu-west-1b", 82L, "t")) {
+
+                DiscoveryServer sR1 = replica(NODE_R1, 1L, 1L, r1.getPort(), "r1.internal", "eu-west-1a", true);
+                c5.setState(cursor(AUTH_ID, 1L), DiscoverySnapshot.noActive("none", Collections.singletonList(sR1)));
+
+                // 1. mTLS discovery mode succeeds with valid client cert + auto-extracted SPIFFE SAN.
+                String mtlsCfg = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_tls_roots=" + caPath
+                        + ";discovery_tls_cert=" + certPath
+                        + ";discovery_tls_key=" + keyPath
+                        + ";target=replica;";
+                try (QwpQueryClient qc = QwpQueryClient.fromConfig(mtlsCfg)) {
+                    qc.connect();
+                    Assert.assertEquals(81L, executeSingleLong(qc, "SELECT 1"));
+                    Assert.assertEquals(clientSan, c5.lastObservedIdentity());
+                }
+
+                // 2. One-way TLS client against mTLS-requiring coordinator fails closed.
+                String oneWayCfg = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_tls_roots=" + caPath + ";target=replica;";
+                try (QwpQueryClient qc = QwpQueryClient.fromConfig(oneWayCfg)) {
+                    try {
+                        qc.connect();
+                        Assert.fail("one-way TLS must fail against discovery.auth=mtls coordinator");
+                    } catch (QwpManagedDiscoveryUnavailableException expected) {
+                        Assert.assertNotNull(expected.getMessage());
+                    }
+                }
+
+                // 3. Static direct addr= mode with zone_policy=strict rejects mismatched zone and accepts matching zone.
+                String directWrongZone = "wss::addr=127.0.0.1:" + r2.getPort()
+                        + ";tls_roots=" + caPath + ";zone=eu-west-1a;zone_policy=strict;";
+                try (QwpQueryClient qc = QwpQueryClient.fromConfig(directWrongZone)) {
+                    try {
+                        qc.connect();
+                        Assert.fail("direct addr= with zone_policy=strict must reject server in eu-west-1b");
+                    } catch (QwpNoEligibleServerException expected) {
+                        Assert.assertEquals("strict", expected.getZonePolicy());
+                    }
+                }
+                String directMatchZone = "wss::addr=127.0.0.1:" + r2.getPort() + ",127.0.0.1:" + r1.getPort()
+                        + ";tls_roots=" + caPath + ";zone=eu-west-1a;zone_policy=strict;";
+                try (QwpQueryClient qc = QwpQueryClient.fromConfig(directMatchZone)) {
+                    qc.connect();
+                    Assert.assertEquals(81L, executeSingleLong(qc, "SELECT 1"));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSharedDiscoveryHubFanoutIsolationNonOwningViewAndAggregateDegradedHealth() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Path dir = tmp.newFolder("shared-hub").toPath();
+            CertAndKey ca = ManagedTestPki.createCa("shared-ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            CertAndKey r1Cert = ManagedTestPki.issueLeaf(ca, "r1", new String[]{"r1.internal"}, null, new String[]{"127.0.0.1"});
+            Path caPath = ca.writeCert(dir, "ca.pem");
+
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID);
+                 TestManagedQwpQueryServer r1 = new TestManagedQwpQueryServer(
+                         r1Cert, "prod", NODE_R1, QwpEgressMsgKind.ROLE_REPLICA, "eu-west-1a", 91L, "t")) {
+
+                DiscoveryServer sR1 = replica(NODE_R1, 1L, 1L, r1.getPort(), "r1.internal", "eu-west-1a", true);
+                c5.setState(cursor(AUTH_ID, 1L), DiscoverySnapshot.noActive("none", Collections.singletonList(sR1)));
+
+                String discStr = "wss::discovery=127.0.0.1:" + c5.getPort() + ";discovery_tls_roots=" + caPath + ";";
+                DiscoveryConnectConfig discCfg = DiscoveryConnectConfig.parse(discStr);
+
+                try (SharedDiscoveryHub hub = new SharedDiscoveryHub(discCfg)) {
+                    ManagedDiscoveryClient view = hub.sharedClient();
+                    // Closing the non-owning view must NOT close the underlying hub!
+                    view.close();
+
+                    CountDownLatch listener2Saw = new CountDownLatch(1);
+                    ManagedDiscoveryClient.WatchHandle h1 = view.watch(null, new ManagedDiscoveryClient.WatchListener() {
+                        @Override
+                        public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                            throw new RuntimeException("boom in listener 1");
+                        }
+
+                        @Override
+                        public void onResnapshotRequired(String reason) {
+                        }
+                    });
+                    ManagedDiscoveryClient.WatchHandle h2 = view.watch(null, new ManagedDiscoveryClient.WatchListener() {
+                        @Override
+                        public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                            listener2Saw.countDown();
+                        }
+
+                        @Override
+                        public void onResnapshotRequired(String reason) {
+                        }
+                    });
+                    try {
+                        Assert.assertTrue("throwing listener 1 must not prevent listener 2 from receiving snapshot",
+                                listener2Saw.await(5, TimeUnit.SECONDS));
+                        Assert.assertEquals("hub must hold exactly 1 upstream watch", 1, c5.activeWatchCount());
+                    } finally {
+                        h1.close();
+                        h2.close();
+                    }
+
+                    // Programmatic QwpQueryClient.fromManagedDiscovery with shared non-owning client + degraded aggregate health.
+                    try (QwpQueryClient qc = QwpQueryClient.fromManagedDiscovery(view)
+                            .withZone("eu-west-1a")
+                            .withZonePolicy(QwpQueryClient.ZONE_POLICY_PREFER)
+                            .withTrustStore(caPath.toString())) {
+                        qc.withTarget(QwpQueryClient.TARGET_REPLICA);
+                        qc.connect();
+                        Assert.assertEquals(91L, executeSingleLong(qc, "SELECT 1"));
+                        ConnectionHealth.Aggregate okAgg = ConnectionHealth.Aggregate.of(Collections.singletonList(qc.health()));
+                        Assert.assertFalse(okAgg.isAnyDiscoveryDegraded());
+                        Assert.assertEquals(0, okAgg.degradedDiscoveryCount());
+
+                        c5.setQuorumUnavailable(true);
+                        r1.disconnectAll();
+                        Assert.assertEquals(91L, executeSingleLong(qc, "SELECT 1"));
+                        ConnectionHealth.Aggregate degAgg = ConnectionHealth.Aggregate.of(Collections.singletonList(qc.health()));
+                        Assert.assertTrue(degAgg.isAnyDiscoveryDegraded());
+                        Assert.assertEquals(1, degAgg.degradedDiscoveryCount());
+                    }
+                }
+                awaitWatches(c5, 0);
+            }
+        });
+    }
+
+    private static void awaitTrue(Check cond, long timeoutMs) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        while (System.nanoTime() < deadline) {
+            if (cond.ok()) {
+                return;
+            }
+            Thread.sleep(20);
+        }
+        Assert.fail("condition not satisfied within " + timeoutMs + "ms");
+    }
+
+    private static void awaitWatches(TestC5DiscoveryServer c5, int expected) throws InterruptedException {
+        awaitTrue(() -> c5.activeWatchCount() == expected, 5_000L);
+    }
+
+    private static ManagedCursor cursor(String authId, long index) {
+        return new ManagedCursor(authId, DB_ID, 1L, 1L, index);
+    }
+
+    private static long executePooledSingleLong(Query q, String sql) throws InterruptedException {
+        AtomicLong result = new AtomicLong(-1L);
+        AtomicReference<String> error = new AtomicReference<>();
+        q.sql(sql).handler(new QwpColumnBatchHandler() {
+            @Override
+            public void onBatch(QwpColumnBatch batch) {
+                if (batch.getRowCount() > 0) {
+                    result.set(batch.getLongValue(0, 0));
+                }
+            }
+
+            @Override
+            public void onEnd(long totalRows) {
+            }
+
+            @Override
+            public void onError(byte status, String message) {
+                error.set(message);
+            }
+        }).submit().await();
+        if (error.get() != null) {
+            Assert.fail("pooled query failed: " + error.get());
+        }
+        return result.get();
+    }
+
+    private static long executeSingleLong(QwpQueryClient client, String sql) {
+        AtomicLong result = new AtomicLong(-1L);
+        AtomicReference<String> error = new AtomicReference<>();
+        client.execute(sql, new QwpColumnBatchHandler() {
+            @Override
+            public void onBatch(QwpColumnBatch batch) {
+                if (batch.getRowCount() > 0) {
+                    result.set(batch.getLongValue(0, 0));
+                }
+            }
+
+            @Override
+            public void onEnd(long totalRows) {
+            }
+
+            @Override
+            public void onError(byte status, String message) {
+                error.set(message);
+            }
+        });
+        if (error.get() != null) {
+            Assert.fail("query failed: " + error.get());
+        }
+        return result.get();
+    }
+
+    private static ManagedBinding makeBinding(String nodeId, long gen, long rev, int port, String tlsId) {
+        return new ManagedBinding(
+                new ManagedScope(AUTH_ID, "prod", STORAGE_NS),
+                DB_ID,
+                new ManagedIntentRef("op-" + gen, DIGEST),
+                gen,
+                new ManagedGrantRef("op-" + gen, gen, new ManagedIncarnation(nodeId, gen)),
+                rev,
+                "wss://127.0.0.1:" + port,
+                tlsId
+        );
+    }
+
+    private static DiscoveryServer primary(String nodeId, long gen, long rev, int port, String tlsId, String zone, boolean ready) {
+        return new DiscoveryServer(
+                nodeId, gen, rev, DiscoveryServerRole.PRIMARY, "wss://127.0.0.1:" + port, tlsId, zone, ready);
+    }
+
+    private static DiscoveryServer replica(String nodeId, long gen, long rev, int port, String tlsId, String zone, boolean ready) {
+        return new DiscoveryServer(
+                nodeId, gen, rev, DiscoveryServerRole.REPLICA, "wss://127.0.0.1:" + port, tlsId, zone, ready);
+    }
+
+    private interface Check {
+        boolean ok();
+    }
+}

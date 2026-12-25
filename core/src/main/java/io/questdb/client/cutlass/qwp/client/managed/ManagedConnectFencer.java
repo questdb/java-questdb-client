@@ -33,19 +33,21 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Coordinates fresh discovery gating and immediate cancellation of stale in-flight QWP connect
- * attempts across concurrent lookups and watch updates ({@code D-35}, {@code D-36},
+ * Coordinates fresh discovery gating and immediate cancellation of stale in-flight QWP write
+ * connect attempts across concurrent lookups and watch updates ({@code D-35}, {@code D-36},
  * {@code delayed_lookup}, {@code quorum_lost_reconnect}).
  *
  * <p>Invariants:
  * <ul>
  *   <li>Only {@link #beginConnect(ManagedDiscoveryClient.LookupResult)} consuming a fresh
- *       {@link ManagedDiscoveryClient.LookupResult.Outcome#ACTIVE} result can authorize dialing.</li>
- *   <li>Observing a watch projection NEVER authorizes dialing — it only advances the high-water
- *       cursor and cancels any older in-flight connect whose binding was withdrawn or superseded.</li>
+ *       {@link ManagedDiscoveryClient.LookupResult.Outcome#OK} result with an
+ *       {@link PrimaryProjection.Kind#ACTIVE} primary can authorize write dialing.</li>
+ *   <li>Observing a watch snapshot NEVER authorizes write dialing — it only advances the
+ *       high-water cursor and cancels any older in-flight connect whose binding was withdrawn or
+ *       superseded.</li>
  *   <li>{@code UNAVAILABLE} NEVER falls back to a cached route.</li>
- *   <li>An already-established healthy socket is NOT closed solely by discovery unavailability
- *       ({@code quorum_lost_live}).</li>
+ *   <li>An already-established healthy write socket is NOT closed solely by discovery
+ *       unavailability ({@code quorum_lost_live}).</li>
  * </ul>
  */
 public final class ManagedConnectFencer {
@@ -53,11 +55,11 @@ public final class ManagedConnectFencer {
     private final List<ConnectAttempt> inFlight = new ArrayList<ConnectAttempt>();
     private final Object lock = new Object();
     private ManagedCursor highWater;
-    private ManagedDiscoveryClient.WatchProjection highWaterProjection;
+    private DiscoverySnapshot highWaterSnapshot;
     private long nextAttemptId = 1L;
 
     /**
-     * Authorizes a new QWP connect/reconnect attempt ONLY from a fresh lookup result.
+     * Authorizes a new QWP write connect/reconnect attempt ONLY from a fresh lookup result.
      *
      * @throws QwpManagedDiscoveryUnavailableException if the lookup is unavailable, no-active,
      *                                                 refused, or superseded by a newer observation
@@ -82,107 +84,115 @@ public final class ManagedConnectFencer {
                 case REFUSED:
                     toThrow = lookupRefused(lookup);
                     break;
-                case NO_ACTIVE: {
+                case OK: {
                     ManagedCursor cursor = lookup.cursor();
-                    ManagedDiscoveryClient.WatchProjection incoming =
-                            ManagedDiscoveryClient.WatchProjection.noActive(lookup.reason());
-                    if (highWater == null) {
-                        highWater = cursor;
-                        highWaterProjection = incoming;
-                        toCancel = collectSupersededLocked(cursor, incoming);
-                    } else {
-                        try {
-                            ManagedCursor.Relation rel = highWater.validateProgressionTo(cursor);
-                            if (rel == ManagedCursor.Relation.NEWER) {
-                                highWater = cursor;
-                                highWaterProjection = incoming;
-                                toCancel = collectSupersededLocked(cursor, incoming);
-                            } else if (highWaterProjection != null && !highWaterProjection.equals(incoming)) {
-                                toCancel = collectAllLocked();
-                                toThrow = new ManagedProtocolException(
-                                        ManagedProtocolException.Kind.CONFLICTING_HISTORY,
-                                        "conflicting projection at duplicate cursor index "
-                                                + Long.toUnsignedString(cursor.index())
-                                );
-                                break;
-                            }
-                        } catch (ManagedProtocolException e) {
-                            if (e.getKind() == ManagedProtocolException.Kind.INDEX_REGRESSION
-                                    || (e.getKind() == ManagedProtocolException.Kind.DATABASE_REGRESSION
-                                    && cursor.databaseId() == null
-                                    && Long.compareUnsigned(cursor.index(), highWater.index()) < 0)) {
-                                try {
-                                    // Verify the older observation is a consistent historical prefix of highWater
-                                    // (catches lower-index Raft forks with higher term or conflicting leader_id).
-                                    verifyHistoricalPrefix(cursor, highWater);
-                                } catch (ManagedProtocolException fork) {
+                    DiscoverySnapshot incoming = lookup.snapshot();
+                    PrimaryProjection primary = incoming.primary();
+
+                    if (primary.kind() == PrimaryProjection.Kind.ACTIVE) {
+                        ManagedBinding binding = primary.binding();
+                        if (highWater == null) {
+                            highWater = cursor;
+                            highWaterSnapshot = incoming;
+                        } else {
+                            try {
+                                ManagedCursor.Relation rel = highWater.validateProgressionTo(cursor);
+                                if (rel == ManagedCursor.Relation.NEWER) {
+                                    highWater = cursor;
+                                    highWaterSnapshot = incoming;
+                                    toCancel = collectSupersededLocked(cursor, primary);
+                                } else if (highWaterSnapshot != null
+                                        && !highWaterSnapshot.sameCanonicalTopology(incoming)) {
                                     toCancel = collectAllLocked();
-                                    toThrow = fork;
+                                    toThrow = new ManagedProtocolException(
+                                            ManagedProtocolException.Kind.CONFLICTING_HISTORY,
+                                            "conflicting projection at duplicate cursor index "
+                                                    + Long.toUnsignedString(cursor.index())
+                                    );
                                     break;
                                 }
-                            } else {
+                            } catch (ManagedProtocolException e) {
+                                if (e.getKind() == ManagedProtocolException.Kind.INDEX_REGRESSION) {
+                                    try {
+                                        verifyHistoricalPrefix(cursor, highWater);
+                                    } catch (ManagedProtocolException fork) {
+                                        toCancel = collectAllLocked();
+                                        toThrow = fork;
+                                        break;
+                                    }
+                                    toThrow = new QwpManagedDiscoveryUnavailableException(
+                                            QwpManagedDiscoveryUnavailableException.Reason.SUPERSEDED_BY_NEWER_OBSERVATION,
+                                            "superseded",
+                                            "delayed active lookup at index " + Long.toUnsignedString(cursor.index())
+                                                    + " superseded by high-water index " + Long.toUnsignedString(highWater.index())
+                                    );
+                                    break;
+                                }
                                 toCancel = collectAllLocked();
                                 toThrow = e;
                                 break;
                             }
                         }
-                    }
-                    toThrow = new QwpManagedDiscoveryUnavailableException(
-                            QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY,
-                            lookup.reason(),
-                            "no active primary published (" + lookup.reason() + ')'
-                    );
-                    break;
-                }
-                case ACTIVE: {
-                    ManagedCursor cursor = lookup.cursor();
-                    ManagedBinding binding = lookup.binding();
-                    ManagedDiscoveryClient.WatchProjection incoming =
-                            ManagedDiscoveryClient.WatchProjection.active(binding);
-                    if (highWater == null) {
-                        highWater = cursor;
-                        highWaterProjection = incoming;
+                        long id = nextAttemptId++;
+                        attempt = new ConnectAttempt(id, cursor, binding);
+                        inFlight.add(attempt);
                     } else {
-                        try {
-                            ManagedCursor.Relation rel = highWater.validateProgressionTo(cursor);
-                            if (rel == ManagedCursor.Relation.NEWER) {
-                                highWater = cursor;
-                                highWaterProjection = incoming;
-                                toCancel = collectSupersededLocked(cursor, incoming);
-                            } else if (highWaterProjection != null && !highWaterProjection.equals(incoming)) {
-                                toCancel = collectAllLocked();
-                                toThrow = new ManagedProtocolException(
-                                        ManagedProtocolException.Kind.CONFLICTING_HISTORY,
-                                        "conflicting projection at duplicate cursor index "
-                                                + Long.toUnsignedString(cursor.index())
-                                );
-                                break;
-                            }
-                        } catch (ManagedProtocolException e) {
-                            if (e.getKind() == ManagedProtocolException.Kind.INDEX_REGRESSION) {
-                                try {
-                                    verifyHistoricalPrefix(cursor, highWater);
-                                } catch (ManagedProtocolException fork) {
+                        // NO_ACTIVE or BINDING_REFUSED
+                        if (highWater == null) {
+                            highWater = cursor;
+                            highWaterSnapshot = incoming;
+                            toCancel = collectSupersededLocked(cursor, primary);
+                        } else {
+                            try {
+                                ManagedCursor.Relation rel = highWater.validateProgressionTo(cursor);
+                                if (rel == ManagedCursor.Relation.NEWER) {
+                                    highWater = cursor;
+                                    highWaterSnapshot = incoming;
+                                    toCancel = collectSupersededLocked(cursor, primary);
+                                } else if (highWaterSnapshot != null
+                                        && !highWaterSnapshot.sameCanonicalTopology(incoming)) {
                                     toCancel = collectAllLocked();
-                                    toThrow = fork;
+                                    toThrow = new ManagedProtocolException(
+                                            ManagedProtocolException.Kind.CONFLICTING_HISTORY,
+                                            "conflicting projection at duplicate cursor index "
+                                                    + Long.toUnsignedString(cursor.index())
+                                    );
                                     break;
                                 }
-                                toThrow = new QwpManagedDiscoveryUnavailableException(
-                                        QwpManagedDiscoveryUnavailableException.Reason.SUPERSEDED_BY_NEWER_OBSERVATION,
-                                        "superseded",
-                                        "delayed active lookup at index " + Long.toUnsignedString(cursor.index())
-                                                + " superseded by high-water index " + Long.toUnsignedString(highWater.index())
-                                );
-                                break;
+                            } catch (ManagedProtocolException e) {
+                                if (e.getKind() == ManagedProtocolException.Kind.INDEX_REGRESSION
+                                        || (e.getKind() == ManagedProtocolException.Kind.DATABASE_REGRESSION
+                                        && cursor.databaseId() == null
+                                        && Long.compareUnsigned(cursor.index(), highWater.index()) < 0)) {
+                                    try {
+                                        verifyHistoricalPrefix(cursor, highWater);
+                                    } catch (ManagedProtocolException fork) {
+                                        toCancel = collectAllLocked();
+                                        toThrow = fork;
+                                        break;
+                                    }
+                                } else {
+                                    toCancel = collectAllLocked();
+                                    toThrow = e;
+                                    break;
+                                }
                             }
-                            toCancel = collectAllLocked();
-                            toThrow = e;
-                            break;
+                        }
+                        if (primary.kind() == PrimaryProjection.Kind.BINDING_REFUSED) {
+                            String reason = primary.reason();
+                            toThrow = new QwpManagedDiscoveryUnavailableException(
+                                    QwpManagedDiscoveryUnavailableException.Reason.REFUSED,
+                                    reason,
+                                    "managed discovery binding refused (" + reason + ')'
+                            );
+                        } else {
+                            toThrow = new QwpManagedDiscoveryUnavailableException(
+                                    QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY,
+                                    primary.reason(),
+                                    "no active primary published (" + primary.reason() + ')'
+                            );
                         }
                     }
-                    long id = nextAttemptId++;
-                    attempt = new ConnectAttempt(id, cursor, binding);
-                    inFlight.add(attempt);
                     break;
                 }
                 default:
@@ -223,10 +233,11 @@ public final class ManagedConnectFencer {
      *
      * @return {@code true} if {@code cursor} advanced {@code highWater}; {@code false} if duplicate or older
      */
-    public boolean observeProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
-        if (cursor == null || projection == null) {
-            throw new IllegalArgumentException("cursor and projection cannot be null");
+    public boolean observeProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+        if (cursor == null || snapshot == null) {
+            throw new IllegalArgumentException("cursor and snapshot cannot be null");
         }
+        PrimaryProjection primary = snapshot.primary();
         List<ConnectAttempt> toCancel = null;
         ManagedProtocolException toThrow = null;
         boolean advanced = false;
@@ -235,7 +246,8 @@ public final class ManagedConnectFencer {
                 try {
                     ManagedCursor.Relation rel = highWater.validateProgressionTo(cursor);
                     if (rel == ManagedCursor.Relation.DUPLICATE) {
-                        if (highWaterProjection != null && !highWaterProjection.equals(projection)) {
+                        if (highWaterSnapshot != null
+                                && !highWaterSnapshot.sameCanonicalTopology(snapshot)) {
                             toCancel = collectAllLocked();
                             toThrow = new ManagedProtocolException(
                                     ManagedProtocolException.Kind.CONFLICTING_HISTORY,
@@ -245,15 +257,15 @@ public final class ManagedConnectFencer {
                         }
                     } else {
                         highWater = cursor;
-                        highWaterProjection = projection;
-                        toCancel = collectSupersededLocked(cursor, projection);
+                        highWaterSnapshot = snapshot;
+                        toCancel = collectSupersededLocked(cursor, primary);
                         advanced = true;
                     }
                 } catch (ManagedProtocolException e) {
                     if (e.getKind() == ManagedProtocolException.Kind.INDEX_REGRESSION
                             || (e.getKind() == ManagedProtocolException.Kind.DATABASE_REGRESSION
                             && cursor.databaseId() == null
-                            && projection.kind() != ManagedDiscoveryClient.WatchProjection.Kind.ACTIVE
+                            && primary.kind() != PrimaryProjection.Kind.ACTIVE
                             && Long.compareUnsigned(cursor.index(), highWater.index()) < 0)) {
                         try {
                             verifyHistoricalPrefix(cursor, highWater);
@@ -268,8 +280,8 @@ public final class ManagedConnectFencer {
                 }
             } else {
                 highWater = cursor;
-                highWaterProjection = projection;
-                toCancel = collectSupersededLocked(cursor, projection);
+                highWaterSnapshot = snapshot;
+                toCancel = collectSupersededLocked(cursor, primary);
                 advanced = true;
             }
         }
@@ -344,7 +356,7 @@ public final class ManagedConnectFencer {
 
     private List<ConnectAttempt> collectSupersededLocked(
             ManagedCursor newCursor,
-            ManagedDiscoveryClient.WatchProjection projection
+            PrimaryProjection primary
     ) {
         if (inFlight.isEmpty()) {
             return null;
@@ -358,8 +370,8 @@ public final class ManagedConnectFencer {
                 continue;
             }
             boolean invalidated;
-            if (projection.kind() == ManagedDiscoveryClient.WatchProjection.Kind.ACTIVE) {
-                invalidated = !entry.binding.equals(projection.binding());
+            if (primary.kind() == PrimaryProjection.Kind.ACTIVE) {
+                invalidated = !entry.binding.equals(primary.binding());
             } else {
                 invalidated = true;
             }
@@ -423,10 +435,6 @@ public final class ManagedConnectFencer {
             return cancelled.get();
         }
 
-        /**
-         * Registers a cancellation callback (e.g., {@code WebSocketClient::closeTraffic}).
-         * If this attempt was already cancelled, invokes {@code callback} immediately.
-         */
         public void registerCancelCallback(Runnable callback) {
             cancelCallback.set(callback);
             if (cancelled.get()) {

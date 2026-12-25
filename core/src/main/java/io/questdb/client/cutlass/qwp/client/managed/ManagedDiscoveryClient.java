@@ -27,37 +27,51 @@ package io.questdb.client.cutlass.qwp.client.managed;
 import java.util.Objects;
 
 /**
- * Seam 2 (Q1 Client): Managed QWP discovery client consuming coordinator mTLS WebSocket
- * linearizable lookup and gap-free watch (C3 / C5).
+ * Seam 2 (Wave T): Unified managed QWP discovery client consuming coordinator linearizable lookup
+ * and gap-free watch ({@code WSS /v1/discovery}, C3 / C5) for both write-primary routing
+ * ({@code Sender}) and zone-aware replica read routing ({@code QwpQueryClient}).
  *
- * <p>Invariants (O-06 / D-33..D-36):
+ * <p>Invariants (O-06 / D-33..D-36; Dynamic Topology Discovery):
  * <ul>
- *   <li>Every new connection and reconnect MUST call {@link #lookupFresh(long)} — never route
- *       from a cached address when coordinator quorum is unavailable.</li>
- *   <li>Existing working connections need not close solely on discovery loss;
- *       {@code STATUS_DURABLE_ACK} backpressure governs retention and pruning.</li>
- *   <li>Watch events cancel stale in-flight connects and trigger resnapshot on gaps/overflow,
- *       never acting as a freshness certificate by themselves. A sender watches only while it
- *       connects, and connects without a watch when it cannot get one.</li>
+ *   <li>Opt-in via {@code wss::discovery=coord-1:9093,...;} (mutually exclusive with static
+ *       {@code addr=}; plaintext {@code ws::}, {@code tls_verify=unsafe_off}, inline PEM secrets,
+ *       and unknown/duplicate keys are rejected).</li>
+ *   <li>Defaults to server-authenticated one-way TLS 1.3 so ad-hoc users and agents can connect
+ *       without client certificates and rely on QuestDB's own ACL on data connections; supports
+ *       optional mTLS when {@code discovery_tls_cert}/{@code discovery_tls_key} are provided.</li>
+ *   <li>Write path ({@code Sender}): every new connection and reconnect MUST call
+ *       {@link #lookupFresh(long)} and use {@link PrimaryProjection#binding()} — never route writes
+ *       from a cached address when coordinator quorum is unavailable ({@code D-36}). Existing live
+ *       write sockets stay open gated by {@code STATUS_DURABLE_ACK}.</li>
+ *   <li>Read path ({@code QwpQueryClient}): selects endpoints from
+ *       {@link DiscoverySnapshot#servers()} (pre-shuffled by the coordinator per response, carrying
+ *       {@code role}, {@code zone}, {@code tlsIdentity}, and {@code readReady}); prefers replicas
+ *       over primary for {@code target=any} within each zone tier; may retain the last valid
+ *       snapshot during transient coordinator quorum loss.</li>
+ *   <li>Watch events cancel stale in-flight write connects, update read candidate pools without
+ *       disconnecting healthy matching sockets, and trigger resnapshot on gaps/overflow.</li>
  * </ul>
  */
 public interface ManagedDiscoveryClient extends AutoCloseable {
 
+    String CONNECT_KEY = "discovery";
+    String CONNECT_SCHEME = "wss";
+    int MAX_DISCOVERY_REPLY_BYTES = 65_536;
+    int MAX_DISCOVERY_SERVERS = 128;
+    int MAX_DISCOVERY_TOPOLOGY_JSON_BYTES = 64_512;
+
     /**
-     * Constructs a live TLS 1.3 mTLS {@link ManagedDiscoveryClient} solely from a symmetric
-     * {@code wss::} discovery connect string (matching {@code managed_types::DiscoveryConnectConfig}).
-     * Extracts {@code X-QuestDB-Identity} automatically from a single-SAN leaf certificate when
-     * {@code identity} is omitted, and fails closed on invalid syntax, 0 SANs, &gt; 1 SANs without
-     * explicit {@code identity}, or mismatched explicit {@code identity}.
+     * Constructs a live TLS 1.3 {@link ManagedDiscoveryClient} (one-way TLS by default, or mTLS
+     * when {@code discovery_tls_cert}/{@code discovery_tls_key} are configured) from a
+     * {@code wss::discovery=...;} connect string.
      */
     static CoordinatorDiscoveryClient fromConfig(CharSequence connectString) {
         return CoordinatorDiscoveryClient.fromConnectString(connectString);
     }
 
     /**
-     * Constructs a live TLS 1.3 mTLS {@link ManagedDiscoveryClient} from a symmetric {@code wss::}
-     * discovery connect string with optional pinned {@code storageNamespace} and
-     * {@code expectedDatabaseId}.
+     * Constructs a live TLS 1.3 {@link ManagedDiscoveryClient} from a {@code wss::discovery=...;}
+     * connect string with optional pinned {@code storageNamespace} and {@code expectedDatabaseId}.
      */
     static CoordinatorDiscoveryClient fromConfig(
             CharSequence connectString,
@@ -67,18 +81,25 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
         return CoordinatorDiscoveryClient.fromConnectString(connectString, storageNamespace, expectedDatabaseId);
     }
 
+    /**
+     * Best-effort cancellation of any in-flight {@link #lookupFresh(long)} socket currently dialed
+     * by {@code thread} without closing this client or affecting other threads' lookups or watches.
+     */
+    default void abortInFlightLookup(Thread thread) {
+    }
+
     @Override
     void close();
 
     /**
-     * Performs a fresh quorum-linearizable primary lookup bounded by {@code timeoutMs}.
+     * Performs a fresh quorum-linearizable topology lookup bounded by {@code timeoutMs}.
      * NEVER falls back to a cached binding when quorum is unavailable.
      */
     LookupResult lookupFresh(long timeoutMs);
 
     /**
      * Returns the resolved {@code X-QuestDB-Identity} SAN for this discovery client,
-     * or {@code null} when not backed by a client certificate identity.
+     * or {@code null} in one-way TLS (open) mode.
      */
     default String resolvedIdentity() {
         return null;
@@ -91,17 +112,15 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
     WatchHandle watch(ManagedCursor afterCursor, WatchListener listener);
 
     /**
-     * Attaches the same watch for a single connect, which usually ends sooner than a watch is of use: it opens no
-     * connection in the first {@code attachDelayMillis}, it leaves a coordinator that does not answer for the next
-     * one sooner, and closing it does not wait for a callback that runs. A client that does not override this method
-     * attaches at once.
+     * Attaches the same watch for a single connect, which usually ends sooner than a watch is of use:
+     * it opens no connection in the first {@code attachDelayMillis}, it leaves a coordinator that does
+     * not answer for the next one sooner, and closing it does not wait for a callback that runs.
      */
     default WatchHandle watch(ManagedCursor afterCursor, WatchListener listener, long attachDelayMillis) {
         return watch(afterCursor, listener);
     }
 
     final class LookupResult {
-        private final ManagedBinding binding;
         private final ManagedCursor cursor;
         private final String errorCode;
         private final String failure;
@@ -109,10 +128,11 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
         private final boolean isQuorumUnavailable;
         private final Outcome outcome;
         private final String reason;
+        private final DiscoverySnapshot snapshot;
 
         private LookupResult(
                 Outcome outcome,
-                ManagedBinding binding,
+                DiscoverySnapshot snapshot,
                 ManagedCursor cursor,
                 String reason,
                 String errorCode,
@@ -121,7 +141,7 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
                 Throwable failureCause
         ) {
             this.outcome = outcome;
-            this.binding = binding;
+            this.snapshot = snapshot;
             this.cursor = cursor;
             this.reason = reason;
             this.errorCode = errorCode;
@@ -130,18 +150,12 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
             this.failureCause = failureCause;
         }
 
-        public static LookupResult active(ManagedBinding binding, ManagedCursor cursor) {
-            if (binding == null || cursor == null) {
-                throw new IllegalArgumentException("Active lookup requires non-null binding and cursor");
+        public static LookupResult ok(DiscoverySnapshot snapshot, ManagedCursor cursor) {
+            if (snapshot == null || cursor == null) {
+                throw new IllegalArgumentException("Ok lookup requires non-null snapshot and cursor");
             }
-            return new LookupResult(Outcome.ACTIVE, binding, cursor, "none", null, false, null, null);
-        }
-
-        public static LookupResult noActive(String reason, ManagedCursor cursor) {
-            if (cursor == null) {
-                throw new IllegalArgumentException("NoActive lookup requires non-null cursor");
-            }
-            return new LookupResult(Outcome.NO_ACTIVE, null, cursor, reason == null ? "none" : reason, null, false, null, null);
+            String primaryReason = snapshot.primary().isActive() ? "none" : snapshot.primary().reason();
+            return new LookupResult(Outcome.OK, snapshot, cursor, primaryReason, null, false, null, null);
         }
 
         public static LookupResult refused(String errorCode) {
@@ -158,23 +172,23 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
          */
         public static LookupResult refused(String errorCode, String reason, String failure, Throwable cause) {
             String code = (errorCode == null || errorCode.isEmpty()) ? "not_authorized" : errorCode;
-            return new LookupResult(Outcome.REFUSED, null, null, reason == null ? code : reason, code, false, failure, cause);
+            return new LookupResult(
+                    Outcome.REFUSED,
+                    null,
+                    null,
+                    reason == null ? code : reason,
+                    code,
+                    false,
+                    failure,
+                    cause
+            );
         }
 
-        /**
-         * An answer without further detail: {@code authority_unavailable} is what a coordinator replies when it
-         * cannot name the primary, see {@link #isQuorumUnavailable()}.
-         */
         public static LookupResult unavailable(String reason) {
             boolean isQuorumUnavailable = reason == null || reason.isEmpty() || "authority_unavailable".equals(reason);
             return unavailable(reason, isQuorumUnavailable, null, null);
         }
 
-        /**
-         * @param isQuorumUnavailable see {@link #isQuorumUnavailable()}
-         * @param failure             what happened and at which coordinators, for error messages
-         * @param cause               the first error behind it, or {@code null} when there was none
-         */
         public static LookupResult unavailable(
                 String reason,
                 boolean isQuorumUnavailable,
@@ -194,7 +208,7 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
         }
 
         public ManagedBinding binding() {
-            return binding;
+            return snapshot == null ? null : snapshot.activeBinding();
         }
 
         public ManagedCursor cursor() {
@@ -215,7 +229,7 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
             LookupResult that = (LookupResult) o;
             return outcome == that.outcome
                     && isQuorumUnavailable == that.isQuorumUnavailable
-                    && Objects.equals(binding, that.binding)
+                    && Objects.equals(snapshot, that.snapshot)
                     && Objects.equals(cursor, that.cursor)
                     && Objects.equals(reason, that.reason)
                     && Objects.equals(errorCode, that.errorCode);
@@ -225,38 +239,35 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
             return errorCode;
         }
 
-        /**
-         * What happened and at which coordinators, or {@code null} when not known.
-         */
         public String failure() {
             return failure;
         }
 
-        /**
-         * The error behind {@link #failure()}, or {@code null} when there was none, for example because the
-         * coordinator replied. When several coordinators failed, the first error, with the others suppressed on it.
-         */
         public Throwable failureCause() {
             return failureCause;
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(outcome, binding, cursor, reason, errorCode, isQuorumUnavailable);
+            return Objects.hash(outcome, snapshot, cursor, reason, errorCode, Boolean.valueOf(isQuorumUnavailable));
         }
 
         public boolean isActive() {
-            return outcome == Outcome.ACTIVE;
+            return isActivePrimary();
+        }
+
+        public boolean isActivePrimary() {
+            return outcome == Outcome.OK && snapshot.primary().isActive();
         }
 
         public boolean isNoActive() {
-            return outcome == Outcome.NO_ACTIVE;
+            return outcome == Outcome.OK && snapshot.primary().kind() == PrimaryProjection.Kind.NO_ACTIVE;
         }
 
-        /**
-         * Whether every listed coordinator replied {@code authority_unavailable}, as opposed to the client getting no
-         * usable answer from at least one. A coordinator without a quorum replies that, but so does a healthy follower.
-         */
+        public boolean isOk() {
+            return outcome == Outcome.OK;
+        }
+
         public boolean isQuorumUnavailable() {
             return isQuorumUnavailable;
         }
@@ -273,23 +284,30 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
             return outcome;
         }
 
+        public PrimaryProjection primary() {
+            return snapshot == null ? null : snapshot.primary();
+        }
+
         public String reason() {
             return reason;
+        }
+
+        public DiscoverySnapshot snapshot() {
+            return snapshot;
         }
 
         @Override
         public String toString() {
             return "LookupResult{outcome=" + outcome
                     + ", cursor=" + cursor
-                    + ", binding=" + binding
+                    + ", snapshot=" + snapshot
                     + ", reason='" + reason
                     + "', errorCode='" + errorCode
                     + "', failure='" + failure + "'}";
         }
 
         public enum Outcome {
-            ACTIVE,
-            NO_ACTIVE,
+            OK,
             REFUSED,
             UNAVAILABLE
         }
@@ -312,7 +330,7 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
         /**
          * Called when a committed discovery snapshot or event projection is delivered.
          */
-        void onProjection(ManagedCursor cursor, WatchProjection projection);
+        void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot);
 
         /**
          * Called when the watch stream experiences a gap, overflow, server restart
@@ -325,75 +343,6 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
          * events for the configured silence threshold (default 30 seconds).
          */
         default void onViewStale(long silenceMillis) {
-        }
-    }
-
-    final class WatchProjection {
-        private final ManagedBinding binding;
-        private final Kind kind;
-        private final String reason;
-
-        private WatchProjection(Kind kind, ManagedBinding binding, String reason) {
-            this.kind = kind;
-            this.binding = binding;
-            this.reason = reason;
-        }
-
-        public static WatchProjection active(ManagedBinding binding) {
-            if (binding == null) {
-                throw new IllegalArgumentException("Active projection requires non-null binding");
-            }
-            return new WatchProjection(Kind.ACTIVE, binding, "none");
-        }
-
-        public static WatchProjection bindingRefused(String reason) {
-            return new WatchProjection(Kind.BINDING_REFUSED, null, reason == null ? "binding_unverified" : reason);
-        }
-
-        public static WatchProjection noActive(String reason) {
-            return new WatchProjection(Kind.NO_ACTIVE, null, reason == null ? "none" : reason);
-        }
-
-        public ManagedBinding binding() {
-            return binding;
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            if (this == o) {
-                return true;
-            }
-            if (!(o instanceof WatchProjection)) {
-                return false;
-            }
-            WatchProjection that = (WatchProjection) o;
-            return kind == that.kind
-                    && Objects.equals(binding, that.binding)
-                    && Objects.equals(reason, that.reason);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(kind, binding, reason);
-        }
-
-        public Kind kind() {
-            return kind;
-        }
-
-        public String reason() {
-            return reason;
-        }
-
-        @Override
-        public String toString() {
-            return "WatchProjection{kind=" + kind + ", binding=" + binding + ", reason='" + reason + "'}";
-        }
-
-        public enum Kind {
-            ACTIVE,
-            BINDING_REFUSED,
-            NO_ACTIVE
         }
     }
 }

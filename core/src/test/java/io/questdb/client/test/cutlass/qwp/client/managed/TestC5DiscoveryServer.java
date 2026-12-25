@@ -24,6 +24,9 @@
 
 package io.questdb.client.test.cutlass.qwp.client.managed;
 
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryServer;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryServerRole;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoverySnapshot;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedCursor;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient.LookupResult;
 import io.questdb.client.cutlass.qwp.client.managed.StrictMc1Json;
@@ -50,6 +53,7 @@ import java.security.SecureRandom;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateParsingException;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
@@ -66,9 +70,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Real TLS 1.3 mutual-TLS {@code C5}-wire-faithful {@code WSS /v1/discovery} test server.
+ * Real TLS 1.3 {@code C5}-wire-faithful {@code WSS /v1/discovery} test server supporting BOTH:
+ * <ul>
+ *   <li>One-way TLS 1.3 ({@code discovery.auth=open}, default in Wave T) — no client cert required,
+ *       optional {@code X-QuestDB-Authority}, per-IP limits, rejects {@code Authorization} headers.</li>
+ *   <li>Mutual TLS 1.3 ({@code discovery.auth=mtls}) — client cert SAN verification + allowlist/revocation.</li>
+ * </ul>
+ * Emits unified Wave-T {@code { primary, servers }} topology frames with per-response CSPRNG
+ * replica shuffling matching {@code DiscoveryTopology::shuffle_egress_view}.
  */
-final class TestC5DiscoveryServer implements Closeable {
+public final class TestC5DiscoveryServer implements Closeable {
 
     private static final Set<String> ALLOWED_HEADERS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "host",
@@ -88,34 +99,62 @@ final class TestC5DiscoveryServer implements Closeable {
     private final AtomicInteger lookupCount = new AtomicInteger();
     private final AtomicInteger refusedSessionCount = new AtomicInteger();
     private final AtomicInteger refusedWatchCount = new AtomicInteger();
+    private final boolean requireMtls;
     private final Set<String> revokedSans = Collections.synchronizedSet(new HashSet<>());
+    private final SecureRandom rng = new SecureRandom();
     private final AtomicBoolean running = new AtomicBoolean(true);
     private final SSLServerSocket serverSocket;
-    private final Map<String, AtomicInteger> sessionsByIdentity = new ConcurrentHashMap<>();
+    private final Map<String, AtomicInteger> sessionsByPrincipal = new ConcurrentHashMap<>();
     private final Object stateLock = new Object();
-    private final Map<String, AtomicInteger> watchesByIdentity = new ConcurrentHashMap<>();
+    private final Map<String, AtomicInteger> watchesByPrincipal = new ConcurrentHashMap<>();
     private final Thread acceptThread;
 
     private volatile DiscoveryState discoveryState = new DiscoveryState(false, null, null);
+    private volatile String expectedCluster;
     private volatile String lastObservedIdentity;
+    private volatile Map<String, String> lastUpgradeHeaders;
     private volatile int maxSessionsPerIdentity = Integer.MAX_VALUE;
     private volatile int maxWatchesPerIdentity = Integer.MAX_VALUE;
+    private volatile boolean shuffleReplicas = true;
     private volatile String streamId = "c5-stream-1";
 
-    TestC5DiscoveryServer(
+    /**
+     * Constructs an mTLS-enforcing test C5 discovery server (discovery.auth=mtls).
+     */
+    public TestC5DiscoveryServer(
             CertAndKey serverCert,
             CertAndKey clientCa,
             String authorityId,
             String... allowedSanList
     ) throws Exception {
+        this(serverCert, clientCa, true, authorityId, allowedSanList);
+    }
+
+    /**
+     * Constructs a one-way TLS 1.3 (open mode) or mTLS test C5 discovery server.
+     */
+    public TestC5DiscoveryServer(
+            CertAndKey serverCert,
+            CertAndKey clientCa,
+            boolean requireMtls,
+            String authorityId,
+            String... allowedSanList
+    ) throws Exception {
         this.authorityId = authorityId;
-        this.allowedSans.addAll(Arrays.asList(allowedSanList));
+        this.requireMtls = requireMtls;
+        if (allowedSanList != null) {
+            this.allowedSans.addAll(Arrays.asList(allowedSanList));
+        }
 
         SSLContext ctx = buildServerSslContext(serverCert, clientCa);
         this.serverSocket = (SSLServerSocket) ctx.getServerSocketFactory()
                 .createServerSocket(0, 50, InetAddress.getLoopbackAddress());
         this.serverSocket.setEnabledProtocols(new String[]{"TLSv1.3"});
-        this.serverSocket.setNeedClientAuth(true);
+        if (requireMtls) {
+            this.serverSocket.setNeedClientAuth(true);
+        } else if (clientCa != null) {
+            this.serverSocket.setWantClientAuth(true);
+        }
         this.serverSocket.setSoTimeout(100);
 
         this.acceptThread = new Thread(this::acceptLoop, "test-c5-discovery-accept");
@@ -123,7 +162,7 @@ final class TestC5DiscoveryServer implements Closeable {
         this.acceptThread.start();
     }
 
-    int activeWatchCount() {
+    public int activeWatchCount() {
         int count = 0;
         for (WatchSession w : activeWatches) {
             if (!w.closed.get() && w.snapshotSent) {
@@ -151,56 +190,61 @@ final class TestC5DiscoveryServer implements Closeable {
         }
     }
 
-    int getPort() {
+    public int getPort() {
         return serverSocket.getLocalPort();
     }
 
-    String lastObservedIdentity() {
+    public String lastObservedIdentity() {
         return lastObservedIdentity;
     }
 
-    int lookupCount() {
+    public Map<String, String> lastUpgradeHeaders() {
+        return lastUpgradeHeaders;
+    }
+
+    public int lookupCount() {
         return lookupCount.get();
     }
 
-    int refusedSessionCount() {
+    public int refusedSessionCount() {
         return refusedSessionCount.get();
     }
 
-    int refusedWatchCount() {
+    public int refusedWatchCount() {
         return refusedWatchCount.get();
     }
 
-    void revokeIdentity(String san) {
+    public void revokeIdentity(String san) {
         revokedSans.add(san);
         for (WatchSession w : activeWatches) {
-            if (san.equals(w.provenSan)) {
+            if (san.equals(w.principal)) {
                 w.closeWithCode(1008);
             }
         }
     }
 
-    void sendPingToAllWatches(byte[] payload) {
+    public void sendPingToAllWatches(byte[] payload) {
         for (WatchSession w : activeWatches) {
             w.sendPing(payload);
         }
     }
 
-    void sendResnapshotToAllWatches(String reason) {
+    public void sendResnapshotToAllWatches(String reason) {
         for (WatchSession w : activeWatches) {
             w.sendResnapshotAndClose(reason);
         }
     }
 
-    /**
-     * Limits what one identity can have open at a time, as the coordinator does. A watch counts as a session too.
-     */
-    void setLimitsPerIdentity(int maxSessions, int maxWatches) {
+    public void setExpectedCluster(String cluster) {
+        this.expectedCluster = cluster;
+    }
+
+    public void setLimitsPerIdentity(int maxSessions, int maxWatches) {
         maxSessionsPerIdentity = maxSessions;
         maxWatchesPerIdentity = maxWatches;
     }
 
-    void setQuorumUnavailable(boolean unavailable) {
+    public void setQuorumUnavailable(boolean unavailable) {
         synchronized (stateLock) {
             DiscoveryState cur = discoveryState;
             discoveryState = new DiscoveryState(unavailable, cur.cursor, cur.state);
@@ -212,7 +256,11 @@ final class TestC5DiscoveryServer implements Closeable {
         }
     }
 
-    void setState(ManagedCursor cursor, LookupResult state) {
+    public void setShuffleReplicas(boolean shuffle) {
+        this.shuffleReplicas = shuffle;
+    }
+
+    public void setState(ManagedCursor cursor, LookupResult state) {
         ManagedCursor prev;
         boolean unavailable;
         synchronized (stateLock) {
@@ -221,11 +269,15 @@ final class TestC5DiscoveryServer implements Closeable {
             unavailable = cur.quorumUnavailable;
             discoveryState = new DiscoveryState(unavailable, cursor, state);
         }
-        if (prev != null && !unavailable) {
+        if (prev != null && !unavailable && state != null && state.isOk()) {
             for (WatchSession w : activeWatches) {
-                w.sendEvent(streamId, prev, cursor, state);
+                w.sendEvent(streamId, prev, cursor, shuffleForEgress(state.snapshot()));
             }
         }
+    }
+
+    public void setState(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+        setState(cursor, LookupResult.ok(snapshot, cursor));
     }
 
     static SSLContext buildServerSslContext(CertAndKey serverCert, CertAndKey clientCa) throws Exception {
@@ -235,19 +287,23 @@ final class TestC5DiscoveryServer implements Closeable {
         KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
         kmf.init(ks, new char[0]);
 
-        KeyStore ts = KeyStore.getInstance("PKCS12");
-        ts.load(null, null);
-        ts.setCertificateEntry("client-ca", clientCa.cert);
-        TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-        tmf.init(ts);
+        javax.net.ssl.TrustManager[] trustManagers = null;
+        if (clientCa != null) {
+            KeyStore ts = KeyStore.getInstance("PKCS12");
+            ts.load(null, null);
+            ts.setCertificateEntry("client-ca", clientCa.cert);
+            TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            tmf.init(ts);
+            trustManagers = tmf.getTrustManagers();
+        }
 
         SSLContext ctx = SSLContext.getInstance("TLSv1.3");
-        ctx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), new SecureRandom());
+        ctx.init(kmf.getKeyManagers(), trustManagers, new SecureRandom());
         return ctx;
     }
 
-    private static boolean acquire(Map<String, AtomicInteger> openByIdentity, String identity, int max) {
-        AtomicInteger open = openByIdentity.computeIfAbsent(identity, k -> new AtomicInteger());
+    private static boolean acquire(Map<String, AtomicInteger> openByPrincipal, String principal, int max) {
+        AtomicInteger open = openByPrincipal.computeIfAbsent(principal, k -> new AtomicInteger());
         if (open.incrementAndGet() > max) {
             open.decrementAndGet();
             return false;
@@ -262,24 +318,6 @@ final class TestC5DiscoveryServer implements Closeable {
         return Base64.getEncoder().encodeToString(sha1.digest());
     }
 
-    private static Map<String, Object> encodeProjection(LookupResult state) {
-        Map<String, Object> proj = new LinkedHashMap<>();
-        if (state.isActive()) {
-            proj.put("outcome", "active");
-            proj.put("binding", state.binding().toJsonMap());
-        } else if (state.isNoActive()) {
-            proj.put("outcome", "no_active");
-            proj.put("reason", state.reason());
-        } else if (state.isRefused()) {
-            proj.put("outcome", "binding_refused");
-            proj.put("reason", state.errorCode());
-        } else {
-            proj.put("outcome", "no_active");
-            proj.put("reason", "none");
-        }
-        return proj;
-    }
-
     private static String encodeErrorReply(String reqId, String code) {
         Map<String, Object> err = new LinkedHashMap<>();
         err.put("code", code);
@@ -292,13 +330,13 @@ final class TestC5DiscoveryServer implements Closeable {
         return StrictMc1Json.encodeCanonical(m);
     }
 
-    private static String encodeSnapshotFrame(String reqId, ManagedCursor cursor, LookupResult state) {
+    private static String encodeSnapshotFrame(String reqId, ManagedCursor cursor, DiscoverySnapshot snapshot) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("format", StrictMc1Json.FORMAT_MC1);
         m.put("request_id", reqId);
         m.put("kind", "snapshot");
         m.put("cursor", cursor.toJsonMap());
-        m.put("projection", encodeProjection(state));
+        m.put("projection", snapshot.toJsonMap());
         return StrictMc1Json.encodeCanonical(m);
     }
 
@@ -308,15 +346,22 @@ final class TestC5DiscoveryServer implements Closeable {
         m.put("request_id", reqId);
         m.put("outcome", "unavailable");
         m.put("cursor", null);
-        m.put("binding", null);
+        m.put("projection", null);
         m.put("reason", reason);
         return StrictMc1Json.encodeCanonical(m);
     }
 
-    /**
-     * Returns the identity the certificate proves, or {@code null}. Like the coordinator, compares the header
-     * with the certificate's DNS and URI SANs byte for byte, and without a header needs a single SAN.
-     */
+    private static String encodeRefusedReply(String reqId, String reason) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("format", StrictMc1Json.FORMAT_MC1);
+        m.put("request_id", reqId);
+        m.put("outcome", "refused");
+        m.put("cursor", null);
+        m.put("projection", null);
+        m.put("reason", reason);
+        return StrictMc1Json.encodeCanonical(m);
+    }
+
     private static String provenSan(X509Certificate leaf, String identityHeader) throws CertificateParsingException {
         Set<String> sans = new HashSet<>();
         Collection<List<?>> names = leaf.getSubjectAlternativeNames();
@@ -470,37 +515,28 @@ final class TestC5DiscoveryServer implements Closeable {
         if (snap.quorumUnavailable || snap.state == null || snap.cursor == null) {
             return encodeUnavailableReply(reqId, "authority_unavailable");
         }
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("format", StrictMc1Json.FORMAT_MC1);
-        m.put("request_id", reqId);
-        if (snap.state.isActive()) {
-            m.put("outcome", "active");
+        if (snap.state.isOk()) {
+            DiscoverySnapshot shuffled = shuffleForEgress(snap.state.snapshot());
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("format", StrictMc1Json.FORMAT_MC1);
+            m.put("request_id", reqId);
+            m.put("outcome", "ok");
             m.put("cursor", snap.cursor.toJsonMap());
-            m.put("binding", snap.state.binding().toJsonMap());
+            m.put("projection", shuffled.toJsonMap());
             m.put("reason", "none");
-        } else if (snap.state.isNoActive()) {
-            m.put("outcome", "no_active");
-            m.put("cursor", snap.cursor.toJsonMap());
-            m.put("binding", null);
-            m.put("reason", snap.state.reason());
-        } else if (snap.state.isRefused()) {
-            m.put("outcome", "refused");
-            m.put("cursor", null);
-            m.put("binding", null);
-            m.put("reason", "binding_unverified");
-        } else {
-            return encodeUnavailableReply(reqId, "authority_unavailable");
+            return StrictMc1Json.encodeCanonical(m);
         }
-        return StrictMc1Json.encodeCanonical(m);
+        if (snap.state.isRefused()) {
+            return encodeRefusedReply(reqId, snap.state.reason());
+        }
+        return encodeUnavailableReply(reqId, snap.state.reason());
     }
 
     private void handleClient(SSLSocket socket) {
-        String sessionIdentity = null;
+        String sessionPrincipal = null;
         try {
             socket.setSoTimeout(5_000);
             socket.startHandshake();
-            Certificate[] peerCerts = socket.getSession().getPeerCertificates();
-            X509Certificate leaf = (X509Certificate) peerCerts[0];
 
             BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), 8192);
             OutputStream out = socket.getOutputStream();
@@ -532,35 +568,45 @@ final class TestC5DiscoveryServer implements Closeable {
                 }
                 headers.put(name, val);
             }
+            lastUpgradeHeaders = Collections.unmodifiableMap(new LinkedHashMap<>(headers));
 
             String authHeader = headers.get("x-questdb-authority");
-            if (!authorityId.equals(authHeader)) {
-                writeHttpError(out, 400, "authority_mismatch");
+            if (authHeader != null && !authorityId.equals(authHeader)) {
+                writeHttpError(out, 409, "authority_mismatch");
                 socket.close();
                 return;
             }
 
-            String provenSan = provenSan(leaf, headers.get("x-questdb-identity"));
-            if (provenSan == null) {
-                writeHttpError(out, 403, "not_authorized");
-                socket.close();
-                return;
+            String principal;
+            if (requireMtls) {
+                Certificate[] peerCerts = socket.getSession().getPeerCertificates();
+                X509Certificate leaf = (X509Certificate) peerCerts[0];
+                String provenSan = provenSan(leaf, headers.get("x-questdb-identity"));
+                if (provenSan == null) {
+                    writeHttpError(out, 403, "not_authorized");
+                    socket.close();
+                    return;
+                }
+                lastObservedIdentity = provenSan;
+                if (revokedSans.contains(provenSan) || !allowedSans.contains(provenSan)) {
+                    writeHttpError(out, 403, "not_authorized");
+                    socket.close();
+                    return;
+                }
+                principal = provenSan;
+            } else {
+                // One-way TLS (open) mode: peer IP principal.
+                principal = socket.getInetAddress().getHostAddress();
+                lastObservedIdentity = null;
             }
-            lastObservedIdentity = provenSan;
 
-            if (revokedSans.contains(provenSan) || !allowedSans.contains(provenSan)) {
-                writeHttpError(out, 403, "not_authorized");
-                socket.close();
-                return;
-            }
-
-            if (!acquire(sessionsByIdentity, provenSan, maxSessionsPerIdentity)) {
+            if (!acquire(sessionsByPrincipal, principal, maxSessionsPerIdentity)) {
                 refusedSessionCount.incrementAndGet();
                 writeHttpError(out, 429, "capacity_exhausted");
                 socket.close();
                 return;
             }
-            sessionIdentity = provenSan;
+            sessionPrincipal = principal;
 
             String secKey = headers.get("sec-websocket-key");
             if (secKey == null) {
@@ -569,7 +615,6 @@ final class TestC5DiscoveryServer implements Closeable {
                 return;
             }
             String accept = computeAccept(secKey);
-            // The coordinator does not send X-QuestDB-Authority on its 101.
             String resp = "HTTP/1.1 101 Switching Protocols\r\n"
                     + "Upgrade: websocket\r\n"
                     + "Connection: Upgrade\r\n"
@@ -588,8 +633,26 @@ final class TestC5DiscoveryServer implements Closeable {
             String reqId = StrictMc1Json.requireString(env, "request_id", "Envelope");
             Map<String, Object> payload = StrictMc1Json.requireObject(env, "payload", "Envelope");
 
+            // Validate optional authority_id / cluster pins if provided in the Wave-T request payload.
+            Object reqAuth = payload.get("authority_id");
+            if (reqAuth instanceof String && !authorityId.equals(reqAuth)) {
+                sendServerFrame(out, 0x1, encodeRefusedReply(reqId, "authority_mismatch").getBytes(StandardCharsets.UTF_8));
+                socket.close();
+                return;
+            }
+            Object reqCluster = payload.get("cluster");
+            if (expectedCluster != null && reqCluster instanceof String && !expectedCluster.equals(reqCluster)) {
+                sendServerFrame(out, 0x1, encodeRefusedReply(reqId, "not_authorized").getBytes(StandardCharsets.UTF_8));
+                socket.close();
+                return;
+            }
+
             if (payload.containsKey("resume_after")) {
-                if (!acquire(watchesByIdentity, provenSan, maxWatchesPerIdentity)) {
+                StrictMc1Json.requireExactKeys(
+                        payload, "TopologyWatchSubscribePayload",
+                        "authority_id", "cluster", "database_id", "resume_after", "storage_namespace"
+                );
+                if (!acquire(watchesByPrincipal, principal, maxWatchesPerIdentity)) {
                     refusedWatchCount.incrementAndGet();
                     sendServerFrame(out, 0x1, encodeErrorReply(reqId, "capacity_exhausted").getBytes(StandardCharsets.UTF_8));
                     sendClose(out, 1008);
@@ -597,11 +660,15 @@ final class TestC5DiscoveryServer implements Closeable {
                     return;
                 }
                 try {
-                    handleWatch(socket, in, out, provenSan, reqId);
+                    handleWatch(socket, in, out, principal, reqId);
                 } finally {
-                    watchesByIdentity.get(provenSan).decrementAndGet();
+                    watchesByPrincipal.get(principal).decrementAndGet();
                 }
             } else {
+                StrictMc1Json.requireExactKeys(
+                        payload, "TopologyLookupRequestPayload",
+                        "authority_id", "cluster", "database_id", "storage_namespace"
+                );
                 lookupCount.incrementAndGet();
                 String reply = encodeLookupReply(reqId);
                 sendServerFrame(out, 0x1, reply.getBytes(StandardCharsets.UTF_8));
@@ -618,35 +685,35 @@ final class TestC5DiscoveryServer implements Closeable {
             } catch (IOException ignored2) {
             }
         } finally {
-            if (sessionIdentity != null) {
-                sessionsByIdentity.get(sessionIdentity).decrementAndGet();
+            if (sessionPrincipal != null) {
+                sessionsByPrincipal.get(sessionPrincipal).decrementAndGet();
             }
         }
     }
 
-    private void handleWatch(SSLSocket socket, InputStream in, OutputStream out, String provenSan, String reqId) throws IOException {
-        WatchSession session = new WatchSession(socket, out, provenSan);
+    private void handleWatch(SSLSocket socket, InputStream in, OutputStream out, String principal, String reqId) throws IOException {
+        WatchSession session = new WatchSession(socket, out, principal);
         try {
             synchronized (session) {
-                if (!running.get() || revokedSans.contains(provenSan)) {
+                if (!running.get() || (requireMtls && revokedSans.contains(principal))) {
                     return;
                 }
                 activeWatches.add(session);
                 DiscoveryState snap = discoveryState;
-                if (snap.quorumUnavailable || snap.state == null || snap.cursor == null) {
+                if (snap.quorumUnavailable || snap.state == null || snap.cursor == null || !snap.state.isOk()) {
                     session.closed.set(true);
                     String unavail = encodeUnavailableReply(reqId, "authority_unavailable");
                     sendServerFrame(out, 0x1, unavail.getBytes(StandardCharsets.UTF_8));
                     sendClose(out, 1000);
                     return;
                 }
-                String snapJson = encodeSnapshotFrame(reqId, snap.cursor, snap.state);
+                String snapJson = encodeSnapshotFrame(reqId, snap.cursor, shuffleForEgress(snap.state.snapshot()));
                 sendServerFrame(out, 0x1, snapJson.getBytes(StandardCharsets.UTF_8));
                 if (!running.get()) {
                     session.closed.set(true);
                     return;
                 }
-                if (revokedSans.contains(provenSan)) {
+                if (requireMtls && revokedSans.contains(principal)) {
                     session.closeWithCode(1008);
                     return;
                 }
@@ -696,6 +763,33 @@ final class TestC5DiscoveryServer implements Closeable {
         }
     }
 
+    private DiscoverySnapshot shuffleForEgress(DiscoverySnapshot snapshot) {
+        if (!shuffleReplicas || snapshot.servers().size() <= 1) {
+            return snapshot;
+        }
+        DiscoveryServer primary = null;
+        List<DiscoveryServer> readyReplicas = new ArrayList<>();
+        List<DiscoveryServer> unreadyReplicas = new ArrayList<>();
+        for (DiscoveryServer s : snapshot.servers()) {
+            if (s.role() == DiscoveryServerRole.PRIMARY) {
+                primary = s;
+            } else if (s.readReady()) {
+                readyReplicas.add(s);
+            } else {
+                unreadyReplicas.add(s);
+            }
+        }
+        Collections.shuffle(readyReplicas, rng);
+        Collections.shuffle(unreadyReplicas, rng);
+        List<DiscoveryServer> ordered = new ArrayList<>(snapshot.servers().size());
+        if (primary != null) {
+            ordered.add(primary);
+        }
+        ordered.addAll(readyReplicas);
+        ordered.addAll(unreadyReplicas);
+        return new DiscoverySnapshot(snapshot.primary(), ordered);
+    }
+
     private static final class DiscoveryState {
         final ManagedCursor cursor;
         final boolean quorumUnavailable;
@@ -711,14 +805,14 @@ final class TestC5DiscoveryServer implements Closeable {
     private static final class WatchSession {
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private final OutputStream out;
-        private final String provenSan;
+        private final String principal;
         private final SSLSocket socket;
         private volatile boolean snapshotSent;
 
-        WatchSession(SSLSocket socket, OutputStream out, String provenSan) {
+        WatchSession(SSLSocket socket, OutputStream out, String principal) {
             this.socket = socket;
             this.out = out;
-            this.provenSan = provenSan;
+            this.principal = principal;
         }
 
         synchronized void closeQuietly() {
@@ -742,7 +836,7 @@ final class TestC5DiscoveryServer implements Closeable {
             }
         }
 
-        synchronized void sendEvent(String streamId, ManagedCursor prev, ManagedCursor cur, LookupResult state) {
+        synchronized void sendEvent(String streamId, ManagedCursor prev, ManagedCursor cur, DiscoverySnapshot snapshot) {
             if (closed.get()) {
                 return;
             }
@@ -751,7 +845,7 @@ final class TestC5DiscoveryServer implements Closeable {
             frame.put("stream_id", streamId);
             frame.put("previous_cursor", prev.toJsonMap());
             frame.put("cursor", cur.toJsonMap());
-            frame.put("payload", encodeProjection(state));
+            frame.put("payload", snapshot.toJsonMap());
             try {
                 sendServerFrame(out, 0x1, StrictMc1Json.encodeCanonical(frame).getBytes(StandardCharsets.UTF_8));
             } catch (IOException e) {

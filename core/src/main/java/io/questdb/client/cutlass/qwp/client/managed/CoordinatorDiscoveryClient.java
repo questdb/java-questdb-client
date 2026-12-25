@@ -126,7 +126,12 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     private final CountDownLatch closeRequested = new CountDownLatch(1);
     private final CoordinatorDiscoveryConfig config;
     private final LongSupplier nanoClock;
+    private final AtomicReference<String> pinnedAuthorityId;
+    private final AtomicReference<String> pinnedCluster;
+    private final AtomicReference<String> pinnedDatabaseId;
+    private final AtomicReference<String> pinnedStorageNamespace;
     private final SecureRandom rng = new SecureRandom();
+    private final Object scopePinLock = new Object();
     private final Object tlsMaterialLock = new Object();
     private final Object watchLifecycleLock = new Object();
     private volatile CoordinatorDiscoveryConfig.TlsMaterial tlsMaterial;
@@ -150,6 +155,10 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         this.config = config;
         this.nanoClock = nanoClock;
         this.tlsMaterial = config.tlsMaterial();
+        this.pinnedAuthorityId = new AtomicReference<String>(config.expectedAuthorityId());
+        this.pinnedCluster = new AtomicReference<String>(config.expectedCluster());
+        this.pinnedStorageNamespace = new AtomicReference<String>(config.expectedStorageNamespace());
+        this.pinnedDatabaseId = new AtomicReference<String>(config.expectedDatabaseId());
     }
 
     /**
@@ -180,6 +189,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
      * Aborts any in-flight {@link #lookupFresh(long)} socket currently dialed by {@code thread}
      * without closing this shared client or affecting other threads' lookups or watches.
      */
+    @Override
     public void abortInFlightLookup(Thread thread) {
         if (thread == null) {
             return;
@@ -196,6 +206,14 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
 
     public CoordinatorDiscoveryConfig config() {
         return config;
+    }
+
+    /**
+     * Returns the configured or dynamically pinned {@code authority_id}, or {@code null} until the
+     * first verified discovery response is received in unpinned one-way TLS mode.
+     */
+    public String pinnedAuthorityId() {
+        return pinnedAuthorityId.get();
     }
 
     /**
@@ -272,7 +290,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             throw new IllegalArgumentException("listener cannot be null");
         }
         if (afterCursor != null) {
-            afterCursor.validateScope(config.scope(), config.expectedDatabaseId());
+            validateCursorAgainstPins(afterCursor);
         }
         LiveWatchHandle handle = new LiveWatchHandle(afterCursor, listener, attachDelayMillis);
         synchronized (watchLifecycleLock) {
@@ -690,7 +708,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                                 endpoint, "authority_unavailable", "closed the connection before answering" + closeCodeSuffix(frame.bytes), null);
                         break;
                     }
-                    LookupResult result = decodeLookupResponse(frame.bytes, requestId);
+                    LookupResult result = decodeLookupResponse(frame.bytes, requestId, conn.upgradeAuthorityHeader);
                     if (result.outcome() == LookupResult.Outcome.UNAVAILABLE) {
                         failures[i] = LookupResult.unavailable(
                                 result.reason(),
@@ -865,7 +883,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             String secKey = Base64.getEncoder().encodeToString(keyRaw);
             String expectedAccept = computeWebSocketAccept(secKey);
             String reqId = UUID.randomUUID().toString().toLowerCase(Locale.ROOT);
-            String expectedAuthority = config.scope().authorityId();
+            String expectedAuthority = pinnedAuthorityId.get();
 
             StringBuilder req = new StringBuilder(384);
             req.append("GET ").append(endpoint.path()).append(" HTTP/1.1\r\n")
@@ -873,8 +891,10 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     .append("Upgrade: websocket\r\n")
                     .append("Connection: Upgrade\r\n")
                     .append("Sec-WebSocket-Key: ").append(secKey).append("\r\n")
-                    .append("Sec-WebSocket-Version: 13\r\n")
-                    .append("X-QuestDB-Authority: ").append(expectedAuthority).append("\r\n");
+                    .append("Sec-WebSocket-Version: 13\r\n");
+            if (expectedAuthority != null) {
+                req.append("X-QuestDB-Authority: ").append(expectedAuthority).append("\r\n");
+            }
             if (tls.clientIdentity != null) {
                 req.append("X-QuestDB-Identity: ").append(tls.clientIdentity).append("\r\n");
             }
@@ -898,7 +918,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 String errorCode = readOptionalErrorCode(in, parsed.contentLength, config.maxFrameBytes(), socket, deadlineNanos, isLookup, closed);
                 throw new UpgradeRefusedException(parsed.status, errorCode);
             }
-            return new DiscoveryWsConnection(tcpSocket, socket, in, out, rng, config.maxFrameBytes());
+            return new DiscoveryWsConnection(tcpSocket, socket, in, out, rng, config.maxFrameBytes(), parsed.authorityHeader);
         } catch (Throwable e) {
             if (trackedSockets != null) {
                 trackedSockets.remove(tcpSocket);
@@ -919,7 +939,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 throw (SocketTimeoutException) e.getCause();
             }
             if (e instanceof IOException) {
-                throw new ConnectFailedException(step, (IOException) e);
+                throw new ConnectFailedException(step, (IOException) e, tls.clientIdentity != null);
             }
             if (e instanceof RuntimeException) {
                 throw (RuntimeException) e;
@@ -932,12 +952,16 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         }
     }
 
-    private LookupResult decodeLookupResponse(byte[] bytes, String expectedRequestId) {
+    private LookupResult decodeLookupResponse(byte[] bytes, String expectedRequestId, String upgradeAuthorityHeader) {
         Map<String, Object> obj = StrictMc1Json.parseObject(bytes, config.maxFrameBytes());
-        return decodeLookupResponse(obj, expectedRequestId);
+        return decodeLookupResponse(obj, expectedRequestId, upgradeAuthorityHeader);
     }
 
-    private LookupResult decodeLookupResponse(Map<String, Object> obj, String expectedRequestId) {
+    private LookupResult decodeLookupResponse(
+            Map<String, Object> obj,
+            String expectedRequestId,
+            String upgradeAuthorityHeader
+    ) {
         validateMc1Format(obj);
         if (obj.containsKey("error")) {
             ErrorReply err = decodeErrorReply(obj, expectedRequestId);
@@ -955,7 +979,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 "request_id",
                 "outcome",
                 "cursor",
-                "binding",
+                "projection",
                 "reason"
         );
         String reqId = StrictMc1Json.requireString(obj, "request_id", "DiscoveryLookupReply");
@@ -968,48 +992,42 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         String outcome = StrictMc1Json.requireString(obj, "outcome", "DiscoveryLookupReply");
         String reason = requireCode(obj, "reason", "DiscoveryLookupReply");
         Object cursorVal = obj.get("cursor");
-        Object bindingVal = obj.get("binding");
+        Object projectionVal = obj.get("projection");
 
-        if ("active".equals(outcome)) {
-            if (!(cursorVal instanceof Map) || !(bindingVal instanceof Map)) {
+        if ("ok".equals(outcome)) {
+            if (!(cursorVal instanceof Map) || !(projectionVal instanceof Map) || !"none".equals(reason)) {
                 throw new ManagedProtocolException(
                         ManagedProtocolException.Kind.INVALID_JSON,
-                        "active lookup reply requires non-null cursor and binding"
+                        "ok topology lookup reply requires non-null cursor, projection, and reason='none'"
                 );
             }
             @SuppressWarnings("unchecked")
             ManagedCursor cursor = ManagedCursor.fromJsonMap((Map<String, Object>) cursorVal);
             @SuppressWarnings("unchecked")
-            ManagedBinding binding = ManagedBinding.fromJsonMap((Map<String, Object>) bindingVal);
-            validateActiveCoherence(cursor, binding);
-            return LookupResult.active(binding, cursor);
-        }
-        if ("no_active".equals(outcome)) {
-            if (!(cursorVal instanceof Map) || bindingVal != null) {
+            DiscoverySnapshot snapshot = DiscoverySnapshot.fromJsonMap((Map<String, Object>) projectionVal);
+            if (upgradeAuthorityHeader != null && !upgradeAuthorityHeader.equals(cursor.authorityId())) {
                 throw new ManagedProtocolException(
-                        ManagedProtocolException.Kind.INVALID_JSON,
-                        "no_active lookup reply requires non-null cursor and null binding"
+                        ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
+                        "X-QuestDB-Authority header does not match cursor authority_id"
                 );
             }
-            @SuppressWarnings("unchecked")
-            ManagedCursor cursor = ManagedCursor.fromJsonMap((Map<String, Object>) cursorVal);
-            cursor.validateScope(config.scope(), config.expectedDatabaseId());
-            return LookupResult.noActive(reason, cursor);
+            validateAndPinCoherence(cursor, snapshot);
+            return LookupResult.ok(snapshot, cursor);
         }
         if ("unavailable".equals(outcome)) {
-            if (cursorVal != null || bindingVal != null) {
+            if (cursorVal != null || projectionVal != null) {
                 throw new ManagedProtocolException(
                         ManagedProtocolException.Kind.INVALID_JSON,
-                        "unavailable lookup reply MUST carry null cursor and null binding"
+                        "unavailable lookup reply MUST carry null cursor and null projection"
                 );
             }
             return LookupResult.unavailable(reason);
         }
         if ("refused".equals(outcome)) {
-            if (cursorVal != null || bindingVal != null) {
+            if (cursorVal != null || projectionVal != null) {
                 throw new ManagedProtocolException(
                         ManagedProtocolException.Kind.INVALID_JSON,
-                        "refused lookup reply MUST carry null cursor and null binding"
+                        "refused lookup reply MUST carry null cursor and null projection"
                 );
             }
             return LookupResult.refused(mapReasonToErrorCode(reason), reason);
@@ -1020,45 +1038,26 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         );
     }
 
-    private WatchProjection decodeProjection(Map<String, Object> obj) {
-        String outcome = StrictMc1Json.requireString(obj, "outcome", "DiscoveryProjection");
-        if ("active".equals(outcome)) {
-            StrictMc1Json.requireExactKeys(obj, "DiscoveryProjection.Active", "outcome", "binding");
-            ManagedBinding binding = ManagedBinding.fromJsonMap(
-                    StrictMc1Json.requireObject(obj, "binding", "DiscoveryProjection.Active")
-            );
-            return WatchProjection.active(binding);
-        }
-        if ("no_active".equals(outcome)) {
-            StrictMc1Json.requireExactKeys(obj, "DiscoveryProjection.NoActive", "outcome", "reason");
-            return WatchProjection.noActive(requireCode(obj, "reason", "DiscoveryProjection.NoActive"));
-        }
-        if ("binding_refused".equals(outcome)) {
-            StrictMc1Json.requireExactKeys(obj, "DiscoveryProjection.BindingRefused", "outcome", "reason");
-            return WatchProjection.bindingRefused(requireCode(obj, "reason", "DiscoveryProjection.BindingRefused"));
-        }
-        throw new ManagedProtocolException(
-                ManagedProtocolException.Kind.INVALID_JSON,
-                "unknown DiscoveryProjection outcome: " + StrictMc1Json.codeOrLength(outcome)
-        );
-    }
-
     private String encodeLookupRequest(String requestId) {
-        Map<String, Object> payload = new LinkedHashMap<String, Object>(2);
-        payload.put("database_id", config.expectedDatabaseId());
-        payload.put("scope", config.scope().toJsonMap());
+        Map<String, Object> payload = new LinkedHashMap<String, Object>(4);
+        payload.put("authority_id", pinnedAuthorityId.get());
+        payload.put("cluster", pinnedCluster.get());
+        payload.put("database_id", pinnedDatabaseId.get());
+        payload.put("storage_namespace", pinnedStorageNamespace.get());
         return encodeEnvelope(requestId, payload);
     }
 
     private String encodeWatchSubscribeRequest(String requestId, ManagedCursor resumeAfter) {
-        String effectiveDatabaseId = config.expectedDatabaseId();
+        String effectiveDatabaseId = pinnedDatabaseId.get();
         if (effectiveDatabaseId == null && resumeAfter != null) {
             effectiveDatabaseId = resumeAfter.databaseId();
         }
-        Map<String, Object> payload = new LinkedHashMap<String, Object>(3);
+        Map<String, Object> payload = new LinkedHashMap<String, Object>(5);
+        payload.put("authority_id", pinnedAuthorityId.get());
+        payload.put("cluster", pinnedCluster.get());
         payload.put("database_id", effectiveDatabaseId);
         payload.put("resume_after", resumeAfter == null ? null : resumeAfter.toJsonMap());
-        payload.put("scope", config.scope().toJsonMap());
+        payload.put("storage_namespace", pinnedStorageNamespace.get());
         return encodeEnvelope(requestId, payload);
     }
 
@@ -1068,10 +1067,11 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         env.put("payload", payload);
         env.put("request_id", requestId);
         String json = StrictMc1Json.encodeCanonical(env);
-        if (json.length() > config.maxFrameBytes()) {
+        int maxRequestBytes = Math.min(config.maxFrameBytes(), CoordinatorDiscoveryConfig.MAX_REQUEST_FRAME_BYTES);
+        if (json.length() > maxRequestBytes) {
             throw new ManagedProtocolException(
                     ManagedProtocolException.Kind.MESSAGE_TOO_LARGE,
-                    "encoded mc/1 request exceeds " + config.maxFrameBytes() + " bytes"
+                    "encoded mc/1 request exceeds " + maxRequestBytes + " bytes"
             );
         }
         return json;
@@ -1099,7 +1099,11 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 tlsMaterial = CoordinatorDiscoveryConfig.TlsMaterial.load(files, current);
                 tlsReloadFailure = null;
                 if (tlsMaterial != current) {
-                    LOG.info("managed discovery loaded rotated TLS files [tls_cert={}]", files.tlsCert());
+                    if (files.discoveryTlsCert() != null) {
+                        LOG.info("managed discovery loaded rotated TLS files [discovery_tls_cert={}]", files.discoveryTlsCert());
+                    } else {
+                        LOG.info("managed discovery loaded rotated TLS roots [roots={}]", files.effectiveDiscoveryTlsRoots());
+                    }
                 }
             } catch (RuntimeException e) {
                 if (e.getCause() instanceof ClosedByInterruptException) {
@@ -1143,34 +1147,111 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         return failure == null ? "" : "; the TLS files on disk are unusable: " + failure;
     }
 
-    private void validateActiveCoherence(ManagedCursor cursor, ManagedBinding binding) {
-        if (config.isStorageNamespacePinned()) {
-            if (!binding.scope().equals(config.scope())) {
+    private void validateAndPinCoherence(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+        synchronized (scopePinLock) {
+            String expectedAuth = pinnedAuthorityId.get();
+            if (expectedAuth != null) {
+                if (!expectedAuth.equals(cursor.authorityId())) {
+                    throw new ManagedProtocolException(
+                            ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
+                            "cursor authority_id does not match pinned authority"
+                    );
+                }
+            }
+            String expectedDb = pinnedDatabaseId.get();
+            if (expectedDb != null && cursor.databaseId() != null && !expectedDb.equals(cursor.databaseId())) {
                 throw new ManagedProtocolException(
-                        ManagedProtocolException.Kind.SCOPE_MISMATCH,
-                        "binding scope does not match configured scope"
+                        ManagedProtocolException.Kind.DATABASE_MISMATCH,
+                        "cursor database_id does not match expected database_id"
                 );
             }
-        } else {
-            if (!binding.scope().authorityId().equals(config.scope().authorityId())
-                    || !binding.scope().cluster().equals(config.scope().cluster())) {
+            if (cursor.databaseId() == null && !snapshot.servers().isEmpty()) {
                 throw new ManagedProtocolException(
-                        ManagedProtocolException.Kind.SCOPE_MISMATCH,
-                        "binding authority/cluster does not match configured scope"
+                        ManagedProtocolException.Kind.DATABASE_MISMATCH,
+                        "pre-bind cursor (database_id=null) cannot advertise discovery servers"
                 );
+            }
+
+            PrimaryProjection primary = snapshot.primary();
+            String bindingCluster = null;
+            String bindingNs = null;
+            if (primary.kind() == PrimaryProjection.Kind.ACTIVE) {
+                ManagedBinding binding = primary.binding();
+                if (!binding.scope().authorityId().equals(cursor.authorityId())) {
+                    throw new ManagedProtocolException(
+                            ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
+                            "binding authority_id does not match cursor authority_id"
+                    );
+                }
+                if (expectedAuth != null && !binding.scope().authorityId().equals(expectedAuth)) {
+                    throw new ManagedProtocolException(
+                            ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
+                            "binding authority_id does not match pinned authority"
+                    );
+                }
+                String expectedCluster = pinnedCluster.get();
+                if (expectedCluster != null && !expectedCluster.equals(binding.scope().cluster())) {
+                    throw new ManagedProtocolException(
+                            ManagedProtocolException.Kind.SCOPE_MISMATCH,
+                            "binding cluster does not match configured cluster"
+                    );
+                }
+                bindingCluster = binding.scope().cluster();
+
+                String expectedNs = pinnedStorageNamespace.get();
+                String ns = binding.scope().storageNamespace();
+                if (expectedNs != null && !expectedNs.equals(ns)) {
+                    throw new ManagedProtocolException(
+                            ManagedProtocolException.Kind.SCOPE_MISMATCH,
+                            "binding storage_namespace does not match configured scope"
+                    );
+                }
+                if (!CoordinatorDiscoveryConfig.UNBOUND_STORAGE_NAMESPACE.equals(ns)) {
+                    bindingNs = ns;
+                }
+                if (expectedDb != null && !expectedDb.equals(binding.databaseId())) {
+                    throw new ManagedProtocolException(
+                            ManagedProtocolException.Kind.DATABASE_MISMATCH,
+                            "binding database_id does not match expected database_id"
+                    );
+                }
+                if (cursor.databaseId() == null || !cursor.databaseId().equals(binding.databaseId())) {
+                    throw new ManagedProtocolException(
+                            ManagedProtocolException.Kind.DATABASE_MISMATCH,
+                            "cursor database_id does not match binding database_id"
+                    );
+                }
+            }
+
+            // All checks passed: atomically pin any previously unpinned identity fields for client lifetime.
+            if (expectedAuth == null) {
+                pinnedAuthorityId.compareAndSet(null, cursor.authorityId());
+            }
+            if (bindingCluster != null) {
+                pinnedCluster.compareAndSet(null, bindingCluster);
+            }
+            if (bindingNs != null) {
+                pinnedStorageNamespace.compareAndSet(null, bindingNs);
+            }
+            if (cursor.databaseId() != null) {
+                pinnedDatabaseId.compareAndSet(null, cursor.databaseId());
             }
         }
-        cursor.validateScope(config.scope(), config.expectedDatabaseId());
-        if (config.expectedDatabaseId() != null && !config.expectedDatabaseId().equals(binding.databaseId())) {
+    }
+
+    private void validateCursorAgainstPins(ManagedCursor cursor) {
+        String expectedAuth = pinnedAuthorityId.get();
+        if (expectedAuth != null && !expectedAuth.equals(cursor.authorityId())) {
             throw new ManagedProtocolException(
-                    ManagedProtocolException.Kind.DATABASE_MISMATCH,
-                    "binding database_id does not match expected database_id"
+                    ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
+                    "cursor authority_id does not match configured authority"
             );
         }
-        if (cursor.databaseId() == null || !cursor.databaseId().equals(binding.databaseId())) {
+        String expectedDb = pinnedDatabaseId.get();
+        if (expectedDb != null && cursor.databaseId() != null && !expectedDb.equals(cursor.databaseId())) {
             throw new ManagedProtocolException(
                     ManagedProtocolException.Kind.DATABASE_MISMATCH,
-                    "cursor database_id does not match binding database_id"
+                    "cursor database_id does not match expected database_id"
             );
         }
     }
@@ -1252,7 +1333,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         boolean connectionOk = false;
         String acceptVal = null;
         int contentLength = -1;
-        boolean authoritySeen = false;
+        String authorityVal = null;
 
         for (int i = 1; i < lines.length; i++) {
             String line = lines[i];
@@ -1304,13 +1385,21 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                         );
                     }
                 } else if ("x-questdb-authority".equalsIgnoreCase(name)) {
-                    if (authoritySeen || !expectedAuthority.equals(value)) {
+                    if (authorityVal != null || (expectedAuthority != null && !expectedAuthority.equals(value))) {
                         throw new ManagedProtocolException(
                                 ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
                                 "X-QuestDB-Authority header mismatch"
                         );
                     }
-                    authoritySeen = true;
+                    try {
+                        StrictMc1Json.validateLowerUuid(value, "X-QuestDB-Authority");
+                    } catch (ManagedProtocolException e) {
+                        throw new ManagedProtocolException(
+                                ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
+                                e.getMessage()
+                        );
+                    }
+                    authorityVal = value;
                 }
             }
             if ("content-length".equalsIgnoreCase(name)) {
@@ -1341,7 +1430,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 );
             }
         }
-        return new ParsedUpgradeHeaders(status, contentLength);
+        return new ParsedUpgradeHeaders(status, contentLength, authorityVal);
     }
 
     private byte[] readHttpHeaderBytes(
@@ -1501,31 +1590,32 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     private static final class ConnectFailedException extends IOException {
         private final ConnectStep step;
 
-        private ConnectFailedException(ConnectStep step, IOException cause) {
-            super(describe(step, cause), cause);
+        private ConnectFailedException(ConnectStep step, IOException cause, boolean usesMtls) {
+            super(describe(step, cause, usesMtls), cause);
             this.step = step;
         }
 
-        private static String describe(ConnectStep step, IOException cause) {
+        private static String describe(ConnectStep step, IOException cause, boolean usesMtls) {
             String message = String.valueOf(cause.getMessage());
             switch (step) {
                 case DIAL:
                     return "could not be reached: " + (cause instanceof UnknownHostException ? "unknown host " : "") + message;
                 case TLS:
-                    // A coordinator that rejects the client certificate can be gone while the client still sends its
-                    // handshake; the client then sees a broken connection instead of the alert.
-                    if (cause instanceof SocketException || cause.getCause() instanceof SocketException) {
+                    if (usesMtls && (cause instanceof SocketException || cause.getCause() instanceof SocketException)) {
                         return "did not complete the TLS handshake, it may have rejected the client certificate: " + message;
                     }
                     return "failed the TLS handshake: " + message;
                 case SERVER_NAME:
                     return "failed the TLS handshake: " + message;
                 default:
-                    // In TLS 1.3 the client finishes the handshake before the coordinator checks its certificate,
-                    // so a rejection arrives here, as an alert or as a bare disconnect.
+                    if (usesMtls) {
+                        return message.contains("Received fatal alert")
+                                ? "rejected the client certificate: " + message
+                                : "closed the connection without an answer, it may have rejected the client certificate: " + message;
+                    }
                     return message.contains("Received fatal alert")
-                            ? "rejected the client certificate: " + message
-                            : "closed the connection without an answer, it may have rejected the client certificate: " + message;
+                            ? "rejected the TLS connection (coordinator may require discovery.auth=mtls): " + message
+                            : "closed the connection without an answer: " + message;
             }
         }
 
@@ -1551,6 +1641,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         private final SecureRandom rng;
         private final SSLSocket socket;
         private final Socket tcpSocket;
+        private final String upgradeAuthorityHeader;
         private ByteArrayOutputStream fragmentBuf;
         private int fragmentCount;
         private boolean frameFin;
@@ -1568,7 +1659,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 InputStream in,
                 OutputStream out,
                 SecureRandom rng,
-                int maxFrameBytes
+                int maxFrameBytes,
+                String upgradeAuthorityHeader
         ) {
             this.tcpSocket = tcpSocket;
             this.socket = socket;
@@ -1576,6 +1668,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             this.out = out;
             this.rng = rng;
             this.maxFrameBytes = maxFrameBytes;
+            this.upgradeAuthorityHeader = upgradeAuthorityHeader;
         }
 
         private void applyRemainingTimeout(long deadlineNanos) throws IOException {
@@ -1833,10 +1926,11 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             this.attachDelayMillis = attachDelayMillis;
             this.listener = listener;
             this.stateMachine = new CoordinatorWatchStateMachine(
-                    config.scope(),
-                    config.expectedDatabaseId(),
-                    config.staleThresholdMillis(),
-                    config.isStorageNamespacePinned()
+                    pinnedAuthorityId.get(),
+                    pinnedCluster.get(),
+                    pinnedStorageNamespace.get(),
+                    pinnedDatabaseId.get(),
+                    config.staleThresholdMillis()
             );
         }
 
@@ -1918,7 +2012,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     // attach fresh (resume_after=null) so C5 strict cursor-scope validation never rejects
                     // a pinned database_id alongside a null resume_after.database_id.
                     ManagedCursor effectiveResumeCursor = (resumeCursor != null
-                            && config.expectedDatabaseId() != null
+                            && pinnedDatabaseId.get() != null
                             && resumeCursor.databaseId() == null)
                             ? null
                             : resumeCursor;
@@ -1948,7 +2042,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                             resumeCursor = null;
                             break;
                         }
-                        attached = handleAttachFrame(frame.bytes, reqId, effectiveResumeCursor);
+                        attached = handleAttachFrame(frame.bytes, reqId, effectiveResumeCursor, conn.upgradeAuthorityHeader);
                         if (!attached) {
                             // Resnapshot required or unavailable/refused: discard resumeCursor and reconnect.
                             resumeCursor = null;
@@ -1980,7 +2074,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                                     resumeCursor = null;
                                     break;
                                 }
-                                if (!handleStreamFrame(frame.bytes)) {
+                                if (!handleStreamFrame(frame.bytes, conn.upgradeAuthorityHeader)) {
                                     resumeCursor = null;
                                     break;
                                 }
@@ -2025,7 +2119,12 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             }
         }
 
-        private boolean handleAttachFrame(byte[] bytes, String expectedRequestId, ManagedCursor attachResumeCursor) {
+        private boolean handleAttachFrame(
+                byte[] bytes,
+                String expectedRequestId,
+                ManagedCursor attachResumeCursor,
+                String upgradeAuthorityHeader
+        ) {
             Map<String, Object> obj = StrictMc1Json.parseObject(bytes, config.maxFrameBytes());
             if (!obj.containsKey("format") && "resnapshot_required".equals(obj.get("kind"))) {
                 StrictMc1Json.requireExactKeys(obj, "WatchFrame.ResnapshotRequired", "kind", "reason");
@@ -2040,12 +2139,11 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 return false;
             }
             if (obj.containsKey("outcome")) {
-                LookupResult reply = decodeLookupResponse(obj, expectedRequestId);
-                if (reply.outcome() == LookupResult.Outcome.ACTIVE
-                        || reply.outcome() == LookupResult.Outcome.NO_ACTIVE) {
+                LookupResult reply = decodeLookupResponse(obj, expectedRequestId, upgradeAuthorityHeader);
+                if (reply.outcome() == LookupResult.Outcome.OK) {
                     throw new ManagedProtocolException(
                             ManagedProtocolException.Kind.INVALID_JSON,
-                            "unexpected lookup reply outcome on watch attach: " + reply.outcome()
+                            "unexpected ok lookup reply outcome on watch attach"
                     );
                 }
                 notifyResnapshotOnce(reply.reason());
@@ -2077,21 +2175,28 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             ManagedCursor cursor = ManagedCursor.fromJsonMap(
                     StrictMc1Json.requireObject(obj, "cursor", "DiscoveryWatchSnapshotFrame")
             );
-            WatchProjection projection = decodeProjection(
+            DiscoverySnapshot snapshot = DiscoverySnapshot.fromJsonMap(
                     StrictMc1Json.requireObject(obj, "projection", "DiscoveryWatchSnapshotFrame")
             );
+            if (upgradeAuthorityHeader != null && !upgradeAuthorityHeader.equals(cursor.authorityId())) {
+                throw new ManagedProtocolException(
+                        ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
+                        "X-QuestDB-Authority header does not match watch snapshot cursor authority_id"
+                );
+            }
+            validateAndPinCoherence(cursor, snapshot);
             long now = System.nanoTime();
             if (attachResumeCursor != null && !attachResumeCursor.equals(cursor)) {
                 stateMachine.prepareResume(attachResumeCursor, now);
-                stateMachine.validateResumeAttachSnapshot(cursor, projection);
+                stateMachine.validateResumeAttachSnapshot(cursor, snapshot);
                 return true;
             }
-            stateMachine.onSnapshot(cursor, projection, now);
-            listener.onProjection(cursor, projection);
+            stateMachine.onSnapshot(cursor, snapshot, now);
+            listener.onProjection(cursor, snapshot);
             return true;
         }
 
-        private boolean handleStreamFrame(byte[] bytes) {
+        private boolean handleStreamFrame(byte[] bytes, String upgradeAuthorityHeader) {
             Map<String, Object> obj = StrictMc1Json.parseObject(bytes, config.maxFrameBytes());
             if (obj.containsKey("error")) {
                 validateMc1Format(obj);
@@ -2123,13 +2228,20 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 ManagedCursor cursor = ManagedCursor.fromJsonMap(
                         StrictMc1Json.requireObject(obj, "cursor", "WatchFrame.Event")
                 );
-                WatchProjection projection = decodeProjection(
+                DiscoverySnapshot snapshot = DiscoverySnapshot.fromJsonMap(
                         StrictMc1Json.requireObject(obj, "payload", "WatchFrame.Event")
                 );
+                if (upgradeAuthorityHeader != null && !upgradeAuthorityHeader.equals(cursor.authorityId())) {
+                    throw new ManagedProtocolException(
+                            ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
+                            "X-QuestDB-Authority header does not match watch event cursor authority_id"
+                    );
+                }
+                validateAndPinCoherence(cursor, snapshot);
                 CoordinatorWatchStateMachine.EventAction action =
-                        stateMachine.onEvent(streamId, prev, cursor, projection, System.nanoTime());
+                        stateMachine.onEvent(streamId, prev, cursor, snapshot, System.nanoTime());
                 if (action == CoordinatorWatchStateMachine.EventAction.DELIVERED) {
-                    listener.onProjection(cursor, projection);
+                    listener.onProjection(cursor, snapshot);
                     return true;
                 }
                 if (action == CoordinatorWatchStateMachine.EventAction.IGNORED_DUPLICATE) {
@@ -2154,12 +2266,14 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     }
 
     private static final class ParsedUpgradeHeaders {
+        private final String authorityHeader;
         private final int contentLength;
         private final int status;
 
-        private ParsedUpgradeHeaders(int status, int contentLength) {
+        private ParsedUpgradeHeaders(int status, int contentLength, String authorityHeader) {
             this.status = status;
             this.contentLength = contentLength;
+            this.authorityHeader = authorityHeader;
         }
     }
 

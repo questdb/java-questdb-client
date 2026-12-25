@@ -43,6 +43,7 @@ import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.line.array.DoubleArray;
 import io.questdb.client.cutlass.line.array.LongArray;
 import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryClient;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoverySnapshot;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedBinding;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedConnectFencer;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedCursor;
@@ -4785,10 +4786,8 @@ public class QwpWebSocketSender implements Sender {
         if (cancellation != null) {
             final Thread lookupThread = Thread.currentThread();
             cancellation.publishCredentialPull(lookupThread);
-            if (managedDiscoveryClient instanceof CoordinatorDiscoveryClient) {
-                final CoordinatorDiscoveryClient discovery = (CoordinatorDiscoveryClient) managedDiscoveryClient;
-                cancellation.publishCancelAction(() -> discovery.abortInFlightLookup(lookupThread));
-            }
+            final ManagedDiscoveryClient discovery = managedDiscoveryClient;
+            cancellation.publishCancelAction(() -> discovery.abortInFlightLookup(lookupThread));
             if (cancellation.isCancelled()) {
                 cancellation.clearCancelAction();
                 cancellation.clearCredentialPull();
@@ -5029,9 +5028,9 @@ public class QwpWebSocketSender implements Sender {
     private ManagedDiscoveryClient.WatchHandle watchManagedConnect() {
         final ManagedDiscoveryClient.WatchListener listener = new ManagedDiscoveryClient.WatchListener() {
             @Override
-            public void onProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
+            public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
                 try {
-                    managedConnectFencer.observeProjection(cursor, projection);
+                    managedConnectFencer.observeProjection(cursor, snapshot);
                 } catch (RuntimeException e) {
                     LOG.warn("managed discovery watch rejected projection at {}: {}", cursor, e.getMessage());
                 }

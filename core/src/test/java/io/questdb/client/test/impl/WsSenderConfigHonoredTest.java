@@ -28,8 +28,14 @@ import io.questdb.client.Sender;
 import io.questdb.client.impl.ConfigSchema;
 import io.questdb.client.impl.Side;
 import io.questdb.client.test.cutlass.auth.TestTokenProviderFactory;
+import io.questdb.client.test.cutlass.qwp.client.managed.ManagedTestPki;
+import io.questdb.client.test.cutlass.qwp.client.managed.ManagedTestPki.CertAndKey;
 import org.junit.Assert;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+import java.nio.file.Path;
 
 import java.util.Arrays;
 import java.util.HashSet;
@@ -45,10 +51,13 @@ import java.util.Set;
  */
 public class WsSenderConfigHonoredTest {
 
+    @Rule
+    public final TemporaryFolder tmp = new TemporaryFolder();
+
     private final Set<String> honored = new HashSet<>();
 
     @Test
-    public void testEveryIngressKeyIsHonored() {
+    public void testEveryIngressKeyIsHonored() throws Exception {
         assertHonored("auto_flush_rows=7", "auto_flush_rows", 7);
         assertHonored("auto_flush_bytes=8192", "auto_flush_bytes", 8192);
         assertHonored("auto_flush_interval=250", "auto_flush_interval", 250);
@@ -129,6 +138,31 @@ public class WsSenderConfigHonoredTest {
             TestTokenProviderFactory.uninstall();
         }
         markHonored("token_provider", "azure_resource", "azure_client_id", "azure_credential");
+
+        // Dynamic coordinator discovery keys (wss::discovery=...; mutually exclusive with addr).
+        Path pkiDir = tmp.newFolder("disc-honored").toPath();
+        CertAndKey discCa = ManagedTestPki.createCa("disc-ca");
+        CertAndKey discClient = ManagedTestPki.issueLeaf(discCa, "qwp-client", new String[]{"qwp-client.prod"}, null, null);
+        Path discCaPath = discCa.writeCert(pkiDir, "disc-ca.pem");
+        Path discCertPath = discClient.writeCert(pkiDir, "c.pem");
+        Path discKeyPath = discClient.writeKey(pkiDir, "c.key");
+        String discAuth = "11111111-1111-4111-8111-111111111111";
+        Map<String, Object> disc = snapshot("wss::discovery=coord-1:9093,coord-2:9093;"
+                + "discovery_cluster=prod;discovery_authority=" + discAuth + ";"
+                + "discovery_tls_roots=" + discCaPath + ";discovery_tls_cert=" + discCertPath
+                + ";discovery_tls_key=" + discKeyPath + ";"
+                + "discovery_identity=qwp-client.prod;discovery_stale_after_ms=45000;"
+                + "tls_roots=/qdb-ca.pem;");
+        Assert.assertNotNull(disc.get("discovery"));
+        Assert.assertEquals("prod", disc.get("discovery_cluster"));
+        Assert.assertEquals(discAuth, disc.get("discovery_authority"));
+        Assert.assertEquals(discCaPath.toString(), disc.get("discovery_tls_roots"));
+        Assert.assertEquals(discCertPath.toString(), disc.get("discovery_tls_cert"));
+        Assert.assertEquals(discKeyPath.toString(), disc.get("discovery_tls_key"));
+        Assert.assertEquals("qwp-client.prod", disc.get("discovery_identity"));
+        Assert.assertEquals(Long.valueOf(45_000L), disc.get("discovery_stale_after_ms"));
+        markHonored("discovery", "discovery_cluster", "discovery_authority", "discovery_tls_roots",
+                "discovery_tls_cert", "discovery_tls_key", "discovery_identity", "discovery_stale_after_ms");
 
         // Drift guard: every ingress-applied registry key must have an assertion
         // above. The honored set is populated by the assertions themselves, so

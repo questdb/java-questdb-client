@@ -2604,6 +2604,28 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         }
 
         /**
+         * Injects a shared non-owning {@link ManagedDiscoveryClient} (owned by {@code QuestDBImpl}'s
+         * {@code SharedDiscoveryHub}), replacing per-sender discovery client creation while keeping
+         * all other parsed connect-string options ({@code tls_roots}, credentials, SF, etc.).
+         */
+        public LineSenderBuilder useSharedManagedDiscovery(ManagedDiscoveryClient sharedClient) {
+            if (sharedClient == null) {
+                throw new LineSenderException("shared managedDiscovery client cannot be null");
+            }
+            if (protocol != PROTOCOL_WEBSOCKET) {
+                throw new LineSenderException("managedDiscovery is only supported for WebSocket transport");
+            }
+            // Preserve effective QWP tls_roots from discovery_tls_roots fallback before clearing connectConfig.
+            if (this.trustStorePath == null && this.managedDiscoveryConnectConfig != null) {
+                this.trustStorePath = this.managedDiscoveryConnectConfig.effectiveQwpTlsRoots();
+            }
+            this.managedDiscoveryConnectConfig = null;
+            this.managedDiscoveryClient = sharedClient;
+            this.tlsEnabled = true;
+            return this;
+        }
+
+        /**
          * Pins the expected {@code storage_namespace} ({@code sha256:<64-hex>}) when using
          * {@link #managedDiscovery(CharSequence)}.
          * {@link #build()} refuses it without a managed connect string, because nothing would check it.
@@ -3951,7 +3973,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             if (tlsEnabled) {
                 String effectiveTrustStorePath = trustStorePath != null
                         ? trustStorePath
-                        : (managedDiscoveryConnectConfig != null ? managedDiscoveryConnectConfig.tlsRoots() : null);
+                        : (managedDiscoveryConnectConfig != null ? managedDiscoveryConnectConfig.effectiveQwpTlsRoots() : null);
                 assert trustStorePassword == null || effectiveTrustStorePath != null;
                 wsTlsConfig = new ClientTlsConfiguration(
                         effectiveTrustStorePath,
@@ -4370,9 +4392,6 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         private LineSenderBuilder fromConfig(CharSequence configurationString) {
             if (Chars.isBlank(configurationString)) {
                 throw new LineSenderException("configuration string cannot be empty nor null");
-            }
-            if (DiscoveryConnectConfig.looksLikeDiscoveryConnectString(configurationString)) {
-                return managedDiscovery(configurationString);
             }
             StringSink sink = new StringSink();
             int pos = ConfStringParser.of(configurationString, sink);
@@ -4934,7 +4953,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             try {
                 ConfigString cs = ConfigString.parse(configurationString);
                 ConfigView view = new ConfigView(cs);
-                validateWsConfig(view, tlsEnabled);
+                DiscoveryConnectConfig discConfig = validateWsConfig(cs, view, tlsEnabled);
                 // Validates token_provider and its keys (wss:: only, exclusive with static credentials, a
                 // supported provider) without fetching anything; build() acquires the provider.
                 TokenProviderSpec spec = TokenProviderSpec.parse(view, tlsEnabled);
@@ -4946,7 +4965,11 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     tokenProviderSpec = spec;
                 }
 
-                view.getHostPorts("addr", DEFAULT_WEBSOCKET_PORT, this::appendAddress);
+                if (discConfig != null) {
+                    this.managedDiscoveryConnectConfig = discConfig;
+                } else {
+                    view.getHostPorts("addr", DEFAULT_WEBSOCKET_PORT, this::appendAddress);
+                }
 
                 StringSink v = new StringSink();
                 String s;
@@ -5170,10 +5193,20 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                         throw new LineSenderException("invalid symbol_dict_reset [value=").put(ConfigErrorText.value(s)).put(", allowed-values=[on, off]]");
                     }
                 }
-                return this;
             } catch (IllegalArgumentException e) {
                 throw new LineSenderException(e.getMessage());
             }
+            if (managedDiscoveryConnectConfig != null) {
+                // Fail closed at config time: verify coordinator endpoints, TLS roots, client cert/key, and SAN identity.
+                // Run outside the catch(IllegalArgumentException) block so CoordinatorDiscoveryConfig's own
+                // IllegalArgumentException / ManagedDiscoveryConfigException propagate with their exact types.
+                CoordinatorDiscoveryConfig.fromConnectString(
+                        managedDiscoveryConnectConfig,
+                        managedStorageNamespace,
+                        managedDatabaseId
+                );
+            }
+            return this;
         }
 
         /**
@@ -5184,11 +5217,14 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * makes, so the ingress and egress sides reject the same config with the
          * same message.
          */
-        static void validateWsConfig(ConfigView view, boolean tls) {
-            view.getHostPorts("addr", DEFAULT_WEBSOCKET_PORT, (host, port) -> {
-            });
-            if (!view.has("addr")) {
-                throw new IllegalArgumentException("missing required key: addr");
+        static DiscoveryConnectConfig validateWsConfig(ConfigString cs, ConfigView view, boolean tls) {
+            DiscoveryConnectConfig discConfig = DiscoveryConnectConfig.fromConfigView(cs, view, tls);
+            if (discConfig == null) {
+                view.getHostPorts("addr", DEFAULT_WEBSOCKET_PORT, (host, port) -> {
+                });
+                if (!view.has("addr")) {
+                    throw new IllegalArgumentException("missing required key: addr");
+                }
             }
             String user = view.getStr("username");
             String password = view.getStr("password");
@@ -5217,6 +5253,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             if (tlsRoots != null) {
                 ConfigErrorText.checkSeparated("tls_roots", tlsRoots);
             }
+            return discConfig;
         }
 
         /**
@@ -5327,6 +5364,14 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     : tokenProviderSpec.params().get(TokenProviderSpec.KEY_AZURE_CLIENT_ID));
             m.put("azure_credential", tokenProviderSpec == null ? null
                     : tokenProviderSpec.params().get(TokenProviderSpec.KEY_AZURE_CREDENTIAL));
+            m.put("discovery", managedDiscoveryConnectConfig == null ? null : managedDiscoveryConnectConfig.discoveryAddrs());
+            m.put("discovery_cluster", managedDiscoveryConnectConfig == null ? null : managedDiscoveryConnectConfig.discoveryCluster());
+            m.put("discovery_authority", managedDiscoveryConnectConfig == null ? null : managedDiscoveryConnectConfig.discoveryAuthority());
+            m.put("discovery_tls_roots", managedDiscoveryConnectConfig == null ? null : managedDiscoveryConnectConfig.discoveryTlsRoots());
+            m.put("discovery_tls_cert", managedDiscoveryConnectConfig == null ? null : managedDiscoveryConnectConfig.discoveryTlsCert());
+            m.put("discovery_tls_key", managedDiscoveryConnectConfig == null ? null : managedDiscoveryConnectConfig.discoveryTlsKey());
+            m.put("discovery_identity", managedDiscoveryConnectConfig == null ? null : managedDiscoveryConnectConfig.discoveryIdentity());
+            m.put("discovery_stale_after_ms", managedDiscoveryConnectConfig == null ? null : managedDiscoveryConnectConfig.discoveryStaleAfterMs());
             return m;
         }
 

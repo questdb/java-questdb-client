@@ -26,12 +26,13 @@ package io.questdb.client.test.cutlass.qwp.client.managed;
 
 import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryClient;
 import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryConfig;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoverySnapshot;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedCursor;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient.LookupResult;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient.WatchHandle;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient.WatchListener;
-import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient.WatchProjection;
+import io.questdb.client.cutlass.qwp.client.managed.PrimaryProjection;
 import io.questdb.client.test.cutlass.qwp.client.managed.ManagedTestPki.CertAndKey;
 import org.junit.Assert;
 import org.junit.Assume;
@@ -205,14 +206,14 @@ public class LiveRustC5DiscoveryInteropTest {
                     + ",127.0.0.1:" + discoveryPorts[1]
                     + ",127.0.0.1:" + discoveryPorts[2];
 
-            // Pure symmetric wss:: connect string (identity omitted -> auto-extracted from single SPIFFE URI SAN!).
-            String wssConnect = "wss::addr=" + addrs
-                    + ";cluster=" + CLUSTER
-                    + ";authority=" + AUTH_ID
-                    + ";tls_roots=" + serverCaPath
-                    + ";tls_cert=" + allowedCertPath
-                    + ";tls_key=" + allowedKeyPath
-                    + ";stale_after_ms=600;";
+            // Unified wss::discovery=... connect string (mTLS mode, identity auto-extracted from single SPIFFE URI SAN!).
+            String wssConnect = "wss::discovery=" + addrs
+                    + ";discovery_cluster=" + CLUSTER
+                    + ";discovery_authority=" + AUTH_ID
+                    + ";discovery_tls_roots=" + serverCaPath
+                    + ";discovery_tls_cert=" + allowedCertPath
+                    + ";discovery_tls_key=" + allowedKeyPath
+                    + ";discovery_stale_after_ms=600;";
 
             try (CoordinatorDiscoveryClient client = ManagedDiscoveryClient.fromConfig(wssConnect)) {
                 Assert.assertEquals(ALLOWED_SPIFFE, client.resolvedIdentity());
@@ -228,33 +229,33 @@ public class LiveRustC5DiscoveryInteropTest {
                 Assert.assertTrue("Raft leaderId must be >= 1", c1.leaderId() >= 1L);
 
                 // 2. Attach live WSS /v1/discovery watch stream against real Rust C5.
-                BlockingQueue<WatchProjection> watchEvents = new LinkedBlockingQueue<>();
+                BlockingQueue<DiscoverySnapshot> watchEvents = new LinkedBlockingQueue<>();
                 BlockingQueue<ManagedCursor> watchCursors = new LinkedBlockingQueue<>();
                 try (WatchHandle watch = client.watch(null, new WatchListener() {
                     @Override
-                    public void onProjection(ManagedCursor cursor, WatchProjection projection) {
+                    public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
                         watchCursors.offer(cursor);
-                        watchEvents.offer(projection);
+                        watchEvents.offer(snapshot);
                     }
 
                     @Override
                     public void onResnapshotRequired(String reason) {
                     }
                 })) {
-                    WatchProjection snap = watchEvents.poll(5, TimeUnit.SECONDS);
+                    DiscoverySnapshot snap = watchEvents.poll(5, TimeUnit.SECONDS);
                     Assert.assertNotNull("real Rust C5 watch must emit initial snapshot", snap);
-                    Assert.assertEquals(WatchProjection.Kind.NO_ACTIVE, snap.kind());
+                    Assert.assertEquals(PrimaryProjection.Kind.NO_ACTIVE, snap.primary().kind());
                     ManagedCursor snapCursor = watchCursors.poll(1, TimeUnit.SECONDS);
                     Assert.assertNotNull(snapCursor);
                     Assert.assertEquals(AUTH_ID, snapCursor.authorityId());
 
                     // 3. Unauthorized client SAN is refused by real Rust C5 ACL.
-                    String unauthConnect = "wss::addr=" + addrs
-                            + ";cluster=" + CLUSTER
-                            + ";authority=" + AUTH_ID
-                            + ";tls_roots=" + serverCaPath
-                            + ";tls_cert=" + unauthCertPath
-                            + ";tls_key=" + unauthKeyPath + ";";
+                    String unauthConnect = "wss::discovery=" + addrs
+                            + ";discovery_cluster=" + CLUSTER
+                            + ";discovery_authority=" + AUTH_ID
+                            + ";discovery_tls_roots=" + serverCaPath
+                            + ";discovery_tls_cert=" + unauthCertPath
+                            + ";discovery_tls_key=" + unauthKeyPath + ";";
                     try (CoordinatorDiscoveryClient unauthClient = ManagedDiscoveryClient.fromConfig(unauthConnect)) {
                         Assert.assertEquals("unauth-sender.managed.test", unauthClient.resolvedIdentity());
                         LookupResult unauthRes = unauthClient.lookupFresh(5_000L);

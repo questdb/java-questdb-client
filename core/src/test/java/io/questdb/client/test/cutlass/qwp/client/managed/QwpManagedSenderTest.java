@@ -38,6 +38,9 @@ import io.questdb.client.cutlass.qwp.client.QwpSchemaMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryClient;
 import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryConfig;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryServer;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryServerRole;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoverySnapshot;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedBinding;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedCursor;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient;
@@ -45,6 +48,7 @@ import io.questdb.client.cutlass.qwp.client.managed.ManagedGrantRef;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedIncarnation;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedIntentRef;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedScope;
+import io.questdb.client.cutlass.qwp.client.managed.PrimaryProjection;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainer;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorWebSocketSendLoop;
@@ -168,7 +172,7 @@ public class QwpManagedSenderTest {
 
             final AtomicReference<ManagedDiscoveryClient.LookupResult> nextLookup =
                     new AtomicReference<ManagedDiscoveryClient.LookupResult>(
-                            ManagedDiscoveryClient.LookupResult.active(bindingA, c10)
+                            lookupActive(bindingA, c10)
                     );
             final StubDiscoveryClient discovery = new StubDiscoveryClient(nextLookup);
             final List<RecordingManagedClient> created = Collections.synchronizedList(new ArrayList<RecordingManagedClient>());
@@ -189,7 +193,7 @@ public class QwpManagedSenderTest {
                         client = new RecordingManagedClient(null, false, new Runnable() {
                             @Override
                             public void run() {
-                                discovery.emitProjection(c13, ManagedDiscoveryClient.WatchProjection.noActive("demoted"));
+                                discovery.emitProjection(c13, snapshotNoActive("demoted"));
                             }
                         });
                     } else {
@@ -221,7 +225,7 @@ public class QwpManagedSenderTest {
                     Assert.assertTrue("connectWalkManaged must reach upgrade()", inUpgrade.await(5, TimeUnit.SECONDS));
                     Assert.assertNotNull("the connect round must start a managed watch", discovery.watchListener.get());
                     Assert.assertEquals("the watch must last as long as the round", 0, discovery.watchCloseCalls.get());
-                    discovery.emitProjection(c11, ManagedDiscoveryClient.WatchProjection.noActive("failover"));
+                    discovery.emitProjection(c11, snapshotNoActive("failover"));
                     Assert.assertTrue("withdrawal must unblock in-flight upgrade promptly", call1Done.await(5, TimeUnit.SECONDS));
                 } finally {
                     t1.join(2_000L);
@@ -235,7 +239,7 @@ public class QwpManagedSenderTest {
                 Assert.assertTrue("aborted client must be closed", created.get(0).closed.get());
 
                 // 2. Post-upgrade withdrawal before clearCancelCallback() must throw CANCELLED and close client.
-                nextLookup.set(ManagedDiscoveryClient.LookupResult.active(bindingA, c12));
+                nextLookup.set(lookupActive(bindingA, c12));
                 CursorWebSocketSendLoop.ReconnectFactory factory = sender.newReconnectFactory();
                 try {
                     factory.reconnect();
@@ -248,12 +252,12 @@ public class QwpManagedSenderTest {
                 // 3. Clean reconnect returns client; a watch withdrawal that is delivered late, after the round
                 //    closed its watch, must NOT invoke closeTraffic() on the already-established client because
                 //    clearCancelCallback() ran before returning.
-                nextLookup.set(ManagedDiscoveryClient.LookupResult.active(bindingA, c14));
+                nextLookup.set(lookupActive(bindingA, c14));
                 WebSocketClient established = factory.reconnect();
                 try {
                     Assert.assertSame(created.get(2), established);
                     Assert.assertEquals(0, created.get(2).closeTrafficCalls.get());
-                    discovery.emitProjection(c15, ManagedDiscoveryClient.WatchProjection.noActive("later_demote"));
+                    discovery.emitProjection(c15, snapshotNoActive("later_demote"));
                     Assert.assertEquals("clearCancelCallback() must prevent late withdrawal from closing established client",
                             0, created.get(2).closeTrafficCalls.get());
                 } finally {
@@ -273,7 +277,7 @@ public class QwpManagedSenderTest {
     public void testManagedConnectWalkConfiguresTheClient() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final StubDiscoveryClient discovery = new StubDiscoveryClient(new AtomicReference<ManagedDiscoveryClient.LookupResult>(
-                    ManagedDiscoveryClient.LookupResult.active(bindingAt(NODE_A, 1L, "wss://127.0.0.1:9443"), cursorAt(10L))));
+                    lookupActive(bindingAt(NODE_A, 1L, "wss://127.0.0.1:9443"), cursorAt(10L))));
             final AtomicReference<String> credential = new AtomicReference<String>("Bearer token-1");
             final ArrayDeque<RecordingManagedClient> clients = new ArrayDeque<RecordingManagedClient>();
             final RecordingManagedClient rejecting = clientRejectingCredential(() -> credential.set("Bearer token-2"));
@@ -316,7 +320,7 @@ public class QwpManagedSenderTest {
 
             final AtomicReference<ManagedDiscoveryClient.LookupResult> nextLookup =
                     new AtomicReference<ManagedDiscoveryClient.LookupResult>(
-                            ManagedDiscoveryClient.LookupResult.active(bindingA, c10)
+                            lookupActive(bindingA, c10)
                     );
             final StubDiscoveryClient discovery = new StubDiscoveryClient(nextLookup);
             final List<RecordingManagedClient> created = Collections.synchronizedList(new ArrayList<RecordingManagedClient>());
@@ -346,7 +350,7 @@ public class QwpManagedSenderTest {
                 }
 
                 // 2. Reconnect MUST call lookupFresh() again (never cache bindingA) and fail over to bindingB.
-                nextLookup.set(ManagedDiscoveryClient.LookupResult.active(bindingB, c11));
+                nextLookup.set(lookupActive(bindingB, c11));
                 WebSocketClient second = factory.reconnect();
                 try {
                     Assert.assertEquals("reconnect must perform fresh discovery lookup", 2, discovery.lookupCalls.get());
@@ -399,7 +403,7 @@ public class QwpManagedSenderTest {
                 assertEvents(events, failure, "ALL_ENDPOINTS_UNREACHABLE null:-1 round=1");
 
                 final CursorWebSocketSendLoop.ReconnectFactory factory = sender.newReconnectFactory();
-                nextLookup.set(ManagedDiscoveryClient.LookupResult.noActive("bootstrap", cursorAt(10L)));
+                nextLookup.set(lookupNoActive("bootstrap", cursorAt(10L)));
                 assertEvents(events, failRound(factory), "ALL_ENDPOINTS_UNREACHABLE null:-1 round=2");
 
                 nextLookup.set(ManagedDiscoveryClient.LookupResult.refused("not_authorized"));
@@ -407,7 +411,7 @@ public class QwpManagedSenderTest {
 
                 // From here on the lookup succeeds, so a failed round names the primary.
                 final ManagedBinding primaryA = bindingAt(NODE_A, 1L, "wss://" + a);
-                nextLookup.set(ManagedDiscoveryClient.LookupResult.active(primaryA, cursorAt(11L)));
+                nextLookup.set(lookupActive(primaryA, cursorAt(11L)));
                 clients.add(clientFailingUpgrade(new HttpClientException("connection reset")));
                 assertEvents(events, failRound(factory),
                         "ENDPOINT_ATTEMPT_FAILED " + a + " attempt=1 round=4",
@@ -432,13 +436,13 @@ public class QwpManagedSenderTest {
                         "ALL_ENDPOINTS_UNREACHABLE " + a + " round=7");
 
                 clients.add(new RecordingManagedClient(null, false, () -> discovery.emitProjection(
-                        cursorAt(12L), ManagedDiscoveryClient.WatchProjection.noActive("failover"))));
+                        cursorAt(12L), snapshotNoActive("failover"))));
                 assertEvents(events, failRound(factory),
                         "ENDPOINT_ATTEMPT_FAILED " + a + " attempt=5 round=8",
                         "ALL_ENDPOINTS_UNREACHABLE " + a + " round=8");
 
                 // A rejected credential is reported by AUTH_FAILED alone.
-                nextLookup.set(ManagedDiscoveryClient.LookupResult.active(primaryA, cursorAt(13L)));
+                nextLookup.set(lookupActive(primaryA, cursorAt(13L)));
                 clients.add(clientRejectingCredential(null));
                 assertEvents(events, failRound(factory), "AUTH_FAILED " + a + " attempt=6 round=9");
 
@@ -457,7 +461,7 @@ public class QwpManagedSenderTest {
                 discovery.onLookup = null;
                 sender.setClosedForTesting(false);
 
-                nextLookup.set(ManagedDiscoveryClient.LookupResult.active(primaryA, cursorAt(13L)));
+                nextLookup.set(lookupActive(primaryA, cursorAt(13L)));
                 connectRound(factory, clients);
                 assertEvents(events, null, "CONNECTED " + a + " attempt=8 round=12");
 
@@ -467,26 +471,26 @@ public class QwpManagedSenderTest {
                 assertEvents(events, failure, "ALL_ENDPOINTS_UNREACHABLE null:-1 round=13");
 
                 // The endpoint decides between RECONNECTED and FAILED_OVER, not the grant owner or the path.
-                nextLookup.set(ManagedDiscoveryClient.LookupResult.active(
+                nextLookup.set(lookupActive(
                         bindingAt(NODE_B, 2L, "wss://" + a), cursorAt(14L)));
                 connectRound(factory, clients);
                 assertEvents(events, null, "RECONNECTED " + a + " attempt=9 round=14");
 
-                nextLookup.set(ManagedDiscoveryClient.LookupResult.active(
+                nextLookup.set(lookupActive(
                         bindingAt(NODE_B, 2L, "wss://" + a + "/other"), cursorAt(15L)));
                 connectRound(factory, clients);
                 assertEvents(events, null,
                         "DISCONNECTED " + a + " round=14",
                         "RECONNECTED " + a + " attempt=10 round=15");
 
-                nextLookup.set(ManagedDiscoveryClient.LookupResult.active(
+                nextLookup.set(lookupActive(
                         bindingAt(NODE_B, 2L, "wss://" + b), cursorAt(16L)));
                 connectRound(factory, clients);
                 assertEvents(events, null,
                         "DISCONNECTED " + a + " round=15",
                         "FAILED_OVER " + b + " previous=" + a + " attempt=11 round=16");
 
-                nextLookup.set(ManagedDiscoveryClient.LookupResult.active(
+                nextLookup.set(lookupActive(
                         bindingAt(NODE_B, 2L, "wss://" + c), cursorAt(17L)));
                 connectRound(factory, clients);
                 assertEvents(events, null,
@@ -550,7 +554,7 @@ public class QwpManagedSenderTest {
 
                 // The refreshed credential is accepted: the rejection was no failure at all.
                 final CursorWebSocketSendLoop.ReconnectFactory factory = sender.newReconnectFactory();
-                nextLookup.set(ManagedDiscoveryClient.LookupResult.active(
+                nextLookup.set(lookupActive(
                         bindingAt(NODE_A, 1L, "wss://" + a), cursorAt(10L)));
                 clients.add(clientRejectingCredential(() -> credential.set("Bearer token-2")));
                 connectRound(factory, clients);
@@ -560,7 +564,7 @@ public class QwpManagedSenderTest {
                 clients.add(clientRejectingCredential(() -> onCredentialPull.set(() -> {
                     credential.set("Bearer token-3");
                     discovery.emitProjection(
-                            cursorAt(11L), ManagedDiscoveryClient.WatchProjection.noActive("failover"));
+                            cursorAt(11L), snapshotNoActive("failover"));
                 })));
                 failure = failRound(factory);
                 Assert.assertTrue("expected a cancelled round, got " + failure,
@@ -571,7 +575,7 @@ public class QwpManagedSenderTest {
                 assertEvents(events, failure, "ALL_ENDPOINTS_UNREACHABLE " + a + " round=3");
 
                 // The provider has no other credential, so the rejection stands.
-                nextLookup.set(ManagedDiscoveryClient.LookupResult.active(
+                nextLookup.set(lookupActive(
                         bindingAt(NODE_A, 1L, "wss://" + a), cursorAt(12L)));
                 clients.add(clientRejectingCredential(null));
                 assertEvents(events, failRound(factory), "AUTH_FAILED " + a + " attempt=3 round=4");
@@ -587,7 +591,7 @@ public class QwpManagedSenderTest {
     public void testManagedRoundConnectsWithoutAWatchThatFails() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final StubDiscoveryClient discovery = new StubDiscoveryClient(new AtomicReference<ManagedDiscoveryClient.LookupResult>(
-                    ManagedDiscoveryClient.LookupResult.active(bindingAt(NODE_A, 1L, "wss://127.0.0.1:9443"), cursorAt(10L))));
+                    lookupActive(bindingAt(NODE_A, 1L, "wss://127.0.0.1:9443"), cursorAt(10L))));
             final ArrayDeque<RecordingManagedClient> clients = new ArrayDeque<RecordingManagedClient>();
             final List<RecordingManagedClient> created = new ArrayList<RecordingManagedClient>();
             try (QwpWebSocketSender sender = QwpWebSocketSender.createManagedForTesting(discovery, 5_000L)) {
@@ -660,7 +664,7 @@ public class QwpManagedSenderTest {
                     assertCalls(discovery, watch, "lookup", "watch closed");
 
                     // The connect succeeds.
-                    nextLookup.set(ManagedDiscoveryClient.LookupResult.active(bindingAt(NODE_A, 1L, "wss://127.0.0.1:9443"), cursorAt(index++)));
+                    nextLookup.set(lookupActive(bindingAt(NODE_A, 1L, "wss://127.0.0.1:9443"), cursorAt(index++)));
                     clients.add(new RecordingManagedClient(null, false, onUpgrade));
                     factory.reconnect();
                     assertCalls(discovery, watch, "lookup", "upgrade", "watch closed");
@@ -691,7 +695,7 @@ public class QwpManagedSenderTest {
                     final Thread coordinator = new Thread(() -> {
                         try {
                             if (inUpgrade.await(10, TimeUnit.SECONDS)) {
-                                discovery.emitProjection(withdrawal, ManagedDiscoveryClient.WatchProjection.noActive("failover"));
+                                discovery.emitProjection(withdrawal, snapshotNoActive("failover"));
                             }
                         } catch (InterruptedException ignored) {
                             // the round then fails with another reason
@@ -783,9 +787,9 @@ public class QwpManagedSenderTest {
                     ca, "primary", new String[]{"primary.managed.test"}, null, new String[]{"127.0.0.1"});
             String identity = "sender.managed.test";
             CertAndKey clientCert = ManagedTestPki.issueLeaf(ca, "sender", new String[]{identity}, null, null);
-            String tls = ";tls_roots=" + ca.writeCert(dir, "ca.pem")
-                    + ";tls_cert=" + clientCert.writeCert(dir, "client.pem")
-                    + ";tls_key=" + clientCert.writeKey(dir, "client.key") + ';';
+            String tls = ";discovery_tls_roots=" + ca.writeCert(dir, "ca.pem")
+                    + ";discovery_tls_cert=" + clientCert.writeCert(dir, "client.pem")
+                    + ";discovery_tls_key=" + clientCert.writeKey(dir, "client.key") + ';';
 
             try (TestC5DiscoveryServer coordinator = new TestC5DiscoveryServer(coordCert, ca, AUTH_ID, identity);
                  TestManagedQwpServer primaryA = new TestManagedQwpServer(primaryCert, "t");
@@ -797,8 +801,8 @@ public class QwpManagedSenderTest {
 
                 final BlockingQueue<SenderConnectionEvent> events = new LinkedBlockingQueue<SenderConnectionEvent>();
                 final AtomicInteger failedRounds = new AtomicInteger();
-                String config = "wss::addr=127.0.0.1:" + coordinator.getPort()
-                        + ";cluster=prod;authority=" + AUTH_ID + tls;
+                String config = "wss::discovery=127.0.0.1:" + coordinator.getPort()
+                        + ";discovery_cluster=prod;discovery_authority=" + AUTH_ID + tls;
                 try (Sender sender = Sender.builder(config)
                         .initialConnectMode(Sender.InitialConnectMode.SYNC)
                         .reconnectInitialBackoffMillis(10)
@@ -858,15 +862,15 @@ public class QwpManagedSenderTest {
                     ca, "primary", new String[]{"primary.managed.test"}, null, new String[]{"127.0.0.1"});
             String identity = "sender.managed.test";
             CertAndKey clientCert = ManagedTestPki.issueLeaf(ca, "sender", new String[]{identity}, null, null);
-            String tls = ";tls_roots=" + ca.writeCert(dir, "ca.pem")
-                    + ";tls_cert=" + clientCert.writeCert(dir, "client.pem")
-                    + ";tls_key=" + clientCert.writeKey(dir, "client.key") + ';';
+            String tls = ";discovery_tls_roots=" + ca.writeCert(dir, "ca.pem")
+                    + ";discovery_tls_cert=" + clientCert.writeCert(dir, "client.pem")
+                    + ";discovery_tls_key=" + clientCert.writeKey(dir, "client.key") + ';';
 
             try (TestC5DiscoveryServer coordinator = new TestC5DiscoveryServer(coordCert, ca, AUTH_ID, identity);
                  TestManagedQwpServer primary = new TestManagedQwpServer(primaryCert, "t")) {
                 final String endpoint = "127.0.0.1:" + primary.getPort();
-                String config = "wss::addr=127.0.0.1:" + coordinator.getPort()
-                        + ";cluster=prod;authority=" + AUTH_ID + tls;
+                String config = "wss::discovery=127.0.0.1:" + coordinator.getPort()
+                        + ";discovery_cluster=prod;discovery_authority=" + AUTH_ID + tls;
                 publishPrimary(coordinator, primary, bindingAt(NODE_A, 1L, "wss://" + endpoint), 10L);
 
                 // The primary accepts the upgrade but does not support schema lookups.
@@ -987,9 +991,9 @@ public class QwpManagedSenderTest {
                     discovery.watchListener.get().onResnapshotRequired("stream_closed");
                 }));
                 // A projection that contradicts an earlier one is still worth a warning.
-                discovery.emitProjection(cursorAt(11L), ManagedDiscoveryClient.WatchProjection.noActive("failover"));
+                discovery.emitProjection(cursorAt(11L), snapshotNoActive("failover"));
                 Assert.assertEquals(1, TestUtils.captureWarnings(QwpWebSocketSender.class, () -> discovery.emitProjection(
-                        cursorAt(11L), ManagedDiscoveryClient.WatchProjection.noActive("other"))).size());
+                        cursorAt(11L), snapshotNoActive("other"))).size());
             }
         });
     }
@@ -1025,7 +1029,7 @@ public class QwpManagedSenderTest {
         TestUtils.assertMemoryLeak(() -> {
             try (ServerSocket silent = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
                 final StubDiscoveryClient discovery = new StubDiscoveryClient(new AtomicReference<ManagedDiscoveryClient.LookupResult>(
-                        ManagedDiscoveryClient.LookupResult.active(
+                        lookupActive(
                                 bindingAt(NODE_A, 1L, "wss://127.0.0.1:" + silent.getLocalPort()), cursorAt(10L))));
                 try (QwpWebSocketSender managed = QwpWebSocketSender.createManagedForTesting(discovery, 5_000L);
                      QwpWebSocketSender fixed = QwpWebSocketSender.createForTesting("127.0.0.1", silent.getLocalPort())) {
@@ -1106,11 +1110,11 @@ public class QwpManagedSenderTest {
             try (ServerSocket silent = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
                 for (ConnectStepNetworkFacade.Step step : ConnectStepNetworkFacade.UNCONNECTED_STEPS) {
                     final StubDiscoveryClient discovery = new StubDiscoveryClient(new AtomicReference<ManagedDiscoveryClient.LookupResult>(
-                            ManagedDiscoveryClient.LookupResult.active(
+                            lookupActive(
                                     bindingAt(NODE_A, 1L, "wss://127.0.0.1:" + silent.getLocalPort()), cursorAt(10L))));
                     final ConnectStepNetworkFacade nf = new ConnectStepNetworkFacade(step);
                     nf.hook = () -> discovery.emitProjection(
-                            cursorAt(11L), ManagedDiscoveryClient.WatchProjection.noActive("failover"));
+                            cursorAt(11L), snapshotNoActive("failover"));
                     try (QwpWebSocketSender sender = QwpWebSocketSender.createManagedForTesting(discovery, 5_000L)) {
                         sender.setClientFactoryOverride(() -> WebSocketClientFactory.newPlainTextInstance(nf.newConfiguration()));
                         Throwable failure = failRound(sender.newReconnectFactory());
@@ -1302,6 +1306,31 @@ public class QwpManagedSenderTest {
         throw new AssertionError("the connect round must fail");
     }
 
+    private static ManagedDiscoveryClient.LookupResult lookupActive(ManagedBinding binding, ManagedCursor cursor) {
+        DiscoveryServer primaryServer = new DiscoveryServer(
+                binding.grant().owner().nodeId(),
+                binding.grant().owner().generation(),
+                binding.endpointRevision(),
+                DiscoveryServerRole.PRIMARY,
+                binding.qwpOrigin(),
+                binding.tlsIdentity(),
+                null,
+                true
+        );
+        return ManagedDiscoveryClient.LookupResult.ok(
+                new DiscoverySnapshot(PrimaryProjection.active(binding), Collections.singletonList(primaryServer)),
+                cursor
+        );
+    }
+
+    private static ManagedDiscoveryClient.LookupResult lookupNoActive(String reason, ManagedCursor cursor) {
+        return ManagedDiscoveryClient.LookupResult.ok(snapshotNoActive(reason), cursor);
+    }
+
+    private static DiscoverySnapshot snapshotNoActive(String reason) {
+        return new DiscoverySnapshot(PrimaryProjection.noActive(reason), Collections.<DiscoveryServer>emptyList());
+    }
+
     private static void publishPrimary(
             TestC5DiscoveryServer coordinator,
             TestManagedQwpServer primary,
@@ -1310,7 +1339,7 @@ public class QwpManagedSenderTest {
     ) {
         primary.setExpectedBinding(binding.base64UrlBinding());
         ManagedCursor cursor = cursorAt(index);
-        coordinator.setState(cursor, ManagedDiscoveryClient.LookupResult.active(binding, cursor));
+        coordinator.setState(cursor, lookupActive(binding, cursor));
     }
 
     private static SenderConnectionEvent takeEvent(BlockingQueue<SenderConnectionEvent> events) throws Exception {
@@ -1507,10 +1536,10 @@ public class QwpManagedSenderTest {
             };
         }
 
-        private void emitProjection(ManagedCursor cursor, WatchProjection projection) {
+        private void emitProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
             WatchListener l = watchListener.get();
             if (l != null) {
-                l.onProjection(cursor, projection);
+                l.onProjection(cursor, snapshot);
             }
         }
     }

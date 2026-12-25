@@ -38,6 +38,9 @@ import io.questdb.client.cutlass.qwp.client.QwpManagedHandshakeRefusedException;
 import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryClient;
 import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryConfig;
 import io.questdb.client.cutlass.qwp.client.managed.CoordinatorWatchStateMachine;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryServer;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryServerRole;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoverySnapshot;
 import io.questdb.client.cutlass.qwp.client.managed.LeafCertificateIdentity;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedBinding;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedConnectFencer;
@@ -48,6 +51,7 @@ import io.questdb.client.cutlass.qwp.client.managed.ManagedIncarnation;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedIntentRef;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedProtocolException;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedScope;
+import io.questdb.client.cutlass.qwp.client.managed.PrimaryProjection;
 import io.questdb.client.cutlass.qwp.client.managed.StrictMc1Json;
 import io.questdb.client.test.cutlass.qwp.client.managed.ManagedTestPki.CertAndKey;
 import io.questdb.client.test.tools.TestUtils;
@@ -414,7 +418,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 );
                 client1.watch(null, new ManagedDiscoveryClient.WatchListener() {
                     @Override
-                    public void onProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
+                    public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
                     }
 
                     @Override
@@ -548,10 +552,10 @@ public class CoordinatorDiscoveryClientMtlsTest {
 
                 ManagedDiscoveryClient.WatchHandle w1 = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
                     @Override
-                    public void onProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
+                    public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
                         bothAttached.countDown();
-                        if (projection.kind() == ManagedDiscoveryClient.WatchProjection.Kind.ACTIVE
-                                && NODE_B.equals(projection.binding().grant().owner().nodeId())) {
+                        if (snapshot.primary().kind() == PrimaryProjection.Kind.ACTIVE
+                                && NODE_B.equals(snapshot.primary().binding().grant().owner().nodeId())) {
                             watch1SawB.countDown();
                         }
                     }
@@ -566,10 +570,10 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 });
                 ManagedDiscoveryClient.WatchHandle w2 = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
                     @Override
-                    public void onProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
+                    public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
                         bothAttached.countDown();
-                        if (projection.kind() == ManagedDiscoveryClient.WatchProjection.Kind.ACTIVE
-                                && NODE_B.equals(projection.binding().grant().owner().nodeId())) {
+                        if (snapshot.primary().kind() == PrimaryProjection.Kind.ACTIVE
+                                && NODE_B.equals(snapshot.primary().binding().grant().owner().nodeId())) {
                             watch2SawB.countDown();
                         }
                     }
@@ -596,7 +600,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
                                     int ok = 0;
                                     for (int i = 0; i < 6; i++) {
                                         ManagedDiscoveryClient.LookupResult r = client.lookupFresh(5_000L);
-                                        if (r.outcome() == ManagedDiscoveryClient.LookupResult.Outcome.ACTIVE) {
+                                        if (r.isActive()) {
                                             ok++;
                                         }
                                     }
@@ -622,7 +626,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
                         Assert.assertTrue("watch 1 should receive B", watch1SawB.await(5, TimeUnit.SECONDS));
                         Assert.assertTrue("watch 2 should receive B", watch2SawB.await(5, TimeUnit.SECONDS));
                         ManagedDiscoveryClient.LookupResult latest = client.lookupFresh(5_000L);
-                        Assert.assertEquals(ManagedDiscoveryClient.LookupResult.Outcome.ACTIVE, latest.outcome());
+                        Assert.assertTrue(latest.isActive());
                         Assert.assertEquals(NODE_B, latest.binding().grant().owner().nodeId());
                     } finally {
                         pool.shutdownNow();
@@ -683,21 +687,25 @@ public class CoordinatorDiscoveryClientMtlsTest {
 
     @Test
     public void testDecodesMessagesAsTheCoordinatorSendsThem() throws Exception {
-        // Copied from the coordinator's docs/fixtures/managed-control/examples.json (the "value" of each record,
-        // which is the wire message), so that the client's own encoder cannot hide a difference.
+        // Matches T1-C5 TopologyLookupRequestPayload / TopologyWatchSubscribePayload /
+        // TopologyDiscoveryLookupReply / TopologyWatchSnapshotFrame / WatchFrame<DiscoveryTopology>.
         final String requestId = "55555555-5555-4555-8555-555555555555";
-        final String active = "{\"format\":\"mc/1\",\"request_id\":\"55555555-5555-4555-8555-555555555555\",\"outcome\":\"active\","
+        final String active = "{\"format\":\"mc/1\",\"request_id\":\"55555555-5555-4555-8555-555555555555\",\"outcome\":\"ok\","
                 + "\"cursor\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"term\":\"1\",\"leader_id\":\"1\",\"index\":\"20\"},"
+                + "\"projection\":{\"primary\":{\"outcome\":\"active\","
                 + "\"binding\":{\"scope\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"cluster\":\"review-only\",\"storage_namespace\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},"
                 + "\"database_id\":\"44444444-4444-4444-8444-444444444444\","
                 + "\"active_intent\":{\"operation_id\":\"initialize-1\",\"intent_digest\":\"ca78ca3562ad8fc91572a6fe6a7b1718591edf8293d8e0b39a682f80a32db06d\"},"
                 + "\"epoch\":\"1\",\"grant\":{\"operation_id\":\"initialize-1\",\"order\":\"1\",\"owner\":{\"node_id\":\"22222222-2222-4222-8222-222222222222\",\"generation\":\"1\"}},"
-                + "\"endpoint_revision\":\"2\",\"qwp_origin\":\"https://node-a.example:9000\",\"tls_identity\":\"node-a.example\"},\"reason\":\"none\"}";
-        final String noActive = "{\"format\":\"mc/1\",\"request_id\":\"55555555-5555-4555-8555-555555555555\",\"outcome\":\"no_active\","
+                + "\"endpoint_revision\":\"2\",\"qwp_origin\":\"https://node-a.example:9000\",\"tls_identity\":\"node-a.example\"}},"
+                + "\"servers\":[{\"endpoint_revision\":\"2\",\"generation\":\"1\",\"node_id\":\"22222222-2222-4222-8222-222222222222\","
+                + "\"qwp_origin\":\"https://node-a.example:9000\",\"read_ready\":true,\"role\":\"primary\",\"tls_identity\":\"node-a.example\",\"zone\":null}]},"
+                + "\"reason\":\"none\"}";
+        final String noActive = "{\"format\":\"mc/1\",\"request_id\":\"55555555-5555-4555-8555-555555555555\",\"outcome\":\"ok\","
                 + "\"cursor\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"term\":\"1\",\"leader_id\":\"1\",\"index\":\"20\"},"
-                + "\"binding\":null,\"reason\":\"boot_pending\"}";
-        final String unavailable = "{\"format\":\"mc/1\",\"request_id\":\"55555555-5555-4555-8555-555555555555\",\"outcome\":\"unavailable\",\"cursor\":null,\"binding\":null,\"reason\":\"authority_unavailable\"}";
-        final String refused = "{\"format\":\"mc/1\",\"request_id\":\"55555555-5555-4555-8555-555555555555\",\"outcome\":\"refused\",\"cursor\":null,\"binding\":null,\"reason\":\"binding_unverified\"}";
+                + "\"projection\":{\"primary\":{\"outcome\":\"no_active\",\"reason\":\"boot_pending\"},\"servers\":[]},\"reason\":\"none\"}";
+        final String unavailable = "{\"format\":\"mc/1\",\"request_id\":\"55555555-5555-4555-8555-555555555555\",\"outcome\":\"unavailable\",\"cursor\":null,\"projection\":null,\"reason\":\"authority_unavailable\"}";
+        final String refused = "{\"format\":\"mc/1\",\"request_id\":\"55555555-5555-4555-8555-555555555555\",\"outcome\":\"refused\",\"cursor\":null,\"projection\":null,\"reason\":\"binding_unverified\"}";
         final String error = "{\"format\":\"mc/1\",\"request_id\":\"55555555-5555-4555-8555-555555555555\",\"error\":{\"code\":\"authority_unavailable\",\"operation_id\":null,\"retry_after_ms\":1000}}";
 
         final AtomicReference<String> reply = new AtomicReference<String>();
@@ -723,11 +731,12 @@ public class CoordinatorDiscoveryClientMtlsTest {
             reply.set(active);
             ManagedDiscoveryClient.LookupResult res = client.lookupFresh(5_000L);
             Assert.assertTrue("got " + res, res.isActive());
-            // The fixture's lookup-request with its keys sorted.
+            // T1-C5 TopologyLookupRequestPayload with sorted keys.
             Assert.assertEquals(
-                    "{\"format\":\"mc/1\",\"payload\":{\"database_id\":\"44444444-4444-4444-8444-444444444444\","
-                            + "\"scope\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"cluster\":\"review-only\","
-                            + "\"storage_namespace\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}},"
+                    "{\"format\":\"mc/1\",\"payload\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\","
+                            + "\"cluster\":\"review-only\","
+                            + "\"database_id\":\"44444444-4444-4444-8444-444444444444\","
+                            + "\"storage_namespace\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},"
                             + "\"request_id\":\"55555555-5555-4555-8555-555555555555\"}",
                     request.get()
             );
@@ -772,30 +781,32 @@ public class CoordinatorDiscoveryClientMtlsTest {
             Assert.assertEquals("binding_unverified", res.reason());
         }
 
-        // The fixtures hold no snapshot frame; this one follows DiscoveryWatchSnapshotFrame in managed-ingress/src/dto.rs.
+        // T1-C5 TopologyWatchSnapshotFrame + WatchFrame<DiscoveryTopology>.
         final String snapshot = "{\"format\":\"mc/1\",\"request_id\":\"55555555-5555-4555-8555-555555555555\",\"kind\":\"snapshot\","
                 + "\"cursor\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"term\":\"1\",\"leader_id\":\"1\",\"index\":\"19\"},"
-                + "\"projection\":{\"outcome\":\"no_active\",\"reason\":\"boot_pending\"}}";
+                + "\"projection\":{\"primary\":{\"outcome\":\"no_active\",\"reason\":\"boot_pending\"},\"servers\":[]}}";
         final String[] stream = {
                 // watch-active
                 "{\"kind\":\"event\",\"stream_id\":\"66666666-6666-4666-8666-666666666666\","
                         + "\"previous_cursor\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"term\":\"1\",\"leader_id\":\"1\",\"index\":\"19\"},"
                         + "\"cursor\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"term\":\"1\",\"leader_id\":\"1\",\"index\":\"20\"},"
-                        + "\"payload\":{\"outcome\":\"active\",\"binding\":{\"scope\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"cluster\":\"review-only\",\"storage_namespace\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},"
+                        + "\"payload\":{\"primary\":{\"outcome\":\"active\",\"binding\":{\"scope\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"cluster\":\"review-only\",\"storage_namespace\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},"
                         + "\"database_id\":\"44444444-4444-4444-8444-444444444444\","
                         + "\"active_intent\":{\"operation_id\":\"initialize-1\",\"intent_digest\":\"ca78ca3562ad8fc91572a6fe6a7b1718591edf8293d8e0b39a682f80a32db06d\"},"
                         + "\"epoch\":\"1\",\"grant\":{\"operation_id\":\"initialize-1\",\"order\":\"1\",\"owner\":{\"node_id\":\"22222222-2222-4222-8222-222222222222\",\"generation\":\"1\"}},"
-                        + "\"endpoint_revision\":\"2\",\"qwp_origin\":\"wss://node-a.example:9000/write/v4\",\"tls_identity\":\"node-a.example\"}}}",
+                        + "\"endpoint_revision\":\"2\",\"qwp_origin\":\"wss://node-a.example:9000/write/v4\",\"tls_identity\":\"node-a.example\"}},"
+                        + "\"servers\":[{\"endpoint_revision\":\"2\",\"generation\":\"1\",\"node_id\":\"22222222-2222-4222-8222-222222222222\","
+                        + "\"qwp_origin\":\"wss://node-a.example:9000/write/v4\",\"read_ready\":true,\"role\":\"primary\",\"tls_identity\":\"node-a.example\",\"zone\":null}]}}",
                 // watch-withdrawal
                 "{\"kind\":\"event\",\"stream_id\":\"66666666-6666-4666-8666-666666666666\","
                         + "\"previous_cursor\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"term\":\"1\",\"leader_id\":\"1\",\"index\":\"20\"},"
                         + "\"cursor\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"term\":\"1\",\"leader_id\":\"1\",\"index\":\"22\"},"
-                        + "\"payload\":{\"outcome\":\"no_active\",\"reason\":\"stale_incarnation\"}}",
+                        + "\"payload\":{\"primary\":{\"outcome\":\"no_active\",\"reason\":\"stale_incarnation\"},\"servers\":[]}}",
                 // watch-binding-refused
                 "{\"kind\":\"event\",\"stream_id\":\"66666666-6666-4666-8666-666666666666\","
                         + "\"previous_cursor\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"term\":\"1\",\"leader_id\":\"1\",\"index\":\"22\"},"
                         + "\"cursor\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"term\":\"1\",\"leader_id\":\"1\",\"index\":\"23\"},"
-                        + "\"payload\":{\"outcome\":\"binding_refused\",\"reason\":\"binding_unverified\"}}",
+                        + "\"payload\":{\"primary\":{\"outcome\":\"binding_refused\",\"reason\":\"binding_unverified\"},\"servers\":[]}}",
                 // WatchFrame::ResnapshotRequired in managed-types/src/control.rs
                 "{\"kind\":\"resnapshot_required\",\"reason\":\"authority_unavailable\"}"
         };
@@ -833,11 +844,12 @@ public class CoordinatorDiscoveryClientMtlsTest {
                     Assert.assertEquals(expected[i], listener.events.poll(10, TimeUnit.SECONDS));
                 }
             }
-            // WatchSubscribePayload in managed-ingress/src/dto.rs: a lookup plus resume_after.
+            // T1-C5 TopologyWatchSubscribePayload: flat 5-key payload.
             Assert.assertEquals(
-                    "{\"format\":\"mc/1\",\"payload\":{\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"resume_after\":null,"
-                            + "\"scope\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\",\"cluster\":\"review-only\","
-                            + "\"storage_namespace\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}},"
+                    "{\"format\":\"mc/1\",\"payload\":{\"authority_id\":\"11111111-1111-4111-8111-111111111111\","
+                            + "\"cluster\":\"review-only\","
+                            + "\"database_id\":\"44444444-4444-4444-8444-444444444444\",\"resume_after\":null,"
+                            + "\"storage_namespace\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},"
                             + "\"request_id\":\"55555555-5555-4555-8555-555555555555\"}",
                     request.get()
             );
@@ -1306,8 +1318,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
                         singleEndpointConfig(server.port(), matchingSans[i], 5_000L)
                 )) {
                     ManagedDiscoveryClient.LookupResult res = client.lookupFresh(5_000L);
-                    Assert.assertEquals("SAN " + matchingSans[i] + " must match server cert",
-                            ManagedDiscoveryClient.LookupResult.Outcome.ACTIVE, res.outcome());
+                    Assert.assertTrue("SAN " + matchingSans[i] + " must match server cert", res.isActive());
                     Assert.assertEquals(bindingA, res.binding());
                 }
             }
@@ -1479,7 +1490,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
             QwpManagedDiscoveryUnavailableException e = assertLookupFails(
                     CoordinatorDiscoveryConfig.builder(SCOPE, alienContext).addEndpoint("wss://" + address + "/v1/discovery").build(),
                     failed, "authority_unavailable",
-                    FAILED + "coordinator " + address + " rejected the client certificate: <jdk>" + NO_FALLBACK,
+                    FAILED + "coordinator " + address + " rejected the TLS connection (coordinator may require discovery.auth=mtls): <jdk>" + NO_FALLBACK,
                     "ConnectFailedException <- SSLHandshakeException");
             Assert.assertTrue(e.getMessage(), e.getMessage().contains("Received fatal alert"));
             server.join(10_000L);
@@ -1727,7 +1738,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
             CoordinatorDiscoveryConfig cfg = singleEndpointConfig(server.port(), "coord-1.internal", 5_000L);
             try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(cfg)) {
                 ManagedDiscoveryClient.LookupResult first = client.lookupFresh(5_000L);
-                Assert.assertEquals(ManagedDiscoveryClient.LookupResult.Outcome.ACTIVE, first.outcome());
+                Assert.assertTrue(first.isActive());
                 Assert.assertEquals(bindingA, first.binding());
                 Assert.assertEquals(cursor(1L, 5L), first.cursor());
                 Assert.assertNotNull("mTLS client certificate must have been presented", capturedClientDn.get());
@@ -1738,7 +1749,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 // Switch to no_active -> fresh lookup MUST observe no_active (no cached fallback).
                 serveActive.set(false);
                 ManagedDiscoveryClient.LookupResult second = client.lookupFresh(5_000L);
-                Assert.assertEquals(ManagedDiscoveryClient.LookupResult.Outcome.NO_ACTIVE, second.outcome());
+                Assert.assertTrue(second.isNoActive());
                 Assert.assertNull(second.binding());
                 Assert.assertEquals("failover_in_progress", second.reason());
                 Assert.assertEquals(cursor(1L, 6L), second.cursor());
@@ -1778,8 +1789,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
                     .build();
             try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(cfg)) {
                 ManagedDiscoveryClient.LookupResult res = client.lookupFresh(5_000L);
-                Assert.assertEquals("429 on coordinator 0 must fail over to healthy coordinator 1",
-                        ManagedDiscoveryClient.LookupResult.Outcome.ACTIVE, res.outcome());
+                Assert.assertTrue("429 on coordinator 0 must fail over to healthy coordinator 1", res.isActive());
                 Assert.assertEquals(bindingB, res.binding());
             }
         }
@@ -1818,8 +1828,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
                         .build();
                 try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(cfg)) {
                     ManagedDiscoveryClient.LookupResult res = client.lookupFresh(5_000L);
-                    Assert.assertEquals("WireErrorReply " + code + " must fail over to healthy peer",
-                            ManagedDiscoveryClient.LookupResult.Outcome.ACTIVE, res.outcome());
+                    Assert.assertTrue("WireErrorReply " + code + " must fail over to healthy peer", res.isActive());
                     Assert.assertEquals(bindingB, res.binding());
                 }
             }
@@ -1900,8 +1909,8 @@ public class CoordinatorDiscoveryClientMtlsTest {
 
                     // Shared client must remain usable after single-thread abort.
                     ManagedDiscoveryClient.LookupResult followUp = client.lookupFresh(5_000L);
-                    Assert.assertEquals("shared client must serve follow-up lookup after abortInFlightLookup",
-                            ManagedDiscoveryClient.LookupResult.Outcome.ACTIVE, followUp.outcome());
+                    Assert.assertTrue("shared client must serve follow-up lookup after abortInFlightLookup",
+                            followUp.isActive());
                     Assert.assertEquals(bindingB, followUp.binding());
                 } finally {
                     release.countDown();
@@ -1980,7 +1989,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
                     .build();
             try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(cfg)) {
                 ManagedDiscoveryClient.LookupResult result = client.lookupFresh(5_000L);
-                Assert.assertEquals(ManagedDiscoveryClient.LookupResult.Outcome.ACTIVE, result.outcome());
+                Assert.assertTrue(result.isActive());
                 Assert.assertEquals(bindingB, result.binding());
             }
         }
@@ -2005,7 +2014,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
             }
         })) {
             try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(singleEndpointConfig(server.port(), "coord-1.internal", 5_000L))) {
-                Assert.assertEquals(ManagedDiscoveryClient.LookupResult.Outcome.ACTIVE, client.lookupFresh(5_000L).outcome());
+                Assert.assertTrue(client.lookupFresh(5_000L).isActive());
 
                 quorumUp.set(false);
                 ManagedDiscoveryClient.LookupResult unavailable = client.lookupFresh(5_000L);
@@ -2739,7 +2748,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
         }
         CoordinatorWatchStateMachine sm = new CoordinatorWatchStateMachine(SCOPE, null, 5_000L);
         try {
-            sm.onSnapshot(nullDbCursor, ManagedDiscoveryClient.WatchProjection.active(bindingA), System.nanoTime());
+            sm.onSnapshot(nullDbCursor, snapshotActive(bindingA), System.nanoTime());
             Assert.fail("ACTIVE watch snapshot with null cursor.database_id must throw DATABASE_MISMATCH");
         } catch (ManagedProtocolException e) {
             Assert.assertEquals(ManagedProtocolException.Kind.DATABASE_MISMATCH, e.getKind());
@@ -2749,16 +2758,16 @@ public class CoordinatorDiscoveryClientMtlsTest {
         //    MUST throw CONFLICTING_HISTORY rather than silently overwriting the committed view.
         CoordinatorWatchStateMachine smDup = new CoordinatorWatchStateMachine(SCOPE, DATABASE_ID, 5_000L);
         ManagedCursor c60 = cursor(1L, 60L);
-        smDup.onSnapshot(c60, ManagedDiscoveryClient.WatchProjection.active(bindingA), System.nanoTime());
+        smDup.onSnapshot(c60, snapshotActive(bindingA), System.nanoTime());
         smDup.onResnapshotRequired();
         try {
-            smDup.onSnapshot(c60, ManagedDiscoveryClient.WatchProjection.noActive("forked"), System.nanoTime());
+            smDup.onSnapshot(c60, snapshotNoActive("forked"), System.nanoTime());
             Assert.fail("conflicting duplicate-cursor resnapshot must throw CONFLICTING_HISTORY");
         } catch (ManagedProtocolException e) {
             Assert.assertEquals(ManagedProtocolException.Kind.CONFLICTING_HISTORY, e.getKind());
         }
         try {
-            smDup.validateResumeAttachSnapshot(c60, ManagedDiscoveryClient.WatchProjection.noActive("forked"));
+            smDup.validateResumeAttachSnapshot(c60, snapshotNoActive("forked"));
             Assert.fail("conflicting duplicate-cursor resume attach snapshot must throw CONFLICTING_HISTORY");
         } catch (ManagedProtocolException e) {
             Assert.assertEquals(ManagedProtocolException.Kind.CONFLICTING_HISTORY, e.getKind());
@@ -2791,7 +2800,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
                         nullDbCursor,
                         new ManagedDiscoveryClient.WatchListener() {
                             @Override
-                            public void onProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
+                            public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
                                 if (cursor.index() == 61L) {
                                     preInitAttached.countDown();
                                 }
@@ -2860,7 +2869,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
         try (MockDiscoveryServer server = new MockDiscoveryServer(pki.serverContext(), true, handler);
              CoordinatorDiscoveryClient client = CoordinatorDiscoveryClient.fromConnectString(connectString(dir, server.port()));
              CoordinatorDiscoveryClient pinned = CoordinatorDiscoveryClient.fromConnectString(
-                     connectString(dir, server.port()) + "identity=sender.test;")) {
+                     connectString(dir, server.port()) + "discovery_identity=sender.test;")) {
             SSLContext initialContext = client.config().sslContext();
             Assert.assertEquals("CN=cert-1 sender.test", lookupAndGetPresented(client, handler));
 
@@ -3222,7 +3231,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 Path cert = dir.resolve("client.pem");
                 Files.delete(cert);
                 assertUnavailable(client.lookupFresh(60_000L), failed, "authority_unavailable",
-                        failure + "; the TLS files on disk are unusable: failed to read tls_cert from '" + cert + "': " + cert + NO_FALLBACK, eof);
+                        failure + "; the TLS files on disk are unusable: failed to read discovery_tls_cert from '" + cert + "': " + cert + NO_FALLBACK, eof);
 
                 // Only the exceptions of this package are known not to quote the files.
                 CertAndKey rsa = ManagedTestPki.issueLeaf(pki.ca, "rsa", new String[]{"sender.test"}, null, null, true);
@@ -3259,7 +3268,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
         final RotationPki pki = new RotationPki();
         final Path dir = tmp.newFolder("a-folder-name-that-is-long-enough-to-fill-the-text-when-an-error-repeats-it").toPath();
         final Path cert = dir.resolve("client.pem");
-        final String note = "; the TLS files on disk are unusable: failed to read tls_cert from '" + cert + "': " + cert;
+        final String note = "; the TLS files on disk are unusable: failed to read discovery_tls_cert from '" + cert + "': " + cert;
         final String eof = "ConnectFailedException <- EOFException";
         final String dropped = " closed the connection without an answer, it may have rejected the client certificate: EOF before end of"
                 + " HTTP upgrade response headers";
@@ -3303,7 +3312,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
         final RotationPki pki = new RotationPki();
         final Path dir = tmp.newFolder("tls-warnings").toPath();
         final String mismatch = "the private key in tls_key does not match the first certificate in tls_cert";
-        final String missing = "failed to read tls_cert from '" + dir.resolve("client.pem") + "': " + dir.resolve("client.pem");
+        final String missing = "failed to read discovery_tls_cert from '" + dir.resolve("client.pem") + "': " + dir.resolve("client.pem");
         final BlockingQueue<Boolean> connections = new LinkedBlockingQueue<>();
         final RecordingHandler handler = new RecordingHandler();
         final ManualClock clock = new ManualClock();
@@ -3428,7 +3437,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
             try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(cfg)) {
                 ManagedDiscoveryClient.WatchHandle handle = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
                     @Override
-                    public void onProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
+                    public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
                         deliveredCursors.add(cursor);
                         if (cursor.index() == 6L) {
                             finalEventDelivered.countDown();
@@ -3484,7 +3493,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
         final String[][] cases = {
                 // error, frames of the coordinator
                 {"expected kind='snapshot', got: " + hidden, snapshot.replace("\"snapshot\"", '"' + text + '"')},
-                {"unknown DiscoveryProjection outcome: " + hidden, snapshot.replace("\"no_active\"", '"' + text + '"')},
+                {"unknown PrimaryProjection outcome: " + hidden, snapshot.replace("\"no_active\"", '"' + text + '"')},
                 {"unknown WatchFrame kind: " + hidden, snapshot, resnapshotFrameJson("none").replace("resnapshot_required", text)},
         };
         for (String[] row : cases) {
@@ -3631,7 +3640,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
             )) {
                 ManagedDiscoveryClient.WatchHandle handle = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
                     @Override
-                    public void onProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
+                    public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
                         if (connCount.get() >= 5) {
                             fifthConnAttached.countDown();
                         }
@@ -3702,7 +3711,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
             )) {
                 ManagedDiscoveryClient.WatchHandle handle = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
                     @Override
-                    public void onProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
+                    public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
                         if (cursor.index() == 1L) {
                             attached.countDown();
                         }
@@ -3757,7 +3766,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
             )) {
                 ManagedDiscoveryClient.WatchHandle handle = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
                     @Override
-                    public void onProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
+                    public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
                     }
 
                     @Override
@@ -3797,7 +3806,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
             AtomicBoolean isCallbackDone = new AtomicBoolean();
             ManagedDiscoveryClient.WatchListener listener = new ManagedDiscoveryClient.WatchListener() {
                 @Override
-                public void onProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
+                public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
                     inCallback.countDown();
                     // close() interrupts the callback, which still takes a while.
                     awaitQuietly(new CountDownLatch(1));
@@ -3848,8 +3857,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
         final String text = "Private-Text";
         final String active = "5 ACTIVE wss://127.0.0.1:9443";
         final String snapshot = snapshotFrameJson("$ID", cursor(1L, 5L), activeProjectionMap(bindingFor(NODE_A, 1L, 1L, 9443)));
-        final Map<String, Object> bindingRefused = noActiveProjectionMap(text);
-        bindingRefused.put("outcome", "binding_refused");
+        final Map<String, Object> bindingRefused = bindingRefusedProjectionMap(text);
         final String[][][] cases = {
                 // frames of the coordinator, events of the listener
                 {{resnapshotFrameJson(text)}, {"resnapshot malformed_code"}},
@@ -3903,7 +3911,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
             )) {
                 ManagedDiscoveryClient.WatchHandle handle = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
                     @Override
-                    public void onProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
+                    public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
                     }
 
                     @Override
@@ -3981,7 +3989,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
             )) {
                 ManagedDiscoveryClient.WatchHandle handle = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
                     @Override
-                    public void onProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
+                    public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
                         deliveredIndices.add(cursor.index());
                         if (cursor.index() == 12L) {
                             delivered12.countDown();
@@ -4044,7 +4052,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
             )) {
                 ManagedDiscoveryClient.WatchHandle handle = client.watch(cursor(1, 10), new ManagedDiscoveryClient.WatchListener() {
                     @Override
-                    public void onProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
+                    public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
                         deliveredIndices.add(cursor.index());
                         if (cursor.index() == 25L) {
                             delivered25.countDown();
@@ -4101,7 +4109,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
             try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(cfgNoExpectedDb)) {
                 ManagedDiscoveryClient.WatchHandle handle = client.watch(cursor(1L, 10L), new ManagedDiscoveryClient.WatchListener() {
                     @Override
-                    public void onProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
+                    public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
                     }
 
                     @Override
@@ -4124,10 +4132,35 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     private static Map<String, Object> activeProjectionMap(ManagedBinding binding) {
+        return snapshotActive(binding).toJsonMap();
+    }
+
+    private static Map<String, Object> bindingRefusedProjectionMap(String reason) {
+        Map<String, Object> primary = new LinkedHashMap<String, Object>();
+        primary.put("outcome", "binding_refused");
+        primary.put("reason", reason);
         Map<String, Object> m = new LinkedHashMap<String, Object>();
-        m.put("binding", binding.toJsonMap());
-        m.put("outcome", "active");
+        m.put("primary", primary);
+        m.put("servers", Collections.emptyList());
         return m;
+    }
+
+    private static DiscoverySnapshot snapshotActive(ManagedBinding binding) {
+        DiscoveryServer primaryServer = new DiscoveryServer(
+                binding.grant().owner().nodeId(),
+                binding.grant().owner().generation(),
+                binding.endpointRevision(),
+                DiscoveryServerRole.PRIMARY,
+                binding.qwpOrigin(),
+                binding.tlsIdentity(),
+                null,
+                true
+        );
+        return new DiscoverySnapshot(PrimaryProjection.active(binding), Collections.singletonList(primaryServer));
+    }
+
+    private static DiscoverySnapshot snapshotNoActive(String reason) {
+        return new DiscoverySnapshot(PrimaryProjection.noActive(reason), Collections.<DiscoveryServer>emptyList());
     }
 
     private static void assertManagedUpgradeRefusal(
@@ -4676,10 +4709,10 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     private static String connectString(Path dir, String addresses) {
-        return "wss::addr=" + addresses + ";cluster=prod;authority=" + AUTHORITY_ID
-                + ";tls_roots=" + dir.resolve("ca.pem")
-                + ";tls_cert=" + dir.resolve("client.pem")
-                + ";tls_key=" + dir.resolve("client.key") + ";";
+        return "wss::discovery=" + addresses + ";discovery_cluster=prod;discovery_authority=" + AUTHORITY_ID
+                + ";discovery_tls_roots=" + dir.resolve("ca.pem")
+                + ";discovery_tls_cert=" + dir.resolve("client.pem")
+                + ";discovery_tls_key=" + dir.resolve("client.key") + ";";
     }
 
     private static String half(String text) {
@@ -4984,19 +5017,32 @@ public class CoordinatorDiscoveryClientMtlsTest {
 
     private static String lookupReplyJson(String requestId, String outcome, ManagedCursor cursor, ManagedBinding binding, String reason) {
         Map<String, Object> m = new LinkedHashMap<String, Object>();
-        m.put("binding", binding == null ? null : binding.toJsonMap());
         m.put("cursor", cursor == null ? null : cursor.toJsonMap());
         m.put("format", "mc/1");
-        m.put("outcome", outcome);
-        m.put("reason", reason);
+        if ("active".equals(outcome)) {
+            m.put("outcome", "ok");
+            m.put("projection", binding == null ? null : activeProjectionMap(binding));
+            m.put("reason", "none");
+        } else if ("no_active".equals(outcome)) {
+            m.put("outcome", "ok");
+            m.put("projection", noActiveProjectionMap(reason));
+            m.put("reason", "none");
+        } else {
+            m.put("outcome", outcome);
+            m.put("projection", null);
+            m.put("reason", reason);
+        }
         m.put("request_id", requestId);
         return StrictMc1Json.encodeCanonical(m);
     }
 
     private static Map<String, Object> noActiveProjectionMap(String reason) {
+        Map<String, Object> primary = new LinkedHashMap<String, Object>();
+        primary.put("outcome", "no_active");
+        primary.put("reason", reason);
         Map<String, Object> m = new LinkedHashMap<String, Object>();
-        m.put("outcome", "no_active");
-        m.put("reason", reason);
+        m.put("primary", primary);
+        m.put("servers", Collections.emptyList());
         return m;
     }
 
@@ -5482,9 +5528,10 @@ public class CoordinatorDiscoveryClientMtlsTest {
         private final BlockingQueue<String> events = new LinkedBlockingQueue<String>();
 
         @Override
-        public void onProjection(ManagedCursor cursor, ManagedDiscoveryClient.WatchProjection projection) {
-            events.add(cursor.index() + " " + projection.kind() + ' '
-                    + (projection.binding() != null ? projection.binding().qwpOrigin() : projection.reason()));
+        public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+            PrimaryProjection primary = snapshot.primary();
+            events.add(cursor.index() + " " + primary.kind() + ' '
+                    + (primary.binding() != null ? primary.binding().qwpOrigin() : primary.reason()));
         }
 
         @Override

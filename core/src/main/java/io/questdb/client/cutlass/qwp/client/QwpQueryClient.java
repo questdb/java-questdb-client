@@ -33,6 +33,13 @@ import io.questdb.client.cutlass.http.client.WebSocketClientFactory;
 import io.questdb.client.cutlass.http.client.WebSocketFrameHandler;
 import io.questdb.client.cutlass.auth.TokenProviderRegistry;
 import io.questdb.client.cutlass.auth.TokenProviderSpec;
+import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryClient;
+import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryConfig;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryConnectConfig;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryServer;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoverySnapshot;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedCursor;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.impl.ConfigErrorText;
 import io.questdb.client.impl.ConfigString;
@@ -137,6 +144,9 @@ public class QwpQueryClient implements QuietCloseable {
     public static final String TARGET_ANY = "any";
     public static final String TARGET_PRIMARY = "primary";
     public static final String TARGET_REPLICA = "replica";
+    public static final String ZONE_POLICY_PREFER = TopologyEndpointRouter.ZONE_POLICY_PREFER;
+    public static final String ZONE_POLICY_STRICT = TopologyEndpointRouter.ZONE_POLICY_STRICT;
+    private static final long DEFAULT_DISCOVERY_LOOKUP_TIMEOUT_MS = 5_000L;
     /**
      * Default ceiling on the exponential failover backoff. A minutes-long
      * outage that burns through {@code failoverMaxAttempts} still completes
@@ -350,6 +360,16 @@ public class QwpQueryClient implements QuietCloseable {
     // Volatile so the post-connect mutation guard observes the live value
     // across threads.
     private volatile String target = TARGET_ANY;
+    // Dynamic coordinator discovery state (null in direct addr= mode).
+    private volatile DiscoveryServer connectedDiscoveryServer;
+    private ManagedDiscoveryClient discoveryClient;
+    private DiscoveryConnectConfig discoveryConnectConfig;
+    private long discoveryLookupTimeoutMs = DEFAULT_DISCOVERY_LOOKUP_TIMEOUT_MS;
+    private volatile ManagedDiscoveryClient.WatchHandle discoveryWatch;
+    private boolean ownsDiscoveryClient;
+    private volatile boolean reconnectNeeded;
+    private TopologyEndpointRouter topologyRouter;
+    private volatile String zonePolicy = ZONE_POLICY_PREFER;
     private boolean tlsEnabled;
     // Only meaningful when tlsEnabled. Default is full validation against the JVM's trust store.
     private int tlsValidationMode = ClientTlsConfiguration.TLS_VALIDATION_MODE_FULL;
@@ -368,8 +388,27 @@ public class QwpQueryClient implements QuietCloseable {
     private String trustStorePath;
     private volatile WebSocketClient webSocketClient;
 
+    private QwpQueryClient() {
+    }
+
     private QwpQueryClient(String host, int port) {
         this.endpoints.add(new Endpoint(host, port));
+    }
+
+    /**
+     * Creates a TLS {@link QwpQueryClient} backed by an externally supplied
+     * {@link ManagedDiscoveryClient} (caller owns lifecycle of {@code discoveryClient}).
+     */
+    public static QwpQueryClient fromManagedDiscovery(ManagedDiscoveryClient discoveryClient) {
+        if (discoveryClient == null) {
+            throw new IllegalArgumentException("discoveryClient must not be null");
+        }
+        QwpQueryClient client = new QwpQueryClient();
+        client.tlsEnabled = true;
+        client.tlsValidationMode = ClientTlsConfiguration.TLS_VALIDATION_MODE_FULL;
+        client.discoveryClient = discoveryClient;
+        client.ownsDiscoveryClient = false;
+        return client;
     }
 
     /**
@@ -452,14 +491,22 @@ public class QwpQueryClient implements QuietCloseable {
                     "unsupported schema [schema=" + ConfigErrorText.name(cs.schema()) + ", supported-schemas=[ws, wss]]");
         }
         ConfigView view = new ConfigView(cs);
-        TokenProviderSpec tokenProviderSpec = validateConfigAndResolveTokenProvider(view, tls);
+        ValidatedConfig validated = validateConfigInternal(cs, view, tls);
+        TokenProviderSpec tokenProviderSpec = validated.tokenProviderSpec;
+        DiscoveryConnectConfig discConfig = validated.discoveryConfig;
 
         List<Endpoint> parsedEndpoints = new ArrayList<>();
-        view.getHostPorts("addr", DEFAULT_WS_PORT, (h, p) -> parsedEndpoints.add(new Endpoint(h, p)));
+        if (discConfig == null) {
+            view.getHostPorts("addr", DEFAULT_WS_PORT, (h, p) -> parsedEndpoints.add(new Endpoint(h, p)));
+        }
 
         String target = view.getEnum("target");
         if (target == null) {
             target = TARGET_ANY;
+        }
+        String zonePolicy = view.getEnum("zone_policy");
+        if (zonePolicy == null) {
+            zonePolicy = ZONE_POLICY_PREFER;
         }
         Boolean failover = view.has("failover") ? view.getBoolOnOff("failover", false) : null;
         Integer failoverMaxAttempts = view.has("failover_max_attempts")
@@ -498,8 +545,14 @@ public class QwpQueryClient implements QuietCloseable {
             tlsValidation = ClientTlsConfiguration.TLS_VALIDATION_MODE_NONE;
         }
         boolean hasBasic = username != null || password != null;
-        Endpoint first = parsedEndpoints.get(0);
-        QwpQueryClient client = new QwpQueryClient(first.host, first.port);
+        QwpQueryClient client;
+        if (discConfig != null) {
+            client = new QwpQueryClient();
+            client.discoveryConnectConfig = discConfig;
+        } else {
+            Endpoint first = parsedEndpoints.get(0);
+            client = new QwpQueryClient(first.host, first.port);
+        }
         // The constructor allocated native scratch (bindValues); close it if a
         // setter below rejects its input so a config error cannot leak it.
         // validateConfig above already rejects every value these setters check,
@@ -542,11 +595,14 @@ public class QwpQueryClient implements QuietCloseable {
             client.withBufferPoolSize(poolSize);
             client.withCompression(compression, compressionLevel);
             if (tls) {
-                if (tlsRoots != null) {
+                String effectiveQwpRoots = tlsRoots != null
+                        ? tlsRoots
+                        : (discConfig != null ? discConfig.effectiveQwpTlsRoots() : null);
+                if (effectiveQwpRoots != null) {
                     if (tlsRootsPassword == null) {
-                        client.withTrustStore(tlsRoots);
+                        client.withTrustStore(effectiveQwpRoots);
                     } else {
-                        client.withTrustStore(tlsRoots, tlsRootsPassword.toCharArray());
+                        client.withTrustStore(effectiveQwpRoots, tlsRootsPassword.toCharArray());
                     }
                 } else if (tlsValidation != null && tlsValidation == ClientTlsConfiguration.TLS_VALIDATION_MODE_NONE) {
                     client.withInsecureTls();
@@ -560,6 +616,7 @@ public class QwpQueryClient implements QuietCloseable {
             if (cid != null) client.withClientId(cid);
             if (maxBatchRows > 0) client.withMaxBatchRows(maxBatchRows);
             if (zone != null) client.withZone(zone);
+            client.withZonePolicy(zonePolicy);
             return client;
         } catch (RuntimeException e) {
             client.close();
@@ -574,7 +631,15 @@ public class QwpQueryClient implements QuietCloseable {
      * {@code tls} is true for the {@code wss} schema.
      */
     public static void validateConfig(ConfigView view, boolean tls) {
-        validateConfigAndResolveTokenProvider(view, tls);
+        validateConfigInternal(null, view, tls);
+    }
+
+    /**
+     * Full validation overload accepting the parsed {@link ConfigString} so duplicate
+     * {@code discovery*} keys and inline PEM checks match {@link #fromConfig} identically.
+     */
+    public static void validateConfig(ConfigString cs, ConfigView view, boolean tls) {
+        validateConfigInternal(cs, view, tls);
     }
 
     /**
@@ -725,6 +790,25 @@ public class QwpQueryClient implements QuietCloseable {
             // (submitQuery copies its bytes into sendScratch), so it is safe to free
             // even when we otherwise leak the I/O thread and buffer pool.
             bindValues.close();
+            // Tear down discovery watch and owned discovery client (if any).
+            ManagedDiscoveryClient.WatchHandle watch = discoveryWatch;
+            discoveryWatch = null;
+            if (watch != null) {
+                try {
+                    watch.close();
+                } catch (Throwable ignored) {
+                    // Best-effort teardown.
+                }
+            }
+            if (ownsDiscoveryClient && discoveryClient != null) {
+                ManagedDiscoveryClient owned = discoveryClient;
+                discoveryClient = null;
+                try {
+                    owned.close();
+                } catch (Throwable ignored) {
+                    // Best-effort teardown.
+                }
+            }
             // Release the token_provider lease: the registry keeps the shared provider alive for its linger
             // period, which also covers an I/O thread that failed to join above.
             TokenProviderRegistry.Lease lease = tokenProviderLease;
@@ -974,6 +1058,7 @@ public class QwpQueryClient implements QuietCloseable {
         m.put("compression_level", compressionLevel);
         m.put("client_id", clientId);
         m.put("zone", clientZone);
+        m.put("zone_policy", zonePolicy);
         m.put("auth_timeout_ms", authTimeoutMs);
         m.put("connect_timeout", connectTimeoutMs);
         m.put("authorization_header", authorizationHeader);
@@ -987,6 +1072,14 @@ public class QwpQueryClient implements QuietCloseable {
                 : tokenProviderSpec.params().get(TokenProviderSpec.KEY_AZURE_CLIENT_ID));
         m.put("azure_credential", tokenProviderSpec == null ? null
                 : tokenProviderSpec.params().get(TokenProviderSpec.KEY_AZURE_CREDENTIAL));
+        m.put("discovery", discoveryConnectConfig == null ? null : discoveryConnectConfig.discoveryAddrs());
+        m.put("discovery_cluster", discoveryConnectConfig == null ? null : discoveryConnectConfig.discoveryCluster());
+        m.put("discovery_authority", discoveryConnectConfig == null ? null : discoveryConnectConfig.discoveryAuthority());
+        m.put("discovery_tls_roots", discoveryConnectConfig == null ? null : discoveryConnectConfig.discoveryTlsRoots());
+        m.put("discovery_tls_cert", discoveryConnectConfig == null ? null : discoveryConnectConfig.discoveryTlsCert());
+        m.put("discovery_tls_key", discoveryConnectConfig == null ? null : discoveryConnectConfig.discoveryTlsKey());
+        m.put("discovery_identity", discoveryConnectConfig == null ? null : discoveryConnectConfig.discoveryIdentity());
+        m.put("discovery_stale_after_ms", discoveryConnectConfig == null ? null : discoveryConnectConfig.discoveryStaleAfterMs());
         return m;
     }
 
@@ -1530,6 +1623,70 @@ public class QwpQueryClient implements QuietCloseable {
         return this;
     }
 
+    /**
+     * Programmatic equivalent of the {@code zone_policy=} connection-string key
+     * ({@code prefer} [default] or {@code strict}). {@code strict} requires {@link #withZone(String)}
+     * to be set before {@link #connect()}.
+     */
+    public QwpQueryClient withZonePolicy(String zonePolicy) {
+        checkPreConnect("withZonePolicy");
+        if (!ZONE_POLICY_PREFER.equals(zonePolicy) && !ZONE_POLICY_STRICT.equals(zonePolicy)) {
+            throw new IllegalArgumentException(
+                    "invalid zone_policy: " + zonePolicy + " (expected prefer or strict)");
+        }
+        this.zonePolicy = zonePolicy;
+        return this;
+    }
+
+    /**
+     * Configures the per-lookup timeout for coordinator topology discovery (default 5,000 ms).
+     */
+    public QwpQueryClient withDiscoveryLookupTimeout(long timeoutMs) {
+        checkPreConnect("withDiscoveryLookupTimeout");
+        if (timeoutMs <= 0L) {
+            throw new IllegalArgumentException("discoveryLookupTimeoutMs must be > 0");
+        }
+        this.discoveryLookupTimeoutMs = timeoutMs;
+        return this;
+    }
+
+    /**
+     * Injects a shared non-owning {@link ManagedDiscoveryClient} (owned by {@code QuestDBImpl}'s
+     * {@code SharedDiscoveryHub}), replacing per-client discovery client construction.
+     */
+    public QwpQueryClient useSharedManagedDiscovery(ManagedDiscoveryClient sharedClient) {
+        checkPreConnect("useSharedManagedDiscovery");
+        if (sharedClient == null) {
+            throw new IllegalArgumentException("sharedClient must not be null");
+        }
+        this.discoveryClient = sharedClient;
+        this.ownsDiscoveryClient = false;
+        this.discoveryConnectConfig = null;
+        return this;
+    }
+
+    /**
+     * Returns the {@link DiscoveryServer} this client is currently connected to in discovery mode,
+     * or {@code null} when disconnected or in static {@code addr=} mode.
+     */
+    public DiscoveryServer getConnectedDiscoveryServer() {
+        return connectedDiscoveryServer;
+    }
+
+    @TestOnly
+    public boolean isReconnectNeededForTest() {
+        return reconnectNeeded;
+    }
+
+    @TestOnly
+    public void seedTopologyRouterRandomForTest(long seed) {
+        if (topologyRouter == null) {
+            topologyRouter = new TopologyEndpointRouter(target, clientZone, zonePolicy, seed);
+        } else {
+            topologyRouter.reseedWorkerRandomForTest(seed);
+        }
+    }
+
     private static String defaultClientId() {
         return "questdb-java-egress/1.0.0";
     }
@@ -1650,14 +1807,24 @@ public class QwpQueryClient implements QuietCloseable {
         }
     }
 
-    private static TokenProviderSpec validateConfigAndResolveTokenProvider(ConfigView view, boolean tls) {
-        view.getHostPorts("addr", DEFAULT_WS_PORT, (h, p) -> {
-        });
-        if (!view.has("addr")) {
-            throw new IllegalArgumentException("missing required key: addr");
+    private static ValidatedConfig validateConfigInternal(ConfigString cs, ConfigView view, boolean tls) {
+        DiscoveryConnectConfig discConfig = cs != null
+                ? DiscoveryConnectConfig.fromConfigView(cs, view, tls)
+                : validateDiscoveryFromViewOnly(view, tls);
+        if (discConfig == null) {
+            view.getHostPorts("addr", DEFAULT_WS_PORT, (h, p) -> {
+            });
+            if (!view.has("addr")) {
+                throw new IllegalArgumentException("missing required key: addr");
+            }
         }
         // Trigger range/enum validation of every typed value.
         view.getEnum("target");
+        String zonePolicy = view.getEnum("zone_policy");
+        String zone = view.getStr("zone");
+        if (ZONE_POLICY_STRICT.equals(zonePolicy) && (zone == null || Chars.isBlank(zone))) {
+            throw new IllegalArgumentException("zone_policy=strict requires zone to be configured");
+        }
         view.getEnum("compression");
         view.getEnum("tls_verify");
         view.getBoolOnOff("failover", false);
@@ -1729,7 +1896,52 @@ public class QwpQueryClient implements QuietCloseable {
                         "failover_backoff_max_ms must be >= failover_backoff_initial_ms");
             }
         }
-        return tokenProviderSpec;
+        return new ValidatedConfig(tokenProviderSpec, discConfig);
+    }
+
+    private static DiscoveryConnectConfig validateDiscoveryFromViewOnly(ConfigView view, boolean tls) {
+        if (!view.has("discovery")) {
+            String[] auxKeys = {
+                    "discovery_cluster",
+                    "discovery_authority",
+                    "discovery_tls_roots",
+                    "discovery_tls_cert",
+                    "discovery_tls_key",
+                    "discovery_identity",
+                    "discovery_stale_after_ms"
+            };
+            for (int i = 0; i < auxKeys.length; i++) {
+                if (view.has(auxKeys[i])) {
+                    throw new IllegalArgumentException("key '" + auxKeys[i] + "' requires 'discovery=' to be configured");
+                }
+            }
+            return null;
+        }
+        StringBuilder synthetic = new StringBuilder(tls ? "wss::" : "ws::");
+        String[] keys = {
+                "discovery", "addr", "tls_verify", "discovery_cluster", "discovery_authority",
+                "discovery_tls_roots", "discovery_tls_cert", "discovery_tls_key", "discovery_identity",
+                "discovery_stale_after_ms", "tls_roots", "tls_roots_password", "target", "zone", "zone_policy"
+        };
+        for (int i = 0; i < keys.length; i++) {
+            String k = keys[i];
+            String v = view.getStr(k);
+            if (v != null) {
+                synthetic.append(k).append('=').append(v.replace(";", ";;")).append(';');
+            }
+        }
+        ConfigString syntheticCs = ConfigString.parse(synthetic);
+        return DiscoveryConnectConfig.fromConfigView(syntheticCs, new ConfigView(syntheticCs), tls);
+    }
+
+    private static final class ValidatedConfig {
+        final DiscoveryConnectConfig discoveryConfig;
+        final TokenProviderSpec tokenProviderSpec;
+
+        private ValidatedConfig(TokenProviderSpec tokenProviderSpec, DiscoveryConnectConfig discoveryConfig) {
+            this.tokenProviderSpec = tokenProviderSpec;
+            this.discoveryConfig = discoveryConfig;
+        }
     }
 
     /**
@@ -1816,6 +2028,283 @@ public class QwpQueryClient implements QuietCloseable {
         webSocketClient = null;
         serverInfo = null;
         currentEndpointIndex = -1;
+        connectedDiscoveryServer = null;
+    }
+
+    private boolean isDiscoveryMode() {
+        return discoveryClient != null || discoveryConnectConfig != null;
+    }
+
+    private void ensureDiscoveryInitialized() {
+        if (ZONE_POLICY_STRICT.equals(zonePolicy) && (clientZone == null || clientZone.isEmpty())) {
+            throw new IllegalArgumentException("zone_policy=strict requires zone to be configured");
+        }
+        if (discoveryClient == null && discoveryConnectConfig != null) {
+            CoordinatorDiscoveryConfig cfg = CoordinatorDiscoveryConfig.fromConnectString(
+                    discoveryConnectConfig,
+                    null,
+                    null
+            );
+            discoveryClient = new CoordinatorDiscoveryClient(cfg);
+            ownsDiscoveryClient = true;
+        }
+        if (topologyRouter == null) {
+            topologyRouter = new TopologyEndpointRouter(target, clientZone, zonePolicy);
+        }
+        if (discoveryWatch == null && discoveryClient != null) {
+            try {
+                discoveryWatch = discoveryClient.watch(null, new ManagedDiscoveryClient.WatchListener() {
+                    @Override
+                    public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                        try {
+                            topologyRouter.updateTopology(cursor, snapshot);
+                            healthTracker.discoveryHealthy();
+                            DiscoveryServer current = connectedDiscoveryServer;
+                            if (current != null && !topologyRouter.isConnectedServerStillValid(current)) {
+                                reconnectNeeded = true;
+                            }
+                        } catch (RuntimeException e) {
+                            LOG.warn("QwpQueryClient discovery watch rejected projection at {}: {}", cursor, e.getMessage());
+                        }
+                    }
+
+                    @Override
+                    public void onResnapshotRequired(String reason) {
+                        LOG.debug("QwpQueryClient discovery watch requires resnapshot [reason={}]", reason);
+                    }
+
+                    @Override
+                    public void onViewStale(long silenceMillis) {
+                        LOG.warn("QwpQueryClient discovery view stale after {}ms without committed updates", silenceMillis);
+                        healthTracker.discoveryDegraded(null);
+                    }
+                });
+            } catch (RuntimeException | OutOfMemoryError e) {
+                LOG.warn("QwpQueryClient discovery watch could not start; continuing with lookupFresh(): {}", e.getMessage());
+            }
+        }
+    }
+
+    private void connectToDiscoveryServer(DiscoveryServer server, String authHeader) {
+        if (isShutdownRequested) {
+            throw new IllegalStateException("QwpQueryClient is closed");
+        }
+        if (!tlsEnabled || tlsValidationMode != ClientTlsConfiguration.TLS_VALIDATION_MODE_FULL) {
+            throw new HttpClientException("managed discovery read connections require verified TLS (wss://)");
+        }
+        webSocketClient = WebSocketClientFactory.newTlsInstance(
+                new ClientTlsConfiguration(trustStorePath, trustStorePassword, ClientTlsConfiguration.TLS_VALIDATION_MODE_FULL));
+        webSocketClient.setQwpMaxVersion(QWP_MAX_VERSION);
+        webSocketClient.setQwpClientId(clientId != null ? clientId : defaultClientId());
+        webSocketClient.setQwpAcceptEncoding(buildAcceptEncodingHeader());
+        webSocketClient.setQwpMaxBatchRows(maxBatchRows);
+        webSocketClient.setConnectTimeout(connectTimeoutMs);
+        webSocketClient.setTlsPeerName(server.tlsIdentity());
+        runUpgradeWithTimeout(server.parsedHost(), server.parsedPort(), server.parsedReadPath(), authHeader);
+        negotiatedQwpVersion = webSocketClient.getServerQwpVersion();
+        negotiatedZstdLevel = webSocketClient.getServerNegotiatedZstdLevel();
+
+        serverInfo = receiveServerInfoSync();
+        if (!"raw".equals(compressionPreference)) {
+            probeZstdAvailable();
+        }
+    }
+
+    private void refreshDiscoveryTopologyForRead() {
+        ManagedDiscoveryClient.LookupResult lookup = discoveryClient.lookupFresh(discoveryLookupTimeoutMs);
+        if (lookup == null) {
+            lookup = ManagedDiscoveryClient.LookupResult.unavailable("authority_unavailable");
+        }
+        if (lookup.isRefused()) {
+            String detail = lookup.failure() != null ? lookup.failure() : lookup.reason();
+            throw new QwpManagedDiscoveryUnavailableException(
+                    QwpManagedDiscoveryUnavailableException.Reason.REFUSED,
+                    lookup.errorCode(),
+                    "managed discovery refused (" + lookup.errorCode() + "): " + detail,
+                    lookup.failureCause()
+            );
+        }
+        if (lookup.isOk()) {
+            topologyRouter.updateTopology(lookup.cursor(), lookup.snapshot());
+            healthTracker.discoveryHealthy();
+            return;
+        }
+        // UNAVAILABLE: read path retains last-known topology on transient coordinator quorum loss,
+        // logging a warning and marking ConnectionHealth discovery-degraded (§7.3 #5).
+        QwpManagedDiscoveryUnavailableException unavail = new QwpManagedDiscoveryUnavailableException(
+                lookup.isQuorumUnavailable()
+                        ? QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE
+                        : QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED,
+                lookup.reason(),
+                "managed discovery unavailable (" + lookup.reason() + ')'
+                        + (lookup.failure() != null ? ": " + lookup.failure() : ""),
+                lookup.failureCause()
+        );
+        if (topologyRouter.hasSnapshot()) {
+            LOG.warn("QwpQueryClient coordinator discovery unavailable ({}); falling back to last-known topology snapshot",
+                    unavail.getMessage());
+            healthTracker.discoveryDegraded(unavail);
+            return;
+        }
+        throw unavail;
+    }
+
+    private void connectWalkDiscovery(boolean isFailoverReconnect) {
+        ensureDiscoveryInitialized();
+        lastCloseTimedOut = false;
+        refreshDiscoveryTopologyForRead();
+
+        TopologyEndpointRouter.EligibilitySummary summary = topologyRouter.summarizeEligibility();
+        if (summary.eligible == 0) {
+            if (summary.totalServers > 0 && summary.targetMatched == 0) {
+                throw new QwpRoleMismatchException(
+                        target,
+                        null,
+                        "no discovered server matches target=" + target + " [totalServers=" + summary.totalServers + ']'
+                );
+            }
+            throw new QwpNoEligibleServerException(
+                    target,
+                    clientZone,
+                    zonePolicy,
+                    summary.totalServers,
+                    "no eligible server in discovered topology [target=" + target
+                            + ", zone=" + clientZone
+                            + ", zone_policy=" + zonePolicy
+                            + ", totalServers=" + summary.totalServers + ']'
+            );
+        }
+
+        topologyRouter.beginRound(false);
+        QwpServerInfo lastObservedMismatch = null;
+        QwpIngressRoleRejectedException lastUpgradeRoleReject = null;
+        Throwable lastTransportError = null;
+        boolean retriedAfterReset = !isFailoverReconnect;
+        boolean refreshedOnRoleMismatch = false;
+        boolean strictZone = ZONE_POLICY_STRICT.equals(zonePolicy);
+
+        String authHeader = resolveAuthorizationHeader();
+        boolean isAuthRetryAvailable = tokenProvider != null;
+        DiscoveryServer retryServer = null;
+
+        while (true) {
+            DiscoveryServer server;
+            if (retryServer != null) {
+                server = retryServer;
+                retryServer = null;
+            } else {
+                server = topologyRouter.pickNext();
+            }
+            if (server == null) {
+                if (!retriedAfterReset) {
+                    topologyRouter.beginRound(true);
+                    retriedAfterReset = true;
+                    continue;
+                }
+                break;
+            }
+            try {
+                connectToDiscoveryServer(server, authHeader);
+            } catch (QwpAuthFailedException ae) {
+                cleanupFailedConnect();
+                if (isAuthRetryAvailable && ae.isTokenRefreshable()) {
+                    isAuthRetryAvailable = false;
+                    String refreshed = refreshAfterRejection(authHeader, ae);
+                    if (refreshed != null && !refreshed.equals(authHeader)) {
+                        LOG.info("QwpQueryClient {}:{} rejected the token with {}; retrying once with a refreshed token",
+                                server.parsedHost(), server.parsedPort(), ae.getStatusCode());
+                        authHeader = refreshed;
+                        retryServer = server;
+                        continue;
+                    }
+                }
+                throw ae;
+            } catch (QwpIngressRoleRejectedException re) {
+                lastTransportError = re;
+                lastUpgradeRoleReject = re;
+                topologyRouter.recordObservedZone(server, re.getZoneId());
+                topologyRouter.recordRoleReject(server, re.isTransient());
+                LOG.info("QwpQueryClient {}:{} rejected upgrade with role={}; trying next",
+                        server.parsedHost(), server.parsedPort(), re.getRole());
+                cleanupFailedConnect();
+                continue;
+            } catch (RuntimeException e) {
+                lastTransportError = e;
+                topologyRouter.recordTransportError(server);
+                LOG.warn("QwpQueryClient connect failed for {}:{} -- {}",
+                        server.parsedHost(), server.parsedPort(), e.getMessage());
+                cleanupFailedConnect();
+                continue;
+            }
+
+            QwpServerInfo info = serverInfo;
+            if ((info.getCapabilities() & QwpEgressMsgKind.CAP_ZONE) != 0) {
+                topologyRouter.recordObservedZone(server, info.getZoneId());
+                if (strictZone && clientZone != null) {
+                    String serverZone = info.getZoneId();
+                    if (serverZone != null && !serverZone.trim().isEmpty()
+                            && !serverZone.trim().equalsIgnoreCase(clientZone)) {
+                        topologyRouter.recordRoleReject(server, false);
+                        LOG.info("QwpQueryClient {}:{} advertised zone={} violating strict zone={}; trying next",
+                                server.parsedHost(), server.parsedPort(), serverZone, clientZone);
+                        cleanupFailedConnect();
+                        continue;
+                    }
+                }
+            }
+            if (!matchesTarget(info.getRole(), target)) {
+                lastObservedMismatch = info;
+                boolean isTransient = info.getRole() == QwpEgressMsgKind.ROLE_PRIMARY_CATCHUP;
+                topologyRouter.recordRoleReject(server, isTransient);
+                LOG.info("QwpQueryClient {}:{} role={} does not match target={}, trying next",
+                        server.parsedHost(), server.parsedPort(), QwpServerInfo.roleName(info.getRole()), target);
+                cleanupFailedConnect();
+                if (!refreshedOnRoleMismatch) {
+                    refreshedOnRoleMismatch = true;
+                    try {
+                        refreshDiscoveryTopologyForRead();
+                    } catch (RuntimeException ignored) {
+                        // Best-effort refresh on role mismatch; keep walking remaining candidates.
+                    }
+                }
+                continue;
+            }
+
+            spawnIoThread();
+            topologyRouter.recordSuccess(server);
+            connectedDiscoveryServer = server;
+            reconnectNeeded = !topologyRouter.isConnectedServerStillValid(server);
+            isReconnectOnNextExecute = false;
+            connected = true;
+            return;
+        }
+
+        if (lastObservedMismatch != null) {
+            throw new QwpRoleMismatchException(
+                    target,
+                    lastObservedMismatch,
+                    "no discovered endpoint matches target=" + target + "; last observed role="
+                            + QwpServerInfo.roleName(lastObservedMismatch.getRole())
+                            + " cluster=" + lastObservedMismatch.getClusterId()
+            );
+        }
+        if (lastUpgradeRoleReject != null) {
+            QwpRoleMismatchException ex = new QwpRoleMismatchException(
+                    target,
+                    null,
+                    "no discovered endpoint matches target=" + target
+                            + "; last observed role=" + lastUpgradeRoleReject.getRole()
+                            + " at " + lastUpgradeRoleReject.getHost() + ':' + lastUpgradeRoleReject.getPort()
+            );
+            ex.initCause(lastUpgradeRoleReject);
+            throw ex;
+        }
+        HttpClientException failure = new HttpClientException(
+                "all discovered QWP endpoints unreachable [eligible=" + summary.eligible
+                        + ", totalServers=" + summary.totalServers
+                        + ", lastError=" + (lastTransportError == null ? "<none>" : lastTransportError.getMessage()) + ']');
+        failure.initCause(lastTransportError);
+        throw failure;
     }
 
     private void connectToEndpoint(Endpoint ep, String authHeader) {
@@ -1867,6 +2356,13 @@ public class QwpQueryClient implements QuietCloseable {
             // spec section 9: an application-supplied provider over ws:: is the application's call - warn once
             LOG.warn("a token provider is used over ws:: (no TLS): bearer tokens cross the network in cleartext; "
                     + "use wss:: in production");
+        }
+        if (isDiscoveryMode()) {
+            connectWalkDiscovery(false);
+            return;
+        }
+        if (ZONE_POLICY_STRICT.equals(zonePolicy) && (clientZone == null || clientZone.isEmpty())) {
+            throw new IllegalArgumentException("zone_policy=strict requires zone to be configured");
         }
         lastCloseTimedOut = false;
         if (hostTracker == null) {
@@ -1937,6 +2433,19 @@ public class QwpQueryClient implements QuietCloseable {
             QwpServerInfo info = serverInfo;
             if ((info.getCapabilities() & QwpEgressMsgKind.CAP_ZONE) != 0) {
                 hostTracker.recordZone(i, info.getZoneId());
+                if (ZONE_POLICY_STRICT.equals(zonePolicy) && clientZone != null) {
+                    String serverZone = info.getZoneId();
+                    if (serverZone == null || serverZone.trim().isEmpty()
+                            || !serverZone.trim().equalsIgnoreCase(clientZone)) {
+                        hostTracker.recordRoleReject(i, false);
+                        cleanupFailedConnect();
+                        continue;
+                    }
+                }
+            } else if (ZONE_POLICY_STRICT.equals(zonePolicy)) {
+                hostTracker.recordRoleReject(i, false);
+                cleanupFailedConnect();
+                continue;
             }
             if (!matchesTarget(info.getRole(), target)) {
                 lastObservedMismatch = info;
@@ -1978,6 +2487,15 @@ public class QwpQueryClient implements QuietCloseable {
             );
             ex.initCause(lastUpgradeRoleReject);
             throw ex;
+        }
+        if (ZONE_POLICY_STRICT.equals(zonePolicy) && lastTransportError == null) {
+            throw new QwpNoEligibleServerException(
+                    target,
+                    clientZone,
+                    zonePolicy,
+                    endpoints.size(),
+                    "no endpoint matches strict zone=" + clientZone + " [count=" + endpoints.size() + ']'
+            );
         }
         HttpClientException failure = new HttpClientException(
                 "all QWP endpoints unreachable [count=" + endpoints.size()
@@ -2032,14 +2550,18 @@ public class QwpQueryClient implements QuietCloseable {
         if (closedFlag.get() || isShutdownRequested) {
             throw new IllegalStateException("QwpQueryClient is closed");
         }
+        if (connected && reconnectNeeded) {
+            cleanupFailedConnect();
+            connected = false;
+            reconnectNeeded = false;
+            isReconnectOnNextExecute = true;
+        }
         if (!connected) {
             if (!isReconnectOnNextExecute) {
                 throw new IllegalStateException("QwpQueryClient not connected; call connect() first");
             }
-            // A previous failover reconnect failed. Reconnect on this operation rather than leave the client
-            // permanently unusable (design/qwp-token-provider-spec.md, section 8.3, "Egress recovery") -- a
-            // pooled client is never discarded by its pool on its own, so without this a single failed
-            // failover (say, a token outage) would poison the slot for the life of the pool.
+            // A previous failover reconnect failed (or a watch update invalidated the prior server).
+            // Reconnect on this operation rather than leave the client permanently unusable.
             try {
                 connect();
             } catch (RuntimeException e) {
@@ -2048,7 +2570,11 @@ public class QwpQueryClient implements QuietCloseable {
                 return;
             }
         }
-        hostTracker.beginRound(false);
+        if (isDiscoveryMode()) {
+            topologyRouter.beginRound(false);
+        } else {
+            hostTracker.beginRound(false);
+        }
         long failoverDeadlineNanos;
         if (failoverMaxDurationMs > 0L) {
             long durationNanos = failoverMaxDurationMs > Long.MAX_VALUE / 1_000_000L
@@ -2078,6 +2604,14 @@ public class QwpQueryClient implements QuietCloseable {
                 }
             }
             if (!probe.transportFailureIntercepted) {
+                if (connected && reconnectNeeded) {
+                    // Server was invalidated while this query was in flight; close now that the
+                    // query finished cleanly so the next execute reconnects to an eligible server.
+                    cleanupFailedConnect();
+                    connected = false;
+                    reconnectNeeded = false;
+                    isReconnectOnNextExecute = true;
+                }
                 return;
             }
             Runnable hook = afterTransportFailureHook;
@@ -2103,9 +2637,16 @@ public class QwpQueryClient implements QuietCloseable {
                                 + probe.interceptedMessage);
                 return;
             }
-            int failedIndex = currentEndpointIndex;
-            if (hostTracker != null && failedIndex >= 0) {
-                hostTracker.recordMidStreamFailure(failedIndex);
+            if (isDiscoveryMode()) {
+                DiscoveryServer failedServer = connectedDiscoveryServer;
+                if (topologyRouter != null && failedServer != null) {
+                    topologyRouter.recordMidStreamFailure(failedServer);
+                }
+            } else {
+                int failedIndex = currentEndpointIndex;
+                if (hostTracker != null && failedIndex >= 0) {
+                    hostTracker.recordMidStreamFailure(failedIndex);
+                }
             }
             cleanupFailedConnect();
             connected = false;
@@ -2464,7 +3005,18 @@ public class QwpQueryClient implements QuietCloseable {
      * as {@link #connect()}.
      */
     private void reconnectViaTracker() {
+        if (isDiscoveryMode()) {
+            connectWalkDiscovery(true);
+            return;
+        }
         int total = endpoints.size();
+        if (isDiscoveryMode()) {
+            connectWalkDiscovery(false);
+            return;
+        }
+        if (ZONE_POLICY_STRICT.equals(zonePolicy) && (clientZone == null || clientZone.isEmpty())) {
+            throw new IllegalArgumentException("zone_policy=strict requires zone to be configured");
+        }
         lastCloseTimedOut = false;
         hostTracker.beginRound(false);
         QwpServerInfo lastMismatch = null;
@@ -2526,6 +3078,19 @@ public class QwpQueryClient implements QuietCloseable {
             QwpServerInfo info = serverInfo;
             if ((info.getCapabilities() & QwpEgressMsgKind.CAP_ZONE) != 0) {
                 hostTracker.recordZone(i, info.getZoneId());
+                if (ZONE_POLICY_STRICT.equals(zonePolicy) && clientZone != null) {
+                    String serverZone = info.getZoneId();
+                    if (serverZone == null || serverZone.trim().isEmpty()
+                            || !serverZone.trim().equalsIgnoreCase(clientZone)) {
+                        hostTracker.recordRoleReject(i, false);
+                        cleanupFailedConnect();
+                        continue;
+                    }
+                }
+            } else if (ZONE_POLICY_STRICT.equals(zonePolicy)) {
+                hostTracker.recordRoleReject(i, false);
+                cleanupFailedConnect();
+                continue;
             }
             if (!matchesTarget(info.getRole(), target)) {
                 lastMismatch = info;
@@ -2654,29 +3219,33 @@ public class QwpQueryClient implements QuietCloseable {
     }
 
     private void runUpgradeWithTimeout(Endpoint ep, String authHeader) {
+        runUpgradeWithTimeout(ep.host, ep.port, DEFAULT_ENDPOINT_PATH, authHeader);
+    }
+
+    private void runUpgradeWithTimeout(String host, int port, String path, String authHeader) {
         // Connect first, OUTSIDE the upgrade try. A connect-phase failure --
         // including a connect_timeout overage flagged via flagAsTimeout() -- must
         // keep its own message ("connect timed out ...") and must NOT be relabeled
         // as an auth_timeout overage below. doConnect() tears down its own socket
         // on failure; the failover walker treats the propagated HttpClientException
         // as a transport error and moves on to the next endpoint.
-        webSocketClient.connect(ep.host, ep.port);
+        webSocketClient.connect(host, port);
 
         int timeoutMs = (int) Math.min(authTimeoutMs, Integer.MAX_VALUE);
         try {
-            webSocketClient.upgrade(DEFAULT_ENDPOINT_PATH, timeoutMs, authHeader);
+            webSocketClient.upgrade(path, timeoutMs, authHeader);
         } catch (HttpClientException ex) {
             if (ex.isTimeout()) {
                 // Reachable only for an upgrade/auth-phase timeout now, so the
                 // auth_timeout attribution is accurate.
                 HttpClientException timeout = new HttpClientException("WebSocket upgrade to ")
-                        .put(ep.host).put(':').put(ep.port)
+                        .put(host).put(':').put(port)
                         .put(" exceeded auth_timeout=").put(authTimeoutMs).put("ms");
                 timeout.initCause(ex);
                 timeout.flagAsTimeout();
                 throw timeout;
             }
-            throw QwpUpgradeFailures.classify(webSocketClient, ep.host, ep.port, ex);
+            throw QwpUpgradeFailures.classify(webSocketClient, host, port, ex);
         }
     }
 

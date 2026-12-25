@@ -47,6 +47,15 @@ public final class ConfigSchema {
     static {
         // COMMON -- both clients apply.
         hostPort("addr");
+        // Dynamic coordinator topology discovery (wss:: only, mutually exclusive with addr).
+        str("discovery", Side.COMMON);
+        str("discovery_cluster", Side.COMMON);
+        str("discovery_authority", Side.COMMON);
+        str("discovery_tls_roots", Side.COMMON);
+        str("discovery_tls_cert", Side.COMMON);
+        str("discovery_tls_key", Side.COMMON);
+        str("discovery_identity", Side.COMMON);
+        str("discovery_stale_after_ms", Side.COMMON);
         str("username", Side.COMMON);
         str("password", Side.COMMON);
         alias("user", "username");
@@ -124,6 +133,7 @@ public final class ConfigSchema {
         intRange("compression_level", Side.EGRESS, 1, 22, false, false); // [1, 22]
         str("client_id", Side.EGRESS);
         str("zone", Side.EGRESS);
+        enumKey("zone_policy", Side.EGRESS, "prefer", "strict");
 
         // POOL -- the facade applies; the two clients ignore. Open ranges: the
         // facade feeds the value through the existing builder setter, which owns
