@@ -130,7 +130,10 @@ public final class DiscoveryConnectConfig {
      * mode), after verifying that no orphaned {@code discovery_*} key is present.
      */
     public static DiscoveryConnectConfig fromConfigView(ConfigString cs, ConfigView view, boolean tls) {
-        ConfigString effectiveCs = cs != null ? cs : (view != null ? view.source() : null);
+        if (view == null) {
+            throw new IllegalArgumentException("view cannot be null");
+        }
+        ConfigString effectiveCs = cs != null ? cs : view.source();
         boolean hasDiscovery = view.has(CONNECT_KEY);
         if (!hasDiscovery) {
             for (int i = 0; i < DISCOVERY_AUX_KEYS.length; i++) {

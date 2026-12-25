@@ -228,7 +228,7 @@ public final class SharedDiscoveryHub implements AutoCloseable {
             }
             final SubscriberEntry[] targets;
             final boolean isHistoryFork;
-            final boolean recoveredFromStale;
+            final boolean allowDuplicateOnStaleRecovery;
             synchronized (stateLock) {
                 if (closed) {
                     return;
@@ -236,7 +236,7 @@ public final class SharedDiscoveryHub implements AutoCloseable {
                 UpdateOutcome latestOutcome = recordLatestLocked(cursor, snapshot);
                 if (latestOutcome == UpdateOutcome.HISTORY_FORK) {
                     isHistoryFork = true;
-                    recoveredFromStale = false;
+                    allowDuplicateOnStaleRecovery = false;
                     targets = subscribers.toArray(new SubscriberEntry[subscribers.size()]);
                 } else {
                     // Track watch fan-out progression independently from latestState (which
@@ -250,7 +250,10 @@ public final class SharedDiscoveryHub implements AutoCloseable {
                         return;
                     }
                     boolean wasStale = viewStale;
-                    if (watchOutcome == UpdateOutcome.UPDATED || watchOutcome == UpdateOutcome.DUPLICATE_SAME) {
+                    // Only clear hub-level viewStale once the watch has caught up to (or passed)
+                    // latestState; an intermediate catch-up cursor (C2 < C3 where latestState=C3)
+                    // still fans out to lagging subscribers while keeping viewStale until C3 arrives.
+                    if (latestOutcome == UpdateOutcome.UPDATED || latestOutcome == UpdateOutcome.DUPLICATE_SAME) {
                         viewStale = false;
                     }
                     // Only fan out a duplicate-same watch projection when it transitions the hub back
@@ -259,12 +262,15 @@ public final class SharedDiscoveryHub implements AutoCloseable {
                         return;
                     }
                     isHistoryFork = watchOutcome == UpdateOutcome.HISTORY_FORK;
-                    recoveredFromStale = watchOutcome == UpdateOutcome.DUPLICATE_SAME && wasStale;
+                    // Any non-fork watch projection may recover a subscriber whose lastDeliveredCursor
+                    // or afterCursor already matches this cursor and whose lastDeliveredStale is true;
+                    // non-stale subscribers still suppress duplicates in deliverProjectionLocked().
+                    allowDuplicateOnStaleRecovery = !isHistoryFork;
                     targets = subscribers.toArray(new SubscriberEntry[subscribers.size()]);
                 }
             }
             for (int i = 0; i < targets.length; i++) {
-                targets[i].deliverProjection(cursor, snapshot, isHistoryFork, recoveredFromStale);
+                targets[i].deliverProjection(cursor, snapshot, isHistoryFork, allowDuplicateOnStaleRecovery);
             }
         }
 
@@ -430,7 +436,9 @@ public final class SharedDiscoveryHub implements AutoCloseable {
                 try {
                     ManagedCursor.Relation rel = afterCursor.validateProgressionTo(cursor);
                     if (rel == ManagedCursor.Relation.DUPLICATE) {
-                        return;
+                        if (!(allowDuplicateOnStaleRecovery && lastDeliveredStale)) {
+                            return;
+                        }
                     }
                 } catch (ManagedProtocolException e) {
                     if ((e.getKind() == ManagedProtocolException.Kind.INDEX_REGRESSION
