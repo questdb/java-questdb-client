@@ -64,6 +64,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.security.Provider;
 import java.security.Security;
 import java.security.cert.CRL;
@@ -214,7 +215,7 @@ public class ManagedConnectStringMtlsIntegrationTest {
                     // The slot is unlocked and its rows are left for the next drainer.
                     ObjList<String> orphans = OrphanScanner.scan(sfDir.toString(), "s2");
                     Assert.assertEquals(message, 1, orphans.size());
-                    Assert.assertEquals(message, sfDir.resolve("s1").toString(), orphans.get(0));
+                    Assert.assertEquals(message, sfDir.resolve("s1"), Paths.get(orphans.get(0)));
                     cluster.c5.setLimitsPerIdentity(Integer.MAX_VALUE, Integer.MAX_VALUE);
                     cluster.publish(primary);
                     try (Sender next = Sender.builder(cluster.connectString())
