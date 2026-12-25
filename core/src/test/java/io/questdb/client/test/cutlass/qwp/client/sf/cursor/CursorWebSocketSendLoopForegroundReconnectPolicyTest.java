@@ -246,6 +246,61 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
     }
 
     @Test
+    public void testConnectLoopBackoffRidesOutStaleUnparkPermitAndStopsOnClose() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (CursorSendEngine engine = new CursorSendEngine(
+                    sfDir.newFolder().getAbsolutePath(), SEGMENT_SIZE_BYTES)) {
+                AtomicInteger attempts = new AtomicInteger();
+                CountDownLatch enteredBackoff = new CountDownLatch(1);
+                AtomicReference<Thread> ioThreadRef = new AtomicReference<>();
+                CursorWebSocketSendLoop.ReconnectFactory factory = () -> {
+                    ioThreadRef.set(Thread.currentThread());
+                    if (attempts.incrementAndGet() == 1) {
+                        // Prime a stale permit on the I/O thread (as JDK 8's Parker free list can leave
+                        // on a newly started thread) so a bare parkNanos would collapse backoff to zero.
+                        LockSupport.unpark(Thread.currentThread());
+                    }
+                    enteredBackoff.countDown();
+                    throw new IOException("transient outage");
+                };
+                CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(
+                        null,
+                        engine,
+                        0L,
+                        factory,
+                        5_000L,
+                        10_000L,
+                        DurableAckTiers.NONE,
+                        0L,
+                        CursorWebSocketSendLoop.DEFAULT_MAX_HEAD_FRAME_REJECTIONS,
+                        0L,
+                        0L,
+                        CursorWebSocketSendLoop.ReconnectPolicy.FOREGROUND,
+                        0L);
+                long closeElapsedMs;
+                try {
+                    loop.start();
+                    Assert.assertTrue("reconnect loop did not attempt initial connect",
+                            enteredBackoff.await(5, TimeUnit.SECONDS));
+                    await(() -> {
+                        Thread ioThread = ioThreadRef.get();
+                        return ioThread != null && ioThread.getState() == Thread.State.TIMED_WAITING;
+                    }, "I/O thread did not enter backoff parkNanos");
+                    Assert.assertEquals("stale unpark permit must not skip backoff into attempt 2",
+                            1, attempts.get());
+                } finally {
+                    long closeStartNanos = System.nanoTime();
+                    loop.close();
+                    closeElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closeStartNanos);
+                }
+                Assert.assertTrue("close() during backoff took " + closeElapsedMs + " ms",
+                        closeElapsedMs < 1_000L);
+                Assert.assertEquals("close() during backoff must not start attempt 2", 1, attempts.get());
+            }
+        });
+    }
+
+    @Test
     public void testFirstConnectCatchUpFailureKeepsStartupTerminalArmed() throws Exception {
         // swapClient must not latch hasEverConnected before the dictionary
         // catch-up succeeds. An ASYNC first connect that completes the upgrade
@@ -448,6 +503,11 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
     }
 
     @Test
+    public void testSyncConnectWithRetryBackoffRidesOutStaleUnparkPermit() throws Exception {
+        assertSyncConnectMidBackoffInterrupt(true, "sync-stale-permit-backoff", "sync-stale-permit-worker");
+    }
+
+    @Test
     public void testSyncConnectWithRetryStopsImmediatelyOnInterruptClosedClientOrProtocolViolation() throws Exception {
         // 1. Interrupted thread on QUORUM_UNAVAILABLE must NOT busy-spin on LockSupport.parkNanos.
         AtomicInteger interruptAttempts = new AtomicInteger();
@@ -521,50 +581,7 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
         }
 
         // 4. Interrupt arriving DURING backoff parkNanos must exit promptly without retrying.
-        AtomicInteger midBackoffAttempts = new AtomicInteger();
-        CountDownLatch enteredBackoff = new CountDownLatch(1);
-        CountDownLatch workerDone = new CountDownLatch(1);
-        AtomicReference<Throwable> workerError = new AtomicReference<>();
-        AtomicBoolean interruptedAtExit = new AtomicBoolean(false);
-        Thread worker = new Thread(() -> {
-            try {
-                CursorWebSocketSendLoop.connectWithRetry(
-                        () -> {
-                            midBackoffAttempts.incrementAndGet();
-                            enteredBackoff.countDown();
-                            throw new QwpManagedDiscoveryUnavailableException(
-                                    QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
-                                    "authority_unavailable",
-                                    "transient outage"
-                            );
-                        },
-                        30_000L,
-                        5_000L,
-                        10_000L,
-                        "sync-mid-backoff-interrupt"
-                );
-            } catch (Throwable t) {
-                workerError.set(t);
-                interruptedAtExit.set(Thread.currentThread().isInterrupted());
-            } finally {
-                workerDone.countDown();
-            }
-        }, "sync-mid-backoff-worker");
-        worker.setDaemon(true);
-        worker.start();
-        Assert.assertTrue(enteredBackoff.await(5, TimeUnit.SECONDS));
-        await(() -> worker.getState() == Thread.State.TIMED_WAITING,
-                "worker did not enter backoff parkNanos");
-        long t0 = System.nanoTime();
-        worker.interrupt();
-        Assert.assertTrue("mid-backoff interrupt must unwind promptly", workerDone.await(2, TimeUnit.SECONDS));
-        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
-        Assert.assertTrue("mid-backoff unwind took " + elapsedMs + " ms", elapsedMs < 1_000L);
-        Assert.assertEquals("mid-backoff interrupt must not start attempt 2", 1, midBackoffAttempts.get());
-        Assert.assertTrue("expected LineSenderException wrapping QwpManagedDiscoveryUnavailableException, got: " + workerError.get(),
-                workerError.get() instanceof LineSenderException
-                        && workerError.get().getCause() instanceof QwpManagedDiscoveryUnavailableException);
-        Assert.assertTrue("interrupt status must remain preserved on exit", interruptedAtExit.get());
+        assertSyncConnectMidBackoffInterrupt(false, "sync-mid-backoff-interrupt", "sync-mid-backoff-worker");
     }
 
     private void assertAsyncInitialForegroundRetriesAndConnects(FailureSupplier failureSupplier) throws Exception {
@@ -797,6 +814,69 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
             return engine.appendBlocking(buffer, 16);
         } finally {
             Unsafe.free(buffer, 16, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    private static void assertSyncConnectMidBackoffInterrupt(
+            boolean isStalePermitPrimed,
+            String contextLabel,
+            String threadName
+    ) throws Exception {
+        AtomicInteger attempts = new AtomicInteger();
+        CountDownLatch enteredBackoff = new CountDownLatch(1);
+        CountDownLatch workerDone = new CountDownLatch(1);
+        AtomicReference<Throwable> workerError = new AtomicReference<>();
+        AtomicBoolean isInterruptedAtExit = new AtomicBoolean(false);
+        Thread worker = new Thread(() -> {
+            try {
+                if (isStalePermitPrimed) {
+                    // Prime a stale unpark permit on the calling thread (reproducing JDK 8's
+                    // recycled Parker free-list entry on a fresh Thread) before entering backoff.
+                    LockSupport.unpark(Thread.currentThread());
+                }
+                CursorWebSocketSendLoop.connectWithRetry(
+                        () -> {
+                            attempts.incrementAndGet();
+                            enteredBackoff.countDown();
+                            throw new QwpManagedDiscoveryUnavailableException(
+                                    QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
+                                    "authority_unavailable",
+                                    "transient outage"
+                            );
+                        },
+                        30_000L,
+                        5_000L,
+                        10_000L,
+                        contextLabel
+                );
+            } catch (Throwable t) {
+                workerError.set(t);
+                isInterruptedAtExit.set(Thread.currentThread().isInterrupted());
+            } finally {
+                workerDone.countDown();
+            }
+        }, threadName);
+        worker.setDaemon(true);
+        worker.start();
+        try {
+            Assert.assertTrue(enteredBackoff.await(5, TimeUnit.SECONDS));
+            await(() -> worker.getState() == Thread.State.TIMED_WAITING,
+                    "worker did not enter backoff parkNanos");
+            Assert.assertEquals("backoff must not skip into attempt 2 before interrupt",
+                    1, attempts.get());
+            long t0 = System.nanoTime();
+            worker.interrupt();
+            Assert.assertTrue("mid-backoff interrupt must unwind promptly", workerDone.await(2, TimeUnit.SECONDS));
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            Assert.assertTrue("mid-backoff unwind took " + elapsedMs + " ms", elapsedMs < 1_000L);
+            Assert.assertEquals("mid-backoff interrupt must not start attempt 2", 1, attempts.get());
+            Assert.assertTrue("expected LineSenderException wrapping QwpManagedDiscoveryUnavailableException, got: " + workerError.get(),
+                    workerError.get() instanceof LineSenderException
+                            && workerError.get().getCause() instanceof QwpManagedDiscoveryUnavailableException);
+            Assert.assertTrue("interrupt status must remain preserved on exit", isInterruptedAtExit.get());
+        } finally {
+            worker.interrupt();
+            worker.join(2_000L);
         }
     }
 

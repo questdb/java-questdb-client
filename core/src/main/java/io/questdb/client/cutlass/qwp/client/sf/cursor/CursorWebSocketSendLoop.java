@@ -1305,7 +1305,20 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             if (sleepMillis > remainingMillis) {
                 sleepMillis = remainingMillis;
             }
-            LockSupport.parkNanos(sleepMillis * 1_000_000L);
+            if (sleepMillis > 0L) {
+                // Ride out stale unpark permits (including JDK 8's recycled Parker
+                // free-list entries) and spurious parkNanos returns with a deadline
+                // loop so a single backoff does not collapse to zero. Guarding > 0
+                // prevents TimeUnit.MILLISECONDS.toNanos(Long.MIN_VALUE) from
+                // underflowing to positive Long.MAX_VALUE on subtraction.
+                long sleepNanos = TimeUnit.MILLISECONDS.toNanos(sleepMillis);
+                long parkStartNanos = System.nanoTime();
+                long parkRemainingNanos;
+                while (!Thread.currentThread().isInterrupted()
+                        && (parkRemainingNanos = sleepNanos - (System.nanoTime() - parkStartNanos)) > 0L) {
+                    LockSupport.parkNanos(parkRemainingNanos);
+                }
+            }
             if (Thread.currentThread().isInterrupted()) {
                 break;
             }
@@ -2787,7 +2800,20 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 // use. Mirrors BackgroundDrainer's sweep-loop jitter guard.
                 long jitter = ThreadLocalRandom.current().nextLong(Math.max(1L, backoffMillis));
                 long sleepMillis = backoffMillis + jitter;
-                LockSupport.parkNanos(sleepMillis * 1_000_000L);
+                if (sleepMillis > 0L) {
+                    // Ride out stale unpark permits and spurious parkNanos returns
+                    // while still waking promptly when close() clears running and
+                    // unparks the I/O thread. Guarding > 0 avoids signed underflow
+                    // when toNanos saturates to Long.MIN_VALUE.
+                    long sleepNanos = TimeUnit.MILLISECONDS.toNanos(sleepMillis);
+                    long parkStartNanos = System.nanoTime();
+                    long parkRemainingNanos;
+                    while (running
+                            && !Thread.currentThread().isInterrupted()
+                            && (parkRemainingNanos = sleepNanos - (System.nanoTime() - parkStartNanos)) > 0L) {
+                        LockSupport.parkNanos(parkRemainingNanos);
+                    }
+                }
                 backoffMillis = Math.min(backoffMillis * 2, reconnectMaxBackoffMillis);
             }
         }
