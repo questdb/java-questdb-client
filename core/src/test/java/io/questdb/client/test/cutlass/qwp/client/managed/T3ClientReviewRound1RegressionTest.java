@@ -1566,11 +1566,17 @@ public class T3ClientReviewRound1RegressionTest {
                     detached.onViewStale(9_000L);
                     Assert.assertFalse("detached watch onViewStale must be ignored", qc.health().isDiscoveryDegraded());
                     qc.connect();
-                    // Also fire detached projection AFTER second connect(): must not poison new AUTH_A router!
+                    // Also fire detached projections AFTER second connect() (both cross-authority AUTH_B
+                    // and same-authority AUTH_A@12 with empty servers): must not poison new AUTH_A router
+                    // or latch reconnectNeeded!
                     detached.onProjection(cursor(AUTH_B, 12L),
+                            DiscoverySnapshot.noActive("none", Collections.<DiscoveryServer>emptyList()));
+                    detached.onProjection(cursor(AUTH_A, 12L),
                             DiscoverySnapshot.noActive("none", Collections.<DiscoveryServer>emptyList()));
                     detached.onViewStale(9_500L);
                     Assert.assertFalse("detached watch must stay fenced after re-connect", qc.health().isDiscoveryDegraded());
+                    Assert.assertFalse("detached same-authority watch must not latch reconnectNeeded",
+                            qc.isReconnectNeededForTest());
                     Assert.assertEquals(303L, executeSingleLong(qc, "SELECT 1"));
                 }
 
@@ -1706,6 +1712,155 @@ public class T3ClientReviewRound1RegressionTest {
                             Assert.assertNull("close() must never throw NPE or Error", closerErr.get());
                             qc.close();
                         }
+                    }
+                }
+            }
+        });
+    }
+
+    /**
+     * R5-01 & R5-02:
+     * - R5-01: Under failover=off (or failover_max_attempts=1), a latched terminal transport failure
+     *   in sticky FAILED health state must NOT be erased/revived by a subsequent watch invalidation.
+     * - R5-02: SharedDiscoveryHub.SubscriberEntry must NOT overwrite lastDeliveredCursor/Snapshot/Stale
+     *   when forwarding a conflicting-topology or Raft-fork projection relative to lastDeliveredCursor.
+     */
+    @Test
+    public void testR5_01_02_FailoverOffNoRevivalAndHubForkPreservesSubscriberBaseline() throws Exception {
+        // R5-02: Conflicting projection relative to subscriber's lastDeliveredCursor must NOT poison
+        // lastDeliveredCursor / lastDeliveredSnapshot / lastDeliveredStale.
+        final AtomicReference<ManagedDiscoveryClient.WatchListener> hubListenerRef =
+                new AtomicReference<ManagedDiscoveryClient.WatchListener>();
+        final AtomicReference<ManagedDiscoveryClient.LookupResult> nextLookupRef =
+                new AtomicReference<ManagedDiscoveryClient.LookupResult>();
+        ManagedDiscoveryClient stub = new ManagedDiscoveryClient() {
+            @Override
+            public void close() {
+            }
+
+            @Override
+            public LookupResult lookupFresh(long timeoutMs) {
+                return nextLookupRef.get();
+            }
+
+            @Override
+            public WatchHandle watch(ManagedCursor afterCursor, WatchListener listener) {
+                hubListenerRef.set(listener);
+                return new WatchHandle() {
+                    @Override
+                    public void close() {
+                    }
+
+                    @Override
+                    public boolean isViewStale() {
+                        return false;
+                    }
+                };
+            }
+        };
+
+        ManagedCursor c1 = new ManagedCursor(AUTH_A, DB_A, 1L, 1L, 10L);
+        ManagedCursor cFork = new ManagedCursor(AUTH_A, DB_A, 1L, 9L, 10L); // conflicting leader at same term+index
+        ManagedCursor c3 = new ManagedCursor(AUTH_A, DB_A, 2L, 2L, 20L);
+        DiscoverySnapshot s1 = DiscoverySnapshot.noActive("none", Collections.singletonList(
+                replica(NODE_R1, 1L, 1L, 10001, "r1.internal", "eu-west-1a", true)));
+        DiscoverySnapshot sFork = DiscoverySnapshot.noActive("none", Collections.singletonList(
+                replica(NODE_R2, 1L, 1L, 10002, "r2.internal", "eu-west-1a", true)));
+        DiscoverySnapshot s3 = DiscoverySnapshot.noActive("none", Collections.singletonList(
+                replica(NODE_R3, 1L, 1L, 10003, "r3.internal", "eu-west-1a", true)));
+
+        try (SharedDiscoveryHub hub = new SharedDiscoveryHub(stub, false)) {
+            ManagedDiscoveryClient.WatchListener hubListener = hubListenerRef.get();
+            Assert.assertNotNull(hubListener);
+
+            // lookupFresh #1 installs C1 into latestState (lastWatchFannedState is still null).
+            nextLookupRef.set(ManagedDiscoveryClient.LookupResult.ok(s1, c1));
+            Assert.assertTrue(hub.sharedClient().lookupFresh(500L).isOk());
+
+            final List<ManagedCursor> received = new ArrayList<ManagedCursor>();
+            ManagedDiscoveryClient.WatchHandle h = hub.sharedClient().watch(null, new ManagedDiscoveryClient.WatchListener() {
+                @Override
+                public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                    received.add(cursor);
+                }
+
+                @Override
+                public void onResnapshotRequired(String reason) {
+                }
+
+                @Override
+                public void onViewStale(long silenceMillis) {
+                }
+            });
+            Assert.assertEquals(Collections.singletonList(c1), received);
+
+            // lookupFresh #2 jumps latestState to C3 (term=2, idx=20).
+            nextLookupRef.set(ManagedDiscoveryClient.LookupResult.ok(s3, c3));
+            Assert.assertTrue(hub.sharedClient().lookupFresh(500L).isOk());
+
+            // Watch delivers conflicting cFork (term=1, leader=9, idx=10) while latestState is C3:
+            // subscriber receives cFork once (forwarded to fencer/router), AND its baseline MUST remain C1
+            // so repeated conflicting projections are STILL forwarded as forks!
+            received.clear();
+            hubListener.onProjection(cFork, sFork);
+            Assert.assertEquals("fork must be forwarded to subscriber", Collections.singletonList(cFork), received);
+
+            received.clear();
+            hubListener.onProjection(c1, sFork);
+            Assert.assertEquals("conflicting snapshot at c1 must be forwarded", Collections.singletonList(c1), received);
+            received.clear();
+            hubListener.onProjection(c1, sFork);
+            Assert.assertEquals("repeated conflicting snapshot at c1 must NOT be suppressed as benign duplicate",
+                    Collections.singletonList(c1), received);
+            h.close();
+        }
+
+        // R5-01: Under failover=off, transport failure enters sticky FAILED and latches TerminalFailure;
+        // subsequent watch removal of dead R1 must NOT erase the latched failure or revive the client!
+        TestUtils.assertMemoryLeak(() -> {
+            Path dir = tmp.newFolder("r5-01").toPath();
+            CertAndKey ca = ManagedTestPki.createCa("ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            CertAndKey r1Cert = ManagedTestPki.issueLeaf(ca, "r1", new String[]{"r1.internal"}, null, new String[]{"127.0.0.1"});
+            CertAndKey r2Cert = ManagedTestPki.issueLeaf(ca, "r2", new String[]{"r2.internal"}, null, new String[]{"127.0.0.1"});
+            Path caPath = ca.writeCert(dir, "ca.pem");
+
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_A);
+                 TestManagedQwpQueryServer r1 = new TestManagedQwpQueryServer(
+                         r1Cert, "prod", NODE_R1, QwpEgressMsgKind.ROLE_REPLICA, "eu-west-1a", 101L, "t");
+                 TestManagedQwpQueryServer r2 = new TestManagedQwpQueryServer(
+                         r2Cert, "prod", NODE_R2, QwpEgressMsgKind.ROLE_REPLICA, "eu-west-1a", 202L, "t")) {
+                DiscoveryServer d1 = replica(NODE_R1, 1L, 1L, r1.getPort(), "r1.internal", "eu-west-1a", true);
+                DiscoveryServer d2 = replica(NODE_R2, 1L, 1L, r2.getPort(), "r2.internal", "eu-west-1a", true);
+                c5.setState(cursor(AUTH_A, 1L), DiscoverySnapshot.noActive("none", Collections.singletonList(d1)));
+
+                String cfg = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_tls_roots=" + caPath + ";target=replica;failover=off;";
+                try (QwpQueryClient qc = QwpQueryClient.fromConfig(cfg)) {
+                    qc.connect();
+                    awaitTrue(() -> c5.activeWatchCount() == 1, 5_000L);
+                    Assert.assertEquals(101L, executeSingleLong(qc, "SELECT 1"));
+
+                    // Kill R1 so query #2 hits a terminal transport failure under failover=off.
+                    r1.close();
+                    try {
+                        executeSingleLong(qc, "SELECT 2");
+                        Assert.fail("expected transport failure on closed R1");
+                    } catch (RuntimeException expected) {
+                        // expected
+                    }
+                    Assert.assertEquals(ConnectionHealth.State.FAILED, qc.health().getState());
+
+                    // Coordinator removes dead R1 and advertises R2 -> watch sets reconnectNeeded=true.
+                    c5.setState(cursor(AUTH_A, 2L), DiscoverySnapshot.noActive("none", Collections.singletonList(d2)));
+                    awaitTrue(qc::isReconnectNeededForTest, 3_000L);
+
+                    // Query #3 MUST still report the latched terminal failure (NOT reconnect to R2 while FAILED!).
+                    try {
+                        executeSingleLong(qc, "SELECT 3");
+                        Assert.fail("failover=off client in sticky FAILED state must NOT reconnect to R2");
+                    } catch (RuntimeException expected) {
+                        Assert.assertEquals(ConnectionHealth.State.FAILED, qc.health().getState());
                     }
                 }
             }

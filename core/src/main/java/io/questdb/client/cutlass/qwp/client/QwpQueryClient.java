@@ -2224,14 +2224,12 @@ public class QwpQueryClient implements QuietCloseable {
                         try {
                             TopologyEndpointRouter.UpdateOutcome outcome =
                                     router.updateTopologyWithOutcome(cursor, snapshot);
-                            if (outcome != TopologyEndpointRouter.UpdateOutcome.STALE_IGNORED
-                                    && !closedFlag.get()
-                                    && watchGeneration == myWatchGen) {
-                                healthTracker.discoveryHealthy();
-                            }
                             synchronized (discoveryStateLock) {
-                                if (watchGeneration != myWatchGen || topologyRouter != router) {
+                                if (closedFlag.get() || watchGeneration != myWatchGen || topologyRouter != router) {
                                     return;
+                                }
+                                if (outcome != TopologyEndpointRouter.UpdateOutcome.STALE_IGNORED) {
+                                    healthTracker.discoveryHealthy();
                                 }
                                 DiscoveryServer current = connectedDiscoveryServer;
                                 if (current != null && !router.isConnectedServerStillValid(current)) {
@@ -2253,11 +2251,13 @@ public class QwpQueryClient implements QuietCloseable {
 
                     @Override
                     public void onViewStale(long silenceMillis) {
-                        if (closedFlag.get() || watchGeneration != myWatchGen) {
-                            return;
+                        synchronized (discoveryStateLock) {
+                            if (closedFlag.get() || watchGeneration != myWatchGen) {
+                                return;
+                            }
+                            healthTracker.discoveryDegraded(null);
                         }
                         LOG.warn("QwpQueryClient discovery view stale after {}ms without committed updates", silenceMillis);
-                        healthTracker.discoveryDegraded(null);
                     }
                 });
             } catch (RuntimeException | OutOfMemoryError e) {
@@ -2851,7 +2851,7 @@ public class QwpQueryClient implements QuietCloseable {
         if (closedFlag.get() || isShutdownRequested) {
             throw new IllegalStateException("QwpQueryClient is closed");
         }
-        if (connected && reconnectNeeded) {
+        if (connected && reconnectNeeded && !hasTerminalFailure()) {
             cleanupFailedConnect();
             connected = false;
             reconnectNeeded = false;
@@ -2903,7 +2903,7 @@ public class QwpQueryClient implements QuietCloseable {
                 }
             }
             if (!probe.transportFailureIntercepted) {
-                if (connected && reconnectNeeded) {
+                if (connected && reconnectNeeded && !hasTerminalFailure()) {
                     // Server was invalidated while this query was in flight; close now that the
                     // query finished cleanly so the next execute reconnects to an eligible server.
                     cleanupFailedConnect();

@@ -456,9 +456,11 @@ public final class SharedDiscoveryHub implements AutoCloseable {
                 try {
                     ManagedCursor.Relation rel = lastDeliveredCursor.validateProgressionTo(cursor);
                     if (rel == ManagedCursor.Relation.DUPLICATE) {
-                        if (lastDeliveredSnapshot != null
-                                && lastDeliveredSnapshot.sameCanonicalTopology(snapshot)
-                                && !(allowDuplicateOnStaleRecovery && lastDeliveredStale)) {
+                        if (lastDeliveredSnapshot != null && !lastDeliveredSnapshot.sameCanonicalTopology(snapshot)) {
+                            // Conflicting canonical topology at duplicate cursor: forward as fork
+                            // without overwriting lastDeliveredCursor/Snapshot/Stale.
+                            isHistoryFork = true;
+                        } else if (!(allowDuplicateOnStaleRecovery && lastDeliveredStale)) {
                             return;
                         }
                     }
@@ -470,7 +472,8 @@ public final class SharedDiscoveryHub implements AutoCloseable {
                             && isBenignOlderCursor(cursor, lastDeliveredCursor)) {
                         return;
                     }
-                    // Genuine history fork: forward to subscriber/fencer.
+                    // Genuine history fork: forward to subscriber/fencer without overwriting cached baseline.
+                    isHistoryFork = true;
                 }
             }
             if (!isHistoryFork) {
