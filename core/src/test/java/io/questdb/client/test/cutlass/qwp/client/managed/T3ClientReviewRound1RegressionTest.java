@@ -1412,9 +1412,29 @@ public class T3ClientReviewRound1RegressionTest {
             Assert.assertEquals(1, w2Stales.get());
 
             // Watch delivers intermediate C2 (C1 < C2 < C3) then catches up to C3:
-            // W2 ignores C2, then MUST receive recovery onProjection(C3) clearing lastDeliveredStale=false!
+            // W2 ignores C2, hub keeps viewStale=true until C3 arrives (verified via probe wMid),
+            // and on C3 W2 MUST receive recovery onProjection(C3) clearing lastDeliveredStale=false!
             hubListener.onProjection(c2, s2);
             Assert.assertEquals(Collections.singletonList(3L), w2Projections);
+            final AtomicInteger wMidStales = new AtomicInteger();
+            ManagedDiscoveryClient.WatchHandle hMid = hub.sharedClient().watch(null, new ManagedDiscoveryClient.WatchListener() {
+                @Override
+                public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                }
+
+                @Override
+                public void onResnapshotRequired(String reason) {
+                }
+
+                @Override
+                public void onViewStale(long silenceMillis) {
+                    wMidStales.incrementAndGet();
+                }
+            });
+            Assert.assertEquals("hub viewStale must remain true across intermediate catch-up C2 < C3",
+                    1, wMidStales.get());
+            hMid.close();
+
             hubListener.onProjection(c3, s3);
             Assert.assertEquals("late subscriber at C3 must receive stale-recovery projection",
                     Arrays.asList(3L, 3L), w2Projections);
@@ -1492,21 +1512,107 @@ public class T3ClientReviewRound1RegressionTest {
                 newC5.setState(cursor(AUTH_A, 1L),
                         DiscoverySnapshot.noActive("none", Collections.singletonList(d1)));
 
-                // R3-04: Failed connect() on AUTH_B@10 with strict zone, then swap to AUTH_A@1 and relax zonePolicy.
+                // R3-04 & R4-01: Test each pre-connect router reset independently after a failed connect():
+                // (a) useSharedManagedDiscovery() alone (AUTH_B@10 -> AUTH_A@1) + stale old-watch callback fenced
                 String oldCfg = "wss::discovery=127.0.0.1:" + oldC5.getPort()
-                        + ";discovery_tls_roots=" + caPath
-                        + ";target=primary;zone=us-east-1a;zone_policy=strict;";
+                        + ";discovery_tls_roots=" + caPath + ";target=replica;";
+                final AtomicReference<ManagedDiscoveryClient.WatchListener> detachedListenerRef =
+                        new AtomicReference<ManagedDiscoveryClient.WatchListener>();
+                ManagedDiscoveryClient stubOldAuthB = new ManagedDiscoveryClient() {
+                    @Override
+                    public void close() {
+                    }
+
+                    @Override
+                    public LookupResult lookupFresh(long timeoutMs) {
+                        return LookupResult.ok(
+                                DiscoverySnapshot.noActive("none", Collections.<DiscoveryServer>emptyList()),
+                                cursor(AUTH_B, 10L)
+                        );
+                    }
+
+                    @Override
+                    public WatchHandle watch(ManagedCursor afterCursor, WatchListener listener) {
+                        detachedListenerRef.set(listener);
+                        return new WatchHandle() {
+                            @Override
+                            public void close() {
+                            }
+
+                            @Override
+                            public boolean isViewStale() {
+                                return false;
+                            }
+                        };
+                    }
+                };
                 try (CoordinatorDiscoveryClient sharedNew = ManagedDiscoveryClient.fromConfig(
                         "wss::discovery=127.0.0.1:" + newC5.getPort() + ";discovery_tls_roots=" + caPath + ";");
                      QwpQueryClient qc = QwpQueryClient.fromConfig(oldCfg)) {
+                    qc.useSharedManagedDiscovery(stubOldAuthB);
                     try {
                         qc.connect();
-                        Assert.fail("expected QwpNoEligibleServerException on oldC5");
+                        Assert.fail("expected QwpNoEligibleServerException on AUTH_B");
                     } catch (QwpNoEligibleServerException expected) {
                         // expected
                     }
                     qc.useSharedManagedDiscovery(sharedNew);
+                    // Fire a late projection and onViewStale from the detached old watch AFTER swap:
+                    // must NOT throw NPE, must NOT poison the new router, and must NOT degrade health!
+                    ManagedDiscoveryClient.WatchListener detached = detachedListenerRef.get();
+                    Assert.assertNotNull(detached);
+                    detached.onProjection(cursor(AUTH_B, 11L),
+                            DiscoverySnapshot.noActive("none", Collections.<DiscoveryServer>emptyList()));
+                    detached.onViewStale(9_000L);
+                    Assert.assertFalse("detached watch onViewStale must be ignored", qc.health().isDiscoveryDegraded());
+                    qc.connect();
+                    // Also fire detached projection AFTER second connect(): must not poison new AUTH_A router!
+                    detached.onProjection(cursor(AUTH_B, 12L),
+                            DiscoverySnapshot.noActive("none", Collections.<DiscoveryServer>emptyList()));
+                    detached.onViewStale(9_500L);
+                    Assert.assertFalse("detached watch must stay fenced after re-connect", qc.health().isDiscoveryDegraded());
+                    Assert.assertEquals(303L, executeSingleLong(qc, "SELECT 1"));
+                }
+
+                // (b) withTarget() alone after failed connect() (target=primary -> target=replica)
+                String targetCfg = "wss::discovery=127.0.0.1:" + newC5.getPort()
+                        + ";discovery_tls_roots=" + caPath + ";target=primary;";
+                try (QwpQueryClient qc = QwpQueryClient.fromConfig(targetCfg)) {
+                    try {
+                        qc.connect();
+                        Assert.fail("expected QwpRoleMismatchException for target=primary");
+                    } catch (RuntimeException expected) {
+                        // expected
+                    }
                     qc.withTarget("replica");
+                    qc.connect();
+                    Assert.assertEquals(303L, executeSingleLong(qc, "SELECT 1"));
+                }
+
+                // (c) withZone() alone after failed connect() (strict wrong zone -> matching eu-west-1a)
+                String strictWrongZoneCfg = "wss::discovery=127.0.0.1:" + newC5.getPort()
+                        + ";discovery_tls_roots=" + caPath
+                        + ";target=replica;zone=us-east-1a;zone_policy=strict;";
+                try (QwpQueryClient qc = QwpQueryClient.fromConfig(strictWrongZoneCfg)) {
+                    try {
+                        qc.connect();
+                        Assert.fail("expected QwpNoEligibleServerException for strict us-east-1a");
+                    } catch (QwpNoEligibleServerException expected) {
+                        // expected
+                    }
+                    qc.withZone("eu-west-1a");
+                    qc.connect();
+                    Assert.assertEquals(303L, executeSingleLong(qc, "SELECT 1"));
+                }
+
+                // (d) withZonePolicy() alone after failed connect() (strict -> prefer)
+                try (QwpQueryClient qc = QwpQueryClient.fromConfig(strictWrongZoneCfg)) {
+                    try {
+                        qc.connect();
+                        Assert.fail("expected QwpNoEligibleServerException for strict policy");
+                    } catch (QwpNoEligibleServerException expected) {
+                        // expected
+                    }
                     qc.withZonePolicy("prefer");
                     qc.connect();
                     Assert.assertEquals(303L, executeSingleLong(qc, "SELECT 1"));
@@ -1556,6 +1662,8 @@ public class T3ClientReviewRound1RegressionTest {
                         Assert.assertEquals("second endpoint must never be dialed after shutdown", 0, dialedSecond.get());
                     }
                     triggerAcceptor.join(2_000L);
+                    neverDialed.close();
+                    secondAcceptor.join(2_000L);
                 }
                 String newCfg = "wss::discovery=127.0.0.1:" + newC5.getPort()
                         + ";discovery_tls_roots=" + caPath + ";target=replica;";
@@ -1584,8 +1692,14 @@ public class T3ClientReviewRound1RegressionTest {
                         try {
                             go.countDown();
                             qc.connect();
-                        } catch (RuntimeException ignored) {
-                            // Expected when close() wins the race.
+                        } catch (RuntimeException e) {
+                            // Expected IllegalStateException/HttpClientException when close() wins the race,
+                            // but NEVER a NullPointerException (directly or wrapped as cause)!
+                            for (Throwable cur = e; cur != null; cur = cur.getCause()) {
+                                if (cur instanceof NullPointerException) {
+                                    throw e;
+                                }
+                            }
                         } finally {
                             closer.join(5_000L);
                             Assert.assertFalse("closer thread must finish", closer.isAlive());

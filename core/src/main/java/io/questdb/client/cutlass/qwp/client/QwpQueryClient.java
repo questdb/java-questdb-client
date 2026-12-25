@@ -373,7 +373,8 @@ public class QwpQueryClient implements QuietCloseable {
     private volatile Thread inFlightDiscoveryLookupThread;
     private volatile boolean ownsDiscoveryClient;
     private volatile boolean reconnectNeeded;
-    private TopologyEndpointRouter topologyRouter;
+    private volatile TopologyEndpointRouter topologyRouter;
+    private volatile long watchGeneration;
     private volatile String zonePolicy = ZONE_POLICY_PREFER;
     private boolean tlsEnabled;
     // Only meaningful when tlsEnabled. Default is full validation against the JVM's trust store.
@@ -836,6 +837,7 @@ public class QwpQueryClient implements QuietCloseable {
             ManagedDiscoveryClient.WatchHandle watch;
             ManagedDiscoveryClient owned;
             synchronized (discoveryLifecycleLock) {
+                watchGeneration++;
                 watch = discoveryWatch;
                 discoveryWatch = null;
                 owned = ownsDiscoveryClient ? discoveryClient : null;
@@ -1609,9 +1611,7 @@ public class QwpQueryClient implements QuietCloseable {
                     "invalid target: " + target + " (expected any, primary, or replica)");
         }
         this.target = target;
-        synchronized (discoveryLifecycleLock) {
-            this.topologyRouter = null;
-        }
+        resetDiscoveryRouterPreConnect();
     }
 
     /**
@@ -1681,9 +1681,7 @@ public class QwpQueryClient implements QuietCloseable {
             String trimmed = zone.trim();
             this.clientZone = trimmed.isEmpty() ? null : trimmed;
         }
-        synchronized (discoveryLifecycleLock) {
-            this.topologyRouter = null;
-        }
+        resetDiscoveryRouterPreConnect();
         return this;
     }
 
@@ -1699,9 +1697,7 @@ public class QwpQueryClient implements QuietCloseable {
                     "invalid zone_policy: " + zonePolicy + " (expected prefer or strict)");
         }
         this.zonePolicy = zonePolicy;
-        synchronized (discoveryLifecycleLock) {
-            this.topologyRouter = null;
-        }
+        resetDiscoveryRouterPreConnect();
         return this;
     }
 
@@ -1729,6 +1725,7 @@ public class QwpQueryClient implements QuietCloseable {
         ManagedDiscoveryClient.WatchHandle oldWatch;
         ManagedDiscoveryClient oldOwned;
         synchronized (discoveryLifecycleLock) {
+            watchGeneration++;
             oldWatch = this.discoveryWatch;
             this.discoveryWatch = null;
             oldOwned = this.ownsDiscoveryClient ? this.discoveryClient : null;
@@ -2127,6 +2124,27 @@ public class QwpQueryClient implements QuietCloseable {
         return discoveryClient != null || discoveryConnectConfig != null;
     }
 
+    private void resetDiscoveryRouterPreConnect() {
+        ManagedDiscoveryClient.WatchHandle oldWatch;
+        synchronized (discoveryLifecycleLock) {
+            watchGeneration++;
+            oldWatch = this.discoveryWatch;
+            this.discoveryWatch = null;
+            this.topologyRouter = null;
+        }
+        synchronized (discoveryStateLock) {
+            connectedDiscoveryServer = null;
+            reconnectNeeded = false;
+        }
+        if (oldWatch != null) {
+            try {
+                oldWatch.close();
+            } catch (Throwable ignored) {
+                // Best-effort teardown of prior watch.
+            }
+        }
+    }
+
     private void ensureDiscoveryInitialized() {
         if (closedFlag.get() || isShutdownRequested) {
             throw new IllegalStateException("QwpQueryClient is closed");
@@ -2137,6 +2155,8 @@ public class QwpQueryClient implements QuietCloseable {
         ManagedDiscoveryClient clientToWatch = null;
         boolean needClient = false;
         boolean needWatch = false;
+        final long myWatchGen;
+        final TopologyEndpointRouter myRouter;
         synchronized (discoveryLifecycleLock) {
             if (closedFlag.get() || isShutdownRequested) {
                 throw new IllegalStateException("QwpQueryClient is closed");
@@ -2144,6 +2164,8 @@ public class QwpQueryClient implements QuietCloseable {
             if (topologyRouter == null) {
                 topologyRouter = new TopologyEndpointRouter(target, clientZone, zonePolicy);
             }
+            myRouter = topologyRouter;
+            myWatchGen = watchGeneration;
             if (discoveryClient == null && discoveryConnectConfig != null) {
                 needClient = true;
             } else {
@@ -2163,7 +2185,7 @@ public class QwpQueryClient implements QuietCloseable {
             ManagedDiscoveryClient created = new CoordinatorDiscoveryClient(cfg);
             boolean publishFailed = false;
             synchronized (discoveryLifecycleLock) {
-                if (closedFlag.get() || isShutdownRequested) {
+                if (closedFlag.get() || isShutdownRequested || watchGeneration != myWatchGen) {
                     publishFailed = true;
                 } else if (discoveryClient == null) {
                     discoveryClient = created;
@@ -2192,15 +2214,27 @@ public class QwpQueryClient implements QuietCloseable {
                 createdWatch = clientToWatch.watch(null, new ManagedDiscoveryClient.WatchListener() {
                     @Override
                     public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                        if (closedFlag.get() || watchGeneration != myWatchGen) {
+                            return;
+                        }
+                        TopologyEndpointRouter router = topologyRouter;
+                        if (router == null || router != myRouter) {
+                            return;
+                        }
                         try {
                             TopologyEndpointRouter.UpdateOutcome outcome =
-                                    topologyRouter.updateTopologyWithOutcome(cursor, snapshot);
-                            if (outcome != TopologyEndpointRouter.UpdateOutcome.STALE_IGNORED) {
+                                    router.updateTopologyWithOutcome(cursor, snapshot);
+                            if (outcome != TopologyEndpointRouter.UpdateOutcome.STALE_IGNORED
+                                    && !closedFlag.get()
+                                    && watchGeneration == myWatchGen) {
                                 healthTracker.discoveryHealthy();
                             }
                             synchronized (discoveryStateLock) {
+                                if (watchGeneration != myWatchGen || topologyRouter != router) {
+                                    return;
+                                }
                                 DiscoveryServer current = connectedDiscoveryServer;
-                                if (current != null && !topologyRouter.isConnectedServerStillValid(current)) {
+                                if (current != null && !router.isConnectedServerStillValid(current)) {
                                     reconnectNeeded = true;
                                 }
                             }
@@ -2211,11 +2245,17 @@ public class QwpQueryClient implements QuietCloseable {
 
                     @Override
                     public void onResnapshotRequired(String reason) {
+                        if (closedFlag.get() || watchGeneration != myWatchGen) {
+                            return;
+                        }
                         LOG.debug("QwpQueryClient discovery watch requires resnapshot [reason={}]", reason);
                     }
 
                     @Override
                     public void onViewStale(long silenceMillis) {
+                        if (closedFlag.get() || watchGeneration != myWatchGen) {
+                            return;
+                        }
                         LOG.warn("QwpQueryClient discovery view stale after {}ms without committed updates", silenceMillis);
                         healthTracker.discoveryDegraded(null);
                     }
@@ -2226,7 +2266,8 @@ public class QwpQueryClient implements QuietCloseable {
             if (createdWatch != null) {
                 boolean discardWatch = false;
                 synchronized (discoveryLifecycleLock) {
-                    if (closedFlag.get() || isShutdownRequested || discoveryWatch != null || discoveryClient != clientToWatch) {
+                    if (closedFlag.get() || isShutdownRequested || watchGeneration != myWatchGen
+                            || discoveryWatch != null || discoveryClient != clientToWatch) {
                         discardWatch = true;
                     } else {
                         discoveryWatch = createdWatch;
