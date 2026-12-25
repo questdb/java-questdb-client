@@ -43,7 +43,6 @@ import org.jetbrains.annotations.TestOnly;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
@@ -823,21 +822,23 @@ public final class BackgroundDrainer implements Runnable {
             // the accumulated gap-time runs out; the transient failover path
             // retries indefinitely and just backs off (capped exponential),
             // never busy-looping past an exhausted budget.
-            long jitter = ThreadLocalRandom.current().nextLong(Math.max(1L, backoffMillis));
-            long sleepMillis = backoffMillis + jitter;
+            long sleepMillis = CursorWebSocketSendLoop.backoffWithJitterMillis(backoffMillis);
             if (boundedByBudget) {
-                sleepMillis = Math.min(sleepMillis,
-                        Math.max(0L, (reconnectBudgetNanos - capabilityGapElapsedNanos) / 1_000_000L));
+                long remainingBudgetNanos = capabilityGapElapsedNanos >= reconnectBudgetNanos
+                        ? 0L
+                        : reconnectBudgetNanos - capabilityGapElapsedNanos;
+                sleepMillis = Math.min(sleepMillis, remainingBudgetNanos / 1_000_000L);
             }
             if (sleepMillis > 0L && !stopRequested) {
-                long parkDeadlineNanos = System.nanoTime() + sleepMillis * 1_000_000L;
-                long remaining;
+                long sleepNanos = TimeUnit.MILLISECONDS.toNanos(sleepMillis);
+                long parkStartNanos = System.nanoTime();
+                long parkRemainingNanos;
                 while (!stopRequestedOrInterrupted()
-                        && (remaining = parkDeadlineNanos - System.nanoTime()) > 0L) {
-                    LockSupport.parkNanos(Math.min(remaining, STOP_CHECK_PARK_CHUNK_NANOS));
+                        && (parkRemainingNanos = sleepNanos - Math.max(0L, System.nanoTime() - parkStartNanos)) > 0L) {
+                    LockSupport.parkNanos(Math.min(parkRemainingNanos, STOP_CHECK_PARK_CHUNK_NANOS));
                 }
             }
-            backoffMillis = Math.min(backoffMillis * 2L, reconnectMaxBackoffMillis);
+            backoffMillis = CursorWebSocketSendLoop.nextBackoffMillis(backoffMillis, reconnectMaxBackoffMillis);
         }
         outcome = DrainOutcome.STOPPED;
         return null;

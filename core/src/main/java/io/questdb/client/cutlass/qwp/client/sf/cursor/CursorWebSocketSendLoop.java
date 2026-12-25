@@ -536,6 +536,11 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     // is why a revoked token surfaced to operators as "sf_max_total_bytes too small".
     private volatile Throwable lastReconnectError;
     private volatile Thread ioThread;
+    // Set on ioLoop() entry and cleared before shutdownLatch.countDown(). Unlike
+    // ioThread (committed by start() only after t.start() returns), this is visible
+    // to the I/O thread from its very first instruction, eliminating any startup
+    // window where connectWalk() could misidentify its own thread as external.
+    private volatile Thread activeIoThread;
     // Run on every ack advance, on a terminal latch and on close(): the Sender
     // installs AckWaiters::signal so threads waiting for acks never poll.
     private volatile Runnable ackProgressListener;
@@ -1293,36 +1298,22 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                     lastLogNanos = now;
                 }
             }
-            // Math.max guards nextLong's bound>0 contract (IAE on <= 0)
-            // against non-builder callers -- builder-validated config keeps
-            // this > 0. Mirrors BackgroundDrainer's sweep-loop jitter guard.
-            long jitter = ThreadLocalRandom.current().nextLong(Math.max(1L, backoffMillis));
-            long sleepMillis = backoffMillis + jitter;
-            long remainingMillis = (budgetNanos - (System.nanoTime() - startNanos)) / 1_000_000L;
-            if (remainingMillis <= 0 || Thread.currentThread().isInterrupted()) {
+            long sleepMillis = backoffWithJitterMillis(backoffMillis);
+            long elapsedNanos = Math.max(0L, System.nanoTime() - startNanos);
+            long remainingMillis = elapsedNanos >= budgetNanos
+                    ? 0L
+                    : (budgetNanos - elapsedNanos) / 1_000_000L;
+            if (remainingMillis <= 0L || Thread.currentThread().isInterrupted()) {
                 break;
             }
             if (sleepMillis > remainingMillis) {
                 sleepMillis = remainingMillis;
             }
-            if (sleepMillis > 0L) {
-                // Ride out stale unpark permits (including JDK 8's recycled Parker
-                // free-list entries) and spurious parkNanos returns with a deadline
-                // loop so a single backoff does not collapse to zero. Guarding > 0
-                // prevents TimeUnit.MILLISECONDS.toNanos(Long.MIN_VALUE) from
-                // underflowing to positive Long.MAX_VALUE on subtraction.
-                long sleepNanos = TimeUnit.MILLISECONDS.toNanos(sleepMillis);
-                long parkStartNanos = System.nanoTime();
-                long parkRemainingNanos;
-                while (!Thread.currentThread().isInterrupted()
-                        && (parkRemainingNanos = sleepNanos - (System.nanoTime() - parkStartNanos)) > 0L) {
-                    LockSupport.parkNanos(parkRemainingNanos);
-                }
-            }
+            parkMillisInterruptibly(sleepMillis);
             if (Thread.currentThread().isInterrupted()) {
                 break;
             }
-            backoffMillis = Math.min(backoffMillis * 2, maxBackoffMillis);
+            backoffMillis = nextBackoffMillis(backoffMillis, maxBackoffMillis);
         }
         long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
         String lastMsg = lastError == null
@@ -2328,6 +2319,10 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             if (connectGate == CONNECT_GATE_STOP_CLAIMED) {
                 // close() is running or imminent and unparks this thread.
                 while (running) {
+                    clearStrayIoThreadInterrupt();
+                    if (!running) {
+                        break;
+                    }
                     LockSupport.parkNanos(PARK_NANOS);
                 }
                 return;
@@ -2396,7 +2391,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         // BackgroundDrainer converts it into the durable-ack capability-gap
         // budget. Neither bounds this loop's steady-state reconnect.
         long backoffMillis = reconnectInitialBackoffMillis;
-        if (paceFirstAttemptMillis > 0 && running) {
+        if (paceFirstAttemptMillis > 0L && running) {
             // NACK-initiated recycle against a reachable server: pace the
             // recycle with a backoff+jitter dose (sized by the caller --
             // failPaced escalates it with consecutive same-frame strikes),
@@ -2404,23 +2399,22 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             // hard pacing guarantee, so ride out spurious parkNanos returns
             // and stale unpark permits with a deadline loop; close() flips
             // running=false and unparks, exiting promptly.
-            long jitter = ThreadLocalRandom.current().nextLong(paceFirstAttemptMillis);
-            long deadlineNanos = System.nanoTime()
-                    + (paceFirstAttemptMillis + jitter) * 1_000_000L;
-            long remaining;
-            while (running && (remaining = deadlineNanos - System.nanoTime()) > 0) {
-                LockSupport.parkNanos(remaining);
-            }
+            parkConnectWalkMillis(backoffWithJitterMillis(paceFirstAttemptMillis));
         }
         int attempts = 0;
         long lastLogNanos = 0L;
         lastReconnectError = initial;
         while (running) {
+            clearStrayIoThreadInterrupt();
+            if (!running) {
+                break;
+            }
             attempts++;
             counters.reconnectAttempts.incrementAndGet();
             try {
                 WebSocketClient newClient = reconnectFactory.reconnect(connectCancellation);
                 if (newClient != null) {
+                    clearStrayIoThreadInterrupt();
                     if (!running) {
                         // close() ran while this connect attempt was in
                         // flight. Its latch await may have been interrupted
@@ -2792,29 +2786,8 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 }
             }
             if (running) {
-                // Math.max guards nextLong's bound>0 contract (IAE on <= 0):
-                // an IAE here would climb through fail() into ioLoop's
-                // secondary-failure guard and latch a terminal -- correct but
-                // needlessly fatal for a jitter computation. Builder-validated
-                // config keeps this > 0; the guard covers direct constructor
-                // use. Mirrors BackgroundDrainer's sweep-loop jitter guard.
-                long jitter = ThreadLocalRandom.current().nextLong(Math.max(1L, backoffMillis));
-                long sleepMillis = backoffMillis + jitter;
-                if (sleepMillis > 0L) {
-                    // Ride out stale unpark permits and spurious parkNanos returns
-                    // while still waking promptly when close() clears running and
-                    // unparks the I/O thread. Guarding > 0 avoids signed underflow
-                    // when toNanos saturates to Long.MIN_VALUE.
-                    long sleepNanos = TimeUnit.MILLISECONDS.toNanos(sleepMillis);
-                    long parkStartNanos = System.nanoTime();
-                    long parkRemainingNanos;
-                    while (running
-                            && !Thread.currentThread().isInterrupted()
-                            && (parkRemainingNanos = sleepNanos - (System.nanoTime() - parkStartNanos)) > 0L) {
-                        LockSupport.parkNanos(parkRemainingNanos);
-                    }
-                }
-                backoffMillis = Math.min(backoffMillis * 2, reconnectMaxBackoffMillis);
+                parkConnectWalkMillis(backoffWithJitterMillis(backoffMillis));
+                backoffMillis = nextBackoffMillis(backoffMillis, reconnectMaxBackoffMillis);
             }
         }
         // The loop exits ONLY because running == false, i.e. the sender is
@@ -2833,6 +2806,126 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         return "unauthenticated".equals(e.getCode()) || "not_authorized".equals(e.getCode())
                 ? SenderError.Category.SECURITY_ERROR
                 : SenderError.Category.PROTOCOL_VIOLATION;
+    }
+
+    /**
+     * Computes {@code baseMillis + random[0, baseMillis)} with saturation at
+     * {@link Long#MAX_VALUE}. Non-positive inputs yield {@code 0L} without
+     * calling {@link ThreadLocalRandom#nextLong(long)} (which throws IAE on
+     * {@code <= 0}).
+     */
+    static long backoffWithJitterMillis(long baseMillis) {
+        if (baseMillis <= 0L) {
+            return 0L;
+        }
+        long jitter = ThreadLocalRandom.current().nextLong(baseMillis);
+        return baseMillis > Long.MAX_VALUE - jitter ? Long.MAX_VALUE : baseMillis + jitter;
+    }
+
+    /**
+     * Computes {@code initialBackoffMillis << clamp(shift, 0, 6)} with
+     * saturation at {@link Long#MAX_VALUE}, capped at {@code maxBackoffMillis}
+     * when positive. Non-positive {@code initialBackoffMillis} yields {@code 0L}.
+     */
+    static long escalatedPacingDoseMillis(long initialBackoffMillis, long maxBackoffMillis, int shift) {
+        if (initialBackoffMillis <= 0L) {
+            return 0L;
+        }
+        int clampedShift = Math.max(0, Math.min(shift, 6));
+        long dose = initialBackoffMillis > (Long.MAX_VALUE >>> clampedShift)
+                ? Long.MAX_VALUE
+                : initialBackoffMillis << clampedShift;
+        if (maxBackoffMillis > 0L && dose > maxBackoffMillis) {
+            dose = maxBackoffMillis;
+        }
+        return dose;
+    }
+
+    /**
+     * Doubles {@code currentMillis} with saturation at {@link Long#MAX_VALUE}
+     * and caps the result at {@code maxMillis}. Non-positive {@code currentMillis}
+     * is returned unchanged (preserving the disabled/zero-backoff contract for
+     * direct constructor callers).
+     */
+    static long nextBackoffMillis(long currentMillis, long maxMillis) {
+        if (currentMillis <= 0L) {
+            return currentMillis;
+        }
+        long doubled = currentMillis > (Long.MAX_VALUE >>> 1)
+                ? Long.MAX_VALUE
+                : currentMillis << 1;
+        return Math.min(doubled, maxMillis);
+    }
+
+    private static void parkMillisInterruptibly(long sleepMillis) {
+        if (sleepMillis <= 0L) {
+            return;
+        }
+        // Ride out stale unpark permits (including JDK 8's recycled Parker
+        // free-list entries) and spurious parkNanos returns with a deadline
+        // loop so a single backoff does not collapse to zero. Guarding > 0
+        // and clamping elapsed >= 0 prevents signed overflow/underflow at
+        // TimeUnit.MILLISECONDS.toNanos saturation.
+        long sleepNanos = TimeUnit.MILLISECONDS.toNanos(sleepMillis);
+        long parkStartNanos = System.nanoTime();
+        long parkRemainingNanos;
+        while (!Thread.currentThread().isInterrupted()
+                && (parkRemainingNanos = sleepNanos - Math.max(0L, System.nanoTime() - parkStartNanos)) > 0L) {
+            LockSupport.parkNanos(parkRemainingNanos);
+        }
+    }
+
+    /**
+     * Clears any stray interrupt status on this loop's private I/O thread while
+     * {@code running} is true.
+     * <p>
+     * {@link #close()} always writes volatile {@code running = false} before
+     * {@link ConnectCancellation#cancel()} interrupts the I/O thread, so by
+     * JMM happens-before any interrupt cleared here that came from shutdown is
+     * immediately observed as {@code running == false} on the caller's next
+     * volatile read. An interrupt observed while {@code running} stays true
+     * came from a collaborator (e.g. {@code OidcDeviceAuth.close()} interrupting
+     * {@code FileTokenStore.inLock()}, or a custom {@code HttpTokenProvider}
+     * restoring interrupt status on a retriable throw) and must be cleared so
+     * subsequent parks do not busy-spin and managed discovery lookups do not
+     * abort with {@code "request_cancelled"} once the provider recovers.
+     * <p>
+     * Never clears the interrupt flag of a non-I/O caller (such as
+     * {@link #connectLoopForTest}), which owns its own interrupt status.
+     */
+    private void clearStrayIoThreadInterrupt() {
+        if (running && Thread.currentThread() == activeIoThread && Thread.interrupted()) {
+            LOG.debug("cleared stray interrupt status on cursor I/O thread while running");
+        }
+    }
+
+    private void parkConnectWalkMillis(long sleepMillis) {
+        if (sleepMillis <= 0L) {
+            return;
+        }
+        final boolean onIoThread = Thread.currentThread() == activeIoThread;
+        // Ride out stale unpark permits and spurious parkNanos returns while
+        // still waking promptly when close() clears running and unparks the
+        // I/O thread. Uses saturating toNanos and elapsed-time subtraction so
+        // extreme backoff values never wrap signed long nanos.
+        long sleepNanos = TimeUnit.MILLISECONDS.toNanos(sleepMillis);
+        long parkStartNanos = System.nanoTime();
+        long parkRemainingNanos;
+        while (running) {
+            if (onIoThread) {
+                clearStrayIoThreadInterrupt();
+                if (!running) {
+                    return;
+                }
+            } else if (Thread.currentThread().isInterrupted()) {
+                return;
+            }
+            parkRemainingNanos = sleepNanos - Math.max(0L, System.nanoTime() - parkStartNanos);
+            if (parkRemainingNanos <= 0L) {
+                return;
+            }
+            LockSupport.parkNanos(parkRemainingNanos);
+        }
     }
 
     /**
@@ -3102,14 +3195,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * 1 and keeps the dose at the initial backoff.
      */
     private void failPaced(Throwable initial) {
-        long dose = reconnectInitialBackoffMillis;
-        if (dose > 0) {
-            int strikes = Math.max(poisonStrikes, 1);
-            dose <<= Math.min(strikes - 1, 6);
-            if (reconnectMaxBackoffMillis > 0 && dose > reconnectMaxBackoffMillis) {
-                dose = reconnectMaxBackoffMillis;
-            }
-        }
+        int strikes = Math.max(poisonStrikes, 1);
+        long dose = escalatedPacingDoseMillis(
+                reconnectInitialBackoffMillis, reconnectMaxBackoffMillis, strikes - 1);
         connectLoop(initial, "reconnect", dose);
     }
 
@@ -3148,13 +3236,8 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             fail(cause);
             return;
         }
-        long dose = reconnectInitialBackoffMillis;
-        if (dose > 0) {
-            dose <<= Math.min(level - 1, 6);
-            if (reconnectMaxBackoffMillis > 0 && dose > reconnectMaxBackoffMillis) {
-                dose = reconnectMaxBackoffMillis;
-            }
-        }
+        long dose = escalatedPacingDoseMillis(
+                reconnectInitialBackoffMillis, reconnectMaxBackoffMillis, level - 1);
         connectLoop(cause, "reconnect", dose);
     }
 
@@ -3171,6 +3254,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     }
 
     private void ioLoop() {
+        activeIoThread = Thread.currentThread();
         try {
             // Async-initial-connect path: ctor accepted a null client because
             // a reconnect factory is wired. Drive the very first connect on
@@ -3305,6 +3389,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 releaseSentDictBytes();
             }
             freeCatchUpFrameBuffer();
+            activeIoThread = null;
             shutdownLatch.countDown();
             Runnable closeCallback = delegatedClose;
             if (closeCallback != null) {
