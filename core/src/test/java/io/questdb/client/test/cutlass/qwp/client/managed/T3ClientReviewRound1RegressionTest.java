@@ -55,6 +55,7 @@ import io.questdb.client.cutlass.qwp.client.managed.ManagedScope;
 import io.questdb.client.cutlass.qwp.client.managed.PrimaryProjection;
 import io.questdb.client.cutlass.qwp.client.managed.SharedDiscoveryHub;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.SlotLock;
+import io.questdb.client.cutlass.qwp.client.sf.cursor.SlotLockContentionException;
 import io.questdb.client.impl.ConfigErrorText;
 import io.questdb.client.impl.ConfigString;
 import io.questdb.client.impl.ConfigView;
@@ -93,6 +94,7 @@ public class T3ClientReviewRound1RegressionTest {
     private static final String DB_A = "22222222-2222-4222-8222-222222222222";
     private static final String DIGEST = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     private static final String NODE_P1 = "10000000-0000-4000-8000-000000000001";
+    private static final String NODE_R3 = "20000000-0000-4000-8000-000000000003";
     private static final String NODE_R1 = "20000000-0000-4000-8000-000000000002";
     private static final String NODE_R2 = "30000000-0000-4000-8000-000000000003";
     private static final String NS_A = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -704,25 +706,76 @@ public class T3ClientReviewRound1RegressionTest {
                     Assert.assertNotEquals(ConnectionHealth.State.CONNECTED, qc.health().getState());
                 }
 
-                // L07b(b2): failed connect() creates owned discovery client; useSharedManagedDiscovery() MUST close it!
-                int unusedPort;
-                try (ServerSocket tmpSock = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
-                    unusedPort = tmpSock.getLocalPort();
-                }
-                String badCfg = "wss::discovery=127.0.0.1:" + unusedPort
-                        + ";discovery_tls_roots=" + caPath + ";target=replica;";
-                try (CoordinatorDiscoveryClient shared = ManagedDiscoveryClient.fromConfig(
-                        "wss::discovery=127.0.0.1:" + c5.getPort() + ";discovery_tls_roots=" + caPath + ";");
-                     QwpQueryClient qc = QwpQueryClient.fromConfig(badCfg).withDiscoveryLookupTimeout(200L)) {
-                    try {
-                        qc.connect();
-                        Assert.fail("expected QwpManagedDiscoveryUnavailableException");
-                    } catch (QwpManagedDiscoveryUnavailableException expected) {
-                        // expected
+                // L07b(b1): STALE_IGNORED watch projection MUST NOT clear health().isDiscoveryDegraded()!
+                final AtomicReference<ManagedDiscoveryClient.WatchListener> capturedListener =
+                        new AtomicReference<ManagedDiscoveryClient.WatchListener>();
+                final ManagedCursor c2 = cursor(AUTH_A, 2L);
+                final DiscoverySnapshot snap2 = DiscoverySnapshot.noActive("none", Collections.singletonList(d2));
+                ManagedDiscoveryClient stubDiscovery = new ManagedDiscoveryClient() {
+                    @Override
+                    public void close() {
                     }
-                    qc.useSharedManagedDiscovery(shared);
+
+                    @Override
+                    public LookupResult lookupFresh(long timeoutMs) {
+                        return LookupResult.ok(snap2, c2);
+                    }
+
+                    @Override
+                    public WatchHandle watch(ManagedCursor afterCursor, WatchListener listener) {
+                        capturedListener.set(listener);
+                        return new WatchHandle() {
+                            @Override
+                            public void close() {
+                            }
+
+                            @Override
+                            public boolean isViewStale() {
+                                return false;
+                            }
+                        };
+                    }
+                };
+                try (QwpQueryClient qc = QwpQueryClient.fromConfig(cfg)) {
+                    qc.useSharedManagedDiscovery(stubDiscovery);
                     qc.connect();
-                    Assert.assertEquals(202L, executeSingleLong(qc, "SELECT 2"));
+                    ManagedDiscoveryClient.WatchListener wl = capturedListener.get();
+                    Assert.assertNotNull(wl);
+                    wl.onViewStale(5_000L);
+                    Assert.assertTrue("onViewStale must mark discoveryDegraded", qc.health().isDiscoveryDegraded());
+                    // Deliver a stale/regressed cursor (index 1 < 2): MUST NOT clear discoveryDegraded!
+                    wl.onProjection(cursor(AUTH_A, 1L), DiscoverySnapshot.noActive("none", Collections.singletonList(d1)));
+                    Assert.assertTrue("STALE_IGNORED watch projection must preserve discoveryDegraded",
+                            qc.health().isDiscoveryDegraded());
+                    // Deliver fresh duplicate at current cursor (index 2): MUST recover discoveryDegraded!
+                    wl.onProjection(c2, snap2);
+                    Assert.assertFalse("fresh projection at current cursor must clear discoveryDegraded",
+                            qc.health().isDiscoveryDegraded());
+                }
+
+                // L07b(b2): failed connect() creates owned discovery client + live watch;
+                // useSharedManagedDiscovery() MUST close the old owned client & watch!
+                try (TestC5DiscoveryServer oldC5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_A)) {
+                    oldC5.setState(cursor(AUTH_A, 1L),
+                            DiscoverySnapshot.noActive("none", Collections.<DiscoveryServer>emptyList()));
+                    String oldCfg = "wss::discovery=127.0.0.1:" + oldC5.getPort()
+                            + ";discovery_tls_roots=" + caPath + ";target=replica;";
+                    try (CoordinatorDiscoveryClient shared = ManagedDiscoveryClient.fromConfig(
+                            "wss::discovery=127.0.0.1:" + c5.getPort() + ";discovery_tls_roots=" + caPath + ";");
+                         QwpQueryClient qc = QwpQueryClient.fromConfig(oldCfg).withDiscoveryLookupTimeout(2_000L)) {
+                        try {
+                            qc.connect();
+                            Assert.fail("expected QwpNoEligibleServerException");
+                        } catch (QwpNoEligibleServerException expected) {
+                            // expected: owned discovery client & watch are now live on oldC5
+                        }
+                        awaitTrue(() -> oldC5.activeWatchCount() == 1, 3_000L);
+                        qc.useSharedManagedDiscovery(shared);
+                        awaitTrue(() -> oldC5.activeWatchCount() == 0, 3_000L);
+                        qc.connect();
+                        awaitTrue(() -> c5.activeWatchCount() == 1, 3_000L);
+                        Assert.assertEquals(202L, executeSingleLong(qc, "SELECT 2"));
+                    }
                 }
             }
         });
@@ -742,35 +795,44 @@ public class T3ClientReviewRound1RegressionTest {
             Path sfDir = dir.resolve("sf");
             Files.createDirectories(sfDir);
 
-            // Silent TCP server that accepts connections and stalls TLS handshake indefinitely.
-            final CountDownLatch accepted1 = new CountDownLatch(1);
-            final CountDownLatch accepted2 = new CountDownLatch(1);
-            final AtomicInteger acceptCount = new AtomicInteger();
+            // Use two dedicated blackhole servers so Part 1's watch + lookup dials cannot prematurely
+            // satisfy Part 2's accept latch.
+            final CountDownLatch part1AcceptedBoth = new CountDownLatch(2);
+            final CountDownLatch part2AcceptedBoth = new CountDownLatch(2);
             final List<Socket> acceptedSockets = new CopyOnWriteArrayList<Socket>();
-            try (ServerSocket blackhole = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))) {
-                Thread acceptor = new Thread(() -> {
-                    while (!blackhole.isClosed()) {
+            try (ServerSocket blackhole1 = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
+                 ServerSocket blackhole2 = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))) {
+                Thread acceptor1 = new Thread(() -> {
+                    while (!blackhole1.isClosed()) {
                         try {
-                            Socket s = blackhole.accept();
+                            Socket s = blackhole1.accept();
                             acceptedSockets.add(s);
-                            int n = acceptCount.incrementAndGet();
-                            if (n >= 1) {
-                                accepted1.countDown();
-                            }
-                            if (n >= 2) {
-                                accepted2.countDown();
-                            }
+                            part1AcceptedBoth.countDown();
                         } catch (Exception ignored) {
                             break;
                         }
                     }
-                }, "test-blackhole-acceptor");
-                acceptor.setDaemon(true);
-                acceptor.start();
+                }, "test-blackhole-acceptor-1");
+                acceptor1.setDaemon(true);
+                acceptor1.start();
+
+                Thread acceptor2 = new Thread(() -> {
+                    while (!blackhole2.isClosed()) {
+                        try {
+                            Socket s = blackhole2.accept();
+                            acceptedSockets.add(s);
+                            part2AcceptedBoth.countDown();
+                        } catch (Exception ignored) {
+                            break;
+                        }
+                    }
+                }, "test-blackhole-acceptor-2");
+                acceptor2.setDaemon(true);
+                acceptor2.start();
 
                 try {
-                    // Part 1: QwpQueryClient.requestShutdown() aborts in-flight lookupFresh(5000) in < 1s.
-                    String qcCfg = "wss::discovery=127.0.0.1:" + blackhole.getLocalPort()
+                    // Part 1: QwpQueryClient.requestShutdown() aborts in-flight lookupFresh(5000) in < 1.5s.
+                    String qcCfg = "wss::discovery=127.0.0.1:" + blackhole1.getLocalPort()
                             + ";discovery_tls_roots=" + caPath + ";";
                     try (QwpQueryClient qc = QwpQueryClient.fromConfig(qcCfg).withDiscoveryLookupTimeout(5_000L)) {
                         final AtomicReference<Throwable> connectErr = new AtomicReference<Throwable>();
@@ -782,7 +844,8 @@ public class T3ClientReviewRound1RegressionTest {
                             }
                         });
                         connector.start();
-                        Assert.assertTrue("blackhole should accept connect", accepted1.await(3, TimeUnit.SECONDS));
+                        Assert.assertTrue("blackhole1 should accept both watch and lookup dials",
+                                part1AcceptedBoth.await(3, TimeUnit.SECONDS));
                         long t0 = System.nanoTime();
                         qc.requestShutdown();
                         connector.join(3_000L);
@@ -807,13 +870,22 @@ public class T3ClientReviewRound1RegressionTest {
                         // close() flush timeout leaves stranded durable data in <sfDir>/default-0.
                     }
                     Path slot0 = sfDir.resolve("default-0");
-                    String qdbCfg = "wss::discovery=127.0.0.1:" + blackhole.getLocalPort()
+                    String qdbCfg = "wss::discovery=127.0.0.1:" + blackhole2.getLocalPort()
                             + ";discovery_tls_roots=" + caPath
                             + ";sf_dir=" + sfDir
                             + ";sender_pool_min=0;query_pool_min=0;";
                     QuestDB db = QuestDB.connect(qdbCfg);
                     try {
-                        Assert.assertTrue("housekeeper recovery must dial blackhole", accepted2.await(3, TimeUnit.SECONDS));
+                        Assert.assertTrue("blackhole2 must accept both hub watch and housekeeper recovery lookup",
+                                part2AcceptedBoth.await(3, TimeUnit.SECONDS));
+                        // Verify housekeeper actually holds the SF slot lock while blocked in lookupFresh(5000).
+                        awaitTrue(() -> {
+                            try (SlotLock probe = SlotLock.acquireLogical(slot0.toString())) {
+                                return false;
+                            } catch (SlotLockContentionException contended) {
+                                return true;
+                            }
+                        }, 3_000L);
                     } finally {
                         long t0 = System.nanoTime();
                         db.close();
@@ -1010,6 +1082,251 @@ public class T3ClientReviewRound1RegressionTest {
         } catch (ManagedDiscoveryConfigException e) {
             Assert.assertEquals(ManagedDiscoveryConfigException.ErrorKind.CONFLICTING_KEYS, e.getErrorKind());
         }
+    }
+
+    /**
+     * R2-01, R2-02, R2-03:
+     * - lookupFresh() advancing latestState does NOT suppress subsequent watch fan-out of
+     *   intermediate or matching cursors to existing subscribers.
+     * - underlyingWatch.isViewStale() during resnapshot without onViewStale() does NOT strand a
+     *   late-attaching subscriber in lastDeliveredStale=true.
+     * - SubscriberEntry forwards Raft history forks relative to afterCursor instead of dropping them.
+     */
+    @Test
+    public void testR2_01_02_03_SharedDiscoveryHubLookupWatchInterleavingAndForkAndStaleOrder() {
+        final AtomicReference<ManagedDiscoveryClient.WatchListener> hubListenerRef =
+                new AtomicReference<ManagedDiscoveryClient.WatchListener>();
+        final AtomicReference<ManagedDiscoveryClient.LookupResult> nextLookupRef =
+                new AtomicReference<ManagedDiscoveryClient.LookupResult>();
+        final AtomicBoolean underlyingResnapshotStale = new AtomicBoolean(false);
+
+        ManagedDiscoveryClient stub = new ManagedDiscoveryClient() {
+            @Override
+            public void close() {
+            }
+
+            @Override
+            public LookupResult lookupFresh(long timeoutMs) {
+                return nextLookupRef.get();
+            }
+
+            @Override
+            public WatchHandle watch(ManagedCursor afterCursor, WatchListener listener) {
+                hubListenerRef.set(listener);
+                return new WatchHandle() {
+                    @Override
+                    public void close() {
+                    }
+
+                    @Override
+                    public boolean isViewStale() {
+                        return underlyingResnapshotStale.get();
+                    }
+                };
+            }
+        };
+
+        ManagedCursor c1 = cursor(AUTH_A, 1L);
+        ManagedCursor c2 = cursor(AUTH_A, 2L);
+        ManagedCursor c3 = cursor(AUTH_A, 3L);
+        DiscoverySnapshot s1 = DiscoverySnapshot.noActive("none", Collections.singletonList(
+                replica(NODE_R1, 1L, 1L, 10001, "r1.internal", "eu-west-1a", true)));
+        DiscoverySnapshot s2 = DiscoverySnapshot.noActive("none", Collections.singletonList(
+                replica(NODE_R2, 1L, 1L, 10002, "r2.internal", "eu-west-1a", true)));
+        DiscoverySnapshot s3 = DiscoverySnapshot.noActive("none", Collections.singletonList(
+                replica(NODE_R3, 1L, 1L, 10003, "r3.internal", "eu-west-1a", true)));
+
+        try (SharedDiscoveryHub hub = new SharedDiscoveryHub(stub, false)) {
+            ManagedDiscoveryClient.WatchListener hubListener = hubListenerRef.get();
+            Assert.assertNotNull(hubListener);
+
+            // R2-01: Existing subscriber gets C1; lookupFresh() jumps latestState to C3;
+            // watch then delivers C2 and C3 -> existing subscriber MUST receive both C2 and C3!
+            final List<Long> sub1Indices = new ArrayList<Long>();
+            ManagedDiscoveryClient.WatchHandle h1 = hub.sharedClient().watch(null, new ManagedDiscoveryClient.WatchListener() {
+                @Override
+                public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                    sub1Indices.add(cursor.index());
+                }
+
+                @Override
+                public void onResnapshotRequired(String reason) {
+                }
+
+                @Override
+                public void onViewStale(long silenceMillis) {
+                }
+            });
+            hubListener.onProjection(c1, s1);
+            Assert.assertEquals(Collections.singletonList(1L), sub1Indices);
+
+            nextLookupRef.set(ManagedDiscoveryClient.LookupResult.ok(s3, c3));
+            Assert.assertTrue(hub.sharedClient().lookupFresh(500L).isOk());
+
+            hubListener.onProjection(c2, s2);
+            hubListener.onProjection(c3, s3);
+            Assert.assertEquals("watch fan-out must deliver C2 and C3 despite prior lookupFresh(C3)",
+                    Arrays.asList(1L, 2L, 3L), sub1Indices);
+            h1.close();
+
+            // R2-02: underlyingWatch.isViewStale() == true without onViewStale() callback (resnapshot)
+            // must NOT mark late subscriber stale (otherwise reconnect at C3 won't recover it).
+            underlyingResnapshotStale.set(true);
+            final AtomicInteger lateStaleCount = new AtomicInteger();
+            ManagedDiscoveryClient.WatchHandle h2 = hub.sharedClient().watch(null, new ManagedDiscoveryClient.WatchListener() {
+                @Override
+                public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                }
+
+                @Override
+                public void onResnapshotRequired(String reason) {
+                }
+
+                @Override
+                public void onViewStale(long silenceMillis) {
+                    lateStaleCount.incrementAndGet();
+                }
+            });
+            Assert.assertEquals("resnapshot isViewStale without hub viewStale must not fire onViewStale",
+                    0, lateStaleCount.get());
+            h2.close();
+            underlyingResnapshotStale.set(false);
+
+            // R2-03: Subscriber with afterCursor at term=5, index=10 MUST receive a Raft history fork
+            // (term=4, index=11) instead of silently dropping it via isStrictlyOlderThan().
+            ManagedCursor afterHighTerm = new ManagedCursor(AUTH_A, DB_A, 5L, 1L, 10L);
+            ManagedCursor forkedLowerTerm = new ManagedCursor(AUTH_A, DB_A, 4L, 1L, 11L);
+            final List<ManagedCursor> forkReceived = new ArrayList<ManagedCursor>();
+            ManagedDiscoveryClient.WatchHandle h3 = hub.sharedClient().watch(
+                    afterHighTerm,
+                    new ManagedDiscoveryClient.WatchListener() {
+                        @Override
+                        public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                            forkReceived.add(cursor);
+                        }
+
+                        @Override
+                        public void onResnapshotRequired(String reason) {
+                        }
+
+                        @Override
+                        public void onViewStale(long silenceMillis) {
+                        }
+                    }
+            );
+            // Initial replay of C3 (term=1, idx=3) relative to afterHighTerm (term=5, idx=10) is
+            // itself a TERM_REGRESSION fork -> delivered; forwarding forkedLowerTerm (term=4, idx=11)
+            // must ALSO be delivered!
+            forkReceived.clear();
+            hubListener.onProjection(forkedLowerTerm, s2);
+            Assert.assertEquals("Raft history fork relative to afterCursor must be forwarded",
+                    Collections.singletonList(forkedLowerTerm), forkReceived);
+            h3.close();
+        }
+    }
+
+    /**
+     * R2-05 & R2-06:
+     * - QwpQueryClient.close() after a multi-batch onBatch() exception drains queued batches promptly
+     *   without 5s stall or leak, and sets shutdown so subsequent connect fails cleanly.
+     * - Static zone= rejects swallowed secrets (token=/discovery_tls_key=); programmatic withZone()
+     *   redacts secrets in QwpNoEligibleServerException; overlong scheme is redacted in fromConfigView;
+     *   null ConfigString with valid ConfigView does not throw NPE.
+     */
+    @Test
+    public void testR2_05_06_CloseDrainsBatchesAndZoneSchemeNullCsSecurityGuards() throws Exception {
+        // R2-06(a): Static zone= rejects swallowed secrets without echoing them.
+        try {
+            QwpQueryClient.fromConfig("ws::addr=localhost:9000;zone=eu-west-1a token=SECRET_ZONE_1;");
+            Assert.fail("expected IllegalArgumentException for swallowed token in zone=");
+        } catch (IllegalArgumentException e) {
+            Assert.assertFalse("must not leak secret", e.getMessage().contains("SECRET_ZONE_1"));
+        }
+
+        // R2-06(b): Overlong scheme in fromConfigView(..., false) is redacted like parse().
+        StringBuilder longScheme = new StringBuilder();
+        for (int i = 0; i < 80; i++) {
+            longScheme.append('s');
+        }
+        ConfigString longSchemeCs = ConfigString.parse(longScheme + "::discovery=coord:9093;");
+        try {
+            DiscoveryConnectConfig.fromConfigView(longSchemeCs, new ConfigView(longSchemeCs), false);
+            Assert.fail("expected ManagedDiscoveryConfigException");
+        } catch (ManagedDiscoveryConfigException e) {
+            Assert.assertEquals(ManagedDiscoveryConfigException.ErrorKind.UNSUPPORTED_SCHEME, e.getErrorKind());
+            Assert.assertNull("overlong scheme must not be echoed in detailKey", e.getDetailKey());
+            Assert.assertFalse("overlong scheme must not be echoed in message", e.getMessage().contains(longScheme.toString()));
+        }
+
+        // R2-06(c): (null, view, true) does NOT throw NullPointerException.
+        ConfigString validDiscCs = ConfigString.parse("wss::discovery=coord:9093;");
+        QwpQueryClient.validateConfig(null, new ConfigView(validDiscCs), true);
+        Assert.assertNotNull(DiscoveryConnectConfig.fromConfigView(null, new ConfigView(validDiscCs), true));
+
+        // R2-05 & R2-06(d): Multi-batch onBatch() exception followed immediately by close() drains
+        // cleanly without 5s join timeout or leak; programmatic withZone() redacts secrets in
+        // QwpNoEligibleServerException message.
+        TestUtils.assertMemoryLeak(() -> {
+            Path dir = tmp.newFolder("r2-05-06").toPath();
+            CertAndKey ca = ManagedTestPki.createCa("ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            CertAndKey r1Cert = ManagedTestPki.issueLeaf(ca, "r1", new String[]{"r1.internal"}, null, new String[]{"127.0.0.1"});
+            Path caPath = ca.writeCert(dir, "ca.pem");
+
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_A);
+                 TestManagedQwpQueryServer r1 = new TestManagedQwpQueryServer(
+                         r1Cert, "prod", NODE_R1, QwpEgressMsgKind.ROLE_REPLICA, "eu-west-1a", 101L, "t")) {
+                DiscoveryServer d1 = replica(NODE_R1, 1L, 1L, r1.getPort(), "r1.internal", "eu-west-1a", true);
+                c5.setState(cursor(AUTH_A, 1L), DiscoverySnapshot.noActive("none", Collections.singletonList(d1)));
+                r1.setBatchCountPerQuery(2);
+
+                String cfg = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_tls_roots=" + caPath + ";target=replica;";
+                QwpQueryClient qc = QwpQueryClient.fromConfig(cfg);
+                try {
+                    qc.connect();
+                    try {
+                        qc.execute("SELECT 1", new QwpColumnBatchHandler() {
+                            @Override
+                            public void onBatch(QwpColumnBatch batch) {
+                                throw new RuntimeException("abort on batch 0");
+                            }
+
+                            @Override
+                            public void onEnd(long totalRows) {
+                            }
+
+                            @Override
+                            public void onError(byte status, String message) {
+                            }
+                        });
+                        Assert.fail("expected RuntimeException");
+                    } catch (RuntimeException expected) {
+                        Assert.assertEquals("abort on batch 0", expected.getMessage());
+                    }
+                    Thread.sleep(50L);
+                } finally {
+                    long t0 = System.nanoTime();
+                    qc.close();
+                    long closeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+                    Assert.assertFalse("close() must drain queued batches without timing out", qc.wasLastCloseTimedOut());
+                    Assert.assertTrue("close() must finish promptly, took " + closeMs + "ms", closeMs < 1_500L);
+                }
+
+                // Programmatic withZone() secret redaction in QwpNoEligibleServerException
+                try (QwpQueryClient secretZoneQc = QwpQueryClient.fromConfig(cfg)
+                        .withZone("us-east-1a token=PROGRAMMATIC_SECRET_99")
+                        .withZonePolicy("strict")) {
+                    try {
+                        secretZoneQc.connect();
+                        Assert.fail("expected QwpNoEligibleServerException");
+                    } catch (QwpNoEligibleServerException expected) {
+                        Assert.assertFalse("QwpNoEligibleServerException message must redact secret",
+                                expected.getMessage().contains("PROGRAMMATIC_SECRET_99"));
+                    }
+                }
+            }
+        });
     }
 
     private static void awaitTrue(Check cond, long timeoutMs) throws InterruptedException {

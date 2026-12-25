@@ -36,12 +36,10 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
@@ -74,7 +72,6 @@ public final class TopologyEndpointRouter {
     public static final String ZONE_POLICY_STRICT = "strict";
 
     private final String clientZone; // nullable
-    private final Map<ServerKey, RankedEntry> entryByKey = new HashMap<ServerKey, RankedEntry>();
     private final Map<ServerKey, ServerHealth> healthByKey = new HashMap<ServerKey, ServerHealth>();
     private final Object lock = new Object();
     private final Comparator<RankedEntry> rankComparator = new Comparator<RankedEntry>() {
@@ -90,6 +87,7 @@ public final class TopologyEndpointRouter {
     private List<RankedEntry> currentEntries = new ArrayList<RankedEntry>();
     private DiscoverySnapshot currentSnapshot;
     private boolean entriesSorted = true;
+    private Map<ServerKey, RankedEntry> entryByKey = new HashMap<ServerKey, RankedEntry>();
     private int nextPickIndex;
     private long successEpoch;
 
@@ -271,10 +269,17 @@ public final class TopologyEndpointRouter {
             return;
         }
         synchronized (lock) {
-            ServerHealth h = getOrCreateHealthLocked(server);
+            RankedEntry entry = findEntryLocked(server);
+            ServerHealth h = entry != null ? entry.health : getOrCreateHealthLocked(server);
+            boolean zoneChanged = !trimmed.equalsIgnoreCase(h.observedZone);
             h.observedZone = trimmed;
-            entriesSorted = false;
-            nextPickIndex = 0;
+            // observedZone only influences ranking when coordinator left server.zone() unset;
+            // skip invalidating sort order if zone is unchanged, coordinator zone dominates, or
+            // the entry has already been attempted in the current connect round.
+            if (zoneChanged && server.zone() == null && (entry == null || !entry.attempted)) {
+                entriesSorted = false;
+                nextPickIndex = 0;
+            }
         }
     }
 
@@ -585,7 +590,6 @@ public final class TopologyEndpointRouter {
     private void rebuildEntriesLocked(DiscoverySnapshot snapshot) {
         List<DiscoveryServer> servers = snapshot.servers();
         int n = servers.size();
-        Set<ServerKey> activeKeys = new HashSet<ServerKey>(n * 2);
         int[] permutation = new int[n];
         for (int i = 0; i < n; i++) {
             permutation[i] = i;
@@ -600,18 +604,16 @@ public final class TopologyEndpointRouter {
         }
 
         List<RankedEntry> nextEntries = new ArrayList<RankedEntry>(n);
-        Map<ServerKey, RankedEntry> prevByKey = new HashMap<ServerKey, RankedEntry>(entryByKey);
-        entryByKey.clear();
+        Map<ServerKey, RankedEntry> nextByKey = new HashMap<ServerKey, RankedEntry>(n * 2);
         for (int i = 0; i < n; i++) {
             DiscoveryServer s = servers.get(i);
             ServerKey key = ServerKey.of(s);
-            activeKeys.add(key);
             ServerHealth health = healthByKey.get(key);
             if (health == null) {
                 health = new ServerHealth();
                 healthByKey.put(key, health);
             }
-            RankedEntry prev = prevByKey.get(key);
+            RankedEntry prev = entryByKey.get(key);
             // If readReady transitioned true -> false for a HEALTHY server, demote HEALTHY -> UNKNOWN
             // so traffic shifts cleanly onto read_ready=true peers.
             if (prev != null && prev.server.readReady() && !s.readReady() && health.state == HostState.HEALTHY) {
@@ -622,16 +624,17 @@ public final class TopologyEndpointRouter {
                 entry.attempted = prev.attempted;
             }
             nextEntries.add(entry);
-            entryByKey.put(key, entry);
+            nextByKey.put(key, entry);
         }
         currentEntries = nextEntries;
+        entryByKey = nextByKey;
         entriesSorted = false;
         nextPickIndex = 0;
 
         // Prune local health records for servers removed from the topology.
         Iterator<ServerKey> it = healthByKey.keySet().iterator();
         while (it.hasNext()) {
-            if (!activeKeys.contains(it.next())) {
+            if (!entryByKey.containsKey(it.next())) {
                 it.remove();
             }
         }

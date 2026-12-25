@@ -130,6 +130,7 @@ public final class DiscoveryConnectConfig {
      * mode), after verifying that no orphaned {@code discovery_*} key is present.
      */
     public static DiscoveryConnectConfig fromConfigView(ConfigString cs, ConfigView view, boolean tls) {
+        ConfigString effectiveCs = cs != null ? cs : (view != null ? view.source() : null);
         boolean hasDiscovery = view.has(CONNECT_KEY);
         if (!hasDiscovery) {
             for (int i = 0; i < DISCOVERY_AUX_KEYS.length; i++) {
@@ -146,10 +147,13 @@ public final class DiscoveryConnectConfig {
         }
 
         if (!tls) {
+            String scheme = effectiveCs != null ? effectiveCs.schema() : "";
+            boolean isShown = scheme != null && !scheme.isEmpty() && scheme.length() <= MAX_SHOWN_NAME_LENGTH;
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.UNSUPPORTED_SCHEME,
-                    cs.schema(),
-                    "unsupported scheme '" + cs.schema() + "' (discovery requires '" + CONNECT_SCHEME + "::')"
+                    isShown ? scheme : null,
+                    "unsupported scheme" + (isShown ? " '" + scheme + '\'' : "")
+                            + " (discovery requires '" + CONNECT_SCHEME + "::')"
             );
         }
         if (view.has("addr")) {
@@ -163,52 +167,54 @@ public final class DiscoveryConnectConfig {
         // Enforce strict no-duplicate, no-empty, no-edge-whitespace, no-control-char, no-inline-PEM
         // rules on all discovery* keys (and tls_roots when discovery is active).
         Set<String> seenDiscoveryKeys = new HashSet<String>(16);
-        for (int i = 0, n = cs.size(); i < n; i++) {
-            String key = cs.key(i);
-            String val = cs.value(i);
-            if (isDiscoveryKey(key)) {
-                if (!seenDiscoveryKeys.add(key)) {
-                    throw new ManagedDiscoveryConfigException(
-                            ErrorKind.DUPLICATE_KEY,
-                            key,
-                            "duplicate key '" + key + "'"
-                    );
-                }
-                if (val.isEmpty()) {
-                    throw new ManagedDiscoveryConfigException(
-                            ErrorKind.EMPTY_VALUE,
-                            key,
-                            "empty value for key '" + key + "'"
-                    );
-                }
-                if (indexOfControlCharacter(val) >= 0) {
-                    throw new ManagedDiscoveryConfigException(
-                            ErrorKind.CONTROL_CHARACTER,
-                            key,
-                            "control character is forbidden in key '" + key + "'"
-                    );
-                }
-                if (hasLeadingOrTrailingWhitespace(val)) {
-                    throw new ManagedDiscoveryConfigException(
-                            ErrorKind.INVALID_SYNTAX,
-                            key,
-                            "leading or trailing whitespace is forbidden in key '" + key + "'"
-                    );
-                }
-                if (val.contains("-----BEGIN") || val.contains("-----END")) {
-                    throw new ManagedDiscoveryConfigException(
-                            ErrorKind.INLINE_SECRET_FORBIDDEN,
-                            key,
-                            "inline secret or PEM material is forbidden in key '" + key + "'; pass a file path"
-                    );
-                }
-            } else if ("tls_roots".equals(key)) {
-                if (val.contains("-----BEGIN") || val.contains("-----END")) {
-                    throw new ManagedDiscoveryConfigException(
-                            ErrorKind.INLINE_SECRET_FORBIDDEN,
-                            key,
-                            "inline secret or PEM material is forbidden in key '" + key + "'; pass a file path"
-                    );
+        if (effectiveCs != null) {
+            for (int i = 0, n = effectiveCs.size(); i < n; i++) {
+                String key = effectiveCs.key(i);
+                String val = effectiveCs.value(i);
+                if (isDiscoveryKey(key)) {
+                    if (!seenDiscoveryKeys.add(key)) {
+                        throw new ManagedDiscoveryConfigException(
+                                ErrorKind.DUPLICATE_KEY,
+                                key,
+                                "duplicate key '" + key + "'"
+                        );
+                    }
+                    if (val.isEmpty()) {
+                        throw new ManagedDiscoveryConfigException(
+                                ErrorKind.EMPTY_VALUE,
+                                key,
+                                "empty value for key '" + key + "'"
+                        );
+                    }
+                    if (indexOfControlCharacter(val) >= 0) {
+                        throw new ManagedDiscoveryConfigException(
+                                ErrorKind.CONTROL_CHARACTER,
+                                key,
+                                "control character is forbidden in key '" + key + "'"
+                        );
+                    }
+                    if (hasLeadingOrTrailingWhitespace(val)) {
+                        throw new ManagedDiscoveryConfigException(
+                                ErrorKind.INVALID_SYNTAX,
+                                key,
+                                "leading or trailing whitespace is forbidden in key '" + key + "'"
+                        );
+                    }
+                    if (val.contains("-----BEGIN") || val.contains("-----END")) {
+                        throw new ManagedDiscoveryConfigException(
+                                ErrorKind.INLINE_SECRET_FORBIDDEN,
+                                key,
+                                "inline secret or PEM material is forbidden in key '" + key + "'; pass a file path"
+                        );
+                    }
+                } else if ("tls_roots".equals(key)) {
+                    if (val.contains("-----BEGIN") || val.contains("-----END")) {
+                        throw new ManagedDiscoveryConfigException(
+                                ErrorKind.INLINE_SECRET_FORBIDDEN,
+                                key,
+                                "inline secret or PEM material is forbidden in key '" + key + "'; pass a file path"
+                        );
+                    }
                 }
             }
         }

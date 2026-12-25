@@ -748,21 +748,33 @@ public class QwpQueryClient implements QuietCloseable {
         try {
             if (ioThread != null) {
                 ioThread.shutdown();
-                // Wake the thread from any blocking poll / recv so it sees the shutdown flag promptly.
+                // Wake the thread from any blocking poll / recv so it sees the shutdown flag promptly,
+                // and drain any unconsumed KIND_BATCH events so QwpEgressIoThread cannot remain parked
+                // in uninterruptible pendingRelease.take() after a user onBatch() exception.
                 if (ioThreadHandle != null) {
                     ioThreadHandle.interrupt();
-                    boolean joined;
-                    try {
-                        ioThreadHandle.join(shutdownJoinMs);
-                        joined = !ioThreadHandle.isAlive();
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        // Don't free anything else -- preserve clean shutdown semantics on the next
-                        // attempt. bindValues still closes via the enclosing finally because its
-                        // bytes are copied into sendScratch at submit time and no other thread
-                        // references it after that.
-                        return;
+                    final long stopDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(shutdownJoinMs);
+                    while (ioThreadHandle.isAlive() && !isPast(stopDeadlineNanos)) {
+                        long pollDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(10);
+                        if (pollDeadlineNanos - stopDeadlineNanos > 0) {
+                            pollDeadlineNanos = stopDeadlineNanos;
+                        }
+                        QueryEvent ev;
+                        try {
+                            ev = ioThread.takeEvent(pollDeadlineNanos);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            // Don't free anything else -- preserve clean shutdown semantics on the next
+                            // attempt. bindValues still closes via the enclosing finally because its
+                            // bytes are copied into sendScratch at submit time and no other thread
+                            // references it after that.
+                            return;
+                        }
+                        if (ev != null) {
+                            discardEvent(ioThread, ev);
+                        }
                     }
+                    boolean joined = !ioThreadHandle.isAlive();
                     if (!joined) {
                         // Daemon thread is still running -- buffer pool and WebSocketClient may
                         // be in use. Leak them rather than risk a SIGSEGV by freeing under it.
@@ -1859,7 +1871,8 @@ public class QwpQueryClient implements QuietCloseable {
     }
 
     private static ValidatedConfig validateConfigInternal(ConfigString cs, ConfigView view, boolean tls) {
-        DiscoveryConnectConfig discConfig = DiscoveryConnectConfig.fromConfigView(cs, view, tls);
+        ConfigString effectiveCs = cs != null ? cs : (view != null ? view.source() : null);
+        DiscoveryConnectConfig discConfig = DiscoveryConnectConfig.fromConfigView(effectiveCs, view, tls);
         if (discConfig == null) {
             view.getHostPorts("addr", DEFAULT_WS_PORT, (h, p) -> {
             });
@@ -1871,6 +1884,9 @@ public class QwpQueryClient implements QuietCloseable {
         view.getEnum("target");
         String zonePolicy = view.getEnum("zone_policy");
         String zone = view.getStr("zone");
+        if (zone != null) {
+            ConfigErrorText.checkSeparated("zone", zone);
+        }
         if (ZONE_POLICY_STRICT.equals(zonePolicy) && (zone == null || Chars.isBlank(zone))) {
             throw new IllegalArgumentException("zone_policy=strict requires zone to be configured");
         }
@@ -2192,7 +2208,7 @@ public class QwpQueryClient implements QuietCloseable {
     }
 
     private void connectToDiscoveryServer(DiscoveryServer server, String authHeader) {
-        if (isShutdownRequested) {
+        if (closedFlag.get() || isShutdownRequested) {
             throw new IllegalStateException("QwpQueryClient is closed");
         }
         if (!tlsEnabled || tlsValidationMode != ClientTlsConfiguration.TLS_VALIDATION_MODE_FULL) {
@@ -2299,7 +2315,7 @@ public class QwpQueryClient implements QuietCloseable {
                     zonePolicy,
                     summary.totalServers,
                     "no eligible server in discovered topology [target=" + target
-                            + ", zone=" + clientZone
+                            + ", zone=" + (clientZone == null ? "null" : ConfigErrorText.freeText(clientZone))
                             + ", zone_policy=" + zonePolicy
                             + ", totalServers=" + summary.totalServers + ']'
             );
@@ -2355,8 +2371,8 @@ public class QwpQueryClient implements QuietCloseable {
             } catch (QwpIngressRoleRejectedException re) {
                 lastTransportError = re;
                 lastUpgradeRoleReject = re;
-                topologyRouter.recordObservedZone(server, re.getZoneId());
                 topologyRouter.recordRoleReject(server, re.isTransient());
+                topologyRouter.recordObservedZone(server, re.getZoneId());
                 LOG.info("QwpQueryClient {}:{} rejected upgrade with role={}; trying next",
                         server.parsedHost(), server.parsedPort(), re.getRole());
                 cleanupFailedConnect();
@@ -2383,19 +2399,19 @@ public class QwpQueryClient implements QuietCloseable {
 
             QwpServerInfo info = serverInfo;
             if ((info.getCapabilities() & QwpEgressMsgKind.CAP_ZONE) != 0) {
-                topologyRouter.recordObservedZone(server, info.getZoneId());
-                if (strictZone && clientZone != null) {
-                    String serverZone = info.getZoneId();
-                    if (serverZone != null && !serverZone.trim().isEmpty()
-                            && !serverZone.trim().equalsIgnoreCase(clientZone)) {
-                        sawStrictZoneReject = true;
-                        topologyRouter.recordRoleReject(server, false);
-                        LOG.info("QwpQueryClient {}:{} advertised zone={} violating strict zone={}; trying next",
-                                server.parsedHost(), server.parsedPort(), serverZone, clientZone);
-                        cleanupFailedConnect();
-                        continue;
-                    }
+                String serverZone = info.getZoneId();
+                if (strictZone && clientZone != null
+                        && serverZone != null && !serverZone.trim().isEmpty()
+                        && !serverZone.trim().equalsIgnoreCase(clientZone)) {
+                    sawStrictZoneReject = true;
+                    topologyRouter.recordRoleReject(server, false);
+                    topologyRouter.recordObservedZone(server, serverZone);
+                    LOG.info("QwpQueryClient {}:{} advertised zone={} violating strict zone={}; trying next",
+                            server.parsedHost(), server.parsedPort(), serverZone, ConfigErrorText.freeText(clientZone));
+                    cleanupFailedConnect();
+                    continue;
                 }
+                topologyRouter.recordObservedZone(server, serverZone);
             }
             if (!matchesTarget(info.getRole(), target)) {
                 lastObservedMismatch = info;
@@ -2415,7 +2431,12 @@ public class QwpQueryClient implements QuietCloseable {
                 continue;
             }
 
-            spawnIoThread();
+            try {
+                spawnIoThread();
+            } catch (Throwable t) {
+                cleanupFailedConnect();
+                throw t;
+            }
             topologyRouter.recordSuccess(server);
             synchronized (discoveryStateLock) {
                 connectedDiscoveryServer = server;
@@ -2461,7 +2482,7 @@ public class QwpQueryClient implements QuietCloseable {
                     zonePolicy,
                     latestSummary.totalServers,
                     "no eligible server in discovered topology [target=" + target
-                            + ", zone=" + clientZone
+                            + ", zone=" + (clientZone == null ? "null" : ConfigErrorText.freeText(clientZone))
                             + ", zone_policy=" + zonePolicy
                             + ", totalServers=" + latestSummary.totalServers + ']'
             );
@@ -2475,7 +2496,7 @@ public class QwpQueryClient implements QuietCloseable {
     }
 
     private void connectToEndpoint(Endpoint ep, String authHeader) {
-        if (isShutdownRequested) {
+        if (closedFlag.get() || isShutdownRequested) {
             throw new IllegalStateException("QwpQueryClient is closed");
         }
         if (tlsEnabled) {
@@ -2623,7 +2644,12 @@ public class QwpQueryClient implements QuietCloseable {
                 cleanupFailedConnect();
                 continue;
             }
-            spawnIoThread();
+            try {
+                spawnIoThread();
+            } catch (Throwable t) {
+                cleanupFailedConnect();
+                throw t;
+            }
             hostTracker.recordSuccess(i);
             currentEndpointIndex = i;
             isReconnectOnNextExecute = false;
@@ -2661,7 +2687,8 @@ public class QwpQueryClient implements QuietCloseable {
                     clientZone,
                     zonePolicy,
                     endpoints.size(),
-                    "no endpoint matches strict zone=" + clientZone + " [count=" + endpoints.size() + ']'
+                    "no endpoint matches strict zone=" + (clientZone == null ? "null" : ConfigErrorText.freeText(clientZone))
+                            + " [count=" + endpoints.size() + ']'
             );
         }
         HttpClientException failure = new HttpClientException(
@@ -3261,7 +3288,12 @@ public class QwpQueryClient implements QuietCloseable {
                 cleanupFailedConnect();
                 continue;
             }
-            spawnIoThread();
+            try {
+                spawnIoThread();
+            } catch (Throwable t) {
+                cleanupFailedConnect();
+                throw t;
+            }
             hostTracker.recordSuccess(i);
             currentEndpointIndex = i;
             isReconnectOnNextExecute = false;
@@ -3279,7 +3311,8 @@ public class QwpQueryClient implements QuietCloseable {
                     clientZone,
                     zonePolicy,
                     total,
-                    "no QWP endpoint satisfied zone_policy=strict [zone=" + clientZone
+                    "no QWP endpoint satisfied zone_policy=strict [zone="
+                            + (clientZone == null ? "null" : ConfigErrorText.freeText(clientZone))
                             + ", count=" + total + "] on failover"
             );
         }
@@ -3422,6 +3455,9 @@ public class QwpQueryClient implements QuietCloseable {
     }
 
     private void spawnIoThread() {
+        if (closedFlag.get()) {
+            throw new IllegalStateException("QwpQueryClient is closed");
+        }
         // Wire a fresh generation-scoped listener into this I/O thread. Each
         // listener owns its own terminal-failure latch, so even if a dying
         // I/O thread slips a late onTerminalFailure callback past the orphan
@@ -3451,8 +3487,15 @@ public class QwpQueryClient implements QuietCloseable {
         }
         ioThreadHandle = handle;
         ioThread = newIoThread;
-        // Pair the post-publication check with requestShutdown()'s flag-before-read ordering. Even if
-        // shutdown saw the old (or null) ioThread during a reconnect, this generation must stop too.
+        // Pair the post-publication check with close()/requestShutdown()'s flag-before-read ordering.
+        // If close() raced with spawnIoThread(), throw so callers immediately clean up via
+        // cleanupFailedConnect() rather than leaking the new I/O thread and WebSocket. If only
+        // requestShutdown() raced during reconnect, shut down the I/O thread and let execute()
+        // report "query client shut down" on its post-reconnect check.
+        if (closedFlag.get()) {
+            newIoThread.shutdown();
+            throw new IllegalStateException("QwpQueryClient is closed");
+        }
         if (isShutdownRequested) {
             newIoThread.shutdown();
         }

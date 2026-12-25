@@ -715,8 +715,11 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 conn.sendText(requestJson);
 
                 while (true) {
-                    if (closed.get() || abortHandle.isAborted() || Thread.currentThread().isInterrupted()) {
+                    if (closed.get() || Thread.currentThread().isInterrupted()) {
                         return LookupResult.unavailable(closed.get() ? "client_closed" : "request_cancelled");
+                    }
+                    if (abortHandle.isAborted()) {
+                        return null;
                     }
                     long readLeftMs = remainingMillis(replyDeadlineNanos);
                     if (readLeftMs <= 0L) {
@@ -1199,101 +1202,97 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     }
 
     private void validateAndPinCoherence(ManagedCursor cursor, DiscoverySnapshot snapshot) {
-        validateCoherenceInternal(cursor, snapshot, true);
-    }
-
-    private void validateCoherenceWithoutPinning(ManagedCursor cursor, DiscoverySnapshot snapshot) {
-        validateCoherenceInternal(cursor, snapshot, false);
-    }
-
-    private void validateCoherenceInternal(ManagedCursor cursor, DiscoverySnapshot snapshot, boolean commitPins) {
         synchronized (scopePinLock) {
-            ScopePins pins = this.scopePins;
-            String expectedAuth = pins.authorityId;
-            if (expectedAuth != null) {
-                if (!expectedAuth.equals(cursor.authorityId())) {
-                    throw new ManagedProtocolException(
-                            ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
-                            "cursor authority_id does not match pinned authority"
-                    );
-                }
-            }
-            String expectedDb = pins.databaseId;
-            if (expectedDb != null && cursor.databaseId() != null && !expectedDb.equals(cursor.databaseId())) {
+            validateCoherenceLocked(cursor, snapshot, true);
+        }
+    }
+
+    private void validateCoherenceLocked(ManagedCursor cursor, DiscoverySnapshot snapshot, boolean commitPins) {
+        ScopePins pins = this.scopePins;
+        String expectedAuth = pins.authorityId;
+        if (expectedAuth != null) {
+            if (!expectedAuth.equals(cursor.authorityId())) {
                 throw new ManagedProtocolException(
-                        ManagedProtocolException.Kind.DATABASE_MISMATCH,
-                        "cursor database_id does not match expected database_id"
+                        ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
+                        "cursor authority_id does not match pinned authority"
                 );
             }
-            if (cursor.databaseId() == null && !snapshot.servers().isEmpty()) {
+        }
+        String expectedDb = pins.databaseId;
+        if (expectedDb != null && cursor.databaseId() != null && !expectedDb.equals(cursor.databaseId())) {
+            throw new ManagedProtocolException(
+                    ManagedProtocolException.Kind.DATABASE_MISMATCH,
+                    "cursor database_id does not match expected database_id"
+            );
+        }
+        if (cursor.databaseId() == null && !snapshot.servers().isEmpty()) {
+            throw new ManagedProtocolException(
+                    ManagedProtocolException.Kind.DATABASE_MISMATCH,
+                    "pre-bind cursor (database_id=null) cannot advertise discovery servers"
+            );
+        }
+
+        PrimaryProjection primary = snapshot.primary();
+        String bindingCluster = null;
+        String bindingNs = null;
+        if (primary.kind() == PrimaryProjection.Kind.ACTIVE) {
+            ManagedBinding binding = primary.binding();
+            if (!binding.scope().authorityId().equals(cursor.authorityId())) {
                 throw new ManagedProtocolException(
-                        ManagedProtocolException.Kind.DATABASE_MISMATCH,
-                        "pre-bind cursor (database_id=null) cannot advertise discovery servers"
+                        ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
+                        "binding authority_id does not match cursor authority_id"
                 );
             }
-
-            PrimaryProjection primary = snapshot.primary();
-            String bindingCluster = null;
-            String bindingNs = null;
-            if (primary.kind() == PrimaryProjection.Kind.ACTIVE) {
-                ManagedBinding binding = primary.binding();
-                if (!binding.scope().authorityId().equals(cursor.authorityId())) {
-                    throw new ManagedProtocolException(
-                            ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
-                            "binding authority_id does not match cursor authority_id"
-                    );
-                }
-                if (expectedAuth != null && !binding.scope().authorityId().equals(expectedAuth)) {
-                    throw new ManagedProtocolException(
-                            ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
-                            "binding authority_id does not match pinned authority"
-                    );
-                }
-                String expectedCluster = pins.cluster;
-                if (expectedCluster != null && !expectedCluster.equals(binding.scope().cluster())) {
-                    throw new ManagedProtocolException(
-                            ManagedProtocolException.Kind.SCOPE_MISMATCH,
-                            "binding cluster does not match configured cluster"
-                    );
-                }
-                bindingCluster = binding.scope().cluster();
-
-                String expectedNs = pins.storageNamespace;
-                String ns = binding.scope().storageNamespace();
-                if (expectedNs != null && !expectedNs.equals(ns)) {
-                    throw new ManagedProtocolException(
-                            ManagedProtocolException.Kind.SCOPE_MISMATCH,
-                            "binding storage_namespace does not match configured scope"
-                    );
-                }
-                if (!CoordinatorDiscoveryConfig.UNBOUND_STORAGE_NAMESPACE.equals(ns)) {
-                    bindingNs = ns;
-                }
-                if (expectedDb != null && !expectedDb.equals(binding.databaseId())) {
-                    throw new ManagedProtocolException(
-                            ManagedProtocolException.Kind.DATABASE_MISMATCH,
-                            "binding database_id does not match expected database_id"
-                    );
-                }
-                if (cursor.databaseId() == null || !cursor.databaseId().equals(binding.databaseId())) {
-                    throw new ManagedProtocolException(
-                            ManagedProtocolException.Kind.DATABASE_MISMATCH,
-                            "cursor database_id does not match binding database_id"
-                    );
-                }
+            if (expectedAuth != null && !binding.scope().authorityId().equals(expectedAuth)) {
+                throw new ManagedProtocolException(
+                        ManagedProtocolException.Kind.AUTHORITY_MISMATCH,
+                        "binding authority_id does not match pinned authority"
+                );
             }
+            String expectedCluster = pins.cluster;
+            if (expectedCluster != null && !expectedCluster.equals(binding.scope().cluster())) {
+                throw new ManagedProtocolException(
+                        ManagedProtocolException.Kind.SCOPE_MISMATCH,
+                        "binding cluster does not match configured cluster"
+                );
+            }
+            bindingCluster = binding.scope().cluster();
 
-            if (commitPins) {
-                String nextAuth = expectedAuth != null ? expectedAuth : cursor.authorityId();
-                String nextCluster = pins.cluster != null ? pins.cluster : bindingCluster;
-                String nextNs = pins.storageNamespace != null ? pins.storageNamespace : bindingNs;
-                String nextDb = expectedDb != null ? expectedDb : cursor.databaseId();
-                if (!Objects.equals(nextAuth, pins.authorityId)
-                        || !Objects.equals(nextCluster, pins.cluster)
-                        || !Objects.equals(nextNs, pins.storageNamespace)
-                        || !Objects.equals(nextDb, pins.databaseId)) {
-                    this.scopePins = new ScopePins(nextAuth, nextCluster, nextNs, nextDb);
-                }
+            String expectedNs = pins.storageNamespace;
+            String ns = binding.scope().storageNamespace();
+            if (expectedNs != null && !expectedNs.equals(ns)) {
+                throw new ManagedProtocolException(
+                        ManagedProtocolException.Kind.SCOPE_MISMATCH,
+                        "binding storage_namespace does not match configured scope"
+                );
+            }
+            if (!CoordinatorDiscoveryConfig.UNBOUND_STORAGE_NAMESPACE.equals(ns)) {
+                bindingNs = ns;
+            }
+            if (expectedDb != null && !expectedDb.equals(binding.databaseId())) {
+                throw new ManagedProtocolException(
+                        ManagedProtocolException.Kind.DATABASE_MISMATCH,
+                        "binding database_id does not match expected database_id"
+                );
+            }
+            if (cursor.databaseId() == null || !cursor.databaseId().equals(binding.databaseId())) {
+                throw new ManagedProtocolException(
+                        ManagedProtocolException.Kind.DATABASE_MISMATCH,
+                        "cursor database_id does not match binding database_id"
+                );
+            }
+        }
+
+        if (commitPins) {
+            String nextAuth = expectedAuth != null ? expectedAuth : cursor.authorityId();
+            String nextCluster = pins.cluster != null ? pins.cluster : bindingCluster;
+            String nextNs = pins.storageNamespace != null ? pins.storageNamespace : bindingNs;
+            String nextDb = expectedDb != null ? expectedDb : cursor.databaseId();
+            if (!Objects.equals(nextAuth, pins.authorityId)
+                    || !Objects.equals(nextCluster, pins.cluster)
+                    || !Objects.equals(nextNs, pins.storageNamespace)
+                    || !Objects.equals(nextDb, pins.databaseId)) {
+                this.scopePins = new ScopePins(nextAuth, nextCluster, nextNs, nextDb);
             }
         }
     }
@@ -2246,17 +2245,24 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                         "X-QuestDB-Authority header does not match watch snapshot cursor authority_id"
                 );
             }
-            validateCoherenceWithoutPinning(cursor, snapshot);
-            long now = System.nanoTime();
-            if (attachResumeCursor != null && !attachResumeCursor.equals(cursor)) {
-                stateMachine.prepareResume(attachResumeCursor, now);
-                stateMachine.validateResumeAttachSnapshot(cursor, snapshot);
-                validateAndPinCoherence(cursor, snapshot);
-                return true;
+            final boolean shouldDeliver;
+            synchronized (scopePinLock) {
+                validateCoherenceLocked(cursor, snapshot, false);
+                long now = System.nanoTime();
+                if (attachResumeCursor != null && !attachResumeCursor.equals(cursor)) {
+                    stateMachine.prepareResume(attachResumeCursor, now);
+                    stateMachine.validateResumeAttachSnapshot(cursor, snapshot);
+                    validateCoherenceLocked(cursor, snapshot, true);
+                    shouldDeliver = false;
+                } else {
+                    stateMachine.onSnapshot(cursor, snapshot, now);
+                    validateCoherenceLocked(cursor, snapshot, true);
+                    shouldDeliver = true;
+                }
             }
-            stateMachine.onSnapshot(cursor, snapshot, now);
-            validateAndPinCoherence(cursor, snapshot);
-            listener.onProjection(cursor, snapshot);
+            if (shouldDeliver) {
+                listener.onProjection(cursor, snapshot);
+            }
             return true;
         }
 
@@ -2301,16 +2307,20 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                             "X-QuestDB-Authority header does not match watch event cursor authority_id"
                     );
                 }
-                validateCoherenceWithoutPinning(cursor, snapshot);
-                CoordinatorWatchStateMachine.EventAction action =
-                        stateMachine.onEvent(streamId, prev, cursor, snapshot, System.nanoTime());
+                final CoordinatorWatchStateMachine.EventAction action;
+                synchronized (scopePinLock) {
+                    validateCoherenceLocked(cursor, snapshot, false);
+                    action = stateMachine.onEvent(streamId, prev, cursor, snapshot, System.nanoTime());
+                    if (action == CoordinatorWatchStateMachine.EventAction.DELIVERED
+                            || action == CoordinatorWatchStateMachine.EventAction.IGNORED_DUPLICATE) {
+                        validateCoherenceLocked(cursor, snapshot, true);
+                    }
+                }
                 if (action == CoordinatorWatchStateMachine.EventAction.DELIVERED) {
-                    validateAndPinCoherence(cursor, snapshot);
                     listener.onProjection(cursor, snapshot);
                     return true;
                 }
                 if (action == CoordinatorWatchStateMachine.EventAction.IGNORED_DUPLICATE) {
-                    validateAndPinCoherence(cursor, snapshot);
                     return true;
                 }
                 notifyResnapshotOnce("stream_continuity_broken");
