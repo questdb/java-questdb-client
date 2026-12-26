@@ -153,8 +153,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     }
 
     /**
-     * @param nanoClock replaces {@link System#nanoTime()} for connect and lookup deadlines and for the limit on
-     *                  repeated warnings; socket timeouts stay real
+     * @param nanoClock replaces {@link System#nanoTime()} for connect, lookup, and watch deadlines, watch
+     *                  staleness, and the limit on repeated warnings; socket timeouts stay real
      */
     @TestOnly
     public CoordinatorDiscoveryClient(CoordinatorDiscoveryConfig config, LongSupplier nanoClock) {
@@ -162,8 +162,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     }
 
     /**
-     * @param nanoClock    replaces {@link System#nanoTime()} for connect and lookup deadlines and for the limit on
-     *                     repeated warnings; socket timeouts stay real
+     * @param nanoClock    replaces {@link System#nanoTime()} for connect, lookup, and watch deadlines, watch
+     *                     staleness, and the limit on repeated warnings; socket timeouts stay real
      * @param hostResolver replaces {@link InetAddress#getAllByName(String)} for deterministic multi-IP DNS tests
      */
     @TestOnly
@@ -2510,7 +2510,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         @Override
         public boolean isViewStale() {
             return stateMachine.isViewStale()
-                    || stateMachine.isSilenceExceeded(System.nanoTime())
+                    || stateMachine.isSilenceExceeded(nanoClock.getAsLong())
                     || stateMachine.isViewStale();
         }
 
@@ -2725,6 +2725,9 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 }
                 if (running.get() && !closed.get()) {
                     checkStaleness();
+                    if (!running.get() || closed.get()) {
+                        break;
+                    }
                     long sleepMs;
                     if (gracefulClose) {
                         consecutiveGracefulCloses++;
@@ -2757,9 +2760,19 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         }
 
         private void checkStaleness() {
-            long now = System.nanoTime();
-            if (stateMachine.checkSilence(now)) {
-                listener.onViewStale(stateMachine.silenceMillis(now));
+            checkStaleness(nanoClock.getAsLong());
+        }
+
+        private void checkStaleness(long nowNanos) {
+            if (!running.get() || closed.get()) {
+                return;
+            }
+            if (stateMachine.checkSilence(nowNanos)) {
+                try {
+                    listener.onViewStale(stateMachine.silenceMillis(nowNanos));
+                } catch (RuntimeException e) {
+                    LOG.warn("managed discovery watch listener onViewStale failed: {}", e.getMessage());
+                }
             }
         }
 
@@ -2837,7 +2850,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             final boolean shouldDeliver;
             synchronized (scopePinLock) {
                 validateCoherenceLocked(cursor, snapshot, false);
-                long now = System.nanoTime();
+                long now = nanoClock.getAsLong();
                 if (attachResumeCursor != null && !attachResumeCursor.equals(cursor)) {
                     stateMachine.prepareResume(attachResumeCursor, now);
                     stateMachine.validateResumeAttachSnapshot(cursor, snapshot);
@@ -2899,9 +2912,10 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     );
                 }
                 final CoordinatorWatchStateMachine.EventAction action;
+                final long now = nanoClock.getAsLong();
                 synchronized (scopePinLock) {
                     validateCoherenceLocked(cursor, snapshot, false);
-                    action = stateMachine.onEvent(streamId, prev, cursor, snapshot, System.nanoTime());
+                    action = stateMachine.onEvent(streamId, prev, cursor, snapshot, now);
                     if (action == CoordinatorWatchStateMachine.EventAction.DELIVERED
                             || action == CoordinatorWatchStateMachine.EventAction.IGNORED_DUPLICATE) {
                         validateCoherenceLocked(cursor, snapshot, true);
@@ -2912,9 +2926,10 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     return WatchStreamOutcome.DELIVERED;
                 }
                 if (action == CoordinatorWatchStateMachine.EventAction.IGNORED_DUPLICATE) {
+                    checkStaleness(now);
                     return WatchStreamOutcome.IGNORED_DUPLICATE;
                 }
-                notifyResnapshotOnce("stream_continuity_broken");
+                notifyResnapshotOnce("stream_continuity_broken", now);
                 return WatchStreamOutcome.stop(null);
             }
             throw new ManagedProtocolException(
@@ -2924,9 +2939,13 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         }
 
         private void notifyResnapshotOnce(String reason) {
-            checkStaleness();
+            notifyResnapshotOnce(reason, nanoClock.getAsLong());
+        }
+
+        private void notifyResnapshotOnce(String reason, long nowNanos) {
+            checkStaleness(nowNanos);
             stateMachine.onResnapshotRequired();
-            if (!resnapshotNotified) {
+            if (!resnapshotNotified && running.get() && !closed.get()) {
                 resnapshotNotified = true;
                 listener.onResnapshotRequired(reason);
             }

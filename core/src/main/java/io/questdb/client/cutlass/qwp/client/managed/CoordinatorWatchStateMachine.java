@@ -60,6 +60,7 @@ public final class CoordinatorWatchStateMachine {
     private String observedAuthorityId;
     private String observedCluster;
     private String observedStorageNamespace;
+    private boolean pendingStaleOnDiscard;
     private boolean resnapshotRequired;
     private volatile long staleDeadlineNanos;
     private volatile boolean viewStale;
@@ -105,9 +106,15 @@ public final class CoordinatorWatchStateMachine {
 
     /**
      * Checks silence against {@code nowNanos}. Returns {@code true} on the transition from fresh to
-     * stale so the caller can emit a single diagnostic callback.
+     * stale so the caller can emit a single diagnostic callback. Also returns {@code true} once when
+     * an {@link #onEvent} or {@link #onSnapshot} call discarded a previously fresh view whose silence
+     * had already reached {@code staleThresholdMillis}.
      */
     public boolean checkSilence(long nowNanos) {
+        if (pendingStaleOnDiscard) {
+            pendingStaleOnDiscard = false;
+            return true;
+        }
         if (currentCursor == null || resnapshotRequired || viewStale) {
             return false;
         }
@@ -180,23 +187,23 @@ public final class CoordinatorWatchStateMachine {
         try {
             stepRel = previousCursor.validateProgressionTo(cursor);
         } catch (ManagedProtocolException e) {
-            discardViewForResnapshot();
+            discardViewForResnapshot(nowNanos);
             throw e;
         }
         if (stepRel != ManagedCursor.Relation.NEWER) {
-            discardViewForResnapshot();
+            discardViewForResnapshot(nowNanos);
             throw new ManagedProtocolException(
                     ManagedProtocolException.Kind.CONFLICTING_HISTORY,
                     "watch event cursor did not strictly advance previous_cursor"
             );
         }
         if (!Objects.equals(previousCursor.databaseId(), cursor.databaseId())) {
-            discardViewForResnapshot();
+            discardViewForResnapshot(nowNanos);
             return EventAction.RESNAPSHOT_REQUIRED;
         }
 
         if (currentCursor == null || resnapshotRequired) {
-            discardViewForResnapshot();
+            discardViewForResnapshot(nowNanos);
             return EventAction.RESNAPSHOT_REQUIRED;
         }
 
@@ -204,14 +211,14 @@ public final class CoordinatorWatchStateMachine {
         try {
             rel = currentCursor.validateProgressionTo(cursor);
         } catch (ManagedProtocolException e) {
-            discardViewForResnapshot();
+            discardViewForResnapshot(nowNanos);
             throw e;
         }
         if (rel == ManagedCursor.Relation.DUPLICATE) {
             DiscoverySnapshot baseline =
                     currentSnapshot != null ? currentSnapshot : lastCommittedSnapshot;
             if (baseline != null && !baseline.sameCanonicalTopology(snapshot)) {
-                discardViewForResnapshot();
+                discardViewForResnapshot(nowNanos);
                 throw new ManagedProtocolException(
                         ManagedProtocolException.Kind.CONFLICTING_HISTORY,
                         "conflicting watch projection payload for duplicate cursor index "
@@ -219,7 +226,7 @@ public final class CoordinatorWatchStateMachine {
                 );
             }
             if (currentStreamId != null && !currentStreamId.equals(streamId)) {
-                discardViewForResnapshot();
+                discardViewForResnapshot(nowNanos);
                 return EventAction.RESNAPSHOT_REQUIRED;
             }
             if (currentStreamId == null) {
@@ -230,17 +237,17 @@ public final class CoordinatorWatchStateMachine {
         }
 
         if (currentStreamId != null && !currentStreamId.equals(streamId)) {
-            discardViewForResnapshot();
+            discardViewForResnapshot(nowNanos);
             return EventAction.RESNAPSHOT_REQUIRED;
         }
 
         if (!Objects.equals(currentCursor.databaseId(), cursor.databaseId())) {
-            discardViewForResnapshot();
+            discardViewForResnapshot(nowNanos);
             return EventAction.RESNAPSHOT_REQUIRED;
         }
 
         if (!currentCursor.equals(previousCursor)) {
-            discardViewForResnapshot();
+            discardViewForResnapshot(nowNanos);
             return EventAction.RESNAPSHOT_REQUIRED;
         }
 
@@ -252,6 +259,7 @@ public final class CoordinatorWatchStateMachine {
         lastActivityNanos = nowNanos;
         updateStaleDeadline(nowNanos);
         viewStale = false;
+        pendingStaleOnDiscard = false;
         return EventAction.DELIVERED;
     }
 
@@ -279,7 +287,7 @@ public final class CoordinatorWatchStateMachine {
             if (rel == ManagedCursor.Relation.DUPLICATE
                     && lastCommittedSnapshot != null
                     && !lastCommittedSnapshot.sameCanonicalTopology(snapshot)) {
-                discardViewForResnapshot();
+                discardViewForResnapshot(nowNanos);
                 throw new ManagedProtocolException(
                         ManagedProtocolException.Kind.CONFLICTING_HISTORY,
                         "conflicting watch snapshot projection for duplicate cursor index "
@@ -296,6 +304,7 @@ public final class CoordinatorWatchStateMachine {
         this.lastActivityNanos = nowNanos;
         updateStaleDeadline(nowNanos);
         this.viewStale = false;
+        this.pendingStaleOnDiscard = false;
     }
 
     public void prepareResume(ManagedCursor afterCursor, long nowNanos) {
@@ -319,6 +328,7 @@ public final class CoordinatorWatchStateMachine {
         this.lastActivityNanos = nowNanos;
         updateStaleDeadline(nowNanos);
         this.viewStale = false;
+        this.pendingStaleOnDiscard = false;
     }
 
     public long silenceMillis(long nowNanos) {
@@ -374,6 +384,16 @@ public final class CoordinatorWatchStateMachine {
         this.resnapshotRequired = true;
         this.viewStale = true;
         this.staleDeadlineNanos = 0L;
+    }
+
+    private void discardViewForResnapshot(long nowNanos) {
+        if (currentCursor != null
+                && !resnapshotRequired
+                && !viewStale
+                && nowNanos - lastActivityNanos >= staleThresholdNanos) {
+            this.pendingStaleOnDiscard = true;
+        }
+        discardViewForResnapshot();
     }
 
     private void updateStaleDeadline(long nowNanos) {

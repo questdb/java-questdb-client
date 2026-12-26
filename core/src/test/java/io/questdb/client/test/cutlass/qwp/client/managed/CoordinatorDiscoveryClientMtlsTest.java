@@ -52,6 +52,7 @@ import io.questdb.client.cutlass.qwp.client.managed.ManagedIntentRef;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedProtocolException;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedScope;
 import io.questdb.client.cutlass.qwp.client.managed.PrimaryProjection;
+import io.questdb.client.cutlass.qwp.client.managed.SharedDiscoveryHub;
 import io.questdb.client.cutlass.qwp.client.managed.StrictMc1Json;
 import io.questdb.client.test.cutlass.qwp.client.managed.ManagedTestPki.CertAndKey;
 import io.questdb.client.test.tools.TestUtils;
@@ -3911,6 +3912,156 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     @Test
+    public void testWatchDuplicateEventsFasterThanPollSliceStillFireOnViewStale() throws Exception {
+        final ManagedBinding bindingA = bindingFor(NODE_A, 1L, 1L, 9443);
+        final ManagedBinding bindingB = bindingFor(NODE_B, 2L, 2L, 9444);
+        final ManualClock clock = new ManualClock();
+        final AtomicLong pendingAdvanceMillis = new AtomicLong();
+        final AtomicReference<Runnable> onAdvance = new AtomicReference<Runnable>();
+        final CountDownLatch snapshotDelivered = new CountDownLatch(1);
+        final CountDownLatch finalDelivered = new CountDownLatch(1);
+        final CountDownLatch serverRelease = new CountDownLatch(1);
+        final List<String> callbacks = new CopyOnWriteArrayList<String>();
+
+        final SSLContext context = new ScriptedSslContext((tcp, host, port, autoClose) -> new AdvancingOnReadSslSocket(
+                (SSLSocket) clientMtlsContext.getSocketFactory().createSocket(tcp, host, port, autoClose),
+                clock,
+                pendingAdvanceMillis,
+                onAdvance
+        ));
+
+        try (MockDiscoveryServer server = new MockDiscoveryServer(serverMtlsContext, true, new ServerHandler() {
+            @Override
+            public void handle(ServerSession session) throws IOException {
+                String reqId = requestIdOf(session.readClientTextFrame());
+                session.sendText(snapshotFrameJson(reqId, cursor(1L, 2L), activeProjectionMap(bindingA)));
+                awaitQuietly(snapshotDelivered);
+
+                // Duplicate #1 at +15s (< 30s threshold): ignored without firing onViewStale.
+                CountDownLatch dup1Read = new CountDownLatch(1);
+                onAdvance.set(dup1Read::countDown);
+                pendingAdvanceMillis.set(15_000L);
+                session.sendText(eventFrameJson("stream-dup", cursor(1L, 1L), cursor(1L, 2L), activeProjectionMap(bindingA)));
+                awaitQuietly(dup1Read);
+
+                // Duplicate #2 at +30s (== threshold): must fire onViewStale immediately on IGNORED_DUPLICATE
+                // before the subsequent duplicate and advancing event arrive (no pollSliceMs timeout).
+                CountDownLatch dup2Read = new CountDownLatch(1);
+                onAdvance.set(dup2Read::countDown);
+                pendingAdvanceMillis.set(15_000L);
+                session.sendText(eventFrameJson("stream-dup", cursor(1L, 1L), cursor(1L, 2L), activeProjectionMap(bindingA)));
+                awaitQuietly(dup2Read);
+
+                // Duplicate #3 at +35s: must not re-fire onViewStale.
+                CountDownLatch dup3Read = new CountDownLatch(1);
+                onAdvance.set(dup3Read::countDown);
+                pendingAdvanceMillis.set(5_000L);
+                session.sendText(eventFrameJson("stream-dup", cursor(1L, 1L), cursor(1L, 2L), activeProjectionMap(bindingA)));
+                awaitQuietly(dup3Read);
+
+                // Advancing event arrives immediately without waiting for pollSliceMs timeout; if
+                // IGNORED_DUPLICATE did not call checkStaleness(), this resets lastActivityNanos and
+                // onViewStale never fires.
+                session.sendText(eventFrameJson("stream-dup", cursor(1L, 2L), cursor(1L, 3L), activeProjectionMap(bindingB)));
+                awaitQuietly(serverRelease);
+            }
+        }); CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(context, server.address()), clock)) {
+            ManagedDiscoveryClient.WatchHandle handle = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
+                @Override
+                public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                    callbacks.add("projection:" + cursor.index());
+                    if (cursor.index() == 2L) {
+                        snapshotDelivered.countDown();
+                    } else if (cursor.index() == 3L) {
+                        finalDelivered.countDown();
+                    }
+                }
+
+                @Override
+                public void onResnapshotRequired(String reason) {
+                    callbacks.add("resnapshot:" + reason);
+                }
+
+                @Override
+                public void onViewStale(long silenceMillis) {
+                    callbacks.add("stale:" + silenceMillis);
+                }
+            });
+            try {
+                Assert.assertTrue("fresh committed event must be delivered after duplicates",
+                        finalDelivered.await(5, TimeUnit.SECONDS));
+                Assert.assertEquals("onViewStale must fire once on duplicate at threshold before advancing event",
+                        Arrays.asList("projection:2", "stale:30000", "projection:3"), callbacks);
+                Assert.assertFalse("isViewStale() must clear once a committed event arrives", handle.isViewStale());
+            } finally {
+                serverRelease.countDown();
+                handle.close();
+            }
+        }
+
+        // Also verify 0-arg checkStaleness() on WS PING reads nanoClock immediately without waiting for pollSliceMs.
+        final ManualClock pingClock = new ManualClock();
+        final AtomicLong pingAdvanceMillis = new AtomicLong();
+        final CountDownLatch pingSnapDelivered = new CountDownLatch(1);
+        final CountDownLatch pingAdvDelivered = new CountDownLatch(1);
+        final CountDownLatch pingRelease = new CountDownLatch(1);
+        final List<String> pingCallbacks = new CopyOnWriteArrayList<String>();
+        final SSLContext pingContext = new ScriptedSslContext((tcp, host, port, autoClose) -> new AdvancingOnReadSslSocket(
+                (SSLSocket) clientMtlsContext.getSocketFactory().createSocket(tcp, host, port, autoClose),
+                pingClock,
+                pingAdvanceMillis,
+                null
+        ));
+
+        try (MockDiscoveryServer server = new MockDiscoveryServer(serverMtlsContext, true, new ServerHandler() {
+            @Override
+            public void handle(ServerSession session) throws IOException {
+                String reqId = requestIdOf(session.readClientTextFrame());
+                session.sendText(snapshotFrameJson(reqId, cursor(1L, 1L), activeProjectionMap(bindingA)));
+                awaitQuietly(pingSnapDelivered);
+                pingAdvanceMillis.set(30_000L);
+                session.sendPing("hb".getBytes(StandardCharsets.US_ASCII));
+                if (session.tryReadClientPong(5_000)) {
+                    session.sendText(eventFrameJson("stream-ping", cursor(1L, 1L), cursor(1L, 2L), activeProjectionMap(bindingB)));
+                }
+                awaitQuietly(pingRelease);
+            }
+        }); CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(pingContext, server.address()), pingClock)) {
+            ManagedDiscoveryClient.WatchHandle handle = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
+                @Override
+                public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                    pingCallbacks.add("projection:" + cursor.index());
+                    if (cursor.index() == 1L) {
+                        pingSnapDelivered.countDown();
+                    } else if (cursor.index() == 2L) {
+                        pingAdvDelivered.countDown();
+                    }
+                }
+
+                @Override
+                public void onResnapshotRequired(String reason) {
+                    pingCallbacks.add("resnapshot:" + reason);
+                }
+
+                @Override
+                public void onViewStale(long silenceMillis) {
+                    pingCallbacks.add("stale:" + silenceMillis);
+                }
+            });
+            try {
+                Assert.assertTrue("advancing event after PING must be delivered",
+                        pingAdvDelivered.await(5, TimeUnit.SECONDS));
+                Assert.assertEquals("PING at threshold must trigger onViewStale via nanoClock before next event",
+                        Arrays.asList("projection:1", "stale:30000", "projection:2"), pingCallbacks);
+                Assert.assertFalse(handle.isViewStale());
+            } finally {
+                pingRelease.countDown();
+                handle.close();
+            }
+        }
+    }
+
+    @Test
     public void testWatchCloseAbortsInFlightTlsHandshakePromptly() throws Exception {
         final CountDownLatch socketAccepted = new CountDownLatch(1);
         final CountDownLatch releaseServer = new CountDownLatch(1);
@@ -4148,6 +4299,236 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 } finally {
                     handle.close();
                 }
+            }
+        }
+    }
+
+    @Test
+    public void testWatchStaleBeforeResnapshotEmitsOnViewStaleBeforeOnResnapshotRequired() throws Exception {
+        final ManagedBinding bindingA = bindingFor(NODE_A, 1L, 1L, 9443);
+        final ManagedBinding bindingB = bindingFor(NODE_B, 2L, 2L, 9444);
+
+        // Cases where silence crosses staleThresholdMillis on a resnapshot-triggering frame directly on client.watch():
+        // 0: broken previous_cursor (EventAction.RESNAPSHOT_REQUIRED -> stream_continuity_broken)
+        // 1: conflicting duplicate event (onEvent throws ManagedProtocolException -> protocol_error)
+        // 2: explicit resnapshot_required frame (watch_overflow)
+        // 3: WebSocket CLOSE frame (stream_closed)
+        // 4: onViewStale throws RuntimeException during stream_continuity_broken (must still deliver onResnapshotRequired & recover)
+        // 5: onViewStale synchronously calls handle.close() (must suppress onResnapshotRequired after close)
+        // 6: SharedDiscoveryHub end-to-end propagation on stream_continuity_broken and recovery
+        // 7: handle.close() occurs right before checkStaleness() on IGNORED_DUPLICATE at threshold (must suppress onViewStale)
+        // 8: graceful 1001 Going Away reconnect followed by conflicting duplicate snapshot at threshold (onSnapshot discard)
+        final String[] expectedReasons = {
+                "stream_continuity_broken",
+                "protocol_error",
+                "watch_overflow",
+                "stream_closed",
+                "stream_continuity_broken",
+                null,
+                "stream_continuity_broken",
+                null,
+                "protocol_error"
+        };
+
+        for (int scenario = 0; scenario < expectedReasons.length; scenario++) {
+            final int currentScenario = scenario;
+            final ManualClock clock = new ManualClock();
+            final AtomicLong pendingAdvanceMillis = new AtomicLong();
+            final AtomicReference<Runnable> onAdvance = new AtomicReference<Runnable>();
+            final CountDownLatch snapshotDelivered = new CountDownLatch(1);
+            final CountDownLatch handleReady = new CountDownLatch(1);
+            final CountDownLatch finished = new CountDownLatch(1);
+            final CountDownLatch serverRelease = new CountDownLatch(1);
+            final AtomicInteger connCount = new AtomicInteger();
+            final List<String> callbacks = new CopyOnWriteArrayList<String>();
+            final AtomicReference<ManagedDiscoveryClient.WatchHandle> handleRef =
+                    new AtomicReference<ManagedDiscoveryClient.WatchHandle>();
+            final AtomicReference<Thread> watchThreadRef = new AtomicReference<Thread>();
+
+            final SSLContext context = new ScriptedSslContext((tcp, host, port, autoClose) -> new AdvancingOnReadSslSocket(
+                    (SSLSocket) clientMtlsContext.getSocketFactory().createSocket(tcp, host, port, autoClose),
+                    clock,
+                    pendingAdvanceMillis,
+                    onAdvance
+            ));
+
+            try (MockDiscoveryServer server = new MockDiscoveryServer(serverMtlsContext, true, new ServerHandler() {
+                @Override
+                public void handle(ServerSession session) throws IOException {
+                    int conn = connCount.incrementAndGet();
+                    String reqId = requestIdOf(session.readClientTextFrame());
+                    if (conn == 1) {
+                        session.sendText(snapshotFrameJson(reqId, cursor(1L, 10L), activeProjectionMap(bindingA)));
+                        awaitQuietly(snapshotDelivered);
+                        awaitQuietly(handleReady);
+                        if (currentScenario == 7) {
+                            onAdvance.set(() -> {
+                                watchThreadRef.set(Thread.currentThread());
+                                handleRef.get().close();
+                                finished.countDown();
+                            });
+                        }
+                        if (currentScenario == 8) {
+                            session.sendFrame(0x8, new byte[]{0x03, (byte) 0xE9});
+                            return;
+                        }
+                        pendingAdvanceMillis.set(30_000L);
+                        if (currentScenario == 0 || currentScenario == 4 || currentScenario == 5 || currentScenario == 6) {
+                            session.sendText(eventFrameJson("stream-1", cursor(1L, 8L), cursor(1L, 12L), activeProjectionMap(bindingB)));
+                        } else if (currentScenario == 1) {
+                            session.sendText(eventFrameJson("stream-1", cursor(1L, 9L), cursor(1L, 10L), activeProjectionMap(bindingB)));
+                        } else if (currentScenario == 2) {
+                            session.sendText(resnapshotFrameJson("watch_overflow"));
+                        } else if (currentScenario == 7) {
+                            session.sendText(eventFrameJson("stream-1", cursor(1L, 9L), cursor(1L, 10L), activeProjectionMap(bindingA)));
+                        } else {
+                            session.sendFrame(0x8, new byte[]{0x03, (byte) 0xE8});
+                        }
+                        if (currentScenario == 5 || currentScenario == 7) {
+                            awaitQuietly(serverRelease);
+                        }
+                    } else if (currentScenario == 8 && conn == 2) {
+                        pendingAdvanceMillis.set(30_000L);
+                        session.sendText(snapshotFrameJson(reqId, cursor(1L, 10L), activeProjectionMap(bindingB)));
+                    } else {
+                        session.sendText(snapshotFrameJson(reqId, cursor(1L, 12L), activeProjectionMap(bindingB)));
+                        awaitQuietly(serverRelease);
+                    }
+                }
+            }); CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(context, server.address()), clock)) {
+                ManagedDiscoveryClient.WatchListener listener = new ManagedDiscoveryClient.WatchListener() {
+                    @Override
+                    public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                        callbacks.add("projection:" + cursor.index());
+                        if (cursor.index() == 10L) {
+                            snapshotDelivered.countDown();
+                        } else if (cursor.index() == 12L) {
+                            finished.countDown();
+                        }
+                    }
+
+                    @Override
+                    public void onResnapshotRequired(String reason) {
+                        callbacks.add("resnapshot:" + reason);
+                    }
+
+                    @Override
+                    public void onViewStale(long silenceMillis) {
+                        callbacks.add("stale:" + (silenceMillis >= 30_000L));
+                        if (currentScenario == 4) {
+                            throw new RuntimeException("simulated listener failure");
+                        }
+                        if (currentScenario == 5) {
+                            watchThreadRef.set(Thread.currentThread());
+                            handleRef.get().close();
+                            finished.countDown();
+                        }
+                    }
+                };
+                if (currentScenario == 6) {
+                    try (SharedDiscoveryHub hub = new SharedDiscoveryHub(client, false);
+                         ManagedDiscoveryClient.WatchHandle ignored = hub.sharedClient().watch(null, listener)) {
+                        handleReady.countDown();
+                        Assert.assertTrue("scenario 6: SharedDiscoveryHub watch must recover after resnapshot",
+                                finished.await(10, TimeUnit.SECONDS));
+                        Assert.assertEquals(
+                                "scenario 6: SharedDiscoveryHub must forward onViewStale strictly before onResnapshotRequired",
+                                Arrays.asList("projection:10", "stale:true", "resnapshot:stream_continuity_broken", "projection:12"),
+                                callbacks
+                        );
+                    } finally {
+                        serverRelease.countDown();
+                    }
+                } else {
+                    ManagedDiscoveryClient.WatchHandle handle = client.watch(null, listener);
+                    handleRef.set(handle);
+                    handleReady.countDown();
+                    try {
+                        Assert.assertTrue("scenario " + scenario + ": watch did not reach expected terminal state",
+                                finished.await(10, TimeUnit.SECONDS));
+                        if (currentScenario == 5 || currentScenario == 7) {
+                            Thread watchThread = watchThreadRef.get();
+                            Assert.assertNotNull(watchThread);
+                            watchThread.join(5_000L);
+                            Assert.assertFalse("watch thread must exit after self-close", watchThread.isAlive());
+                            Assert.assertEquals(
+                                    currentScenario == 5
+                                            ? "scenario 5: closing watch inside onViewStale must suppress onResnapshotRequired"
+                                            : "scenario 7: closing watch before checkStaleness must suppress onViewStale",
+                                    currentScenario == 5
+                                            ? Arrays.asList("projection:10", "stale:true")
+                                            : Collections.singletonList("projection:10"),
+                                    callbacks
+                            );
+                        } else {
+                            Assert.assertEquals(
+                                    "scenario " + scenario + ": onViewStale must fire once strictly before onResnapshotRequired",
+                                    Arrays.asList("projection:10", "stale:true", "resnapshot:" + expectedReasons[scenario], "projection:12"),
+                                    callbacks
+                            );
+                        }
+                    } finally {
+                        serverRelease.countDown();
+                        handle.close();
+                    }
+                }
+            }
+        }
+
+        // Verify a valid advancing event arriving right AT staleThresholdMillis does NOT fire spurious onViewStale.
+        final ManualClock clockValid = new ManualClock();
+        final AtomicLong validAdvanceMillis = new AtomicLong();
+        final CountDownLatch snapValid = new CountDownLatch(1);
+        final CountDownLatch validDelivered = new CountDownLatch(1);
+        final CountDownLatch validRelease = new CountDownLatch(1);
+        final List<String> validCallbacks = new CopyOnWriteArrayList<String>();
+        final SSLContext validContext = new ScriptedSslContext((tcp, host, port, autoClose) -> new AdvancingOnReadSslSocket(
+                (SSLSocket) clientMtlsContext.getSocketFactory().createSocket(tcp, host, port, autoClose),
+                clockValid,
+                validAdvanceMillis,
+                null
+        ));
+
+        try (MockDiscoveryServer server = new MockDiscoveryServer(serverMtlsContext, true, new ServerHandler() {
+            @Override
+            public void handle(ServerSession session) throws IOException {
+                String reqId = requestIdOf(session.readClientTextFrame());
+                session.sendText(snapshotFrameJson(reqId, cursor(1L, 10L), activeProjectionMap(bindingA)));
+                awaitQuietly(snapValid);
+                validAdvanceMillis.set(30_000L);
+                session.sendText(eventFrameJson("stream-valid", cursor(1L, 10L), cursor(1L, 11L), activeProjectionMap(bindingB)));
+                awaitQuietly(validRelease);
+            }
+        }); CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(validContext, server.address()), clockValid)) {
+            ManagedDiscoveryClient.WatchHandle handle = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
+                @Override
+                public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                    validCallbacks.add("projection:" + cursor.index());
+                    if (cursor.index() == 10L) {
+                        snapValid.countDown();
+                    } else if (cursor.index() == 11L) {
+                        validDelivered.countDown();
+                    }
+                }
+
+                @Override
+                public void onResnapshotRequired(String reason) {
+                    validCallbacks.add("resnapshot:" + reason);
+                }
+
+                @Override
+                public void onViewStale(long silenceMillis) {
+                    validCallbacks.add("stale:" + silenceMillis);
+                }
+            });
+            try {
+                Assert.assertTrue(validDelivered.await(5, TimeUnit.SECONDS));
+                Assert.assertEquals("valid event at threshold must not emit spurious onViewStale",
+                        Arrays.asList("projection:10", "projection:11"), validCallbacks);
+                Assert.assertFalse(handle.isViewStale());
+            } finally {
+                validRelease.countDown();
+                handle.close();
             }
         }
     }
@@ -5120,6 +5501,85 @@ public class CoordinatorDiscoveryClientMtlsTest {
             }
         }
         return threads;
+    }
+
+    /**
+     * Advances {@code clock} on the reader thread only after a real socket read returns bytes,
+     * so {@link SocketTimeoutException} poll slices never observe an armed advance early.
+     */
+    private static final class AdvancingOnReadSslSocket extends FailingSslSocket {
+        private final ManualClock clock;
+        private final AtomicReference<Runnable> onAdvance;
+        private final AtomicLong pendingAdvanceMillis;
+        private final SSLSocket socket;
+
+        private AdvancingOnReadSslSocket(
+                SSLSocket socket,
+                ManualClock clock,
+                AtomicLong pendingAdvanceMillis,
+                AtomicReference<Runnable> onAdvance
+        ) {
+            super(socket, new SocketTimeoutException("Read timed out"));
+            this.socket = socket;
+            this.clock = clock;
+            this.pendingAdvanceMillis = pendingAdvanceMillis;
+            this.onAdvance = onAdvance;
+        }
+
+        @Override
+        public InputStream getInputStream() throws IOException {
+            final InputStream in = socket.getInputStream();
+            return new InputStream() {
+                @Override
+                public int read() throws IOException {
+                    int b = in.read();
+                    if (b >= 0) {
+                        consumeAdvance();
+                    }
+                    return b;
+                }
+
+                @Override
+                public int read(byte[] dst, int off, int len) throws IOException {
+                    int n = in.read(dst, off, len);
+                    if (n > 0) {
+                        consumeAdvance();
+                    }
+                    return n;
+                }
+            };
+        }
+
+        @Override
+        public OutputStream getOutputStream() throws IOException {
+            return socket.getOutputStream();
+        }
+
+        @Override
+        public SSLSession getSession() {
+            return socket.getSession();
+        }
+
+        @Override
+        public void setSoTimeout(int timeout) throws SocketException {
+            socket.setSoTimeout(timeout);
+        }
+
+        @Override
+        public void startHandshake() throws IOException {
+            socket.startHandshake();
+        }
+
+        private void consumeAdvance() {
+            long ms = pendingAdvanceMillis.getAndSet(0L);
+            if (ms > 0L) {
+                clock.advance(ms, TimeUnit.MILLISECONDS);
+                Runnable hook = onAdvance != null ? onAdvance.getAndSet(null) : null;
+                if (hook != null) {
+                    hook.run();
+                }
+            }
+        }
     }
 
     /**

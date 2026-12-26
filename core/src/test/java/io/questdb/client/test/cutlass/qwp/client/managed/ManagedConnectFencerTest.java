@@ -410,6 +410,211 @@ public class ManagedConnectFencerTest {
     }
 
     @Test
+    public void testWatchStateMachinePreservesStalenessOnDiscardWithoutSpuriousStale() {
+        ManagedScope scope = new ManagedScope(AUTH_ID, "prod", "sha256:" + DIGEST_AA);
+        ManagedBinding bindingA = bindingFor(NODE_A, 1L, 1L, "wss://qdb-a.internal:9000/write/v4");
+        ManagedBinding bindingB = bindingFor(NODE_B, 2L, 2L, "wss://qdb-b.internal:9000/write/v4");
+        long t0 = 1_000_000_000L;
+        long tThreshold = t0 + TimeUnit.MILLISECONDS.toNanos(30_000L);
+        long tBefore = t0 + TimeUnit.MILLISECONDS.toNanos(29_999L);
+        ManagedCursor c8 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 8L);
+        ManagedCursor c9 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 9L);
+        ManagedCursor c10 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 10L);
+        ManagedCursor c11 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 11L);
+        ManagedCursor c12 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 12L);
+
+        // 1. Broken previous_cursor at threshold discards view AND preserves a single pending stale transition.
+        CoordinatorWatchStateMachine smBroken = new CoordinatorWatchStateMachine(scope, DB_ID, 30_000L);
+        smBroken.onSnapshot(c10, snapshotActive(bindingA), t0);
+        Assert.assertEquals(
+                CoordinatorWatchStateMachine.EventAction.RESNAPSHOT_REQUIRED,
+                smBroken.onEvent("stream-1", c8, c12, snapshotActive(bindingB), tThreshold)
+        );
+        Assert.assertTrue(smBroken.isResnapshotRequired());
+        Assert.assertTrue(smBroken.isViewStale());
+        Assert.assertTrue("checkSilence must report stale transition after threshold discard",
+                smBroken.checkSilence(tThreshold));
+        Assert.assertEquals(30_000L, smBroken.silenceMillis(tThreshold));
+        Assert.assertFalse("pending stale transition must be consumed once",
+                smBroken.checkSilence(tThreshold + TimeUnit.SECONDS.toNanos(5L)));
+
+        // 2. stream_id change at threshold (duplicate and advancing) preserves pending stale transition.
+        CoordinatorWatchStateMachine smStreamDup = new CoordinatorWatchStateMachine(scope, DB_ID, 30_000L);
+        smStreamDup.onSnapshot(c10, snapshotActive(bindingA), t0);
+        Assert.assertEquals(
+                CoordinatorWatchStateMachine.EventAction.DELIVERED,
+                smStreamDup.onEvent("stream-1", c10, c11, snapshotActive(bindingA), t0)
+        );
+        Assert.assertEquals(
+                CoordinatorWatchStateMachine.EventAction.RESNAPSHOT_REQUIRED,
+                smStreamDup.onEvent("stream-2", c10, c11, snapshotActive(bindingA), tThreshold)
+        );
+        Assert.assertTrue(smStreamDup.checkSilence(tThreshold));
+        Assert.assertFalse(smStreamDup.checkSilence(tThreshold + 1L));
+
+        CoordinatorWatchStateMachine smStreamAdv = new CoordinatorWatchStateMachine(scope, DB_ID, 30_000L);
+        smStreamAdv.onSnapshot(c10, snapshotActive(bindingA), t0);
+        Assert.assertEquals(
+                CoordinatorWatchStateMachine.EventAction.DELIVERED,
+                smStreamAdv.onEvent("stream-1", c10, c11, snapshotActive(bindingA), t0)
+        );
+        Assert.assertEquals(
+                CoordinatorWatchStateMachine.EventAction.RESNAPSHOT_REQUIRED,
+                smStreamAdv.onEvent("stream-2", c11, c12, snapshotActive(bindingB), tThreshold)
+        );
+        Assert.assertTrue(smStreamAdv.checkSilence(tThreshold));
+        Assert.assertFalse(smStreamAdv.checkSilence(tThreshold + 1L));
+
+        // 3. database_id transition at threshold (both previousCursor!=cursor and currentCursor!=cursor)
+        //    preserves pending stale transition.
+        CoordinatorWatchStateMachine smDbPrev = new CoordinatorWatchStateMachine(scope, null, 30_000L);
+        ManagedCursor cNull10 = new ManagedCursor(AUTH_ID, null, 1L, 1L, 10L);
+        smDbPrev.onSnapshot(cNull10, snapshotNoActive("bootstrap"), t0);
+        Assert.assertEquals(
+                CoordinatorWatchStateMachine.EventAction.RESNAPSHOT_REQUIRED,
+                smDbPrev.onEvent("stream-1", cNull10, c11, snapshotActive(bindingA), tThreshold)
+        );
+        Assert.assertTrue(smDbPrev.checkSilence(tThreshold));
+        Assert.assertFalse(smDbPrev.checkSilence(tThreshold + 1L));
+
+        CoordinatorWatchStateMachine smDbCurr = new CoordinatorWatchStateMachine(scope, null, 30_000L);
+        smDbCurr.onSnapshot(cNull10, snapshotNoActive("bootstrap"), t0);
+        Assert.assertEquals(
+                CoordinatorWatchStateMachine.EventAction.RESNAPSHOT_REQUIRED,
+                smDbCurr.onEvent("stream-1", c11, c12, snapshotActive(bindingA), tThreshold)
+        );
+        Assert.assertTrue(smDbCurr.checkSilence(tThreshold));
+        Assert.assertFalse(smDbCurr.checkSilence(tThreshold + 1L));
+
+        // 4. ManagedProtocolException paths in onEvent at threshold preserve pending stale transition:
+        //    previous_cursor > cursor, previous_cursor == cursor, regressed cursor, and conflicting duplicate.
+        CoordinatorWatchStateMachine smPrevRegress = new CoordinatorWatchStateMachine(scope, DB_ID, 30_000L);
+        smPrevRegress.onSnapshot(c10, snapshotActive(bindingA), t0);
+        try {
+            smPrevRegress.onEvent("stream-1", c11, c10, snapshotActive(bindingA), tThreshold);
+            Assert.fail("expected INDEX_REGRESSION");
+        } catch (ManagedProtocolException e) {
+            Assert.assertEquals(ManagedProtocolException.Kind.INDEX_REGRESSION, e.getKind());
+        }
+        Assert.assertTrue(smPrevRegress.checkSilence(tThreshold));
+        Assert.assertFalse(smPrevRegress.checkSilence(tThreshold + 1L));
+
+        CoordinatorWatchStateMachine smNonAdv = new CoordinatorWatchStateMachine(scope, DB_ID, 30_000L);
+        smNonAdv.onSnapshot(c10, snapshotActive(bindingA), t0);
+        try {
+            smNonAdv.onEvent("stream-1", c10, c10, snapshotActive(bindingA), tThreshold);
+            Assert.fail("expected CONFLICTING_HISTORY");
+        } catch (ManagedProtocolException e) {
+            Assert.assertEquals(ManagedProtocolException.Kind.CONFLICTING_HISTORY, e.getKind());
+        }
+        Assert.assertTrue(smNonAdv.checkSilence(tThreshold));
+        Assert.assertFalse(smNonAdv.checkSilence(tThreshold + 1L));
+
+        CoordinatorWatchStateMachine smRegress = new CoordinatorWatchStateMachine(scope, DB_ID, 30_000L);
+        smRegress.onSnapshot(c11, snapshotActive(bindingA), t0);
+        try {
+            smRegress.onEvent("stream-1", c9, c10, snapshotActive(bindingA), tThreshold);
+            Assert.fail("expected INDEX_REGRESSION");
+        } catch (ManagedProtocolException e) {
+            Assert.assertEquals(ManagedProtocolException.Kind.INDEX_REGRESSION, e.getKind());
+        }
+        Assert.assertTrue(smRegress.checkSilence(tThreshold));
+        Assert.assertFalse(smRegress.checkSilence(tThreshold + 1L));
+
+        CoordinatorWatchStateMachine smConfDupEvt = new CoordinatorWatchStateMachine(scope, DB_ID, 30_000L);
+        smConfDupEvt.onSnapshot(c10, snapshotActive(bindingA), t0);
+        try {
+            smConfDupEvt.onEvent("stream-1", c9, c10, snapshotActive(bindingB), tThreshold);
+            Assert.fail("expected CONFLICTING_HISTORY");
+        } catch (ManagedProtocolException e) {
+            Assert.assertEquals(ManagedProtocolException.Kind.CONFLICTING_HISTORY, e.getKind());
+        }
+        Assert.assertTrue(smConfDupEvt.checkSilence(tThreshold));
+        Assert.assertFalse(smConfDupEvt.checkSilence(tThreshold + 1L));
+
+        // 5. Conflicting duplicate onSnapshot at threshold preserves pending stale transition.
+        CoordinatorWatchStateMachine smConfSnap = new CoordinatorWatchStateMachine(scope, DB_ID, 30_000L);
+        smConfSnap.onSnapshot(c10, snapshotActive(bindingA), t0);
+        try {
+            smConfSnap.onSnapshot(c10, snapshotActive(bindingB), tThreshold);
+            Assert.fail("expected CONFLICTING_HISTORY");
+        } catch (ManagedProtocolException e) {
+            Assert.assertEquals(ManagedProtocolException.Kind.CONFLICTING_HISTORY, e.getKind());
+        }
+        Assert.assertTrue(smConfSnap.isResnapshotRequired());
+        Assert.assertTrue("checkSilence must report stale transition after conflicting snapshot at threshold",
+                smConfSnap.checkSilence(tThreshold));
+        Assert.assertFalse(smConfSnap.checkSilence(tThreshold + 1L));
+
+        // 6. Valid DELIVERED event and valid onSnapshot arriving right AT threshold never fire spurious stale.
+        CoordinatorWatchStateMachine smValidEvt = new CoordinatorWatchStateMachine(scope, DB_ID, 30_000L);
+        smValidEvt.onSnapshot(c10, snapshotActive(bindingA), t0);
+        Assert.assertEquals(
+                CoordinatorWatchStateMachine.EventAction.DELIVERED,
+                smValidEvt.onEvent("stream-1", c10, c11, snapshotActive(bindingB), tThreshold)
+        );
+        Assert.assertFalse(smValidEvt.isViewStale());
+        Assert.assertFalse(smValidEvt.checkSilence(tThreshold));
+
+        CoordinatorWatchStateMachine smValidSnap = new CoordinatorWatchStateMachine(scope, DB_ID, 30_000L);
+        smValidSnap.onSnapshot(c10, snapshotActive(bindingA), t0);
+        smValidSnap.onSnapshot(c11, snapshotActive(bindingB), tThreshold);
+        Assert.assertFalse(smValidSnap.isViewStale());
+        Assert.assertFalse(smValidSnap.checkSilence(tThreshold));
+
+        // 7. Discard BEFORE threshold must not report stale then or later.
+        CoordinatorWatchStateMachine smBefore = new CoordinatorWatchStateMachine(scope, DB_ID, 30_000L);
+        smBefore.onSnapshot(c10, snapshotActive(bindingA), t0);
+        Assert.assertEquals(
+                CoordinatorWatchStateMachine.EventAction.RESNAPSHOT_REQUIRED,
+                smBefore.onEvent("stream-1", c8, c12, snapshotActive(bindingB), tBefore)
+        );
+        Assert.assertFalse(smBefore.checkSilence(tBefore));
+        Assert.assertFalse(smBefore.checkSilence(tThreshold + TimeUnit.SECONDS.toNanos(10L)));
+
+        // 8. Event arriving before any baseline snapshot (currentCursor == null) must never set pending stale.
+        CoordinatorWatchStateMachine smNoBaseline = new CoordinatorWatchStateMachine(scope, DB_ID, 30_000L);
+        Assert.assertEquals(
+                CoordinatorWatchStateMachine.EventAction.RESNAPSHOT_REQUIRED,
+                smNoBaseline.onEvent("stream-1", c9, c10, snapshotActive(bindingA), tThreshold)
+        );
+        Assert.assertFalse("unattached state machine must not report stale after discard",
+                smNoBaseline.checkSilence(tThreshold));
+
+        // 9. Already-emitted stale must NOT emit a duplicate stale transition on subsequent discard.
+        CoordinatorWatchStateMachine smAlreadyStale = new CoordinatorWatchStateMachine(scope, DB_ID, 30_000L);
+        smAlreadyStale.onSnapshot(c10, snapshotActive(bindingA), t0);
+        Assert.assertTrue(smAlreadyStale.checkSilence(tThreshold));
+        Assert.assertEquals(
+                CoordinatorWatchStateMachine.EventAction.RESNAPSHOT_REQUIRED,
+                smAlreadyStale.onEvent("stream-1", c8, c12, snapshotActive(bindingB), tThreshold + 1_000L)
+        );
+        Assert.assertFalse("already-emitted stale must not re-fire after discard",
+                smAlreadyStale.checkSilence(tThreshold + 1_000L));
+
+        // 10. Pending stale is cleared when a fresh onSnapshot or prepareResume installs a new baseline.
+        CoordinatorWatchStateMachine smClearedSnap = new CoordinatorWatchStateMachine(scope, DB_ID, 30_000L);
+        smClearedSnap.onSnapshot(c10, snapshotActive(bindingA), t0);
+        Assert.assertEquals(
+                CoordinatorWatchStateMachine.EventAction.RESNAPSHOT_REQUIRED,
+                smClearedSnap.onEvent("stream-1", c8, c12, snapshotActive(bindingB), tThreshold)
+        );
+        smClearedSnap.onSnapshot(c11, snapshotActive(bindingB), tThreshold + 1_000L);
+        Assert.assertFalse("fresh snapshot must clear unconsumed pending stale",
+                smClearedSnap.checkSilence(tThreshold + 1_000L));
+
+        CoordinatorWatchStateMachine smClearedResume = new CoordinatorWatchStateMachine(scope, DB_ID, 30_000L);
+        smClearedResume.onSnapshot(c10, snapshotActive(bindingA), t0);
+        Assert.assertEquals(
+                CoordinatorWatchStateMachine.EventAction.RESNAPSHOT_REQUIRED,
+                smClearedResume.onEvent("stream-1", c8, c12, snapshotActive(bindingB), tThreshold)
+        );
+        smClearedResume.prepareResume(c10, tThreshold + 1_000L);
+        Assert.assertFalse("prepareResume must clear unconsumed pending stale",
+                smClearedResume.checkSilence(tThreshold + 1_000L));
+    }
+
+    @Test
     public void testWatchStateMachineRejectsNonAdvancingPreviousCursorAndConflictingDuplicate() {
         ManagedScope scope = new ManagedScope(AUTH_ID, "prod", "sha256:" + DIGEST_AA);
         ManagedBinding bindingA = bindingFor(NODE_A, 1L, 1L, "wss://qdb-a.internal:9000/write/v4");
