@@ -118,14 +118,16 @@ public class QwpQueryClientFailoverBackoffTest {
 
     @Test
     public void testFailoverBackoffCapEdgeCasesAndKnownWrapTriggers() {
-        // Known pre-fix wrap triggers from issue #153:
-        // (1L << 60) << 4 wrapped to 0L on attempt 5
+        // Known pre-fix non-negative wrap triggers that bypassed (base < 0L) in issue #153:
+        // (1L << 60) << 4 == 0L on attempt 5
         Assert.assertEquals(Long.MAX_VALUE, QwpQueryClient.failoverBackoffCapMsForTest(1L << 60, Long.MAX_VALUE, 5));
-        // ((1L << 61) + 1L) << 2 wrapped to 4L on attempt 3
-        Assert.assertEquals(Long.MAX_VALUE, QwpQueryClient.failoverBackoffCapMsForTest((1L << 61) + 1L, Long.MAX_VALUE, 3));
-        // (1L << 62) << 2 wrapped to 0L on attempt 3
+        // ((1L << 62) + 1L) << 2 == 4L on attempt 3
+        Assert.assertEquals(Long.MAX_VALUE, QwpQueryClient.failoverBackoffCapMsForTest((1L << 62) + 1L, Long.MAX_VALUE, 3));
+        // ((1L << 61) + 1L) << 3 == 8L on attempt 4
+        Assert.assertEquals(Long.MAX_VALUE, QwpQueryClient.failoverBackoffCapMsForTest((1L << 61) + 1L, Long.MAX_VALUE, 4));
+        // (1L << 62) << 2 == 0L on attempt 3
         Assert.assertEquals(Long.MAX_VALUE, QwpQueryClient.failoverBackoffCapMsForTest(1L << 62, Long.MAX_VALUE, 3));
-        // (1L << 34) << 30 wrapped to 0L on attempt 31
+        // (1L << 34) << 30 == 0L on attempt 31
         Assert.assertEquals(Long.MAX_VALUE, QwpQueryClient.failoverBackoffCapMsForTest(1L << 34, Long.MAX_VALUE, 31));
 
         // Exact shift=62 boundary and shift>=63 saturation (no Java mod-64 shift wrap)
@@ -164,125 +166,35 @@ public class QwpQueryClientFailoverBackoffTest {
     public void testExecuteFailoverBackoffWrapToZeroSaturatesOnAttemptFive() throws Exception {
         // Pre-fix: (1L << 60) << 4 == 0L on attempt 5 bypassed (base < 0L), collapsed capped to 0L,
         // skipped Thread.sleep entirely, and reconnected for attempt 6 without honoring the backoff.
-        TestUtils.assertMemoryLeak(() -> {
-            long initialMs = 1L << 60;
-            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, r -> null);
-                 QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=" + server.getAddress()
-                         + ";auth_timeout_ms=2000;failover_max_attempts=6;failover_max_duration_ms=20000"
-                         + ";failover_backoff_initial_ms=" + initialMs
-                         + ";failover_backoff_max_ms=" + Long.MAX_VALUE + ";")) {
-                client.connect();
-                AtomicInteger randomDraws = new AtomicInteger();
-                client.setFailoverRandomForTest(new SequenceRandom(randomDraws, 0L, 0L, 0L, 0L, 10_000L));
-                AtomicInteger failures = new AtomicInteger();
-                client.setAfterTransportFailureHookForTest(() -> {
-                    if (failures.incrementAndGet() == 5) {
-                        Thread.currentThread().interrupt();
-                    }
-                });
-                RecordingQueryHandler handler = new RecordingQueryHandler();
-                try {
-                    client.execute(SQL, handler, OPTIONS);
-                    Assert.assertTrue("execute() must restore the interrupt", Thread.interrupted());
-                } finally {
-                    Thread.interrupted();
-                }
-                handler.assertOnlyError();
-                Assert.assertEquals(WebSocketResponse.STATUS_INTERNAL_ERROR, handler.errorStatus);
-                Assert.assertTrue(
-                        handler.errorMessage,
-                        handler.errorMessage.startsWith("failover interrupted while backing off after attempt 5; last error: ")
-                );
-                Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION, handler.errorPosition);
-                Assert.assertEquals("attempt 5 must enter backoff sleep rather than reconnecting for attempt 6",
-                        5, server.handshakeCount());
-                Assert.assertEquals("attempt 5 must draw jitter against saturated Long.MAX_VALUE cap",
-                        5, randomDraws.get());
-                server.assertNoFailure();
-            }
-        });
+        assertExecuteBackoffProbe(1L << 60, Long.MAX_VALUE, false, 5, true, 0L, 0L, 0L, 0L, 10_000L);
     }
 
     @Test(timeout = 30_000)
     public void testExecuteFailoverBackoffWrapToSmallPositiveSaturatesOnAttemptThree() throws Exception {
-        // Pre-fix: ((1L << 61) + 1L) << 2 == 4L on attempt 3 bypassed (base < 0L), collapsing
+        // Pre-fix: ((1L << 62) + 1L) << 2 == 4L (> 0L) on attempt 3 bypassed (base < 0L), collapsing
         // capped to 4L so random draw 10_000L % 4L == 0L skipped Thread.sleep completely.
-        TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, r -> null);
-                 QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=" + server.getAddress()
-                         + ";auth_timeout_ms=2000;")) {
-                client.withFailoverMaxAttempts(5);
-                client.withFailoverMaxDuration(20_000L);
-                client.withFailoverBackoff((1L << 61) + 1L, Long.MAX_VALUE);
-                client.connect();
-
-                AtomicInteger randomDraws = new AtomicInteger();
-                client.setFailoverRandomForTest(new SequenceRandom(randomDraws, 0L, 0L, 10_000L));
-                AtomicInteger failures = new AtomicInteger();
-                client.setAfterTransportFailureHookForTest(() -> {
-                    if (failures.incrementAndGet() == 3) {
-                        Thread.currentThread().interrupt();
-                    }
-                });
-                RecordingQueryHandler handler = new RecordingQueryHandler();
-                try {
-                    client.execute(SQL, handler, OPTIONS);
-                    Assert.assertTrue("execute() must restore the interrupt", Thread.interrupted());
-                } finally {
-                    Thread.interrupted();
-                }
-                handler.assertOnlyError();
-                Assert.assertEquals(WebSocketResponse.STATUS_INTERNAL_ERROR, handler.errorStatus);
-                Assert.assertTrue(
-                        handler.errorMessage,
-                        handler.errorMessage.startsWith("failover interrupted while backing off after attempt 3; last error: ")
-                );
-                Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION, handler.errorPosition);
-                Assert.assertEquals("attempt 3 must enter backoff sleep rather than collapsing to 4ms cap",
-                        3, server.handshakeCount());
-                Assert.assertEquals(3, randomDraws.get());
-                server.assertNoFailure();
-            }
-        });
+        // Uses programmatic withFailoverBackoff(...) to exercise the builder path as well as fromConfig.
+        assertExecuteBackoffProbe((1L << 62) + 1L, Long.MAX_VALUE, true, 3, true, 0L, 0L, 10_000L);
     }
 
     @Test(timeout = 30_000)
-    public void testExecuteFailoverBackoffDoublesAcrossAttemptsInExecuteLoop() throws Exception {
-        // Exercises normal doubling (50 -> 100 -> 200) inside executeImpl():
-        // draws 50 (50 % 50 == 0), 100 (100 % 100 == 0), then 100 (100 % 200 == 100 > 0).
-        // If attempt 3 failed to double from 100 to 200, 100 % 100 == 0 would skip Thread.sleep.
-        TestUtils.assertMemoryLeak(() -> {
-            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, r -> null);
-                 QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=" + server.getAddress()
-                         + ";auth_timeout_ms=2000;failover_max_attempts=5;failover_max_duration_ms=20000"
-                         + ";failover_backoff_initial_ms=50;failover_backoff_max_ms=1000;")) {
-                client.connect();
-                AtomicInteger randomDraws = new AtomicInteger();
-                client.setFailoverRandomForTest(new SequenceRandom(randomDraws, 50L, 100L, 100L));
-                AtomicInteger failures = new AtomicInteger();
-                client.setAfterTransportFailureHookForTest(() -> {
-                    if (failures.incrementAndGet() == 3) {
-                        Thread.currentThread().interrupt();
-                    }
-                });
-                RecordingQueryHandler handler = new RecordingQueryHandler();
-                try {
-                    client.execute(SQL, handler, OPTIONS);
-                    Assert.assertTrue("execute() must restore the interrupt", Thread.interrupted());
-                } finally {
-                    Thread.interrupted();
-                }
-                handler.assertOnlyError();
-                Assert.assertEquals(WebSocketResponse.STATUS_INTERNAL_ERROR, handler.errorStatus);
-                Assert.assertTrue(
-                        handler.errorMessage,
-                        handler.errorMessage.startsWith("failover interrupted while backing off after attempt 3; last error: ")
-                );
-                Assert.assertEquals(3, server.handshakeCount());
-                Assert.assertEquals(3, randomDraws.get());
-                server.assertNoFailure();
-            }
-        });
+    public void testExecuteFailoverBackoffExactDoublingAndFiniteMaxCapInExecuteLoop() throws Exception {
+        // Pins the exact cap progression 53 -> 106 -> 131 inside executeImpl() using prime
+        // initialMs=53 and finite maxMs=131 (where attempt 3 clamps 212 down to 131).
+        // With a pending interrupt on attempt K, Thread.sleep(draw % capped) is entered iff
+        // (draw % capped) != 0, distinguishing exact divisibility with zero wall-clock sleeps:
+        //  - Attempt 1 (cap == 53):  draw 53 skips sleep (rejects cap > 53, e.g. attempt+1 or maxMs);
+        //                            draw 52 enters sleep (rejects cap == 1).
+        //  - Attempt 2 (cap == 106): draw 106 skips sleep (rejects cap == 131);
+        //                            draw 53 enters sleep (rejects cap == 53 / no doubling).
+        //  - Attempt 3 (cap == 131): draw 131 skips sleep (rejects uncapped 212 / Long.MAX_VALUE);
+        //                            draw 106 enters sleep (rejects cap == 106 or 53).
+        assertExecuteBackoffProbe(53L, 131L, false, 1, false, 53L);
+        assertExecuteBackoffProbe(53L, 131L, false, 1, true, 52L);
+        assertExecuteBackoffProbe(53L, 131L, false, 2, false, 0L, 106L);
+        assertExecuteBackoffProbe(53L, 131L, false, 2, true, 0L, 53L);
+        assertExecuteBackoffProbe(53L, 131L, false, 3, false, 0L, 0L, 131L);
+        assertExecuteBackoffProbe(53L, 131L, false, 3, true, 0L, 0L, 106L);
     }
 
     @Test
@@ -295,6 +207,73 @@ public class QwpQueryClientFailoverBackoffTest {
                 } catch (IllegalArgumentException e) {
                     Assert.assertEquals("random cannot be null", e.getMessage());
                 }
+            }
+        });
+    }
+
+    /**
+     * Drives {@link QwpQueryClient#execute} to {@code interruptOnAttempt}, injects a thread
+     * interrupt right after that attempt's transport failure, and asserts whether
+     * {@code delay = draw % capped} was non-zero ({@code expectSleepInterrupted == true}) or
+     * zero ({@code expectSleepInterrupted == false}, skipping {@code Thread.sleep} and reaching
+     * the next reconnect).
+     */
+    private static void assertExecuteBackoffProbe(
+            long initialMs,
+            long maxMs,
+            boolean configureProgrammatically,
+            int interruptOnAttempt,
+            boolean expectSleepInterrupted,
+            long... draws
+    ) throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            String baseConfig = "ws::addr=";
+            try (QwpEgressMockServer server = new QwpEgressMockServer(ALL_CAPABILITIES, r -> null);
+                 QwpQueryClient client = configureProgrammatically
+                         ? QwpQueryClient.fromConfig(baseConfig + server.getAddress() + ";auth_timeout_ms=2000;")
+                         : QwpQueryClient.fromConfig(baseConfig + server.getAddress()
+                         + ";auth_timeout_ms=2000;failover_max_attempts=" + (interruptOnAttempt + 2)
+                         + ";failover_max_duration_ms=20000"
+                         + ";failover_backoff_initial_ms=" + initialMs
+                         + ";failover_backoff_max_ms=" + maxMs + ";")) {
+                if (configureProgrammatically) {
+                    client.withFailoverMaxAttempts(interruptOnAttempt + 2);
+                    client.withFailoverMaxDuration(20_000L);
+                    client.withFailoverBackoff(initialMs, maxMs);
+                }
+                client.connect();
+                AtomicInteger randomDraws = new AtomicInteger();
+                client.setFailoverRandomForTest(new SequenceRandom(randomDraws, draws));
+                AtomicInteger failures = new AtomicInteger();
+                client.setAfterTransportFailureHookForTest(() -> {
+                    if (failures.incrementAndGet() == interruptOnAttempt) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+                RecordingQueryHandler handler = new RecordingQueryHandler();
+                try {
+                    client.execute(SQL, handler, OPTIONS);
+                    Assert.assertTrue("execute() must restore the interrupt", Thread.interrupted());
+                } finally {
+                    Thread.interrupted();
+                }
+                handler.assertOnlyError();
+                Assert.assertEquals(WebSocketResponse.STATUS_INTERNAL_ERROR, handler.errorStatus);
+                Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION, handler.errorPosition);
+                Assert.assertEquals(interruptOnAttempt, randomDraws.get());
+                if (expectSleepInterrupted) {
+                    Assert.assertTrue(
+                            handler.errorMessage,
+                            handler.errorMessage.startsWith(
+                                    "failover interrupted while backing off after attempt "
+                                            + interruptOnAttempt + "; last error: ")
+                    );
+                    Assert.assertEquals(interruptOnAttempt, server.handshakeCount());
+                } else {
+                    Assert.assertEquals("interrupted while waiting for server response", handler.errorMessage);
+                    Assert.assertEquals(interruptOnAttempt + 1, server.handshakeCount());
+                }
+                server.assertNoFailure();
             }
         });
     }
