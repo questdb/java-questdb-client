@@ -353,16 +353,20 @@ public class QwpQueryClientFailoverDeadlineTest {
                     Assert.assertEquals(1, server.handshakeCount());
                     Assert.assertTrue("pre-cleanup expiry must leave terminal failure latched", client.isConnected());
 
-                    // Pre-cleanup expiry did not tear down the connection; next execute() observes the latched error.
-                    RecordingQueryHandler latched = new RecordingQueryHandler();
-                    client.execute(SQL, latched, OPTIONS);
-                    latched.assertOnlyError();
-                    Assert.assertEquals(-1L, latched.errorRequestId);
-                    Assert.assertEquals(WebSocketResponse.STATUS_INTERNAL_ERROR, latched.errorStatus);
-                    Assert.assertTrue(latched.errorMessage, latched.errorMessage.startsWith(ATTEMPT_ONE_EXHAUSTED_PREFIX));
-                    Assert.assertEquals(QwpEgressMsgKind.NO_ERROR_POSITION, latched.errorPosition);
-                    Assert.assertEquals(1, server.handshakeCount());
-                    Assert.assertEquals(1, server.getRequests().size());
+                    // Clear the test hook so the next execute() runs with a fresh budget: because
+                    // pre-cleanup expiry left the terminal failure latched (not torn down), attempt 1
+                    // intercepts it locally, runs failover cleanup, fires onFailoverReset, and replays.
+                    client.setAfterTransportFailureHookForTest(null);
+                    RecordingQueryHandler next = new RecordingQueryHandler();
+                    client.execute(SQL, next, OPTIONS);
+                    next.assertNoWrongOverloads();
+                    Assert.assertEquals(1, cleanups.get());
+                    Assert.assertEquals(0, next.errorCount);
+                    Assert.assertEquals(1, next.endCount);
+                    Assert.assertEquals(1, next.failoverResetCount);
+                    Assert.assertEquals(Collections.singletonList(42L), next.values);
+                    Assert.assertEquals(2, server.handshakeCount());
+                    Assert.assertEquals(2, server.getRequests().size());
                 }
                 server.assertNoFailure();
             }
