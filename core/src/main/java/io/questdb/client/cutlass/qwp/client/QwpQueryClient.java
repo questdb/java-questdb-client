@@ -212,7 +212,8 @@ public class QwpQueryClient implements QuietCloseable {
     private final Object ioLifecycleLock = new Object();
     private final List<Endpoint> endpoints = new ArrayList<>();
     private final AtomicBoolean executing = new AtomicBoolean();
-    private final Random failoverRandom = new Random();
+    private final Object failoverRandomLock = new Object();
+    private Random failoverRandom = new Random();
     // Connection health (design/qwp-token-provider-spec.md, section 8.4).
     private final QwpConnectionHealthTracker healthTracker = new QwpConnectionHealthTracker();
     // Deterministic barrier used by failover tests. Null in production. execute()
@@ -1278,9 +1279,28 @@ public class QwpQueryClient implements QuietCloseable {
         }
     }
 
+    /**
+     * Computes {@code min(initialMs * 2^(attempt - 1), maxMs)} without signed
+     * left-shift overflow. Non-positive bounds yield {@code 0L}.
+     */
+    @TestOnly
+    public static long failoverBackoffCapMsForTest(long initialMs, long maxMs, int attempt) {
+        return failoverBackoffCapMs(initialMs, maxMs, attempt);
+    }
+
     public void seedFailoverRandomForTest(long seed) {
-        synchronized (failoverRandom) {
+        synchronized (failoverRandomLock) {
             failoverRandom.setSeed(seed);
+        }
+    }
+
+    @TestOnly
+    public void setFailoverRandomForTest(Random random) {
+        if (random == null) {
+            throw new IllegalArgumentException("random cannot be null");
+        }
+        synchronized (failoverRandomLock) {
+            failoverRandom = random;
         }
     }
 
@@ -1805,6 +1825,28 @@ public class QwpQueryClient implements QuietCloseable {
             io.releaseBuffer(ev.buffer);
         }
         io.releaseEvent(ev);
+    }
+
+    /**
+     * Computes the exponential failover backoff ceiling
+     * {@code min(initialMs * 2^(attempt - 1), maxMs)} with overflow saturation
+     * instead of unchecked left-shift wrapping. Non-positive bounds yield {@code 0L}.
+     */
+    private static long failoverBackoffCapMs(long initialMs, long maxMs, int attempt) {
+        if (initialMs <= 0L || maxMs <= 0L) {
+            return 0L;
+        }
+        if (initialMs >= maxMs) {
+            return maxMs;
+        }
+        if (attempt <= 1) {
+            return initialMs;
+        }
+        int shift = attempt - 1;
+        if (shift >= 63 || initialMs > (maxMs >>> shift)) {
+            return maxMs;
+        }
+        return initialMs << shift;
     }
 
     private static boolean isPast(long deadlineNanos) {
@@ -2958,16 +3000,11 @@ public class QwpQueryClient implements QuietCloseable {
                 cleanupHook.run();
             }
             if (failoverInitialBackoffMs > 0L) {
-                long base = failoverInitialBackoffMs << Math.min(attempt - 1, 30);
-                if (base < 0L) base = failoverMaxBackoffMs;
-                long capped = Math.min(base, failoverMaxBackoffMs);
+                // failoverMaxBackoffMs >= failoverInitialBackoffMs > 0L implies capped >= failoverInitialBackoffMs >= 1L.
+                long capped = failoverBackoffCapMs(failoverInitialBackoffMs, failoverMaxBackoffMs, attempt);
                 long delay;
-                if (capped > 0L) {
-                    synchronized (failoverRandom) {
-                        delay = (failoverRandom.nextLong() & Long.MAX_VALUE) % capped;
-                    }
-                } else {
-                    delay = 0L;
+                synchronized (failoverRandomLock) {
+                    delay = (failoverRandom.nextLong() & Long.MAX_VALUE) % capped;
                 }
                 long remainingNanos = failoverDeadlineNanos - System.nanoTime();
                 long remaining = remainingNanos <= 0L ? 0L : remainingNanos / 1_000_000L;
