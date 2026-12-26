@@ -65,13 +65,10 @@ import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.net.ConnectException;
 import java.net.InetAddress;
-import java.net.Proxy;
-import java.net.ProxySelector;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.net.SocketAddress;
 import java.net.SocketTimeoutException;
-import java.net.URI;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -688,33 +685,23 @@ public class CoordinatorDiscoveryClientTest {
         try (ServerSocket ss = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             closedPort = ss.getLocalPort();
         }
-        final AtomicInteger dialConnectCalls = new AtomicInteger();
-        ProxySelector prevProxy = ProxySelector.getDefault();
-        ProxySelector.setDefault(new ProxySelector() {
-            @Override
-            public void connectFailed(URI uri, SocketAddress sa, IOException ioe) {
-            }
-
-            @Override
-            public List<Proxy> select(URI uri) {
-                if (uri != null && uri.getPort() == closedPort) {
-                    dialConnectCalls.incrementAndGet();
-                }
-                return Collections.singletonList(Proxy.NO_PROXY);
-            }
-        });
-        try {
-            CoordinatorDiscoveryConfig closedCfg = CoordinatorDiscoveryConfig.fromConnectString(
-                    "wss::discovery=" + LB_HOST + ":" + closedPort + ";discovery_tls_roots=" + caPath + ";"
+        final List<InetSocketAddress> dialEndpoints = new CopyOnWriteArrayList<InetSocketAddress>();
+        CoordinatorDiscoveryClient.SocketConnector countingConnector = (socket, endpoint, timeoutMs) -> {
+            dialEndpoints.add(endpoint);
+            socket.connect(endpoint, timeoutMs);
+        };
+        CoordinatorDiscoveryConfig closedCfg = CoordinatorDiscoveryConfig.fromConnectString(
+                "wss::discovery=" + LB_HOST + ":" + closedPort + ";discovery_tls_roots=" + caPath + ";"
+        );
+        try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                closedCfg, System::nanoTime, fixedResolver(LB_HOST, "127.0.0.1"), countingConnector)) {
+            ManagedDiscoveryClient.LookupResult dialFail = client.lookupFresh(5_000L);
+            Assert.assertTrue(dialFail.isUnavailable());
+            Assert.assertEquals(
+                    "ConnectStep.DIAL ConnectException must NOT retry on single LB",
+                    Collections.singletonList(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), closedPort)),
+                    dialEndpoints
             );
-            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
-                    closedCfg, System::nanoTime, fixedResolver(LB_HOST, "127.0.0.1"))) {
-                ManagedDiscoveryClient.LookupResult dialFail = client.lookupFresh(5_000L);
-                Assert.assertTrue(dialFail.isUnavailable());
-                Assert.assertEquals("ConnectStep.DIAL ConnectException must NOT retry on single LB", 1, dialConnectCalls.get());
-            }
-        } finally {
-            ProxySelector.setDefault(prevProxy);
         }
 
         // 7. ConnectStep.TLS TCP RST during TLS handshake (raw TCP accept + SO_LINGER=0): ZERO retry!
@@ -844,58 +831,58 @@ public class CoordinatorDiscoveryClientTest {
 
             // 1. Verified deduplication: [::1, ::1, 127.0.0.1, 127.0.0.1] dials ::1 ONCE and 127.0.0.1 ONCE (2 total, not 4!).
             final AtomicInteger resolveCalls = new AtomicInteger();
-            final AtomicInteger dialAttemptsOnPort = new AtomicInteger();
-            ProxySelector prevProxy = ProxySelector.getDefault();
-            ProxySelector.setDefault(new ProxySelector() {
-                @Override
-                public void connectFailed(URI uri, SocketAddress sa, IOException ioe) {
-                }
+            final List<InetSocketAddress> dialedEndpoints = new CopyOnWriteArrayList<InetSocketAddress>();
+            CoordinatorDiscoveryClient.SocketConnector recordingConnector = (socket, endpoint, timeoutMs) -> {
+                dialedEndpoints.add(endpoint);
+                socket.connect(endpoint, timeoutMs);
+            };
+            CoordinatorDiscoveryClient.HostResolver v6ThenV4 = host -> {
+                Assert.assertEquals(LB_HOST, host);
+                resolveCalls.incrementAndGet();
+                return new InetAddress[]{ipv6Loopback, ipv6Loopback, ipv4Loopback, ipv4Loopback};
+            };
+            final List<InetSocketAddress> expectedDialOrder = Arrays.asList(
+                    new InetSocketAddress(ipv6Loopback, port),
+                    new InetSocketAddress(ipv4Loopback, port)
+            );
+            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                    cfg, System::nanoTime, v6ThenV4, recordingConnector)) {
+                ManagedDiscoveryClient.LookupResult res = client.lookupFresh(5_000L);
+                Assert.assertTrue("multi-IP failover must succeed, got " + res, res.isActive());
+                Assert.assertEquals(binding, res.binding());
+                Assert.assertEquals(1, resolveCalls.get());
+                Assert.assertEquals(
+                        "duplicate IPs must be deduplicated (1 dead ::1 + 1 live 127.0.0.1 = 2 dials)",
+                        expectedDialOrder,
+                        dialedEndpoints
+                );
 
-                @Override
-                public List<Proxy> select(URI uri) {
-                    if (uri != null && uri.getPort() == port) {
-                        dialAttemptsOnPort.incrementAndGet();
-                    }
-                    return Collections.singletonList(Proxy.NO_PROXY);
-                }
-            });
-            try {
-                CoordinatorDiscoveryClient.HostResolver v6ThenV4 = host -> {
-                    Assert.assertEquals(LB_HOST, host);
-                    resolveCalls.incrementAndGet();
-                    return new InetAddress[]{ipv6Loopback, ipv6Loopback, ipv4Loopback, ipv4Loopback};
-                };
-                try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(cfg, System::nanoTime, v6ThenV4)) {
-                    ManagedDiscoveryClient.LookupResult res = client.lookupFresh(5_000L);
-                    Assert.assertTrue("multi-IP failover must succeed, got " + res, res.isActive());
-                    Assert.assertEquals(binding, res.binding());
-                    Assert.assertEquals(1, resolveCalls.get());
-                    Assert.assertEquals("duplicate IPs must be deduplicated (1 dead ::1 + 1 live 127.0.0.1 = 2 dials)",
-                            2, dialAttemptsOnPort.get());
-
-                    // 2. Watch also fails over across multi-IP DNS [::1, 127.0.0.1] and attaches cleanly!
-                    CountDownLatch watchAttached = new CountDownLatch(1);
-                    ManagedDiscoveryClient.WatchHandle handle = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
-                        @Override
-                        public void onProjection(ManagedCursor c, DiscoverySnapshot s) {
-                            if (c.equals(cur)) {
-                                watchAttached.countDown();
-                            }
+                // 2. Watch also fails over across multi-IP DNS [::1, 127.0.0.1] and attaches cleanly!
+                dialedEndpoints.clear();
+                CountDownLatch watchAttached = new CountDownLatch(1);
+                ManagedDiscoveryClient.WatchHandle handle = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
+                    @Override
+                    public void onProjection(ManagedCursor c, DiscoverySnapshot s) {
+                        if (c.equals(cur)) {
+                            watchAttached.countDown();
                         }
-
-                        @Override
-                        public void onResnapshotRequired(String reason) {
-                        }
-                    });
-                    try {
-                        Assert.assertTrue("watch must fail over to live IP", watchAttached.await(5, TimeUnit.SECONDS));
-                    } finally {
-                        watchServerRelease.countDown();
-                        handle.close();
                     }
+
+                    @Override
+                    public void onResnapshotRequired(String reason) {
+                    }
+                });
+                try {
+                    Assert.assertTrue("watch must fail over to live IP", watchAttached.await(5, TimeUnit.SECONDS));
+                    Assert.assertEquals(
+                            "watch must deduplicate and dial ::1 once then 127.0.0.1 once",
+                            expectedDialOrder,
+                            dialedEndpoints
+                    );
+                } finally {
+                    watchServerRelease.countDown();
+                    handle.close();
                 }
-            } finally {
-                ProxySelector.setDefault(prevProxy);
             }
         }
 
@@ -1005,7 +992,7 @@ public class CoordinatorDiscoveryClientTest {
         }
 
         // 4. Cap at MAX_RESOLVED_IPS (64) and flat suppressed error chain capped at MAX_SUPPRESSED_DIAL_ERRORS (16):
-        //    use ProxySelector throwing ConnectException immediately so 70 unique IPs test deterministically on any OS.
+        //    use a SocketConnector throwing ConnectException immediately so 70 unique IPs test deterministically on any OS.
         final int closedPort;
         try (ServerSocket ss = new ServerSocket(0, 1, ipv4Loopback)) {
             closedPort = ss.getLocalPort();
@@ -1014,44 +1001,34 @@ public class CoordinatorDiscoveryClientTest {
         for (int i = 0; i < seventyUnique.length; i++) {
             seventyUnique[i] = InetAddress.getByAddress(LB_HOST, new byte[]{10, (byte) 254, 0, (byte) (i + 1)});
         }
-        final AtomicInteger cappedDialCount = new AtomicInteger();
-        ProxySelector prevCapProxy = ProxySelector.getDefault();
-        ProxySelector.setDefault(new ProxySelector() {
-            @Override
-            public void connectFailed(URI uri, SocketAddress sa, IOException ioe) {
+        final List<InetSocketAddress> cappedDialed = new CopyOnWriteArrayList<InetSocketAddress>();
+        final List<Socket> attemptedSockets = new CopyOnWriteArrayList<Socket>();
+        CoordinatorDiscoveryClient.SocketConnector refusingConnector = (socket, endpoint, timeoutMs) -> {
+            attemptedSockets.add(socket);
+            cappedDialed.add(endpoint);
+            throw new ConnectException("Connection refused");
+        };
+        CoordinatorDiscoveryConfig deadCfg = CoordinatorDiscoveryConfig.fromConnectString(
+                "wss::discovery=" + LB_HOST + ":" + closedPort + ";discovery_tls_roots=" + caPath + ";"
+        );
+        try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                deadCfg, System::nanoTime, host -> seventyUnique, refusingConnector)) {
+            ManagedDiscoveryClient.LookupResult res = client.lookupFresh(3_000L);
+            Assert.assertTrue(res.isUnavailable());
+            Assert.assertEquals("unique resolved IPs must be capped at 64", 64, cappedDialed.size());
+            for (int i = 0; i < 64; i++) {
+                Assert.assertEquals(new InetSocketAddress(seventyUnique[i], closedPort), cappedDialed.get(i));
+                Assert.assertTrue("failed candidate socket must be closed", attemptedSockets.get(i).isClosed());
             }
-
-            @Override
-            public List<Proxy> select(URI uri) {
-                if (uri != null && uri.getPort() == closedPort) {
-                    cappedDialCount.incrementAndGet();
-                    sneakyThrow(new ConnectException("Connection refused"));
-                }
-                return Collections.singletonList(Proxy.NO_PROXY);
+            Assert.assertNotNull(res.failureCause());
+            Throwable rootDial = res.failureCause().getCause();
+            Assert.assertNotNull(rootDial);
+            Throwable[] suppressed = rootDial.getSuppressed();
+            Assert.assertEquals("suppressed dial errors must be capped at exact 16", 16, suppressed.length);
+            for (int i = 0; i < suppressed.length; i++) {
+                Assert.assertEquals("suppressed error chain must stay flat (depth 1)",
+                        0, suppressed[i].getSuppressed().length);
             }
-        });
-        CoordinatorDiscoveryConfig deadCfg;
-        try {
-            deadCfg = CoordinatorDiscoveryConfig.fromConnectString(
-                    "wss::discovery=" + LB_HOST + ":" + closedPort + ";discovery_tls_roots=" + caPath + ";"
-            );
-            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
-                    deadCfg, System::nanoTime, host -> seventyUnique)) {
-                ManagedDiscoveryClient.LookupResult res = client.lookupFresh(3_000L);
-                Assert.assertTrue(res.isUnavailable());
-                Assert.assertEquals("unique resolved IPs must be capped at 64", 64, cappedDialCount.get());
-                Assert.assertNotNull(res.failureCause());
-                Throwable rootDial = res.failureCause().getCause();
-                Assert.assertNotNull(rootDial);
-                Throwable[] suppressed = rootDial.getSuppressed();
-                Assert.assertEquals("suppressed dial errors must be capped at exact 16", 16, suppressed.length);
-                for (int i = 0; i < suppressed.length; i++) {
-                    Assert.assertEquals("suppressed error chain must stay flat (depth 1)",
-                            0, suppressed[i].getSuppressed().length);
-                }
-            }
-        } finally {
-            ProxySelector.setDefault(prevCapProxy);
         }
 
         // 4b. IP-order-independent dial error classification (R2-4):
@@ -1063,34 +1040,30 @@ public class CoordinatorDiscoveryClientTest {
             for (final boolean timeoutFirst : new boolean[]{true, false}) {
                 final AtomicLong manualClockNanos = new AtomicLong(1_000_000_000L);
                 final InetAddress[] order = timeoutFirst ? new InetAddress[]{ipA, ipB} : new InetAddress[]{ipB, ipA};
-                final AtomicInteger step = new AtomicInteger();
-                ProxySelector prevOrderProxy = ProxySelector.getDefault();
-                ProxySelector.setDefault(new ProxySelector() {
-                    @Override
-                    public void connectFailed(URI uri, SocketAddress sa, IOException ioe) {
-                    }
-
-                    @Override
-                    public List<Proxy> select(URI uri) {
-                        if (uri != null && uri.getPort() == closedPort) {
-                            int s = step.getAndIncrement();
-                            boolean isTimeoutStep = (timeoutFirst && s == 0) || (!timeoutFirst && s == 1);
-                            if (isTimeoutStep) {
-                                if (exhaustDeadline) {
-                                    manualClockNanos.addAndGet(TimeUnit.SECONDS.toNanos(10L));
-                                }
-                                sneakyThrow(new SocketTimeoutException("connect timed out"));
-                            } else {
-                                sneakyThrow(new ConnectException("Connection refused"));
-                            }
+                final List<InetSocketAddress> orderDialed = new CopyOnWriteArrayList<InetSocketAddress>();
+                CoordinatorDiscoveryClient.SocketConnector scriptedOrderConnector = (socket, endpoint, timeoutMs) -> {
+                    int s = orderDialed.size();
+                    orderDialed.add(endpoint);
+                    boolean isTimeoutStep = (timeoutFirst && s == 0) || (!timeoutFirst && s == 1);
+                    if (isTimeoutStep) {
+                        if (exhaustDeadline) {
+                            manualClockNanos.addAndGet(TimeUnit.SECONDS.toNanos(10L));
                         }
-                        return Collections.singletonList(Proxy.NO_PROXY);
+                        throw new SocketTimeoutException("connect timed out");
                     }
-                });
+                    throw new ConnectException("Connection refused");
+                };
                 try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
-                        deadCfg, manualClockNanos::get, host -> order)) {
+                        deadCfg, manualClockNanos::get, host -> order, scriptedOrderConnector)) {
                     ManagedDiscoveryClient.LookupResult res = client.lookupFresh(2_000L);
                     Assert.assertTrue(res.isUnavailable());
+                    List<InetSocketAddress> expectedOrderDialed = exhaustDeadline && timeoutFirst
+                            ? Collections.singletonList(new InetSocketAddress(order[0], closedPort))
+                            : Arrays.asList(
+                                    new InetSocketAddress(order[0], closedPort),
+                                    new InetSocketAddress(order[1], closedPort)
+                            );
+                    Assert.assertEquals(expectedOrderDialed, orderDialed);
                     if (exhaustDeadline) {
                         Assert.assertEquals("exhausted deadline must report request_timeout regardless of IP order (timeoutFirst="
                                 + timeoutFirst + ")", "request_timeout", res.reason());
@@ -1101,8 +1074,6 @@ public class CoordinatorDiscoveryClientTest {
                         Assert.assertTrue(res.failureCause().getCause() instanceof ConnectException);
                         Assert.assertEquals(1, res.failureCause().getCause().getSuppressed().length);
                     }
-                } finally {
-                    ProxySelector.setDefault(prevOrderProxy);
                 }
             }
         }
@@ -1124,6 +1095,59 @@ public class CoordinatorDiscoveryClientTest {
                 Assert.assertTrue(res.isUnavailable());
                 Assert.assertTrue(res.failure(), res.failure().endsWith("unknown host " + LB_HOST));
             }
+        }
+    }
+
+    @Test
+    public void testConstructorRejectsNullSocketConnectorAndClosesSocketOnRuntimeFailure() throws Exception {
+        Path dir = tmp.newFolder("socket-connector-contract").toPath();
+        CertAndKey ca = ManagedTestPki.createCa("connector-ca");
+        Path caPath = ca.writeCert(dir, "ca.pem");
+        CoordinatorDiscoveryConfig cfg = CoordinatorDiscoveryConfig.fromConnectString(
+                "wss::discovery=" + LB_HOST + ":8443;discovery_tls_roots=" + caPath + ";"
+        );
+
+        try {
+            new CoordinatorDiscoveryClient(null, System::nanoTime, InetAddress::getAllByName, Socket::connect);
+            Assert.fail("expected IllegalArgumentException for null config");
+        } catch (IllegalArgumentException e) {
+            Assert.assertEquals("config cannot be null", e.getMessage());
+        }
+        try {
+            new CoordinatorDiscoveryClient(cfg, null, InetAddress::getAllByName, Socket::connect);
+            Assert.fail("expected IllegalArgumentException for null nanoClock");
+        } catch (IllegalArgumentException e) {
+            Assert.assertEquals("nanoClock cannot be null", e.getMessage());
+        }
+        try {
+            new CoordinatorDiscoveryClient(cfg, System::nanoTime, null, Socket::connect);
+            Assert.fail("expected IllegalArgumentException for null hostResolver");
+        } catch (IllegalArgumentException e) {
+            Assert.assertEquals("hostResolver cannot be null", e.getMessage());
+        }
+        try {
+            new CoordinatorDiscoveryClient(cfg, System::nanoTime, InetAddress::getAllByName, null);
+            Assert.fail("expected IllegalArgumentException for null socketConnector");
+        } catch (IllegalArgumentException e) {
+            Assert.assertEquals("socketConnector cannot be null", e.getMessage());
+        }
+
+        final AtomicReference<Socket> createdSocket = new AtomicReference<Socket>();
+        CoordinatorDiscoveryClient.SocketConnector throwingConnector = (socket, endpoint, timeoutMs) -> {
+            createdSocket.set(socket);
+            throw new IllegalStateException("injected connector failure");
+        };
+        try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                cfg, System::nanoTime, fixedResolver(LB_HOST, "127.0.0.1"), throwingConnector)) {
+            try {
+                client.lookupFresh(2_000L);
+                Assert.fail("expected IllegalStateException to propagate");
+            } catch (IllegalStateException e) {
+                Assert.assertEquals("injected connector failure", e.getMessage());
+            }
+            Assert.assertNotNull(createdSocket.get());
+            Assert.assertTrue("candidate socket must be closed on connector runtime failure",
+                    createdSocket.get().isClosed());
         }
     }
 
@@ -2204,11 +2228,6 @@ public class CoordinatorDiscoveryClientTest {
 
     private static DiscoveryServer replica(String nodeId, long gen, long rev, int port, String tlsId, String zone, boolean ready) {
         return new DiscoveryServer(nodeId, gen, rev, DiscoveryServerRole.REPLICA, "wss://127.0.0.1:" + port, tlsId, zone, ready);
-    }
-
-    @SuppressWarnings("unchecked")
-    private static <E extends Throwable> void sneakyThrow(Throwable t) throws E {
-        throw (E) t;
     }
 
     private static String snapshotFrameJson(String reqId, ManagedCursor cur, DiscoverySnapshot snap) {

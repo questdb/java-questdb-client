@@ -140,6 +140,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     private final LongSupplier nanoClock;
     private final SecureRandom rng = new SecureRandom();
     private final Object scopePinLock = new Object();
+    private final SocketConnector socketConnector;
     private final Object tlsMaterialLock = new Object();
     private final Object watchLifecycleLock = new Object();
     private volatile ScopePins scopePins;
@@ -149,7 +150,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     private long tlsReloadWarnedNanos;
 
     public CoordinatorDiscoveryClient(CoordinatorDiscoveryConfig config) {
-        this(config, System::nanoTime, InetAddress::getAllByName);
+        this(config, System::nanoTime, InetAddress::getAllByName, Socket::connect);
     }
 
     /**
@@ -158,7 +159,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
      */
     @TestOnly
     public CoordinatorDiscoveryClient(CoordinatorDiscoveryConfig config, LongSupplier nanoClock) {
-        this(config, nanoClock, InetAddress::getAllByName);
+        this(config, nanoClock, InetAddress::getAllByName, Socket::connect);
     }
 
     /**
@@ -172,6 +173,22 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             LongSupplier nanoClock,
             HostResolver hostResolver
     ) {
+        this(config, nanoClock, hostResolver, Socket::connect);
+    }
+
+    /**
+     * @param nanoClock       replaces {@link System#nanoTime()} for connect, lookup, and watch deadlines, watch
+     *                        staleness, and the limit on repeated warnings; socket timeouts stay real
+     * @param hostResolver    replaces {@link InetAddress#getAllByName(String)} for deterministic multi-IP DNS tests
+     * @param socketConnector replaces {@link Socket#connect(java.net.SocketAddress, int)} for deterministic dial tests
+     */
+    @TestOnly
+    public CoordinatorDiscoveryClient(
+            CoordinatorDiscoveryConfig config,
+            LongSupplier nanoClock,
+            HostResolver hostResolver,
+            SocketConnector socketConnector
+    ) {
         if (config == null) {
             throw new IllegalArgumentException("config cannot be null");
         }
@@ -181,9 +198,13 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         if (hostResolver == null) {
             throw new IllegalArgumentException("hostResolver cannot be null");
         }
+        if (socketConnector == null) {
+            throw new IllegalArgumentException("socketConnector cannot be null");
+        }
         this.config = config;
         this.nanoClock = nanoClock;
         this.hostResolver = hostResolver;
+        this.socketConnector = socketConnector;
         this.tlsMaterial = config.tlsMaterial();
         this.scopePins = new ScopePins(
                 config.expectedAuthorityId(),
@@ -201,6 +222,16 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     @FunctionalInterface
     public interface HostResolver {
         InetAddress[] resolveAll(String host) throws UnknownHostException;
+    }
+
+    /**
+     * TCP socket dial hook for deterministic multi-IP and connect-error tests. Production uses
+     * {@link Socket#connect(java.net.SocketAddress, int)}.
+     */
+    @TestOnly
+    @FunctionalInterface
+    public interface SocketConnector {
+        void connect(Socket socket, InetSocketAddress endpoint, int timeoutMillis) throws IOException;
     }
 
     /**
@@ -1273,7 +1304,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     throw new IOException("CoordinatorDiscoveryClient operation cancelled or closed");
                 }
                 candidate.setTcpNoDelay(true);
-                candidate.connect(
+                socketConnector.connect(
+                        candidate,
                         new InetSocketAddress(resolvedAddrs[addrIdx], port),
                         (int) Math.min(perIpTimeoutMs, Integer.MAX_VALUE)
                 );
