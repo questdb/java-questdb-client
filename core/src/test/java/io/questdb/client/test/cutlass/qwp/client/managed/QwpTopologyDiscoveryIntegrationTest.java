@@ -67,6 +67,9 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -725,6 +728,117 @@ public class QwpTopologyDiscoveryIntegrationTest {
                 awaitWatches(c5, 0);
             }
         });
+    }
+
+    @Test
+    public void testActiveWatchCountLinearizesWithInitialSnapshotDelivery() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Path dir = tmp.newFolder("watch-count-linearization").toPath();
+            CertAndKey ca = ManagedTestPki.createCa("watch-lin-ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            Path caPath = ca.writeCert(dir, "ca.pem");
+            DiscoveryServer sR1 = replica(NODE_R1, 1L, 1L, 19443, "r1.internal", "eu-west-1a", true);
+
+            ExecutorService executor = Executors.newFixedThreadPool(2);
+            try {
+                // Case 1: Client receives initial snapshot while server is paused inside handleWatch()
+                // right after sendServerFrame() and before setting snapshotSent=true. activeWatchCount()
+                // must synchronize on the WatchSession monitor and observe 1 (never 0).
+                assertPostSnapshotActiveWatchCount(executor, coordCert, caPath, sR1, false, 1);
+
+                // Case 2: Quorum becomes unavailable while server is paused right after sendServerFrame().
+                // activeWatchCount() must not report a false-positive 1; it must wait for handleWatch()'s
+                // post-send quorum check to close the session and observe 0.
+                assertPostSnapshotActiveWatchCount(executor, coordCert, caPath, sR1, true, 0);
+            } finally {
+                executor.shutdownNow();
+                Assert.assertTrue("test executor must terminate", executor.awaitTermination(5, TimeUnit.SECONDS));
+            }
+        });
+    }
+
+    private static void assertPostSnapshotActiveWatchCount(
+            ExecutorService executor,
+            CertAndKey coordCert,
+            Path caPath,
+            DiscoveryServer sR1,
+            boolean triggerQuorumUnavailable,
+            int expectedCount
+    ) throws Exception {
+        CountDownLatch inHook = new CountDownLatch(1);
+        CountDownLatch releaseHook = new CountDownLatch(1);
+        try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID)) {
+            c5.setState(cursor(AUTH_ID, 1L), DiscoverySnapshot.noActive("none", Collections.singletonList(sR1)));
+            c5.setAfterWatchSnapshotSendHook(() -> {
+                inHook.countDown();
+                try {
+                    releaseHook.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+
+            String discStr = "wss::discovery=127.0.0.1:" + c5.getPort() + ";discovery_tls_roots=" + caPath + ";";
+            DiscoveryConnectConfig discCfg = DiscoveryConnectConfig.parse(discStr);
+
+            try (SharedDiscoveryHub hub = new SharedDiscoveryHub(discCfg)) {
+                CountDownLatch snapshotReceived = new CountDownLatch(1);
+                ManagedDiscoveryClient.WatchHandle h = hub.sharedClient().watch(null, new ManagedDiscoveryClient.WatchListener() {
+                    @Override
+                    public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                        snapshotReceived.countDown();
+                    }
+
+                    @Override
+                    public void onResnapshotRequired(String reason) {
+                    }
+                });
+                try {
+                    Assert.assertTrue("client must receive initial snapshot while server is paused in hook",
+                            snapshotReceived.await(5, TimeUnit.SECONDS));
+                    Assert.assertTrue("server must have entered post-send hook",
+                            inHook.await(5, TimeUnit.SECONDS));
+
+                    Future<?> quorumFuture = null;
+                    if (triggerQuorumUnavailable) {
+                        AtomicReference<Thread> quorumThread = new AtomicReference<>();
+                        quorumFuture = executor.submit(() -> {
+                            quorumThread.set(Thread.currentThread());
+                            c5.setQuorumUnavailable(true);
+                        });
+                        final Future<?> qf = quorumFuture;
+                        awaitTrue(() -> {
+                            Thread t = quorumThread.get();
+                            return qf.isDone() || (t != null && t.getState() == Thread.State.BLOCKED);
+                        }, 5_000L);
+                    }
+
+                    AtomicReference<Thread> countThread = new AtomicReference<>();
+                    Future<Integer> countFuture = executor.submit(() -> {
+                        countThread.set(Thread.currentThread());
+                        return Integer.valueOf(c5.activeWatchCount());
+                    });
+                    awaitTrue(() -> {
+                        Thread t = countThread.get();
+                        return countFuture.isDone() || (t != null && t.getState() == Thread.State.BLOCKED);
+                    }, 5_000L);
+
+                    Assert.assertFalse("activeWatchCount must wait for handleWatch to finish its session monitor block",
+                            countFuture.isDone());
+                    releaseHook.countDown();
+                    if (quorumFuture != null) {
+                        quorumFuture.get(5, TimeUnit.SECONDS);
+                    }
+                    Assert.assertEquals("unexpected activeWatchCount after initial snapshot delivery",
+                            expectedCount, countFuture.get(5, TimeUnit.SECONDS).intValue());
+                } finally {
+                    releaseHook.countDown();
+                    c5.setAfterWatchSnapshotSendHook(null);
+                    h.close();
+                }
+            }
+            awaitWatches(c5, 0);
+        }
     }
 
     private static void awaitTrue(Check cond, long timeoutMs) throws InterruptedException {

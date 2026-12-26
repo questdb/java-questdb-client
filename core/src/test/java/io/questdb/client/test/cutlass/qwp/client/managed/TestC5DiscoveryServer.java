@@ -98,6 +98,7 @@ public final class TestC5DiscoveryServer implements Closeable {
     private final String authorityId;
     private final AtomicInteger lookupCount = new AtomicInteger();
     private volatile boolean skipAuthorityValidation;
+    private volatile Runnable afterWatchSnapshotSendHook;
     private volatile Runnable onLookupHook;
     private final AtomicInteger refusedSessionCount = new AtomicInteger();
     private final AtomicInteger refusedWatchCount = new AtomicInteger();
@@ -167,7 +168,7 @@ public final class TestC5DiscoveryServer implements Closeable {
     public int activeWatchCount() {
         int count = 0;
         for (WatchSession w : activeWatches) {
-            if (!w.closed.get() && w.snapshotSent) {
+            if (w.isActive()) {
                 count++;
             }
         }
@@ -284,6 +285,10 @@ public final class TestC5DiscoveryServer implements Closeable {
 
     public void setOnLookupHook(Runnable hook) {
         this.onLookupHook = hook;
+    }
+
+    void setAfterWatchSnapshotSendHook(Runnable hook) {
+        this.afterWatchSnapshotSendHook = hook;
     }
 
     public void setState(ManagedCursor cursor, DiscoverySnapshot snapshot) {
@@ -723,6 +728,10 @@ public final class TestC5DiscoveryServer implements Closeable {
                 }
                 String snapJson = encodeSnapshotFrame(reqId, snap.cursor, shuffleForEgress(snap.state.snapshot()));
                 sendServerFrame(out, 0x1, snapJson.getBytes(StandardCharsets.UTF_8));
+                Runnable hook = this.afterWatchSnapshotSendHook;
+                if (hook != null) {
+                    hook.run();
+                }
                 if (!running.get()) {
                     session.closed.set(true);
                     return;
@@ -821,12 +830,17 @@ public final class TestC5DiscoveryServer implements Closeable {
         private final OutputStream out;
         private final String principal;
         private final SSLSocket socket;
-        private volatile boolean snapshotSent;
+        // Guarded by this (WatchSession monitor).
+        private boolean snapshotSent;
 
         WatchSession(SSLSocket socket, OutputStream out, String principal) {
             this.socket = socket;
             this.out = out;
             this.principal = principal;
+        }
+
+        synchronized boolean isActive() {
+            return !closed.get() && snapshotSent;
         }
 
         synchronized void closeQuietly() {
