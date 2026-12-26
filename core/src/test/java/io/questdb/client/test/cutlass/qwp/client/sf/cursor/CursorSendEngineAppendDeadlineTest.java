@@ -226,6 +226,9 @@ public class CursorSendEngineAppendDeadlineTest {
                         }
                     } finally {
                         handler.releaseAcks();
+                        // Discard the unsent 3rd row so sender.close() drains only frames 0 and 1
+                        // without re-entering appendBlocking() under the 60 ms deadline.
+                        sender.reset();
                     }
                 }
             }
@@ -324,20 +327,6 @@ public class CursorSendEngineAppendDeadlineTest {
         private long nextSeq;
         private int received;
 
-        boolean awaitReceived(int count, long timeout, TimeUnit unit) throws InterruptedException {
-            long deadline = System.nanoTime() + unit.toNanos(timeout);
-            synchronized (this) {
-                while (received < count) {
-                    long remainingNanos = deadline - System.nanoTime();
-                    if (remainingNanos <= 0L) {
-                        return false;
-                    }
-                    wait(Math.max(1L, remainingNanos / 1_000_000L));
-                }
-                return true;
-            }
-        }
-
         @Override
         public void onBinaryMessage(TestWebSocketServer.ClientHandler client, byte[] data) {
             long seq;
@@ -353,6 +342,20 @@ public class CursorSendEngineAppendDeadlineTest {
             }
             if (isSendNow) {
                 sendAckQuietly(client, seq);
+            }
+        }
+
+        boolean awaitReceived(int count, long timeout, TimeUnit unit) throws InterruptedException {
+            long deadline = System.nanoTime() + unit.toNanos(timeout);
+            synchronized (this) {
+                while (received < count) {
+                    long remainingNanos = deadline - System.nanoTime();
+                    if (remainingNanos <= 0L) {
+                        return false;
+                    }
+                    wait(Math.max(1L, remainingNanos / 1_000_000L));
+                }
+                return true;
             }
         }
 

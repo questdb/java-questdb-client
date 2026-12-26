@@ -366,6 +366,11 @@ public class CursorWebSocketSendLoopIdleWaitTest {
         // Neither keepalive active -> -1 (no timeout).
         assertEquals(-1, CursorWebSocketSendLoop.computeIdleTimeoutMillis(0L, false, 0L, false, 0L));
         assertEquals(-1, CursorWebSocketSendLoop.computeIdleTimeoutMillis(-1L, true, -1L, true, 0L));
+        assertEquals(-1, CursorWebSocketSendLoop.computeIdleTimeoutMillis(0L, true, 0L, true, 0L));
+        // Durable-ack mode with disabled durable keepalive does not override active idle keepalive.
+        assertEquals(50, CursorWebSocketSendLoop.computeIdleTimeoutMillis(50_000_000L, true, 0L, true, 0L));
+        // Durable-ack mode with 1 ns interval rounds up to 1 ms (kills > 1L mutation).
+        assertEquals(1, CursorWebSocketSendLoop.computeIdleTimeoutMillis(0L, true, 1L, true, 0L));
         // Durable-ack mode with empty pendingDurable and disabled idle keepalive -> -1.
         assertEquals(-1, CursorWebSocketSendLoop.computeIdleTimeoutMillis(0L, true, 1_000_000_000L, false, 5_000_000_000L));
         // Non-durable-ack mode ignores durableAckKeepaliveIntervalNanos even if pending flag were true.
@@ -447,7 +452,6 @@ public class CursorWebSocketSendLoopIdleWaitTest {
                                 CursorWebSocketSendLoop.DEFAULT_MAX_HEAD_FRAME_REJECTIONS);
                         loop.setKeepaliveIntervalMillis(intervalMillis);
                         long closeMillis;
-                        boolean isTrySucceeded = false;
                         try {
                             loop.start();
                             assertTrue("loop never parked on idle wait",
@@ -457,21 +461,49 @@ public class CursorWebSocketSendLoopIdleWaitTest {
                             assertEquals("saturated keepalive_interval_millis=" + intervalMillis
                                     + " must clamp to Integer.MAX_VALUE", Integer.MAX_VALUE, timeout);
                             assertEquals(0, client.pingAttempts.get());
-                            isTrySucceeded = true;
                         } finally {
                             long t0 = System.nanoTime();
                             loop.close();
                             closeMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
                         }
-                        if (isTrySucceeded) {
-                            assertTrue("close() took " + closeMillis + " ms", closeMillis < 2_000);
-                        }
+                        assertTrue("close() took " + closeMillis + " ms", closeMillis < 2_000);
                     }
                 });
             } finally {
                 TestUtils.removeTmpDirRec(slotDir);
             }
         }
+    }
+
+    @Test
+    public void testIdleTimeoutDecreasesAfterMidIntervalWake() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (CursorSendEngine engine = new CursorSendEngine(tmpDir, 16_384)) {
+                BlockingDoorbellClient client = new BlockingDoorbellClient();
+                CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(
+                        client, engine, 0L,
+                        BlockingDoorbellClient::new,
+                        100L, 1_000L,
+                        DurableAckTiers.NONE,
+                        0L,
+                        CursorWebSocketSendLoop.DEFAULT_MAX_HEAD_FRAME_REJECTIONS);
+                loop.setKeepaliveIntervalMillis(5_000L);
+                try {
+                    loop.start();
+                    assertTrue("loop never entered first idle wait",
+                            client.firstWaitEntered.await(5, TimeUnit.SECONDS));
+                    Thread.sleep(60);
+                    loop.wakeIo();
+                    assertTrue("loop never entered second idle wait after wake",
+                            client.secondWaitEntered.await(5, TimeUnit.SECONDS));
+                    int secondTimeout = client.recordedTimeouts.get(1);
+                    assertTrue("remaining timeout must decrease after elapsed time, got " + secondTimeout,
+                            secondTimeout >= 0 && secondTimeout < 5_000);
+                } finally {
+                    loop.close();
+                }
+            }
+        });
     }
 
     @Test
@@ -497,7 +529,7 @@ public class CursorWebSocketSendLoopIdleWaitTest {
                     assertTrue("loop never parked on idle wait",
                             client.firstWaitEntered.await(5, TimeUnit.SECONDS));
                     int timeout = client.recordedTimeouts.get(0);
-                    assertTrue("expected timeout in [1, 100], got " + timeout, timeout >= 1 && timeout <= 100);
+                    assertTrue("expected timeout in [0, 100], got " + timeout, timeout >= 0 && timeout <= 100);
                     assertTrue("expected keepalive PING to fire",
                             client.pingAttempted.await(5, TimeUnit.SECONDS));
                 } finally {
@@ -520,58 +552,11 @@ public class CursorWebSocketSendLoopIdleWaitTest {
             final String slotDir = tmpDir + "/short-ka-" + i;
             assertEquals(0, Files.mkdir(slotDir, Files.DIR_MODE_DEFAULT));
             try {
-                runDurableAckIdleTimeoutCase(slotDir, idleKa, durableKa, expectedPrePending, 1, 500);
+                runDurableAckIdleTimeoutCase(slotDir, idleKa, durableKa, expectedPrePending, 0, 500);
             } finally {
                 TestUtils.removeTmpDirRec(slotDir);
             }
         }
-    }
-
-    private static void runDurableAckIdleTimeoutCase(
-            String slotDir,
-            long idleKeepaliveMillis,
-            long durableKeepaliveMillis,
-            int expectedPrePendingTimeout,
-            int minPostPendingTimeout,
-            int maxPostPendingTimeout
-    ) throws Exception {
-        TestUtils.assertMemoryLeak(() -> {
-            try (CursorSendEngine engine = new CursorSendEngine(slotDir, 16_384)) {
-                BlockingDoorbellClient client = new BlockingDoorbellClient();
-                client.deliverOkWithPendingTable = true;
-                CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(
-                        client, engine, 0L,
-                        BlockingDoorbellClient::new,
-                        100L, 1_000L,
-                        DurableAckTiers.REPLICATED,
-                        durableKeepaliveMillis,
-                        CursorWebSocketSendLoop.DEFAULT_MAX_HEAD_FRAME_REJECTIONS);
-                loop.setKeepaliveIntervalMillis(idleKeepaliveMillis);
-                try {
-                    loop.start();
-                    assertTrue("loop never entered initial idle wait",
-                            client.firstWaitEntered.await(5, TimeUnit.SECONDS));
-                    if (expectedPrePendingTimeout != -2) {
-                        assertEquals("unexpected pre-pending idle timeout",
-                                expectedPrePendingTimeout, client.recordedTimeouts.get(0).intValue());
-                    }
-                    appendFrame(engine);
-                    assertTrue("OK with pending durable table never delivered",
-                            client.okDeliveredLatch.await(5, TimeUnit.SECONDS));
-                    assertTrue("loop never parked after pending durable ACK",
-                            client.waitAfterOkEntered.await(5, TimeUnit.SECONDS));
-                    int timeout = client.lastTimeoutAfterOk;
-                    assertTrue("expected post-OK timeout in [" + minPostPendingTimeout + ", "
-                                    + maxPostPendingTimeout + "], got " + timeout,
-                            timeout >= minPostPendingTimeout && timeout <= maxPostPendingTimeout);
-                    if (minPostPendingTimeout == Integer.MAX_VALUE || minPostPendingTimeout == -1) {
-                        assertEquals(0, client.pingAttempts.get());
-                    }
-                } finally {
-                    loop.close();
-                }
-            }
-        });
     }
 
     private static void appendFrame(CursorSendEngine engine) {
@@ -637,11 +622,59 @@ public class CursorWebSocketSendLoopIdleWaitTest {
         }
     }
 
+    private static void runDurableAckIdleTimeoutCase(
+            String slotDir,
+            long idleKeepaliveMillis,
+            long durableKeepaliveMillis,
+            int expectedPrePendingTimeout,
+            int minPostPendingTimeout,
+            int maxPostPendingTimeout
+    ) throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (CursorSendEngine engine = new CursorSendEngine(slotDir, 16_384)) {
+                BlockingDoorbellClient client = new BlockingDoorbellClient();
+                client.deliverOkWithPendingTable = true;
+                CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(
+                        client, engine, 0L,
+                        BlockingDoorbellClient::new,
+                        100L, 1_000L,
+                        DurableAckTiers.REPLICATED,
+                        durableKeepaliveMillis,
+                        CursorWebSocketSendLoop.DEFAULT_MAX_HEAD_FRAME_REJECTIONS);
+                loop.setKeepaliveIntervalMillis(idleKeepaliveMillis);
+                try {
+                    loop.start();
+                    assertTrue("loop never entered initial idle wait",
+                            client.firstWaitEntered.await(5, TimeUnit.SECONDS));
+                    if (expectedPrePendingTimeout != -2) {
+                        assertEquals("unexpected pre-pending idle timeout",
+                                expectedPrePendingTimeout, client.recordedTimeouts.get(0).intValue());
+                    }
+                    appendFrame(engine);
+                    assertTrue("OK with pending durable table never delivered",
+                            client.okDeliveredLatch.await(5, TimeUnit.SECONDS));
+                    assertTrue("loop never parked after pending durable ACK",
+                            client.waitAfterOkEntered.await(5, TimeUnit.SECONDS));
+                    int timeout = client.firstTimeoutAfterOk.get();
+                    assertTrue("expected post-OK timeout in [" + minPostPendingTimeout + ", "
+                                    + maxPostPendingTimeout + "], got " + timeout,
+                            timeout >= minPostPendingTimeout && timeout <= maxPostPendingTimeout);
+                    if (minPostPendingTimeout == Integer.MAX_VALUE || minPostPendingTimeout == -1) {
+                        assertEquals(0, client.pingAttempts.get());
+                    }
+                } finally {
+                    loop.close();
+                }
+            }
+        });
+    }
+
     /**
      * A transport whose idle wait really blocks (no bounded park), like the
      * real one, with a stateful doorbell.
      */
     private static final class BlockingDoorbellClient extends WebSocketClient {
+        final AtomicInteger firstTimeoutAfterOk = new AtomicInteger(Integer.MIN_VALUE);
         final CountDownLatch firstWaitEntered = new CountDownLatch(1);
         final CountDownLatch okDeliveredLatch = new CountDownLatch(1);
         final CountDownLatch pingAttempted = new CountDownLatch(1);
@@ -650,6 +683,7 @@ public class CursorWebSocketSendLoopIdleWaitTest {
         // Counted down once the receive below is held at receiveGate.
         final CountDownLatch receiveHeld = new CountDownLatch(1);
         final CopyOnWriteArrayList<Integer> recordedTimeouts = new CopyOnWriteArrayList<>();
+        final CountDownLatch secondWaitEntered = new CountDownLatch(2);
         final AtomicInteger sentFrames = new AtomicInteger();
         final CountDownLatch waitAfterOkEntered = new CountDownLatch(1);
         final AtomicInteger waits = new AtomicInteger();
@@ -661,7 +695,6 @@ public class CursorWebSocketSendLoopIdleWaitTest {
         volatile boolean failFirstSend;
         volatile boolean failPing;
         volatile boolean gateInIdleWindow;
-        volatile int lastTimeoutAfterOk = Integer.MIN_VALUE;
         // Largest send buffer capacity seen at a flush.
         volatile int maxBufferCapacity;
         // One-shot: the receive that takes the gate blocks on it (5 s cap).
@@ -681,11 +714,12 @@ public class CursorWebSocketSendLoopIdleWaitTest {
         public boolean awaitReadableOrWake(int timeoutMillis) {
             recordedTimeouts.add(timeoutMillis);
             if (okDelivered) {
-                lastTimeoutAfterOk = timeoutMillis;
+                firstTimeoutAfterOk.compareAndSet(Integer.MIN_VALUE, timeoutMillis);
                 waitAfterOkEntered.countDown();
             }
             waits.incrementAndGet();
             firstWaitEntered.countDown();
+            secondWaitEntered.countDown();
             try {
                 if (timeoutMillis < 0) {
                     doorbell.acquire();
