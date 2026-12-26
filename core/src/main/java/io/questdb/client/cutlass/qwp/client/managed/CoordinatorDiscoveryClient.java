@@ -1391,11 +1391,16 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         try {
             raw = hostResolver.resolveAll(host);
         } catch (UnknownHostException e) {
-            String msg = e.getMessage();
-            if (msg != null && msg.startsWith(host + ':')) {
-                throw new UnknownHostException(host);
+            if (host.equals(e.getMessage())) {
+                throw e;
             }
-            throw e;
+            // Match Socket.connect(new InetSocketAddress(host, port)), which always reports the
+            // host name regardless of OS/locale DNS error phrasing (Unix "host: ...", Windows
+            // "No such host is known (host)", or custom resolvers), while preserving the original
+            // resolver exception as the cause for diagnostics.
+            UnknownHostException normalized = new UnknownHostException(host);
+            normalized.initCause(e);
+            throw normalized;
         }
         if (raw == null || raw.length == 0) {
             throw new UnknownHostException(host);

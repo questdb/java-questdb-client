@@ -1133,7 +1133,7 @@ public class CoordinatorDiscoveryClientTest {
             }
         }
 
-        // 5. Empty / null / UnknownHostException (including "host: detail" normalization) fail closed.
+        // 5. Empty / null / UnknownHostException (including OS-formatted messages) fail closed.
         CoordinatorDiscoveryClient.HostResolver[] badResolvers = {
                 host -> new InetAddress[0],
                 host -> null,
@@ -1142,6 +1142,9 @@ public class CoordinatorDiscoveryClientTest {
                 },
                 host -> {
                     throw new UnknownHostException(host + ": nodename nor servname provided");
+                },
+                host -> {
+                    throw new UnknownHostException("No such host is known (" + host + ")");
                 }
         };
         for (int i = 0; i < badResolvers.length; i++) {
@@ -1523,6 +1526,60 @@ public class CoordinatorDiscoveryClientTest {
                         "rotated retry"
                 );
                 assertActiveLookupTrackingEmpty(client);
+            }
+        }
+    }
+
+    @Test
+    public void testUnknownHostExceptionNormalizationAcrossPlatforms() throws Exception {
+        final String targetHost = "no-such-host.invalid";
+        final String expectedFailure = "coordinator " + targetHost + ":9012 could not be reached: unknown host " + targetHost;
+        final CoordinatorDiscoveryConfig cfg = CoordinatorDiscoveryConfig
+                .builder(new ManagedScope(AUTH_ID, "prod", STORAGE_NS), SSLContext.getDefault())
+                .addEndpoint("wss://" + targetHost + ":9012/v1/discovery")
+                .build();
+
+        final UnknownHostException exactHost = new UnknownHostException(targetHost);
+        final UnknownHostException[] platformErrors = {
+                exactHost,
+                new UnknownHostException(targetHost + ": nodename nor servname provided"),
+                new UnknownHostException(targetHost + ": Name or service not known"),
+                new UnknownHostException("No such host is known (" + targetHost + ")"),
+                new UnknownHostException("The requested name is valid, but no data of the requested type was found (" + targetHost + ")"),
+                new UnknownHostException("Der angegebene Host ist unbekannt (" + targetHost + ")"),
+                new UnknownHostException("No such host is known (" + targetHost.toUpperCase(Locale.ROOT) + ")"),
+                new UnknownHostException("Temporary failure in name resolution"),
+                new UnknownHostException(),
+                new UnknownHostException("")
+        };
+
+        for (int i = 0; i < platformErrors.length; i++) {
+            final UnknownHostException original = platformErrors[i];
+            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                    cfg,
+                    System::nanoTime,
+                    host -> {
+                        Assert.assertEquals(targetHost, host);
+                        throw original;
+                    })) {
+                ManagedDiscoveryClient.LookupResult res = client.lookupFresh(2_000L);
+                Assert.assertTrue("case " + i + ": expected unavailable, got " + res, res.isUnavailable());
+                Assert.assertEquals("case " + i, "authority_unavailable", res.reason());
+                Assert.assertEquals("case " + i, expectedFailure, res.failure());
+                Assert.assertNotNull("case " + i, res.failureCause());
+                Assert.assertEquals("case " + i, "ConnectFailedException", res.failureCause().getClass().getSimpleName());
+                Throwable dialCause = res.failureCause().getCause();
+                Assert.assertTrue("case " + i + ": expected UnknownHostException, got " + dialCause,
+                        dialCause instanceof UnknownHostException);
+                Assert.assertEquals("case " + i, targetHost, dialCause.getMessage());
+                if (original == exactHost) {
+                    Assert.assertSame("exact-host UnknownHostException must not be redundantly wrapped", original, dialCause);
+                    Assert.assertNull("exact-host UnknownHostException must keep null cause", dialCause.getCause());
+                } else {
+                    Assert.assertNotSame("case " + i + ": non-exact UnknownHostException must be normalized", original, dialCause);
+                    Assert.assertSame("case " + i + ": original OS UnknownHostException must be preserved as cause",
+                            original, dialCause.getCause());
+                }
             }
         }
     }

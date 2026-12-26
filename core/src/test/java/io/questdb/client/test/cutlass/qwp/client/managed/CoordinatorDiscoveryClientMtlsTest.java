@@ -94,6 +94,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1420,6 +1421,27 @@ public class CoordinatorDiscoveryClientMtlsTest {
         assertLookupFails(configOf("no-such-host.invalid:9012"), failed, "authority_unavailable",
                 FAILED + "coordinator no-such-host.invalid:9012 could not be reached: unknown host no-such-host.invalid" + NO_FALLBACK,
                 "ConnectFailedException <- UnknownHostException");
+
+        // Windows-formatted UnknownHostException ("No such host is known (<host>)") must normalize identically on all OSes.
+        final UnknownHostException windowsUhe = new UnknownHostException("No such host is known (no-such-host.invalid)");
+        try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                configOf("no-such-host.invalid:9012"),
+                System::nanoTime,
+                host -> {
+                    throw windowsUhe;
+                })) {
+            QwpManagedDiscoveryUnavailableException e = assertUnavailable(
+                    client.lookupFresh(60_000L),
+                    failed,
+                    "authority_unavailable",
+                    FAILED + "coordinator no-such-host.invalid:9012 could not be reached: unknown host no-such-host.invalid" + NO_FALLBACK,
+                    "ConnectFailedException <- UnknownHostException"
+            );
+            Throwable normalizedUhe = e.getCause().getCause();
+            Assert.assertTrue(normalizedUhe instanceof UnknownHostException);
+            Assert.assertEquals("no-such-host.invalid", normalizedUhe.getMessage());
+            Assert.assertSame(windowsUhe, normalizedUhe.getCause());
+        }
 
         // Coordinator certificate from a CA that tls_roots does not hold.
         try (MockDiscoveryServer rogue = new MockDiscoveryServer(untrustedServerContext, false, null)) {
