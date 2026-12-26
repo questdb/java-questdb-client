@@ -26,12 +26,12 @@ package io.questdb.client.test.cutlass.qwp.client;
 
 import io.questdb.client.Sender;
 import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
+import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -72,44 +72,42 @@ public class KeepaliveTest {
 
     @Test
     public void testSaturatedKeepaliveIntervalDoesNotReconnectOrPing() throws Exception {
-        AtomicInteger pings = new AtomicInteger();
-        AtomicInteger frames = new AtomicInteger();
-        TestWebSocketServer server = new TestWebSocketServer(new TestWebSocketServer.WebSocketServerHandler() {
-            @Override
-            public void onBinaryMessage(TestWebSocketServer.ClientHandler client, byte[] data) {
-                long seq = frames.getAndIncrement();
-                byte[] ack = new byte[1 + 8 + 2];
-                ByteBuffer bb = ByteBuffer.wrap(ack).order(ByteOrder.LITTLE_ENDIAN);
-                bb.put((byte) 0x00);
-                bb.putLong(seq);
-                bb.putShort((short) 0);
-                try {
-                    client.sendBinary(ack);
-                } catch (IOException ignored) {
+        // Exercises the real OS socket path (WebSocketClient.awaitReadableOrWake(Integer.MAX_VALUE) -> Net.awaitReadableOrRing).
+        TestUtils.assertMemoryLeak(() -> {
+            AtomicInteger pings = new AtomicInteger();
+            AtomicInteger frames = new AtomicInteger();
+            CountDownLatch frameReceived = new CountDownLatch(1);
+            try (TestWebSocketServer server = new TestWebSocketServer(new TestWebSocketServer.WebSocketServerHandler() {
+                @Override
+                public void onBinaryMessage(TestWebSocketServer.ClientHandler client, byte[] data) {
+                    long seq = frames.getAndIncrement();
+                    frameReceived.countDown();
+                    try {
+                        client.sendBinary(QwpWireTestUtils.buildAck(seq));
+                    } catch (IOException ignored) {
+                    }
+                }
+
+                @Override
+                public void onPing(TestWebSocketServer.ClientHandler client) {
+                    pings.incrementAndGet();
+                }
+            })) {
+                server.start();
+                Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
+                try (Sender sender = Sender.fromConfig(config(server, Long.MAX_VALUE))) {
+                    // Brief idle window so the live I/O thread enters Net.awaitReadableOrRing(Integer.MAX_VALUE).
+                    Thread.sleep(200);
+                    sender.table("t").longColumn("v", 1L).atNow();
+                    sender.flush();
+                    Assert.assertTrue("frame not delivered on connection with saturated keepalive",
+                            frameReceived.await(5, TimeUnit.SECONDS));
+                    Assert.assertEquals("saturated keepalive must not cause poll failure or reconnect",
+                            1, server.handshakeCount());
+                    Assert.assertEquals(0, pings.get());
                 }
             }
-
-            @Override
-            public void onPing(TestWebSocketServer.ClientHandler client) {
-                pings.incrementAndGet();
-            }
         });
-        server.start();
-        Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
-        try (TestWebSocketServer ignoredServer = server;
-             Sender sender = Sender.fromConfig(config(server, Long.MAX_VALUE))) {
-            // Let the real I/O loop enter awaitReadableOrWake(Integer.MAX_VALUE) via Net.awaitReadableOrRing.
-            Thread.sleep(300);
-            sender.table("t").longColumn("v", 1L).atNow();
-            sender.flush();
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (frames.get() < 1 && System.nanoTime() < deadline) {
-                Thread.sleep(5);
-            }
-            Assert.assertEquals("frame not delivered on connection with saturated keepalive", 1, frames.get());
-            Assert.assertEquals("saturated keepalive must not cause poll failure or reconnect", 1, server.handshakeCount());
-            Assert.assertEquals(0, pings.get());
-        }
     }
 
     private static String config(TestWebSocketServer server, long keepaliveMillis) {

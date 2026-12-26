@@ -1155,6 +1155,44 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     }
 
     /**
+     * Pure timeout computation for {@link #idleTimeoutMillis()}. Exposed for
+     * deterministic boundary tests (exact ceiling division, {@code <= 0}
+     * expiry, backward {@code nanoTime()} skew, {@code Long.MAX_VALUE}
+     * saturation without sentinel collision, and the empty-pending durable gate).
+     */
+    @TestOnly
+    public static int computeIdleTimeoutMillis(
+            long keepaliveIntervalNanos,
+            boolean isDurableAckMode,
+            long durableAckKeepaliveIntervalNanos,
+            boolean hasPendingDurable,
+            long rawSinceLastNanos
+    ) {
+        boolean hasKeepalive = keepaliveIntervalNanos > 0L;
+        boolean hasDurableKeepalive = isDurableAckMode
+                && durableAckKeepaliveIntervalNanos > 0L
+                && hasPendingDurable;
+        if (!hasKeepalive && !hasDurableKeepalive) {
+            return -1;
+        }
+        long sinceLastNanos = Math.max(0L, rawSinceLastNanos);
+        long intervalNanos;
+        if (hasKeepalive && hasDurableKeepalive) {
+            intervalNanos = Math.min(keepaliveIntervalNanos, durableAckKeepaliveIntervalNanos);
+        } else {
+            intervalNanos = hasKeepalive ? keepaliveIntervalNanos : durableAckKeepaliveIntervalNanos;
+        }
+        long remainingNanos = intervalNanos - sinceLastNanos;
+        if (remainingNanos <= 0L) {
+            return 0;
+        }
+        // Round up without (remainingNanos + 999_999L), which overflows signed
+        // long when an interval saturates to Long.MAX_VALUE and sinceLastNanos < 1 ms.
+        long millis = ((remainingNanos - 1L) / 1_000_000L) + 1L;
+        return (int) Math.min(Integer.MAX_VALUE, millis);
+    }
+
+    /**
      * Same exponential-backoff-with-jitter machinery as the I/O thread's
      * {@code connectLoop}, but reusable from {@code ensureConnected} to
      * implement {@code initial_connect_retry=true}. Unlike {@code connectLoop}
@@ -3579,21 +3617,13 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         if (!hasKeepalive && !hasDurableKeepalive) {
             return -1;
         }
-        long sinceLastNanos = Math.max(0L, System.nanoTime() - lastFrameOrPingNanos);
-        long intervalNanos;
-        if (hasKeepalive && hasDurableKeepalive) {
-            intervalNanos = Math.min(keepaliveIntervalNanos, durableAckKeepaliveIntervalNanos);
-        } else {
-            intervalNanos = hasKeepalive ? keepaliveIntervalNanos : durableAckKeepaliveIntervalNanos;
-        }
-        long remainingNanos = intervalNanos - sinceLastNanos;
-        if (remainingNanos <= 0L) {
-            return 0;
-        }
-        // Round up without (remainingNanos + 999_999L), which overflows signed
-        // long when an interval saturates to Long.MAX_VALUE and sinceLastNanos < 1 ms.
-        long millis = ((remainingNanos - 1L) / 1_000_000L) + 1L;
-        return (int) Math.min(Integer.MAX_VALUE, millis);
+        return computeIdleTimeoutMillis(
+                keepaliveIntervalNanos,
+                durableAckMode,
+                durableAckKeepaliveIntervalNanos,
+                hasDurableKeepalive,
+                System.nanoTime() - lastFrameOrPingNanos
+        );
     }
 
     /**
