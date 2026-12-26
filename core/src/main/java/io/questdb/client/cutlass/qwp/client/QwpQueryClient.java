@@ -405,6 +405,16 @@ public class QwpQueryClient implements QuietCloseable {
     }
 
     /**
+     * Computes remaining nanoseconds in a failover duration budget from elapsed
+     * {@code nowNanos - startNanos}, handling negative {@code nanoTime} origins,
+     * signed wraparound across {@link Long#MAX_VALUE}, and backward clock skew.
+     */
+    @TestOnly
+    public static long failoverRemainingNanosForTest(long startNanos, long durationNanos, long nowNanos) {
+        return failoverRemainingNanos(startNanos, durationNanos, nowNanos);
+    }
+
+    /**
      * Creates a TLS {@link QwpQueryClient} backed by an externally supplied
      * {@link ManagedDiscoveryClient} (caller owns lifecycle of {@code discoveryClient}).
      */
@@ -1290,28 +1300,10 @@ public class QwpQueryClient implements QuietCloseable {
         return failoverBackoffCapMs(initialMs, maxMs, attempt);
     }
 
-    /**
-     * Computes remaining nanoseconds in a failover duration budget from elapsed
-     * {@code nowNanos - startNanos}, handling negative {@code nanoTime} origins,
-     * signed wraparound across {@link Long#MAX_VALUE}, and backward clock skew.
-     */
-    @TestOnly
-    public static long failoverRemainingNanosForTest(long startNanos, long durationNanos, long nowNanos) {
-        return failoverRemainingNanos(startNanos, durationNanos, nowNanos);
-    }
-
     public void seedFailoverRandomForTest(long seed) {
         synchronized (failoverRandomLock) {
             failoverRandom.setSeed(seed);
         }
-    }
-
-    @TestOnly
-    public void setFailoverNanoClockForTest(LongSupplier nanoClock) {
-        if (nanoClock == null) {
-            throw new IllegalArgumentException("nanoClock cannot be null");
-        }
-        failoverNanoClock = nanoClock;
     }
 
     @TestOnly
@@ -1337,6 +1329,14 @@ public class QwpQueryClient implements QuietCloseable {
     @TestOnly
     public void setBeforeCloseHookForTest(Runnable hook) {
         beforeCloseHook = hook;
+    }
+
+    @TestOnly
+    public void setFailoverNanoClockForTest(LongSupplier nanoClock) {
+        if (nanoClock == null) {
+            throw new IllegalArgumentException("nanoClock cannot be null");
+        }
+        failoverNanoClock = nanoClock;
     }
 
     /**
