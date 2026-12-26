@@ -60,6 +60,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.LongSupplier;
 
 /**
  * QWP egress (query results) client.
@@ -287,6 +288,7 @@ public class QwpQueryClient implements QuietCloseable {
     private int failoverMaxAttempts = DEFAULT_FAILOVER_MAX_ATTEMPTS;
     private long failoverMaxBackoffMs = DEFAULT_FAILOVER_MAX_BACKOFF_MS;
     private long failoverMaxDurationMs = DEFAULT_FAILOVER_MAX_DURATION_MS;
+    private volatile LongSupplier failoverNanoClock = System::nanoTime;
     private QwpHostHealthTracker hostTracker;
     // Credit-flow send-ahead budget. 0 = unbounded (Phase-1 default, no CREDIT
     // bookkeeping on either side). A positive value puts the stream under byte-
@@ -1288,10 +1290,28 @@ public class QwpQueryClient implements QuietCloseable {
         return failoverBackoffCapMs(initialMs, maxMs, attempt);
     }
 
+    /**
+     * Computes remaining nanoseconds in a failover duration budget from elapsed
+     * {@code nowNanos - startNanos}, handling negative {@code nanoTime} origins,
+     * signed wraparound across {@link Long#MAX_VALUE}, and backward clock skew.
+     */
+    @TestOnly
+    public static long failoverRemainingNanosForTest(long startNanos, long durationNanos, long nowNanos) {
+        return failoverRemainingNanos(startNanos, durationNanos, nowNanos);
+    }
+
     public void seedFailoverRandomForTest(long seed) {
         synchronized (failoverRandomLock) {
             failoverRandom.setSeed(seed);
         }
+    }
+
+    @TestOnly
+    public void setFailoverNanoClockForTest(LongSupplier nanoClock) {
+        if (nanoClock == null) {
+            throw new IllegalArgumentException("nanoClock cannot be null");
+        }
+        failoverNanoClock = nanoClock;
     }
 
     @TestOnly
@@ -1847,6 +1867,26 @@ public class QwpQueryClient implements QuietCloseable {
             return maxMs;
         }
         return initialMs << shift;
+    }
+
+    /**
+     * Computes remaining nanoseconds in a failover duration budget from elapsed
+     * {@code nowNanos - startNanos}, handling negative {@code nanoTime} origins,
+     * signed wraparound across {@link Long#MAX_VALUE}, and backward clock skew
+     * without overflowing or colliding with a sentinel.
+     */
+    private static long failoverRemainingNanos(long startNanos, long durationNanos, long nowNanos) {
+        if (durationNanos <= 0L) {
+            return 0L;
+        }
+        long elapsedNanos = nowNanos - startNanos;
+        if (elapsedNanos <= 0L) {
+            return durationNanos;
+        }
+        if (elapsedNanos >= durationNanos) {
+            return 0L;
+        }
+        return durationNanos - elapsedNanos;
     }
 
     private static boolean isPast(long deadlineNanos) {
@@ -2916,18 +2956,12 @@ public class QwpQueryClient implements QuietCloseable {
         if (!isDiscoveryMode()) {
             hostTracker.beginRound(false);
         }
-        long failoverDeadlineNanos;
-        if (failoverMaxDurationMs > 0L) {
-            long durationNanos = failoverMaxDurationMs > Long.MAX_VALUE / 1_000_000L
-                    ? Long.MAX_VALUE
-                    : failoverMaxDurationMs * 1_000_000L;
-            long start = System.nanoTime();
-            failoverDeadlineNanos = start + durationNanos < start
-                    ? Long.MAX_VALUE
-                    : start + durationNanos;
-        } else {
-            failoverDeadlineNanos = Long.MAX_VALUE;
-        }
+        final boolean hasFailoverDeadline = failoverMaxDurationMs > 0L;
+        final LongSupplier nanoClock = hasFailoverDeadline ? failoverNanoClock : null;
+        final long failoverStartNanos = hasFailoverDeadline ? nanoClock.getAsLong() : 0L;
+        final long failoverDurationNanos = hasFailoverDeadline
+                ? TimeUnit.MILLISECONDS.toNanos(failoverMaxDurationMs)
+                : 0L;
         int attempt = 0;
         while (true) {
             if (isShutdownRequested) {
@@ -2969,7 +3003,9 @@ public class QwpQueryClient implements QuietCloseable {
                 deliverClientError(handler, probe.interceptedRequestId, probe.interceptedStatus, probe.interceptedMessage);
                 return;
             }
-            if (attempt >= failoverMaxAttempts || System.nanoTime() - failoverDeadlineNanos >= 0) {
+            if (attempt >= failoverMaxAttempts
+                    || (hasFailoverDeadline
+                    && failoverRemainingNanos(failoverStartNanos, failoverDurationNanos, nanoClock.getAsLong()) <= 0L)) {
                 int failovers = Math.max(0, attempt - 1);
                 deliverClientError(handler, probe.interceptedRequestId, probe.interceptedStatus,
                         "transport failure after " + attempt + " execute attempt"
@@ -2999,15 +3035,9 @@ public class QwpQueryClient implements QuietCloseable {
             if (cleanupHook != null) {
                 cleanupHook.run();
             }
-            if (failoverInitialBackoffMs > 0L) {
-                // failoverMaxBackoffMs >= failoverInitialBackoffMs > 0L implies capped >= failoverInitialBackoffMs >= 1L.
-                long capped = failoverBackoffCapMs(failoverInitialBackoffMs, failoverMaxBackoffMs, attempt);
-                long delay;
-                synchronized (failoverRandomLock) {
-                    delay = (failoverRandom.nextLong() & Long.MAX_VALUE) % capped;
-                }
-                long remainingNanos = failoverDeadlineNanos - System.nanoTime();
-                long remaining = remainingNanos <= 0L ? 0L : remainingNanos / 1_000_000L;
+            long remainingNanos = 0L;
+            if (hasFailoverDeadline) {
+                remainingNanos = failoverRemainingNanos(failoverStartNanos, failoverDurationNanos, nanoClock.getAsLong());
                 if (remainingNanos <= 0L) {
                     int failovers = Math.max(0, attempt - 1);
                     deliverClientError(handler, probe.interceptedRequestId, probe.interceptedStatus,
@@ -3018,8 +3048,19 @@ public class QwpQueryClient implements QuietCloseable {
                                     + probe.interceptedMessage);
                     return;
                 }
-                if (delay > remaining) {
-                    delay = remaining;
+            }
+            if (failoverInitialBackoffMs > 0L) {
+                // failoverMaxBackoffMs >= failoverInitialBackoffMs > 0L implies capped >= failoverInitialBackoffMs >= 1L.
+                long capped = failoverBackoffCapMs(failoverInitialBackoffMs, failoverMaxBackoffMs, attempt);
+                long delay;
+                synchronized (failoverRandomLock) {
+                    delay = (failoverRandom.nextLong() & Long.MAX_VALUE) % capped;
+                }
+                if (hasFailoverDeadline) {
+                    long remaining = remainingNanos / 1_000_000L;
+                    if (delay > remaining) {
+                        delay = remaining;
+                    }
                 }
                 if (delay > 0L) {
                     try {
