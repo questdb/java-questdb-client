@@ -38,6 +38,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketException;
@@ -59,6 +60,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -66,7 +68,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -97,13 +98,22 @@ import java.util.function.LongSupplier;
  */
 public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient {
 
+    // RFC 6455 close code 1001 Going Away (graceful voter drain / shutdown behind an L4 LB).
+    private static final int CLOSE_GOING_AWAY = 1001;
     // The watch of a connect must get past silent coordinators well before the connect times out.
     private static final long CONNECT_WATCH_ATTACH_TIMEOUT_MILLIS = 2_000L;
+    private static final long GRACEFUL_RECONNECT_DWELL_NANOS = TimeUnit.MILLISECONDS.toNanos(500L);
     private static final Logger LOG = LoggerFactory.getLogger(CoordinatorDiscoveryClient.class);
     // Stands for a code whose text is not shown.
     private static final String MALFORMED_CODE = "malformed_code";
     private static final long MAX_BUSY_BACKOFF_MILLIS = 500L;
     private static final int MAX_FRAGMENTS_PER_MESSAGE = 1_024;
+    // Cap per-IP connect timeout when multiple IPs remain so one blackholed address cannot starve healthy peers.
+    private static final long MAX_PER_IP_CONNECT_TIMEOUT_MILLIS = 5_000L;
+    private static final int MAX_RESOLVED_IPS = 64;
+    private static final int MAX_SINGLE_LB_IO_RETRIES = 3;
+    private static final int MAX_SUPPRESSED_DIAL_ERRORS = 16;
+    private static final long MAX_WATCH_RETRY_AFTER_MILLIS = 5_000L;
     private static final long MIN_BUSY_BACKOFF_MILLIS = 50L;
     private static final int OPCODE_BINARY = 0x2;
     private static final int OPCODE_CLOSE = 0x8;
@@ -125,9 +135,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     private final Set<LiveWatchHandle> activeWatches =
             Collections.newSetFromMap(new ConcurrentHashMap<LiveWatchHandle, Boolean>());
     private final AtomicBoolean closed = new AtomicBoolean(false);
-    // Ends the pause of a lookup between two attempts.
-    private final CountDownLatch closeRequested = new CountDownLatch(1);
     private final CoordinatorDiscoveryConfig config;
+    private final HostResolver hostResolver;
     private final LongSupplier nanoClock;
     private final SecureRandom rng = new SecureRandom();
     private final Object scopePinLock = new Object();
@@ -140,7 +149,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     private long tlsReloadWarnedNanos;
 
     public CoordinatorDiscoveryClient(CoordinatorDiscoveryConfig config) {
-        this(config, System::nanoTime);
+        this(config, System::nanoTime, InetAddress::getAllByName);
     }
 
     /**
@@ -149,11 +158,32 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
      */
     @TestOnly
     public CoordinatorDiscoveryClient(CoordinatorDiscoveryConfig config, LongSupplier nanoClock) {
+        this(config, nanoClock, InetAddress::getAllByName);
+    }
+
+    /**
+     * @param nanoClock    replaces {@link System#nanoTime()} for connect and lookup deadlines and for the limit on
+     *                     repeated warnings; socket timeouts stay real
+     * @param hostResolver replaces {@link InetAddress#getAllByName(String)} for deterministic multi-IP DNS tests
+     */
+    @TestOnly
+    public CoordinatorDiscoveryClient(
+            CoordinatorDiscoveryConfig config,
+            LongSupplier nanoClock,
+            HostResolver hostResolver
+    ) {
         if (config == null) {
             throw new IllegalArgumentException("config cannot be null");
         }
+        if (nanoClock == null) {
+            throw new IllegalArgumentException("nanoClock cannot be null");
+        }
+        if (hostResolver == null) {
+            throw new IllegalArgumentException("hostResolver cannot be null");
+        }
         this.config = config;
         this.nanoClock = nanoClock;
+        this.hostResolver = hostResolver;
         this.tlsMaterial = config.tlsMaterial();
         this.scopePins = new ScopePins(
                 config.expectedAuthorityId(),
@@ -161,6 +191,16 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 config.expectedStorageNamespace(),
                 config.expectedDatabaseId()
         );
+    }
+
+    /**
+     * DNS resolver hook for deterministic multi-IP failover tests. Production uses
+     * {@link InetAddress#getAllByName(String)}.
+     */
+    @TestOnly
+    @FunctionalInterface
+    public interface HostResolver {
+        InetAddress[] resolveAll(String host) throws UnknownHostException;
     }
 
     /**
@@ -240,7 +280,6 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             watchesToClose = new ArrayList<LiveWatchHandle>(activeWatches);
             activeWatches.clear();
         }
-        closeRequested.countDown();
         for (LookupAbortHandle h : activeLookupAbortsByThread.values()) {
             h.abort();
         }
@@ -269,24 +308,35 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         final LookupAbortHandle abortHandle = new LookupAbortHandle();
         final LookupAbortHandle previousHandle = activeLookupAbortsByThread.put(currentThread, abortHandle);
         try {
-            // One failure per coordinator, in the listed order. Null until the coordinator was asked.
-            LookupResult[] failures = new LookupResult[config.endpoints().size()];
+            // One attempt state per coordinator, in the listed order.
+            int endpointCount = config.endpoints().size();
+            EndpointAttemptState[] states = new EndpointAttemptState[endpointCount];
+            for (int i = 0; i < endpointCount; i++) {
+                states[i] = new EndpointAttemptState();
+            }
             long backoffMs = MIN_BUSY_BACKOFF_MILLIS;
             while (true) {
-                LookupResult result = askCoordinators(failures, deadlineNanos, abortHandle);
+                LookupResult result = askCoordinators(states, deadlineNanos, abortHandle);
                 if (result != null) {
                     return result;
                 }
                 if (abortHandle.isAborted()) {
-                    List<LookupResult> recorded = collectNonNullFailures(failures);
+                    List<LookupResult> recorded = collectNonNullFailures(states);
                     return recorded.isEmpty()
                             ? LookupResult.unavailable("request_cancelled")
                             : combineFailures(recorded);
                 }
-                // Clients that start together are refused together, the jitter spreads out their next attempts.
-                long pauseMs = backoffMs / 2L + ThreadLocalRandom.current().nextLong(backoffMs);
-                if (countToAsk(failures) == 0 || remainingMillis(deadlineNanos) <= pauseMs) {
-                    return combineFailures(Arrays.asList(failures));
+                if (countToAsk(states) == 0) {
+                    return combineFailures(collectAllFailures(states));
+                }
+                long remainingMs = remainingMillis(deadlineNanos);
+                Long retryAfterHint = minRetryAfterMillis(states);
+                long pauseMs = computeRetryPauseMillis(backoffMs, retryAfterHint, remainingMs);
+                if (remainingMs <= pauseMs) {
+                    return combineFailures(collectAllFailures(states));
+                }
+                if (closed.get()) {
+                    return LookupResult.unavailable("client_closed");
                 }
                 try {
                     abortHandle.awaitPause(pauseMs);
@@ -379,17 +429,61 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     }
 
     private static String closeCodeSuffix(byte[] payload) {
-        return payload.length < 2 ? "" : " (close code " + (((payload[0] & 0xFF) << 8) | (payload[1] & 0xFF)) + ')';
+        int code = extractCloseCode(payload);
+        return code < 0 ? "" : " (close code " + code + ')';
     }
 
-    private static int countToAsk(LookupResult[] failures) {
+    private static long computeRetryPauseMillis(long backoffMs, Long retryAfterMs, long remainingMs) {
+        if (retryAfterMs != null) {
+            long hintMs = retryAfterMs.longValue();
+            long pause;
+            if (hintMs <= 0L) {
+                long cap = Math.min(25L, Math.max(1L, remainingMs / 2L));
+                pause = 1L + ThreadLocalRandom.current().nextLong(cap);
+            } else {
+                long maxJitter = Math.min(50L, Math.max(1L, hintMs / 4L));
+                long jitter = ThreadLocalRandom.current().nextLong(maxJitter + 1L);
+                pause = hintMs > Long.MAX_VALUE - jitter ? Long.MAX_VALUE : hintMs + jitter;
+                if (hintMs < remainingMs && pause >= remainingMs) {
+                    pause = hintMs;
+                }
+            }
+            if (backoffMs > MIN_BUSY_BACKOFF_MILLIS) {
+                long floorMs = backoffMs / 2L;
+                if (pause < floorMs) {
+                    pause = floorMs;
+                }
+            }
+            return pause;
+        }
+        // Clients that start together are refused together, the jitter spreads out their next attempts.
+        return backoffMs / 2L + ThreadLocalRandom.current().nextLong(backoffMs);
+    }
+
+    private static long computeWatchRetryAfterPauseMillis(long retryAfterMs) {
+        if (retryAfterMs <= 0L) {
+            return 1L + ThreadLocalRandom.current().nextLong(25L);
+        }
+        long clamped = Math.min(retryAfterMs, MAX_WATCH_RETRY_AFTER_MILLIS);
+        long maxJitter = Math.min(50L, Math.max(1L, clamped / 4L));
+        return Math.min(MAX_WATCH_RETRY_AFTER_MILLIS, clamped + ThreadLocalRandom.current().nextLong(maxJitter + 1L));
+    }
+
+    private static int countToAsk(EndpointAttemptState[] states) {
         int count = 0;
-        for (LookupResult failure : failures) {
-            if (isToAsk(failure)) {
+        for (int i = 0; i < states.length; i++) {
+            if (states[i].shouldAsk()) {
                 count++;
             }
         }
         return count;
+    }
+
+    private static int extractCloseCode(byte[] payload) {
+        if (payload == null || payload.length < 2) {
+            return -1;
+        }
+        return ((payload[0] & 0xFF) << 8) | (payload[1] & 0xFF);
     }
 
     private static String defaultUpgradeRefusalCode(int status) {
@@ -423,14 +517,59 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         return parseIpLiteralBytes(stripIpBrackets(host)) != null;
     }
 
-    /**
-     * Whether to ask a coordinator whose last answer was {@code failure}, {@code null} when it was not asked yet.
-     * Only a busy coordinator may answer differently a moment later.
-     */
-    private static boolean isToAsk(LookupResult failure) {
-        return failure == null
-                || "capacity_exhausted".equals(failure.reason())
-                || "rate_limited".equals(failure.reason());
+    private static boolean isBusyReason(String reason) {
+        return "capacity_exhausted".equals(reason) || "rate_limited".equals(reason);
+    }
+
+    private static boolean isSingleLbRetryableIo(IOException e) {
+        if (e instanceof javax.net.ssl.SSLException) {
+            return false;
+        }
+        if (e instanceof ConnectFailedException) {
+            ConnectFailedException cfe = (ConnectFailedException) e;
+            if (cfe.step != ConnectStep.UPGRADE) {
+                return false;
+            }
+            Throwable cause = cfe.getCause();
+            if (cause instanceof javax.net.ssl.SSLException) {
+                return false;
+            }
+            return cause instanceof EOFException || cause instanceof SocketException;
+        }
+        return e instanceof EOFException || e instanceof SocketException;
+    }
+
+    private static boolean isSingleLbRetryableUpgrade(int status, String errorCode) {
+        if (status == 429 || isBusyReason(errorCode)) {
+            return true;
+        }
+        if (status == 503) {
+            return errorCode == null || "authority_unavailable".equals(errorCode);
+        }
+        return false;
+    }
+
+    private static boolean isWatchRetryableErrorCode(String code) {
+        return isBusyReason(code) || "authority_unavailable".equals(code);
+    }
+
+    private static Long minRetryAfterMillis(EndpointAttemptState[] states) {
+        Long min = null;
+        for (int i = 0; i < states.length; i++) {
+            EndpointAttemptState st = states[i];
+            if (!st.shouldAsk()) {
+                continue;
+            }
+            if (st.retryAfterMs == null) {
+                // At least one retryable peer gave no explicit retry_after_ms: fall back to
+                // normal exponential backoff so another peer's large hint cannot starve or abort it.
+                return null;
+            }
+            if (min == null || st.retryAfterMs.longValue() < min.longValue()) {
+                min = st.retryAfterMs;
+            }
+        }
+        return min;
     }
 
     private static boolean isValidSniHostName(String host) {
@@ -647,25 +786,29 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     }
 
     /**
-     * Keeps the answer of a busy coordinator that had no time to give another one: it says more than the timeout.
+     * Keeps the answer of a busy or unavailable coordinator that had no time to give another one: it says more than the timeout.
      */
-    private static void recordTimeout(LookupResult[] failures, int i, LookupResult timeout) {
-        if (failures[i] == null) {
-            failures[i] = timeout;
+    private static void recordTimeout(EndpointAttemptState state, LookupResult timeout) {
+        if (state.failure == null) {
+            state.failure = timeout;
+            state.retryable = false;
+            state.retryAfterMs = null;
+        } else {
+            state.retryAfterMs = null;
         }
     }
 
     /**
      * How much of the time left in a lookup coordinator {@code i} may stay silent, so that enough is left for the others.
      */
-    private static long shareNanos(LookupResult[] failures, int i, long remainingNanos) {
-        int toAsk = countToAsk(failures);
-        if (failures[i] != null) {
-            // A busy coordinator answered a moment ago and is hardly silent now.
+    private static long shareNanos(EndpointAttemptState[] states, int i, long remainingNanos) {
+        int toAsk = countToAsk(states);
+        if (states[i].failure != null) {
+            // A coordinator that already answered is hardly silent now.
             return toAsk > 1 ? remainingNanos - remainingNanos / 5L : remainingNanos;
         }
-        // The last one that was not asked yet leaves half to the busy ones, which are asked again after it.
-        int unasked = failures.length - i;
+        // The last one that was not asked yet leaves half to the retryable ones, which are asked again after it.
+        int unasked = states.length - i;
         return remainingNanos / Math.max(unasked, Math.min(toAsk, 2));
     }
 
@@ -679,17 +822,19 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     /**
      * Asks the coordinators that gave no final answer yet once, in the listed order.
      *
-     * @param failures one entry per coordinator, updated with the answers that name no primary
+     * @param states one entry per coordinator, updated with the answers that name no primary
      * @return the outcome of the lookup, or {@code null} when no coordinator decided it
      */
     private LookupResult askCoordinators(
-            LookupResult[] failures,
+            EndpointAttemptState[] states,
             long deadlineNanos,
             LookupAbortHandle abortHandle
     ) {
         List<CoordinatorDiscoveryConfig.CoordinatorEndpoint> endpoints = config.endpoints();
+        final boolean singleEndpoint = endpoints.size() == 1;
         for (int i = 0, n = endpoints.size(); i < n; i++) {
-            if (!isToAsk(failures[i])) {
+            EndpointAttemptState state = states[i];
+            if (!state.shouldAsk()) {
                 continue;
             }
             if (closed.get() || Thread.currentThread().isInterrupted()) {
@@ -700,15 +845,16 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             }
             CoordinatorDiscoveryConfig.CoordinatorEndpoint endpoint = endpoints.get(i);
             if (remainingMillis(deadlineNanos) <= 0L) {
-                recordTimeout(failures, i, lookupFailed(endpoint, "request_timeout", "was not tried, the lookup ran out of time first", null));
+                recordTimeout(state, lookupFailed(endpoint, "request_timeout", "was not tried, the lookup ran out of time first", null));
                 continue;
             }
             final int asked = i;
-            LongSupplier shareDeadline = () -> shareDeadlineNanos(failures, asked, deadlineNanos);
+            LongSupplier shareDeadline = () -> shareDeadlineNanos(states, asked, deadlineNanos);
 
             DiscoveryWsConnection conn = null;
             try {
-                conn = connectAndUpgrade(endpoint, shareDeadline, null, null, activeLookupSockets);
+                int dialStartOffset = state.attempts++;
+                conn = connectAndUpgrade(endpoint, shareDeadline, null, null, activeLookupSockets, dialStartOffset);
                 long replyDeadlineNanos = shareDeadline.getAsLong();
                 String requestId = UUID.randomUUID().toString().toLowerCase(Locale.ROOT);
                 String requestJson = encodeLookupRequest(requestId);
@@ -723,7 +869,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     }
                     long readLeftMs = remainingMillis(replyDeadlineNanos);
                     if (readLeftMs <= 0L) {
-                        recordTimeout(failures, i, lookupFailed(endpoint, "request_timeout", "did not answer the lookup in time", null));
+                        recordTimeout(state, lookupFailed(endpoint, "request_timeout", "did not answer the lookup in time", null));
                         break;
                     }
                     WsFrame frame;
@@ -740,17 +886,34 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                         continue;
                     }
                     if (frame.kind == WsFrame.Kind.CLOSE) {
-                        failures[i] = lookupFailed(
-                                endpoint, "authority_unavailable", "closed the connection before answering" + closeCodeSuffix(frame.bytes), null);
+                        int closeCode = extractCloseCode(frame.bytes);
+                        conn.sendCloseQuietly(closeCode >= 0 ? closeCode : 1000);
+                        state.recordFailure(
+                                lookupFailed(
+                                        endpoint,
+                                        "authority_unavailable",
+                                        "closed the connection before answering" + closeCodeSuffix(frame.bytes),
+                                        null
+                                ),
+                                singleEndpoint && closeCode == CLOSE_GOING_AWAY,
+                                null
+                        );
                         break;
                     }
-                    LookupResult result = decodeLookupResponse(frame.bytes, requestId, conn.upgradeAuthorityHeader);
+                    DecodedLookupFrame decoded = decodeLookupResponse(frame.bytes, requestId, conn.upgradeAuthorityHeader);
+                    LookupResult result = decoded.result;
                     if (result.outcome() == LookupResult.Outcome.UNAVAILABLE) {
-                        failures[i] = LookupResult.unavailable(
-                                result.reason(),
-                                result.isQuorumUnavailable(),
-                                describe(endpoint, "replied " + result.reason()),
-                                null
+                        boolean retry = isBusyReason(result.reason())
+                                || (singleEndpoint && "authority_unavailable".equals(result.reason()));
+                        state.recordFailure(
+                                LookupResult.unavailable(
+                                        result.reason(),
+                                        result.isQuorumUnavailable(),
+                                        describe(endpoint, "replied " + result.reason()),
+                                        null
+                                ),
+                                retry,
+                                retry ? decoded.retryAfterMs : null
                         );
                         break;
                     }
@@ -773,20 +936,33 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                             e
                     );
                 }
-                failures[i] = LookupResult.unavailable(
-                        e.errorCode != null ? e.errorCode : e.status == 429 ? "capacity_exhausted" : "authority_unavailable",
-                        "authority_unavailable".equals(e.errorCode),
-                        describe(endpoint, "answered: " + e.getMessage()),
-                        e
+                String reason = e.errorCode != null
+                        ? e.errorCode
+                        : e.status == 429 ? "capacity_exhausted" : "authority_unavailable";
+                boolean retry = isBusyReason(reason)
+                        || (singleEndpoint && isSingleLbRetryableUpgrade(e.status, e.errorCode));
+                state.recordFailure(
+                        LookupResult.unavailable(
+                                reason,
+                                "authority_unavailable".equals(e.errorCode),
+                                describe(endpoint, "answered: " + e.getMessage()),
+                                e
+                        ),
+                        retry,
+                        retry ? e.retryAfterMs : null
                 );
             } catch (ManagedProtocolException e) {
                 if (e.getKind() == ManagedProtocolException.Kind.REDIRECT_REFUSED) {
                     return LookupResult.refused("not_authorized", e.getMessage(), describe(endpoint, "redirected: " + e.getMessage()), e);
                 }
                 LOG.warn("managed discovery protocol violation from {}: {}", endpoint, e.getMessage());
-                failures[i] = lookupFailed(endpoint, "authority_unavailable", "broke the discovery protocol: " + e.getMessage(), e);
+                state.recordFailure(
+                        lookupFailed(endpoint, "authority_unavailable", "broke the discovery protocol: " + e.getMessage(), e),
+                        false,
+                        null
+                );
             } catch (SocketTimeoutException e) {
-                recordTimeout(failures, i, lookupFailed(endpoint, "request_timeout", "timed out: " + e.getMessage(), e));
+                recordTimeout(state, lookupFailed(endpoint, "request_timeout", "timed out: " + e.getMessage(), e));
             } catch (IOException e) {
                 if (closed.get()) {
                     return LookupResult.unavailable("client_closed");
@@ -795,13 +971,16 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     return LookupResult.unavailable("request_cancelled");
                 }
                 LOG.debug("managed discovery transport error from {}: {}", endpoint, e.getMessage());
-                failures[i] = lookupFailed(
-                        endpoint,
-                        "authority_unavailable",
-                        e instanceof ConnectFailedException
-                                ? e.getMessage()
-                                : "dropped the connection before answering: " + e.getMessage(),
-                        e
+                state.recordIoFailure(
+                        lookupFailed(
+                                endpoint,
+                                "authority_unavailable",
+                                e instanceof ConnectFailedException
+                                        ? e.getMessage()
+                                        : "dropped the connection before answering: " + e.getMessage(),
+                                e
+                        ),
+                        singleEndpoint && isSingleLbRetryableIo(e)
                 );
                 if (abortHandle.isAborted()) {
                     return null;
@@ -817,19 +996,23 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         return null;
     }
 
+    private static List<LookupResult> collectAllFailures(EndpointAttemptState[] states) {
+        List<LookupResult> out = new ArrayList<LookupResult>(states.length);
+        for (int i = 0; i < states.length; i++) {
+            if (states[i].failure != null) {
+                out.add(states[i].failure);
+            }
+        }
+        return out;
+    }
+
     /**
      * The outcome of a lookup that no coordinator answered, one failure per coordinator. A healthy follower replies
      * {@code authority_unavailable} just like a coordinator without a quorum, so such replies decide the outcome only
      * when all coordinators gave one.
      */
-    private static List<LookupResult> collectNonNullFailures(LookupResult[] failures) {
-        List<LookupResult> out = new ArrayList<LookupResult>(failures.length);
-        for (int i = 0; i < failures.length; i++) {
-            if (failures[i] != null) {
-                out.add(failures[i]);
-            }
-        }
-        return out;
+    private static List<LookupResult> collectNonNullFailures(EndpointAttemptState[] states) {
+        return collectAllFailures(states);
     }
 
     private LookupResult combineFailures(List<LookupResult> failures) {
@@ -872,7 +1055,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             LongSupplier stepDeadline,
             AtomicReference<Socket> inFlightSocketRef,
             AtomicBoolean watchRunning,
-            Set<Socket> trackedSockets
+            Set<Socket> trackedSockets,
+            int dialStartOffset
     ) throws IOException {
         long deadlineNanos = stepDeadline.getAsLong();
         // Take the material once: the certificate and the identity header of one connection must match.
@@ -881,20 +1065,13 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         if (remainingMs <= 0L) {
             throw new SocketTimeoutException("discovery connect timed out before dial");
         }
-        final Socket tcpSocket = new Socket();
-        Socket openSocket = tcpSocket;
+        Socket tcpSocket = null;
+        Socket openSocket = null;
         ConnectStep step = ConnectStep.DIAL;
         final Thread currentThread = Thread.currentThread();
         final boolean isLookup = watchRunning == null;
         try {
-            if (inFlightSocketRef != null) {
-                inFlightSocketRef.set(tcpSocket);
-            }
-            if (trackedSockets != null) {
-                trackedSockets.add(tcpSocket);
-            }
             if (isLookup) {
-                activeLookupSocketsByThread.put(currentThread, tcpSocket);
                 LookupAbortHandle abortHandle = activeLookupAbortsByThread.get(currentThread);
                 if (abortHandle != null && abortHandle.isAborted()) {
                     throw new IOException("CoordinatorDiscoveryClient lookup aborted");
@@ -905,9 +1082,21 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     || (isLookup && currentThread.isInterrupted())) {
                 throw new IOException("CoordinatorDiscoveryClient operation cancelled or closed");
             }
-            tcpSocket.setTcpNoDelay(true);
             String host = stripIpBrackets(endpoint.host());
-            tcpSocket.connect(new InetSocketAddress(host, endpoint.port()), (int) Math.min(remainingMs, Integer.MAX_VALUE));
+            InetAddress[] resolvedAddrs = resolveUniqueAddresses(host);
+            tcpSocket = dialResolvedAddresses(
+                    resolvedAddrs,
+                    host,
+                    endpoint.port(),
+                    deadlineNanos,
+                    inFlightSocketRef,
+                    watchRunning,
+                    trackedSockets,
+                    currentThread,
+                    isLookup,
+                    dialStartOffset
+            );
+            openSocket = tcpSocket;
             step = ConnectStep.TLS;
             // Some TLS providers can check the certificate for an IP address only when the socket is created with it.
             SSLSocket socket = (SSLSocket) tls.sslContext.getSocketFactory().createSocket(tcpSocket, host, endpoint.port(), true);
@@ -968,21 +1157,29 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 );
             }
             if (parsed.status != 101) {
-                String errorCode = readOptionalErrorCode(in, parsed.contentLength, config.maxFrameBytes(), socket, deadlineNanos, isLookup, closed);
-                throw new UpgradeRefusedException(parsed.status, errorCode);
+                ErrorReply errReply = readOptionalErrorReply(in, parsed.contentLength, config.maxFrameBytes(), socket, deadlineNanos, isLookup, closed);
+                String errorCode = errReply != null ? errReply.code : null;
+                Long retryAfterMs = (errReply != null && errReply.retryAfterMs != null)
+                        ? errReply.retryAfterMs
+                        : parsed.retryAfterHeaderMs;
+                throw new UpgradeRefusedException(parsed.status, errorCode, retryAfterMs);
             }
             return new DiscoveryWsConnection(tcpSocket, socket, in, out, rng, config.maxFrameBytes(), parsed.authorityHeader);
         } catch (Throwable e) {
-            if (trackedSockets != null) {
-                trackedSockets.remove(tcpSocket);
+            if (tcpSocket != null) {
+                if (trackedSockets != null) {
+                    trackedSockets.remove(tcpSocket);
+                }
+                if (isLookup) {
+                    activeLookupSocketsByThread.remove(currentThread, tcpSocket);
+                }
             }
-            if (isLookup) {
-                activeLookupSocketsByThread.remove(currentThread, tcpSocket);
-            }
-            try {
-                openSocket.close();
-            } catch (IOException ignored) {
-                // ignore
+            if (openSocket != null) {
+                try {
+                    openSocket.close();
+                } catch (IOException ignored) {
+                    // ignore
+                }
             }
             if (e instanceof SocketTimeoutException || e instanceof UpgradeRefusedException) {
                 throw (IOException) e;
@@ -999,18 +1196,203 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             }
             throw (Error) e;
         } finally {
-            if (inFlightSocketRef != null) {
+            if (inFlightSocketRef != null && tcpSocket != null) {
                 inFlightSocketRef.compareAndSet(tcpSocket, null);
             }
         }
     }
 
-    private LookupResult decodeLookupResponse(byte[] bytes, String expectedRequestId, String upgradeAuthorityHeader) {
+    private Socket dialResolvedAddresses(
+            InetAddress[] resolvedAddrs,
+            String host,
+            int port,
+            long deadlineNanos,
+            AtomicReference<Socket> inFlightSocketRef,
+            AtomicBoolean watchRunning,
+            Set<Socket> trackedSockets,
+            Thread currentThread,
+            boolean isLookup,
+            int dialStartOffset
+    ) throws IOException {
+        IOException nonTimeoutError = null;
+        SocketTimeoutException timeoutError = null;
+        int nonTimeoutSuppressed = 0;
+        int timeoutSuppressed = 0;
+        final int startIdx = resolvedAddrs.length > 1
+                ? Math.floorMod(dialStartOffset, resolvedAddrs.length)
+                : 0;
+        for (int stepIdx = 0; stepIdx < resolvedAddrs.length; stepIdx++) {
+            int addrIdx = (startIdx + stepIdx) % resolvedAddrs.length;
+            if (isLookup) {
+                LookupAbortHandle abortHandle = activeLookupAbortsByThread.get(currentThread);
+                if (abortHandle != null && abortHandle.isAborted()) {
+                    throw new IOException("CoordinatorDiscoveryClient lookup aborted");
+                }
+            }
+            if (closed.get()
+                    || (watchRunning != null && !watchRunning.get())
+                    || (isLookup && currentThread.isInterrupted())) {
+                throw new IOException("CoordinatorDiscoveryClient operation cancelled or closed");
+            }
+            long addrRemainingMs = remainingMillis(deadlineNanos);
+            if (addrRemainingMs <= 0L) {
+                if (timeoutError != null) {
+                    if (nonTimeoutError != null && timeoutSuppressed < MAX_SUPPRESSED_DIAL_ERRORS) {
+                        timeoutError.addSuppressed(nonTimeoutError);
+                    }
+                    throw timeoutError;
+                }
+                SocketTimeoutException exhausted = new SocketTimeoutException("discovery connect timed out before dial");
+                if (nonTimeoutError != null) {
+                    exhausted.addSuppressed(nonTimeoutError);
+                }
+                throw exhausted;
+            }
+            int remainingIps = resolvedAddrs.length - stepIdx;
+            long perIpTimeoutMs = remainingIps > 1
+                    ? Math.min(Math.max(1L, addrRemainingMs / remainingIps), MAX_PER_IP_CONNECT_TIMEOUT_MILLIS)
+                    : addrRemainingMs;
+            Socket candidate = new Socket();
+            try {
+                if (inFlightSocketRef != null) {
+                    inFlightSocketRef.set(candidate);
+                }
+                if (trackedSockets != null) {
+                    trackedSockets.add(candidate);
+                }
+                if (isLookup) {
+                    activeLookupSocketsByThread.put(currentThread, candidate);
+                    LookupAbortHandle abortHandle = activeLookupAbortsByThread.get(currentThread);
+                    if (abortHandle != null && abortHandle.isAborted()) {
+                        throw new IOException("CoordinatorDiscoveryClient lookup aborted");
+                    }
+                }
+                if (closed.get()
+                        || (watchRunning != null && !watchRunning.get())
+                        || (isLookup && currentThread.isInterrupted())) {
+                    throw new IOException("CoordinatorDiscoveryClient operation cancelled or closed");
+                }
+                candidate.setTcpNoDelay(true);
+                candidate.connect(
+                        new InetSocketAddress(resolvedAddrs[addrIdx], port),
+                        (int) Math.min(perIpTimeoutMs, Integer.MAX_VALUE)
+                );
+                return candidate;
+            } catch (IOException dialErr) {
+                unregisterCandidateSocket(candidate, inFlightSocketRef, trackedSockets, currentThread, isLookup);
+                try {
+                    candidate.close();
+                } catch (IOException ignored) {
+                    // ignore
+                }
+                if (closed.get()
+                        || (watchRunning != null && !watchRunning.get())
+                        || (isLookup && currentThread.isInterrupted())) {
+                    throw dialErr;
+                }
+                if (isLookup) {
+                    LookupAbortHandle abortHandle = activeLookupAbortsByThread.get(currentThread);
+                    if (abortHandle != null && abortHandle.isAborted()) {
+                        throw dialErr;
+                    }
+                }
+                if (dialErr instanceof SocketTimeoutException) {
+                    if (timeoutError == null) {
+                        timeoutError = (SocketTimeoutException) dialErr;
+                    } else if (timeoutSuppressed < MAX_SUPPRESSED_DIAL_ERRORS) {
+                        timeoutError.addSuppressed(dialErr);
+                        timeoutSuppressed++;
+                    }
+                } else {
+                    if (nonTimeoutError == null) {
+                        nonTimeoutError = dialErr;
+                    } else if (nonTimeoutSuppressed < MAX_SUPPRESSED_DIAL_ERRORS) {
+                        nonTimeoutError.addSuppressed(dialErr);
+                        nonTimeoutSuppressed++;
+                    }
+                }
+            } catch (Throwable t) {
+                unregisterCandidateSocket(candidate, inFlightSocketRef, trackedSockets, currentThread, isLookup);
+                try {
+                    candidate.close();
+                } catch (IOException ignored) {
+                    // ignore
+                }
+                throw t;
+            }
+        }
+        if (remainingMillis(deadlineNanos) <= 0L && timeoutError != null) {
+            if (nonTimeoutError != null && timeoutSuppressed < MAX_SUPPRESSED_DIAL_ERRORS) {
+                timeoutError.addSuppressed(nonTimeoutError);
+            }
+            throw timeoutError;
+        }
+        if (nonTimeoutError != null) {
+            if (timeoutError != null && nonTimeoutSuppressed < MAX_SUPPRESSED_DIAL_ERRORS) {
+                nonTimeoutError.addSuppressed(timeoutError);
+            }
+            throw nonTimeoutError;
+        }
+        throw timeoutError != null ? timeoutError : new UnknownHostException(host);
+    }
+
+    private void unregisterCandidateSocket(
+            Socket candidate,
+            AtomicReference<Socket> inFlightSocketRef,
+            Set<Socket> trackedSockets,
+            Thread currentThread,
+            boolean isLookup
+    ) {
+        if (trackedSockets != null) {
+            trackedSockets.remove(candidate);
+        }
+        if (isLookup) {
+            activeLookupSocketsByThread.remove(currentThread, candidate);
+        }
+        if (inFlightSocketRef != null) {
+            inFlightSocketRef.compareAndSet(candidate, null);
+        }
+    }
+
+    private InetAddress[] resolveUniqueAddresses(String host) throws UnknownHostException {
+        InetAddress[] raw;
+        try {
+            raw = hostResolver.resolveAll(host);
+        } catch (UnknownHostException e) {
+            String msg = e.getMessage();
+            if (msg != null && msg.startsWith(host + ':')) {
+                throw new UnknownHostException(host);
+            }
+            throw e;
+        }
+        if (raw == null || raw.length == 0) {
+            throw new UnknownHostException(host);
+        }
+        if (raw.length == 1) {
+            if (raw[0] == null) {
+                throw new UnknownHostException(host);
+            }
+            return raw;
+        }
+        LinkedHashSet<InetAddress> unique = new LinkedHashSet<InetAddress>(Math.min(raw.length, MAX_RESOLVED_IPS));
+        for (int i = 0; i < raw.length && unique.size() < MAX_RESOLVED_IPS; i++) {
+            InetAddress addr = raw[i];
+            if (addr != null) {
+                unique.add(addr);
+            }
+        }
+        if (unique.isEmpty()) {
+            throw new UnknownHostException(host);
+        }
+        return unique.toArray(new InetAddress[unique.size()]);
+    }
+
+    private DecodedLookupFrame decodeLookupResponse(byte[] bytes, String expectedRequestId, String upgradeAuthorityHeader) {
         Map<String, Object> obj = StrictMc1Json.parseObject(bytes, config.maxFrameBytes());
         return decodeLookupResponse(obj, expectedRequestId, upgradeAuthorityHeader);
     }
 
-    private LookupResult decodeLookupResponse(
+    private DecodedLookupFrame decodeLookupResponse(
             Map<String, Object> obj,
             String expectedRequestId,
             String upgradeAuthorityHeader
@@ -1021,9 +1403,9 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             if ("authority_unavailable".equals(err.code)
                     || "capacity_exhausted".equals(err.code)
                     || "rate_limited".equals(err.code)) {
-                return LookupResult.unavailable(err.code);
+                return new DecodedLookupFrame(LookupResult.unavailable(err.code), err.retryAfterMs);
             }
-            return LookupResult.refused(err.code, err.code);
+            return new DecodedLookupFrame(LookupResult.refused(err.code, err.code), err.retryAfterMs);
         }
         StrictMc1Json.requireExactKeys(
                 obj,
@@ -1065,7 +1447,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 );
             }
             validateAndPinCoherence(cursor, snapshot);
-            return LookupResult.ok(snapshot, cursor);
+            return new DecodedLookupFrame(LookupResult.ok(snapshot, cursor), null);
         }
         if ("unavailable".equals(outcome)) {
             if (cursorVal != null || projectionVal != null) {
@@ -1074,7 +1456,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                         "unavailable lookup reply MUST carry null cursor and null projection"
                 );
             }
-            return LookupResult.unavailable(reason);
+            return new DecodedLookupFrame(LookupResult.unavailable(reason), null);
         }
         if ("refused".equals(outcome)) {
             if (cursorVal != null || projectionVal != null) {
@@ -1083,7 +1465,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                         "refused lookup reply MUST carry null cursor and null projection"
                 );
             }
-            return LookupResult.refused(mapReasonToErrorCode(reason), reason);
+            return new DecodedLookupFrame(LookupResult.refused(mapReasonToErrorCode(reason), reason), null);
         }
         throw new ManagedProtocolException(
                 ManagedProtocolException.Kind.INVALID_JSON,
@@ -1191,9 +1573,9 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
      * coordinator gets the time that it needs this way. A silent one costs a single share, and up to three when it goes
      * silent after a sign of life. Pings and parts of an answer are none, or they could use up the whole lookup.
      */
-    private long shareDeadlineNanos(LookupResult[] failures, int i, long lookupDeadlineNanos) {
+    private long shareDeadlineNanos(EndpointAttemptState[] states, int i, long lookupDeadlineNanos) {
         long now = nanoClock.getAsLong();
-        return now + shareNanos(failures, i, lookupDeadlineNanos - now);
+        return now + shareNanos(states, i, lookupDeadlineNanos - now);
     }
 
     private String tlsFilesNote() {
@@ -1329,7 +1711,25 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         }
         Map<String, Object> errBody = StrictMc1Json.requireObject(obj, "error", "WireErrorReply");
         StrictMc1Json.requireExactKeys(errBody, "ErrorBody", "code", "operation_id", "retry_after_ms");
-        return new ErrorReply(requireCode(errBody, "code", "ErrorBody"));
+        Object retryRaw = errBody.get("retry_after_ms");
+        Long retryAfterMs = null;
+        if (retryRaw != null) {
+            if (!(retryRaw instanceof Long)) {
+                throw new ManagedProtocolException(
+                        ManagedProtocolException.Kind.INVALID_JSON,
+                        "ErrorBody.retry_after_ms must be an unsigned integer or null"
+                );
+            }
+            long val = ((Long) retryRaw).longValue();
+            if (val < 0L || val > 0xFFFFFFFFL) {
+                throw new ManagedProtocolException(
+                        ManagedProtocolException.Kind.INVALID_JSON,
+                        "ErrorBody.retry_after_ms out of u32 range"
+                );
+            }
+            retryAfterMs = Long.valueOf(val);
+        }
+        return new ErrorReply(requireCode(errBody, "code", "ErrorBody"), retryAfterMs);
     }
 
     private static String mapReasonToErrorCode(String reason) {
@@ -1393,6 +1793,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         String acceptVal = null;
         int contentLength = -1;
         String authorityVal = null;
+        Long retryAfterHeaderMs = null;
 
         for (int i = 1; i < lines.length; i++) {
             String line = lines[i];
@@ -1478,6 +1879,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     );
                 }
                 contentLength = parsedLen;
+            } else if ("retry-after".equalsIgnoreCase(name) && status != 101 && retryAfterHeaderMs == null) {
+                retryAfterHeaderMs = parseRetryAfterSecondsHeader(value);
             }
         }
 
@@ -1489,7 +1892,28 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 );
             }
         }
-        return new ParsedUpgradeHeaders(status, contentLength, authorityVal);
+        return new ParsedUpgradeHeaders(status, contentLength, authorityVal, retryAfterHeaderMs);
+    }
+
+    private static Long parseRetryAfterSecondsHeader(String value) {
+        if (value == null || value.isEmpty() || value.length() > 10) {
+            return null;
+        }
+        for (int i = 0, n = value.length(); i < n; i++) {
+            char c = value.charAt(i);
+            if (c < '0' || c > '9') {
+                return null;
+            }
+        }
+        try {
+            long seconds = Long.parseLong(value);
+            if (seconds < 0L || seconds > 3_600L) {
+                return seconds > 3_600L ? Long.valueOf(3_600_000L) : null;
+            }
+            return Long.valueOf(seconds * 1_000L);
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 
     private byte[] readHttpHeaderBytes(
@@ -1556,7 +1980,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         }
     }
 
-    private String readOptionalErrorCode(
+    private ErrorReply readOptionalErrorReply(
             InputStream in,
             int contentLength,
             int maxBytes,
@@ -1609,7 +2033,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             Map<String, Object> obj = StrictMc1Json.parseObject(body, maxBytes);
             validateMc1Format(obj);
             if (obj.containsKey("error")) {
-                return decodeErrorReply(obj, null).code;
+                return decodeErrorReply(obj, null);
             }
         } catch (Exception ignored) {
             // Best-effort structured error extraction.
@@ -1952,6 +2376,18 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             out.flush();
         }
 
+        private void sendCloseQuietly(int closeCode) {
+            try {
+                byte[] payload = new byte[]{
+                        (byte) ((closeCode >> 8) & 0xFF),
+                        (byte) (closeCode & 0xFF)
+                };
+                sendFrame(OPCODE_CLOSE, payload);
+            } catch (IOException ignored) {
+                // Best-effort RFC 6455 close acknowledgment.
+            }
+        }
+
         private void sendPong(byte[] payload) throws IOException {
             sendFrame(OPCODE_PONG, payload);
         }
@@ -1961,11 +2397,53 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         }
     }
 
+    private static final class DecodedLookupFrame {
+        private final LookupResult result;
+        private final Long retryAfterMs;
+
+        private DecodedLookupFrame(LookupResult result, Long retryAfterMs) {
+            this.result = result;
+            this.retryAfterMs = retryAfterMs;
+        }
+    }
+
+    private static final class EndpointAttemptState {
+        private int attempts;
+        private int consecutiveIoFailures;
+        private LookupResult failure;
+        private Long retryAfterMs;
+        private boolean retryable;
+
+        private void recordFailure(LookupResult failure, boolean retryable, Long retryAfterMs) {
+            this.failure = failure;
+            this.retryable = retryable;
+            this.retryAfterMs = retryAfterMs;
+            this.consecutiveIoFailures = 0;
+        }
+
+        private void recordIoFailure(LookupResult failure, boolean canRetryIo) {
+            this.failure = failure;
+            this.retryAfterMs = null;
+            if (canRetryIo && consecutiveIoFailures < MAX_SINGLE_LB_IO_RETRIES) {
+                consecutiveIoFailures++;
+                this.retryable = true;
+            } else {
+                this.retryable = false;
+            }
+        }
+
+        private boolean shouldAsk() {
+            return failure == null || retryable;
+        }
+    }
+
     private static final class ErrorReply {
         private final String code;
+        private final Long retryAfterMs;
 
-        private ErrorReply(String code) {
+        private ErrorReply(String code, Long retryAfterMs) {
             this.code = code;
+            this.retryAfterMs = retryAfterMs;
         }
     }
 
@@ -2031,7 +2509,9 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
 
         @Override
         public boolean isViewStale() {
-            return stateMachine.isViewStale();
+            return stateMachine.isViewStale()
+                    || stateMachine.isSilenceExceeded(System.nanoTime())
+                    || stateMachine.isViewStale();
         }
 
         private void start() {
@@ -2053,16 +2533,26 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             long attachTimeoutMs = attachDelayMillis > 0L ? CONNECT_WATCH_ATTACH_TIMEOUT_MILLIS : WATCH_ATTACH_TIMEOUT_MILLIS;
             ManagedCursor resumeCursor = afterCursor;
             int epIdx = 0;
+            int endpointRound = 0;
             long backoffMs = 50L;
+            int consecutiveGracefulCloses = 0;
             List<CoordinatorDiscoveryConfig.CoordinatorEndpoint> endpoints = config.endpoints();
+            final boolean singleEndpoint = endpoints.size() == 1;
 
             while (running.get() && !closed.get()) {
-                CoordinatorDiscoveryConfig.CoordinatorEndpoint endpoint = endpoints.get(epIdx % endpoints.size());
+                CoordinatorDiscoveryConfig.CoordinatorEndpoint endpoint = endpoints.get(epIdx);
+                int dialStartOffset = endpointRound;
                 epIdx++;
+                if (epIdx >= endpoints.size()) {
+                    epIdx = 0;
+                    endpointRound++;
+                }
                 DiscoveryWsConnection conn = null;
+                boolean gracefulClose = false;
+                Long retryAfterHint = null;
                 try {
                     long attachDeadline = nanoClock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(attachTimeoutMs);
-                    conn = connectAndUpgrade(endpoint, () -> attachDeadline, connectingSocket, running, null);
+                    conn = connectAndUpgrade(endpoint, () -> attachDeadline, connectingSocket, running, null, dialStartOffset);
                     activeConn = conn;
                     if (!running.get() || closed.get()) {
                         break;
@@ -2086,25 +2576,47 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                         if (remainingMs <= 0L) {
                             throw new SocketTimeoutException("timed out waiting for watch attach frame");
                         }
+                        long attachSliceCap = (stateMachine.currentCursor() != null && !stateMachine.isViewStale())
+                                ? Math.min(1_000L, Math.max(25L, config.staleThresholdMillis() / 4L))
+                                : 1_000L;
                         WsFrame frame;
                         try {
-                            frame = conn.readFrame((int) Math.min(1_000L, remainingMs));
+                            frame = conn.readFrame((int) Math.min(attachSliceCap, remainingMs));
                         } catch (SocketTimeoutException timeout) {
+                            checkStaleness();
                             continue;
                         }
                         if (frame.kind == WsFrame.Kind.PING) {
                             conn.sendPong(frame.bytes);
+                            checkStaleness();
                             continue;
                         }
                         if (frame.kind == WsFrame.Kind.PONG) {
+                            checkStaleness();
                             continue;
                         }
                         if (frame.kind == WsFrame.Kind.CLOSE) {
+                            int closeCode = extractCloseCode(frame.bytes);
+                            conn.sendCloseQuietly(closeCode >= 0 ? closeCode : 1000);
+                            if (closeCode == CLOSE_GOING_AWAY) {
+                                stateMachine.onGracefulReconnect();
+                                gracefulClose = true;
+                            } else if (stateMachine.currentCursor() != null) {
+                                notifyResnapshotOnce("stream_closed");
+                            }
                             resumeCursor = null;
                             break;
                         }
-                        attached = handleAttachFrame(frame.bytes, reqId, effectiveResumeCursor, conn.upgradeAuthorityHeader);
+                        WatchAttachOutcome attachOutcome = handleAttachFrame(
+                                frame.bytes,
+                                reqId,
+                                effectiveResumeCursor,
+                                conn.upgradeAuthorityHeader,
+                                singleEndpoint
+                        );
+                        attached = attachOutcome.attached;
                         if (!attached) {
+                            retryAfterHint = attachOutcome.retryAfterMs;
                             // Resnapshot required or unavailable/refused: discard resumeCursor and reconnect.
                             resumeCursor = null;
                             break;
@@ -2112,42 +2624,92 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                         resumeCursor = stateMachine.currentCursor();
                     }
                     if (attached) {
-                        backoffMs = 50L;
+                        if (consecutiveGracefulCloses == 0) {
+                            backoffMs = 50L;
+                        }
                         resnapshotNotified = false;
+                        long attachedSinceNanos = nanoClock.getAsLong();
 
                         // Stream events with bounded read timeout so staleness is observed promptly.
                         int pollSliceMs = (int) Math.min(500L, Math.max(25L, config.staleThresholdMillis() / 4L));
-                        while (running.get() && !closed.get()) {
-                            try {
-                                WsFrame frame = conn.readFrame(pollSliceMs);
-                                if (frame.kind == WsFrame.Kind.PING) {
-                                    // Transport Ping/Pong NEVER refreshes discovery staleness.
-                                    conn.sendPong(frame.bytes);
+                        try {
+                            while (running.get() && !closed.get()) {
+                                if (consecutiveGracefulCloses > 0
+                                        && nanoClock.getAsLong() - attachedSinceNanos >= GRACEFUL_RECONNECT_DWELL_NANOS) {
+                                    consecutiveGracefulCloses = 0;
+                                    backoffMs = 50L;
+                                }
+                                try {
+                                    WsFrame frame = conn.readFrame(pollSliceMs);
+                                    if (frame.kind == WsFrame.Kind.PING) {
+                                        // Transport Ping/Pong NEVER refreshes discovery staleness.
+                                        conn.sendPong(frame.bytes);
+                                        checkStaleness();
+                                        continue;
+                                    }
+                                    if (frame.kind == WsFrame.Kind.PONG) {
+                                        checkStaleness();
+                                        continue;
+                                    }
+                                    if (frame.kind == WsFrame.Kind.CLOSE) {
+                                        int closeCode = extractCloseCode(frame.bytes);
+                                        conn.sendCloseQuietly(closeCode >= 0 ? closeCode : 1000);
+                                        if (closeCode == CLOSE_GOING_AWAY) {
+                                            if (nanoClock.getAsLong() - attachedSinceNanos >= GRACEFUL_RECONNECT_DWELL_NANOS) {
+                                                consecutiveGracefulCloses = 0;
+                                                backoffMs = 50L;
+                                            }
+                                            stateMachine.onGracefulReconnect();
+                                            gracefulClose = true;
+                                        } else {
+                                            notifyResnapshotOnce("stream_closed");
+                                        }
+                                        resumeCursor = null;
+                                        break;
+                                    }
+                                    WatchStreamOutcome streamOutcome = handleStreamFrame(
+                                            frame.bytes,
+                                            conn.upgradeAuthorityHeader,
+                                            singleEndpoint
+                                    );
+                                    if (!streamOutcome.keepStreaming) {
+                                        retryAfterHint = streamOutcome.retryAfterMs;
+                                        resumeCursor = null;
+                                        break;
+                                    }
+                                    if (streamOutcome.deliveredNewEvent) {
+                                        consecutiveGracefulCloses = 0;
+                                        backoffMs = 50L;
+                                    }
+                                    resumeCursor = stateMachine.currentCursor();
+                                } catch (SocketTimeoutException timeout) {
                                     checkStaleness();
-                                    continue;
                                 }
-                                if (frame.kind == WsFrame.Kind.PONG) {
-                                    checkStaleness();
-                                    continue;
-                                }
-                                if (frame.kind == WsFrame.Kind.CLOSE) {
-                                    notifyResnapshotOnce("stream_closed");
-                                    resumeCursor = null;
-                                    break;
-                                }
-                                if (!handleStreamFrame(frame.bytes, conn.upgradeAuthorityHeader)) {
-                                    resumeCursor = null;
-                                    break;
-                                }
-                                resumeCursor = stateMachine.currentCursor();
-                            } catch (SocketTimeoutException timeout) {
-                                checkStaleness();
+                            }
+                        } finally {
+                            if (consecutiveGracefulCloses > 0
+                                    && nanoClock.getAsLong() - attachedSinceNanos >= GRACEFUL_RECONNECT_DWELL_NANOS) {
+                                consecutiveGracefulCloses = 0;
+                                backoffMs = 50L;
                             }
                         }
+                    }
+                } catch (UpgradeRefusedException e) {
+                    if (running.get() && !closed.get()) {
+                        LOG.debug("managed discovery watch refused by {}: {}", endpoint, e.getMessage());
+                        checkStaleness();
+                        if (stateMachine.currentCursor() != null) {
+                            notifyResnapshotOnce("watch_disconnected");
+                        }
+                        if (singleEndpoint && isSingleLbRetryableUpgrade(e.status, e.errorCode)) {
+                            retryAfterHint = e.retryAfterMs;
+                        }
+                        resumeCursor = null;
                     }
                 } catch (Exception e) {
                     if (running.get() && !closed.get()) {
                         LOG.debug("managed discovery watch disconnected from {}: {}", endpoint, e.getMessage());
+                        checkStaleness();
                         if (stateMachine.currentCursor() != null) {
                             notifyResnapshotOnce(
                                     e instanceof ManagedProtocolException ? "protocol_error" : "watch_disconnected"
@@ -2162,13 +2724,34 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     }
                 }
                 if (running.get() && !closed.get()) {
+                    checkStaleness();
+                    long sleepMs;
+                    if (gracefulClose) {
+                        consecutiveGracefulCloses++;
+                        if (consecutiveGracefulCloses == 1) {
+                            // First graceful 1001 Going Away: reconnect promptly with tiny jitter to
+                            // spread simultaneous voter-drain reconnects across the LB.
+                            sleepMs = 1L + ThreadLocalRandom.current().nextLong(20L);
+                        } else {
+                            sleepMs = backoffMs;
+                            backoffMs = Math.min(backoffMs * 2L, 2_000L);
+                        }
+                    } else if (retryAfterHint != null) {
+                        sleepMs = Math.max(backoffMs, computeWatchRetryAfterPauseMillis(retryAfterHint.longValue()));
+                        backoffMs = Math.min(backoffMs * 2L, 2_000L);
+                    } else {
+                        sleepMs = backoffMs;
+                        backoffMs = Math.min(backoffMs * 2L, 2_000L);
+                    }
                     try {
-                        Thread.sleep(backoffMs);
+                        Thread.sleep(sleepMs);
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                         break;
                     }
-                    backoffMs = Math.min(backoffMs * 2L, 2_000L);
+                    if (running.get() && !closed.get()) {
+                        checkStaleness();
+                    }
                 }
             }
         }
@@ -2180,27 +2763,31 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             }
         }
 
-        private boolean handleAttachFrame(
+        private WatchAttachOutcome handleAttachFrame(
                 byte[] bytes,
                 String expectedRequestId,
                 ManagedCursor attachResumeCursor,
-                String upgradeAuthorityHeader
+                String upgradeAuthorityHeader,
+                boolean singleEndpoint
         ) {
             Map<String, Object> obj = StrictMc1Json.parseObject(bytes, config.maxFrameBytes());
             if (!obj.containsKey("format") && "resnapshot_required".equals(obj.get("kind"))) {
                 StrictMc1Json.requireExactKeys(obj, "WatchFrame.ResnapshotRequired", "kind", "reason");
                 String reason = requireCode(obj, "reason", "WatchFrame.ResnapshotRequired");
                 notifyResnapshotOnce(reason);
-                return false;
+                return WatchAttachOutcome.failed(null);
             }
             validateMc1Format(obj);
             if (obj.containsKey("error")) {
                 ErrorReply err = decodeErrorReply(obj, expectedRequestId);
                 notifyResnapshotOnce(err.code);
-                return false;
+                return WatchAttachOutcome.failed(
+                        singleEndpoint && isWatchRetryableErrorCode(err.code) ? err.retryAfterMs : null
+                );
             }
             if (obj.containsKey("outcome")) {
-                LookupResult reply = decodeLookupResponse(obj, expectedRequestId, upgradeAuthorityHeader);
+                DecodedLookupFrame decoded = decodeLookupResponse(obj, expectedRequestId, upgradeAuthorityHeader);
+                LookupResult reply = decoded.result;
                 if (reply.outcome() == LookupResult.Outcome.OK) {
                     throw new ManagedProtocolException(
                             ManagedProtocolException.Kind.INVALID_JSON,
@@ -2208,7 +2795,9 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     );
                 }
                 notifyResnapshotOnce(reply.reason());
-                return false;
+                return WatchAttachOutcome.failed(
+                        singleEndpoint && isWatchRetryableErrorCode(reply.reason()) ? decoded.retryAfterMs : null
+                );
             }
             StrictMc1Json.requireExactKeys(
                     obj,
@@ -2263,23 +2852,25 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             if (shouldDeliver) {
                 listener.onProjection(cursor, snapshot);
             }
-            return true;
+            return WatchAttachOutcome.ATTACHED;
         }
 
-        private boolean handleStreamFrame(byte[] bytes, String upgradeAuthorityHeader) {
+        private WatchStreamOutcome handleStreamFrame(byte[] bytes, String upgradeAuthorityHeader, boolean singleEndpoint) {
             Map<String, Object> obj = StrictMc1Json.parseObject(bytes, config.maxFrameBytes());
             if (obj.containsKey("error")) {
                 validateMc1Format(obj);
                 ErrorReply err = decodeErrorReply(obj, null);
                 notifyResnapshotOnce(err.code);
-                return false;
+                return WatchStreamOutcome.stop(
+                        singleEndpoint && isWatchRetryableErrorCode(err.code) ? err.retryAfterMs : null
+                );
             }
             String kind = StrictMc1Json.requireString(obj, "kind", "WatchFrame");
             if ("resnapshot_required".equals(kind)) {
                 StrictMc1Json.requireExactKeys(obj, "WatchFrame.ResnapshotRequired", "kind", "reason");
                 String reason = requireCode(obj, "reason", "WatchFrame.ResnapshotRequired");
                 notifyResnapshotOnce(reason);
-                return false;
+                return WatchStreamOutcome.stop(null);
             }
             if ("event".equals(kind)) {
                 StrictMc1Json.requireExactKeys(
@@ -2318,13 +2909,13 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 }
                 if (action == CoordinatorWatchStateMachine.EventAction.DELIVERED) {
                     listener.onProjection(cursor, snapshot);
-                    return true;
+                    return WatchStreamOutcome.DELIVERED;
                 }
                 if (action == CoordinatorWatchStateMachine.EventAction.IGNORED_DUPLICATE) {
-                    return true;
+                    return WatchStreamOutcome.IGNORED_DUPLICATE;
                 }
                 notifyResnapshotOnce("stream_continuity_broken");
-                return false;
+                return WatchStreamOutcome.stop(null);
             }
             throw new ManagedProtocolException(
                     ManagedProtocolException.Kind.INVALID_JSON,
@@ -2333,6 +2924,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         }
 
         private void notifyResnapshotOnce(String reason) {
+            checkStaleness();
             stateMachine.onResnapshotRequired();
             if (!resnapshotNotified) {
                 resnapshotNotified = true;
@@ -2350,8 +2942,18 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         }
 
         synchronized void awaitPause(long millis) throws InterruptedException {
-            if (!aborted && millis > 0L) {
-                wait(millis);
+            if (aborted || millis <= 0L) {
+                return;
+            }
+            long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
+            long remainingMs = millis;
+            while (!aborted && remainingMs > 0L) {
+                wait(remainingMs);
+                long remNanos = deadlineNanos - System.nanoTime();
+                if (remNanos <= 0L) {
+                    break;
+                }
+                remainingMs = (remNanos + 999_999L) / 1_000_000L;
             }
         }
 
@@ -2377,23 +2979,60 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     private static final class ParsedUpgradeHeaders {
         private final String authorityHeader;
         private final int contentLength;
+        private final Long retryAfterHeaderMs;
         private final int status;
 
-        private ParsedUpgradeHeaders(int status, int contentLength, String authorityHeader) {
+        private ParsedUpgradeHeaders(int status, int contentLength, String authorityHeader, Long retryAfterHeaderMs) {
             this.status = status;
             this.contentLength = contentLength;
             this.authorityHeader = authorityHeader;
+            this.retryAfterHeaderMs = retryAfterHeaderMs;
         }
     }
 
     private static final class UpgradeRefusedException extends IOException {
         private final String errorCode;
+        private final Long retryAfterMs;
         private final int status;
 
-        private UpgradeRefusedException(int status, String errorCode) {
+        private UpgradeRefusedException(int status, String errorCode, Long retryAfterMs) {
             super("HTTP upgrade refused with status " + status + (errorCode != null ? " (" + errorCode + ')' : ""));
             this.status = status;
             this.errorCode = errorCode;
+            this.retryAfterMs = retryAfterMs;
+        }
+    }
+
+    private static final class WatchAttachOutcome {
+        private static final WatchAttachOutcome ATTACHED = new WatchAttachOutcome(true, null);
+        private final boolean attached;
+        private final Long retryAfterMs;
+
+        private WatchAttachOutcome(boolean attached, Long retryAfterMs) {
+            this.attached = attached;
+            this.retryAfterMs = retryAfterMs;
+        }
+
+        private static WatchAttachOutcome failed(Long retryAfterMs) {
+            return new WatchAttachOutcome(false, retryAfterMs);
+        }
+    }
+
+    private static final class WatchStreamOutcome {
+        private static final WatchStreamOutcome DELIVERED = new WatchStreamOutcome(true, true, null);
+        private static final WatchStreamOutcome IGNORED_DUPLICATE = new WatchStreamOutcome(true, false, null);
+        private final boolean deliveredNewEvent;
+        private final boolean keepStreaming;
+        private final Long retryAfterMs;
+
+        private WatchStreamOutcome(boolean keepStreaming, boolean deliveredNewEvent, Long retryAfterMs) {
+            this.keepStreaming = keepStreaming;
+            this.deliveredNewEvent = deliveredNewEvent;
+            this.retryAfterMs = retryAfterMs;
+        }
+
+        private static WatchStreamOutcome stop(Long retryAfterMs) {
+            return new WatchStreamOutcome(false, false, retryAfterMs);
         }
     }
 

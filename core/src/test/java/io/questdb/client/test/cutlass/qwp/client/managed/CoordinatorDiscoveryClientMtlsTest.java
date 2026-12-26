@@ -287,9 +287,13 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 httpStatus(429),
                 httpError(429, "capacity_exhausted"),
                 httpError(429, "rate_limited"),
+                httpStatus(503),
+                httpError(503, "authority_unavailable"),
                 httpError(503, "capacity_exhausted"),
+                unavailableReply("authority_unavailable"),
                 unavailableReply("capacity_exhausted"),
                 unavailableReply("rate_limited"),
+                wireErrorReplyJson("$ID", "authority_unavailable"),
                 wireErrorReplyJson("$ID", "capacity_exhausted"),
                 wireErrorReplyJson("$ID", "rate_limited"),
         };
@@ -314,10 +318,11 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 {httpStatus(403), refused, "not_authorized",
                         "managed discovery refused (not_authorized): coordinator {} answered: HTTP upgrade refused with status 403",
                         "UpgradeRefusedException"},
-                {httpStatus(503), failed, "authority_unavailable",
-                        FAILED + "coordinator {} answered: HTTP upgrade refused with status 503" + NO_FALLBACK, "UpgradeRefusedException"},
-                {unavailableReply("authority_unavailable"), QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
-                        "authority_unavailable", NO_PRIMARY + "coordinator {} replied authority_unavailable" + NO_FALLBACK},
+                {httpError(503, "persistence_uncertain"), failed, "persistence_uncertain",
+                        FAILED + "coordinator {} answered: HTTP upgrade refused with status 503 (persistence_uncertain)" + NO_FALLBACK,
+                        "UpgradeRefusedException"},
+                {httpStatus(500), failed, "authority_unavailable",
+                        FAILED + "coordinator {} answered: HTTP upgrade refused with status 500" + NO_FALLBACK, "UpgradeRefusedException"},
                 {unavailableReply("request_timeout"), failed, "request_timeout",
                         FAILED + "coordinator {} replied request_timeout" + NO_FALLBACK},
         };
@@ -1143,8 +1148,8 @@ public class CoordinatorDiscoveryClientMtlsTest {
             sockets.add(tcp);
             return clientMtlsContext.getSocketFactory().createSocket(tcp, host, port, false);
         });
-        try (MockDiscoveryServer replying = replying(serverMtlsContext, unavailableReply("authority_unavailable"));
-             MockDiscoveryServer refusing = answering(serverMtlsContext, httpStatus(503));
+        try (MockDiscoveryServer replying = replying(serverMtlsContext, unavailableReply("shutdown"));
+             MockDiscoveryServer refusing = answering(serverMtlsContext, httpStatus(500));
              CoordinatorDiscoveryClient replied = new CoordinatorDiscoveryClient(configOf(context, replying.address()));
              CoordinatorDiscoveryClient refused = new CoordinatorDiscoveryClient(configOf(context, refusing.address()))) {
             Assert.assertTrue(replied.lookupFresh(60_000L).isUnavailable());
@@ -1519,8 +1524,10 @@ public class CoordinatorDiscoveryClientMtlsTest {
         for (Object[] row : httpFailures) {
             int status = (Integer) row[0];
             String answer = row[1] == null ? httpStatus(status) : httpError(status, (String) row[1]);
+            boolean isRetryable = status == 429
+                    || (status == 503 && (row[1] == null || "authority_unavailable".equals(row[1])));
             ManualClock budget = new ManualClock();
-            assertLookupFails(status == 429 ? stayingBusy(serverMtlsContext, budget, answer) : answering(serverMtlsContext, answer), budget,
+            assertLookupFails(isRetryable ? stayingBusy(serverMtlsContext, budget, answer) : answering(serverMtlsContext, answer), budget,
                     (QwpManagedDiscoveryUnavailableException.Reason) row[2], (String) row[3], row[4] + NO_FALLBACK, "UpgradeRefusedException");
         }
 
@@ -1568,7 +1575,9 @@ public class CoordinatorDiscoveryClientMtlsTest {
                         "managed discovery refused (authority_mismatch): coordinator {} replied authority_mismatch"},
         };
         for (Object[] row : replies) {
-            boolean isBusy = "capacity_exhausted".equals(row[2]) || "rate_limited".equals(row[2]);
+            boolean isBusy = "capacity_exhausted".equals(row[2])
+                    || "rate_limited".equals(row[2])
+                    || "authority_unavailable".equals(row[2]);
             ManualClock budget = new ManualClock();
             assertLookupFails(isBusy ? stayingBusy(serverMtlsContext, budget, (String) row[0]) : replying(serverMtlsContext, (String) row[0]), budget,
                     (QwpManagedDiscoveryUnavailableException.Reason) row[1], (String) row[2], (String) row[3]);
@@ -1577,10 +1586,20 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 {new byte[]{0x03, (byte) 0xE9}, " (close code 1001)"}, {new byte[]{0x03, (byte) 0xF0}, " (close code 1008)"}, {new byte[0], ""},
         };
         for (Object[] row : closeFrames) {
+            final ManualClock budget = new ManualClock();
+            final AtomicInteger closeAsks = new AtomicInteger();
             assertLookupFails(new MockDiscoveryServer(serverMtlsContext, true, session -> {
+                if (closeAsks.incrementAndGet() >= 2) {
+                    budget.advance(1, TimeUnit.HOURS);
+                }
                 session.readClientTextFrame();
                 session.sendFrame(0x8, (byte[]) row[0]);
-            }), failed, "authority_unavailable", FAILED + "coordinator {} closed the connection before answering" + row[1] + NO_FALLBACK);
+            }), budget, failed, "authority_unavailable", FAILED + "coordinator {} closed the connection before answering" + row[1] + NO_FALLBACK);
+            if (!" (close code 1001)".equals(row[1])) {
+                Assert.assertEquals("non-1001 close must not retry: " + row[1], 1, closeAsks.get());
+            } else {
+                Assert.assertEquals("1001 close must retry on single endpoint", 2, closeAsks.get());
+            }
         }
 
         // Silence instead of the TLS handshake, of the upgrade response and of the reply. The first ends with the
@@ -2989,7 +3008,9 @@ public class CoordinatorDiscoveryClientMtlsTest {
         // A code is shown up to 45 characters. A missing one still means that the coordinator cannot name the primary.
         assertLookupFails(replying(serverMtlsContext, unavailableReply(longest)), failed, longest,
                 FAILED + "coordinator {} replied " + longest + NO_FALLBACK);
-        assertLookupFails(replying(serverMtlsContext, unavailableReply("")), QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
+        ManualClock budget = new ManualClock();
+        assertLookupFails(stayingBusy(serverMtlsContext, budget, unavailableReply("")), budget,
+                QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
                 "authority_unavailable", NO_PRIMARY + "coordinator {} replied authority_unavailable" + NO_FALLBACK);
     }
 
@@ -3127,7 +3148,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
              MockDiscoveryServer untrusted = answering(TestC5DiscoveryServer.buildServerSslContext(untrustedLeaf, pki.ca), "");
              MockDiscoveryServer otherName = answering(TestC5DiscoveryServer.buildServerSslContext(otherNameLeaf, pki.ca), "");
              MockDiscoveryServer noSan = answering(TestC5DiscoveryServer.buildServerSslContext(noSanLeaf, pki.ca), "");
-             MockDiscoveryServer follower = replying(server, unavailableReply("authority_unavailable"));
+             MockDiscoveryServer follower = stayingBusy(server, clock, unavailableReply("authority_unavailable"));
              MockDiscoveryServer busy = stayingBusy(server, clock, httpStatus(429));
              MockDiscoveryServer closing = new MockDiscoveryServer(server, true, session -> {
                  session.readClientTextFrame();

@@ -24,6 +24,7 @@
 
 package io.questdb.client.test.cutlass.qwp.client.managed;
 
+import io.questdb.client.QuestDB;
 import io.questdb.client.Sender;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
@@ -59,6 +60,104 @@ public class DiscoveryConnectConfigTest {
     private static final String[] PATH_OPTIONS = {"discovery_tls_roots", "discovery_tls_cert", "discovery_tls_key", "tls_roots"};
     private static final String STALE_AFTER_REFUSED = "invalid discovery_stale_after_ms value (expected 1..=3600000, only digits, no zero in front)";
     private static final String[] VALUES = {"c1:9093", "prod", AUTH_UUID, "/ca", "/c", "/k"};
+
+    @Test
+    public void testSingleLoadBalancerGrammarOneWayTlsAndOptionalMtls() {
+        // Canonical Wave-M single-LB one-way TLS 1.3 (JVM trust roots, no client cert/key).
+        String oneWay = "wss::discovery=coord.prod.internal:9093;";
+        DiscoveryConnectConfig oneWayCfg = DiscoveryConnectConfig.parse(oneWay);
+        Assert.assertEquals(1, oneWayCfg.discoveryAddrs().size());
+        Assert.assertEquals("coord.prod.internal", oneWayCfg.discoveryAddrs().get(0).host());
+        Assert.assertEquals(9093, oneWayCfg.discoveryAddrs().get(0).port());
+        Assert.assertEquals("coord.prod.internal:9093", oneWayCfg.discoveryAddrs().get(0).toString());
+        Assert.assertFalse(oneWayCfg.usesMtls());
+        Assert.assertNull(oneWayCfg.discoveryCluster());
+        Assert.assertNull(oneWayCfg.discoveryAuthority());
+        Assert.assertNull(oneWayCfg.effectiveDiscoveryTlsRoots());
+        Assert.assertNull(oneWayCfg.effectiveQwpTlsRoots());
+        Assert.assertEquals("any", oneWayCfg.target());
+        Assert.assertNull(oneWayCfg.zone());
+        Assert.assertEquals("prefer", oneWayCfg.zonePolicy());
+        Assert.assertEquals(DiscoveryConnectConfig.DEFAULT_STALE_AFTER_MS, oneWayCfg.effectiveStaleAfterMs());
+
+        // Single-LB one-way TLS with explicit CA roots, cluster/authority pins, target, zone, zone_policy=strict.
+        for (String target : new String[]{"any", "primary", "replica"}) {
+            for (String policy : new String[]{"prefer", "strict"}) {
+                String singleLb = "wss::discovery=coord.prod.internal:9093;"
+                        + "discovery_cluster=prod;discovery_authority=" + AUTH_UUID + ";"
+                        + "discovery_tls_roots=/etc/qdb/coord-ca.pem;tls_roots=/etc/qdb/qdb-ca.pem;"
+                        + "discovery_stale_after_ms=15000;target=" + target + ";zone=us-east-1a;zone_policy=" + policy + ";";
+                DiscoveryConnectConfig cfg = DiscoveryConnectConfig.parse(singleLb);
+                Assert.assertEquals(1, cfg.discoveryAddrs().size());
+                Assert.assertFalse(cfg.usesMtls());
+                Assert.assertEquals("prod", cfg.discoveryCluster());
+                Assert.assertEquals(AUTH_UUID, cfg.discoveryAuthority());
+                Assert.assertEquals("/etc/qdb/coord-ca.pem", cfg.effectiveDiscoveryTlsRoots());
+                Assert.assertEquals("/etc/qdb/qdb-ca.pem", cfg.effectiveQwpTlsRoots());
+                Assert.assertEquals(15_000L, cfg.effectiveStaleAfterMs());
+                Assert.assertEquals(target, cfg.target());
+                Assert.assertEquals("us-east-1a", cfg.zone());
+                Assert.assertEquals(policy, cfg.zonePolicy());
+            }
+        }
+
+        // Single-LB optional mTLS mode with explicit discovery_tls_cert + discovery_tls_key (+ optional discovery_identity).
+        String mtls = "wss::discovery=coord.prod.internal:9093;"
+                + "discovery_tls_roots=/etc/qdb/coord-ca.pem;"
+                + "discovery_tls_cert=/etc/qdb/client.pem;"
+                + "discovery_tls_key=/etc/qdb/client.key;"
+                + "discovery_identity=spiffe://prod/writer-1;"
+                + "target=primary;zone=us-east-1a;zone_policy=prefer;";
+        DiscoveryConnectConfig mtlsCfg = DiscoveryConnectConfig.parse(mtls);
+        Assert.assertEquals(1, mtlsCfg.discoveryAddrs().size());
+        Assert.assertTrue(mtlsCfg.usesMtls());
+        Assert.assertEquals("/etc/qdb/client.pem", mtlsCfg.discoveryTlsCert());
+        Assert.assertEquals("/etc/qdb/client.key", mtlsCfg.discoveryTlsKey());
+        Assert.assertEquals("spiffe://prod/writer-1", mtlsCfg.discoveryIdentity());
+        Assert.assertEquals("primary", mtlsCfg.target());
+
+        // Single-LB fail-closed rejections across DiscoveryConnectConfig, Sender, QwpQueryClient, and QuestDB.builder.
+        Object[][] rejected = {
+                {"ws::discovery=coord.prod.internal:9093;", ErrorKind.UNSUPPORTED_SCHEME},
+                {"wss::discovery=coord.prod.internal:9093;tls_verify=unsafe_off;", ErrorKind.INSECURE_TLS_FORBIDDEN},
+                {"wss::discovery=coord.prod.internal:9093;addr=qdb.prod.internal:9000;", ErrorKind.CONFLICTING_KEYS},
+                {"wss::discovery=coord.prod.internal:9093;discovery_tls_cert=/etc/qdb/client.pem;", ErrorKind.UNPAIRED_MTLS_KEY},
+                {"wss::discovery=coord.prod.internal:9093;discovery_tls_key=/etc/qdb/client.key;", ErrorKind.UNPAIRED_MTLS_KEY},
+                {"wss::discovery=coord.prod.internal:9093;discovery_identity=spiffe://prod/writer-1;", ErrorKind.IDENTITY_WITHOUT_MTLS_CERT},
+                {"wss::discovery=coord.prod.internal:9093;zone_policy=strict;", ErrorKind.STRICT_ZONE_POLICY_WITHOUT_ZONE},
+                {"wss::discovery=coord.prod.internal:9093,COORD.PROD.INTERNAL:9093;", ErrorKind.DUPLICATE_ADDR},
+        };
+        for (int i = 0; i < rejected.length; i++) {
+            String raw = (String) rejected[i][0];
+            ErrorKind kind = (ErrorKind) rejected[i][1];
+            assertFails(raw, kind);
+            assertSenderFails(raw, kind);
+            assertQueryFails(raw, kind);
+            assertQuestDbFails(raw, kind);
+        }
+
+        // Unknown key on single-LB connect string rejected fail-closed by all entrypoints.
+        String unknownKey = "wss::discovery=coord.prod.internal:9093;unknown_param=1;";
+        assertFails(unknownKey, ErrorKind.UNKNOWN_KEY);
+        try {
+            Sender.builder(unknownKey);
+            Assert.fail("expected Sender.builder to reject unknown_param");
+        } catch (LineSenderException expected) {
+            Assert.assertTrue(expected.getMessage().contains("unknown_param"));
+        }
+        try {
+            QwpQueryClient.fromConfig(unknownKey);
+            Assert.fail("expected QwpQueryClient.fromConfig to reject unknown_param");
+        } catch (RuntimeException expected) {
+            Assert.assertTrue(expected.getMessage().contains("unknown_param"));
+        }
+        try {
+            QuestDB.builder().fromConfig(unknownKey).build().close();
+            Assert.fail("expected QuestDB.builder to reject unknown_param");
+        } catch (Exception expected) {
+            Assert.assertTrue(expected.getMessage().contains("unknown_param"));
+        }
+    }
 
     @Test
     public void testValidMinimalOneWayTlsAndFullMtlsConnectStrings() {
@@ -584,6 +683,20 @@ public class DiscoveryConnectConfigTest {
         assertFailsWithoutSecret(raw, () -> DiscoveryConnectConfig.parse(raw), name, ErrorKind.UNKNOWN_KEY, null,
                 "unknown key at position " + raw.indexOf(name)
                         + ": its name of " + name.length() + " characters is not shown, it may be a secret");
+    }
+
+    private static ManagedDiscoveryConfigException assertQuestDbFails(String raw, ErrorKind expectedKind) {
+        try {
+            QuestDB.builder().fromConfig(raw).build().close();
+            Assert.fail("expected QuestDB.builder().fromConfig to fail with " + expectedKind + " for: " + raw);
+            return null;
+        } catch (ManagedDiscoveryConfigException e) {
+            Assert.assertEquals(raw, expectedKind, e.getErrorKind());
+            return e;
+        } catch (Exception e) {
+            Assert.fail("expected ManagedDiscoveryConfigException(" + expectedKind + ") for [" + raw + "], got " + e);
+            return null;
+        }
     }
 
     private static ManagedDiscoveryConfigException assertQueryFails(String raw, ErrorKind expectedKind) {

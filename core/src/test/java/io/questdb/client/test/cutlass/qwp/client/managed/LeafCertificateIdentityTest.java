@@ -286,10 +286,11 @@ public class LeafCertificateIdentityTest {
                         + ";" + selectors[i];
                 try (ManagedDiscoveryClient client = ManagedDiscoveryClient.fromConfig(connectStr)) {
                     Assert.assertEquals(selectors[i], san, client.resolvedIdentity());
-                    ManagedDiscoveryClient.LookupResult res = client.lookupFresh(5_000L);
+                    int before = coordinator.lookupCount();
+                    ManagedDiscoveryClient.LookupResult res = client.lookupFresh(500L);
                     // The server has no state yet, so an accepted client gets its "no quorum" reply, not a refusal.
                     Assert.assertTrue(selectors[i] + " got " + res, res.isQuorumUnavailable());
-                    Assert.assertEquals(i + 1, coordinator.lookupCount());
+                    Assert.assertTrue(selectors[i], coordinator.lookupCount() > before);
                 }
             }
         }

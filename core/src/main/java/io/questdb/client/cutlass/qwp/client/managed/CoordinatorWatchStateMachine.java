@@ -61,6 +61,7 @@ public final class CoordinatorWatchStateMachine {
     private String observedCluster;
     private String observedStorageNamespace;
     private boolean resnapshotRequired;
+    private volatile long staleDeadlineNanos;
     private volatile boolean viewStale;
 
     public CoordinatorWatchStateMachine(ManagedScope scope, String expectedDatabaseId, long staleThresholdMillis) {
@@ -131,6 +132,15 @@ public final class CoordinatorWatchStateMachine {
 
     public boolean isResnapshotRequired() {
         return resnapshotRequired;
+    }
+
+    /**
+     * Thread-safe check of whether silence has exceeded {@code staleThresholdMillis} at
+     * {@code nowNanos} even before the watch thread next polls {@link #checkSilence(long)}.
+     */
+    public boolean isSilenceExceeded(long nowNanos) {
+        long deadline = staleDeadlineNanos;
+        return deadline != 0L && nowNanos - deadline >= 0L;
     }
 
     public boolean isViewStale() {
@@ -239,13 +249,23 @@ public final class CoordinatorWatchStateMachine {
         currentCursor = cursor;
         currentSnapshot = snapshot;
         lastCommittedSnapshot = snapshot;
-        viewStale = false;
         lastActivityNanos = nowNanos;
+        updateStaleDeadline(nowNanos);
+        viewStale = false;
         return EventAction.DELIVERED;
     }
 
     public void onResnapshotRequired() {
         discardViewForResnapshot();
+    }
+
+    /**
+     * Resets stream continuity for a graceful server drain ({@code 1001 Going Away}) while
+     * preserving the monotonic high-water cursor, current/last committed snapshot,
+     * {@code resnapshotRequired}, {@code viewStale}, and pinned scope identities.
+     */
+    public void onGracefulReconnect() {
+        this.currentStreamId = null;
     }
 
     public void onSnapshot(
@@ -273,8 +293,9 @@ public final class CoordinatorWatchStateMachine {
         this.lastCommittedSnapshot = snapshot;
         this.currentStreamId = null;
         this.resnapshotRequired = false;
-        this.viewStale = false;
         this.lastActivityNanos = nowNanos;
+        updateStaleDeadline(nowNanos);
+        this.viewStale = false;
     }
 
     public void prepareResume(ManagedCursor afterCursor, long nowNanos) {
@@ -295,8 +316,9 @@ public final class CoordinatorWatchStateMachine {
         this.currentSnapshot = null;
         this.currentStreamId = null;
         this.resnapshotRequired = false;
-        this.viewStale = false;
         this.lastActivityNanos = nowNanos;
+        updateStaleDeadline(nowNanos);
+        this.viewStale = false;
     }
 
     public long silenceMillis(long nowNanos) {
@@ -351,6 +373,12 @@ public final class CoordinatorWatchStateMachine {
         this.currentStreamId = null;
         this.resnapshotRequired = true;
         this.viewStale = true;
+        this.staleDeadlineNanos = 0L;
+    }
+
+    private void updateStaleDeadline(long nowNanos) {
+        long deadline = nowNanos + staleThresholdNanos;
+        this.staleDeadlineNanos = deadline == 0L ? 1L : deadline;
     }
 
     private void validateCoherenceReadOnly(ManagedCursor cursor, DiscoverySnapshot snapshot) {
