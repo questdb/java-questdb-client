@@ -610,14 +610,7 @@ public class CoordinatorDiscoveryClientTest {
                 Assert.assertTrue("expected post-registration dial abort message, got: " + resRef.get().failure(),
                         resRef.get().failure().contains("lookup aborted"));
             }
-            Field activeSocketsField = CoordinatorDiscoveryClient.class.getDeclaredField("activeLookupSockets");
-            activeSocketsField.setAccessible(true);
-            Field activeByThreadField = CoordinatorDiscoveryClient.class.getDeclaredField("activeLookupSocketsByThread");
-            activeByThreadField.setAccessible(true);
-            Assert.assertEquals("activeLookupSockets must not retain aborted sockets",
-                    0, ((Set<?>) activeSocketsField.get(client)).size());
-            Assert.assertEquals("activeLookupSocketsByThread must not retain aborted threads",
-                    0, ((Map<?, ?>) activeByThreadField.get(client)).size());
+            assertActiveLookupTrackingEmpty(client);
         } finally {
             client.close();
         }
@@ -697,6 +690,12 @@ public class CoordinatorDiscoveryClientTest {
                 closedCfg, System::nanoTime, fixedResolver(LB_HOST, "127.0.0.1"), countingConnector)) {
             ManagedDiscoveryClient.LookupResult dialFail = client.lookupFresh(5_000L);
             Assert.assertTrue(dialFail.isUnavailable());
+            Assert.assertEquals("authority_unavailable", dialFail.reason());
+            Assert.assertNotNull(dialFail.failureCause());
+            Assert.assertTrue(
+                    "ConnectStep.DIAL failure cause must wrap ConnectException, got " + dialFail.failureCause(),
+                    dialFail.failureCause().getCause() instanceof ConnectException
+            );
             Assert.assertEquals(
                     "ConnectStep.DIAL ConnectException must NOT retry on single LB",
                     Collections.singletonList(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), closedPort)),
@@ -993,10 +992,7 @@ public class CoordinatorDiscoveryClientTest {
 
         // 4. Cap at MAX_RESOLVED_IPS (64) and flat suppressed error chain capped at MAX_SUPPRESSED_DIAL_ERRORS (16):
         //    use a SocketConnector throwing ConnectException immediately so 70 unique IPs test deterministically on any OS.
-        final int closedPort;
-        try (ServerSocket ss = new ServerSocket(0, 1, ipv4Loopback)) {
-            closedPort = ss.getLocalPort();
-        }
+        final int closedPort = 8443;
         final InetAddress[] seventyUnique = new InetAddress[70];
         for (int i = 0; i < seventyUnique.length; i++) {
             seventyUnique[i] = InetAddress.getByAddress(LB_HOST, new byte[]{10, (byte) 254, 0, (byte) (i + 1)});
@@ -1148,6 +1144,7 @@ public class CoordinatorDiscoveryClientTest {
             Assert.assertNotNull(createdSocket.get());
             Assert.assertTrue("candidate socket must be closed on connector runtime failure",
                     createdSocket.get().isClosed());
+            assertActiveLookupTrackingEmpty(client);
         }
     }
 
@@ -2133,6 +2130,21 @@ public class CoordinatorDiscoveryClientTest {
                 return res;
             }
         }
+    }
+
+    private static void assertActiveLookupTrackingEmpty(CoordinatorDiscoveryClient client) throws Exception {
+        Field activeSocketsField = CoordinatorDiscoveryClient.class.getDeclaredField("activeLookupSockets");
+        activeSocketsField.setAccessible(true);
+        Field activeByThreadField = CoordinatorDiscoveryClient.class.getDeclaredField("activeLookupSocketsByThread");
+        activeByThreadField.setAccessible(true);
+        Field activeAbortsField = CoordinatorDiscoveryClient.class.getDeclaredField("activeLookupAbortsByThread");
+        activeAbortsField.setAccessible(true);
+        Assert.assertEquals("activeLookupSockets must not retain sockets",
+                0, ((Set<?>) activeSocketsField.get(client)).size());
+        Assert.assertEquals("activeLookupSocketsByThread must not retain threads",
+                0, ((Map<?, ?>) activeByThreadField.get(client)).size());
+        Assert.assertEquals("activeLookupAbortsByThread must not retain abort handles",
+                0, ((Map<?, ?>) activeAbortsField.get(client)).size());
     }
 
     private static ManagedCursor cursor(String authId, long index) {
