@@ -42,6 +42,7 @@ import org.junit.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Paths;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -70,22 +71,7 @@ public class CursorWebSocketSendLoopIdleWaitTest {
     @After
     public void tearDown() {
         if (tmpDir == null) return;
-        long find = Files.findFirst(tmpDir);
-        if (find > 0) {
-            try {
-                int rc = 1;
-                while (rc > 0) {
-                    String name = Files.utf8ToString(Files.findName(find));
-                    if (name != null && !".".equals(name) && !"..".equals(name)) {
-                        Files.remove(tmpDir + "/" + name);
-                    }
-                    rc = Files.findNext(find);
-                }
-            } finally {
-                Files.findClose(find);
-            }
-        }
-        Files.remove(tmpDir);
+        cleanDir(tmpDir);
     }
 
     @Test
@@ -375,6 +361,211 @@ public class CursorWebSocketSendLoopIdleWaitTest {
         });
     }
 
+    @Test
+    public void testIdleTimeoutClampsSaturatedDurableAckKeepaliveToIntegerMaxValue() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (CursorSendEngine engine = new CursorSendEngine(tmpDir, 16_384)) {
+                BlockingDoorbellClient client = new BlockingDoorbellClient();
+                client.deliverOkWithPendingTable = true;
+                CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(
+                        client, engine, 0L,
+                        BlockingDoorbellClient::new,
+                        100L, 1_000L,
+                        DurableAckTiers.REPLICATED,
+                        Long.MAX_VALUE,
+                        CursorWebSocketSendLoop.DEFAULT_MAX_HEAD_FRAME_REJECTIONS);
+                loop.setKeepaliveIntervalMillis(0L);
+                try {
+                    loop.start();
+                    appendFrame(engine);
+                    assertTrue("OK with pending durable table never delivered",
+                            client.okDeliveredLatch.await(5, TimeUnit.SECONDS));
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (client.waitsAfterOk.get() == 0 && System.nanoTime() < deadline) {
+                        Thread.sleep(1);
+                    }
+                    assertTrue("loop never parked after pending durable ACK", client.waitsAfterOk.get() >= 1);
+                    int timeout = client.lastTimeoutAfterOk;
+                    assertEquals("saturated durable-ack keepalive must clamp to Integer.MAX_VALUE",
+                            Integer.MAX_VALUE, timeout);
+                    assertEquals(0, client.pingAttempts.get());
+                } finally {
+                    loop.close();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testIdleTimeoutClampsSaturatedKeepaliveIntervalToIntegerMaxValue() throws Exception {
+        long[] saturatedIntervals = {
+                Long.MAX_VALUE / 1_000_000L + 1L,
+                Long.MAX_VALUE
+        };
+        for (int i = 0; i < saturatedIntervals.length; i++) {
+            final long intervalMillis = saturatedIntervals[i];
+            final String slotDir = tmpDir + "/sat-ka-" + i;
+            assertEquals(0, Files.mkdir(slotDir, Files.DIR_MODE_DEFAULT));
+            TestUtils.assertMemoryLeak(() -> {
+                try (CursorSendEngine engine = new CursorSendEngine(slotDir, 16_384)) {
+                    BlockingDoorbellClient client = new BlockingDoorbellClient();
+                    CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(
+                            client, engine, 0L,
+                            BlockingDoorbellClient::new,
+                            100L, 1_000L,
+                            DurableAckTiers.NONE,
+                            0L,
+                            CursorWebSocketSendLoop.DEFAULT_MAX_HEAD_FRAME_REJECTIONS);
+                    loop.setKeepaliveIntervalMillis(intervalMillis);
+                    try {
+                        loop.start();
+                        assertTrue("loop never parked on idle wait",
+                                client.firstWaitEntered.await(5, TimeUnit.SECONDS));
+                        assertTrue("expected at least one recorded timeout", !client.recordedTimeouts.isEmpty());
+                        int timeout = client.recordedTimeouts.get(0);
+                        assertEquals("saturated keepalive_interval_millis=" + intervalMillis
+                                + " must clamp to Integer.MAX_VALUE", Integer.MAX_VALUE, timeout);
+                        assertEquals(0, client.pingAttempts.get());
+                    } finally {
+                        long t0 = System.nanoTime();
+                        loop.close();
+                        long closeMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+                        assertTrue("close() took " + closeMillis + " ms", closeMillis < 2_000);
+                    }
+                }
+            });
+            cleanDir(slotDir);
+        }
+    }
+
+    @Test
+    public void testIdleTimeoutReturnsNoTimeoutWhenKeepaliveDisabledWithMinValue() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (CursorSendEngine engine = new CursorSendEngine(tmpDir, 16_384)) {
+                BlockingDoorbellClient client = new BlockingDoorbellClient();
+                client.deliverOkWithPendingTable = true;
+                CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(
+                        client, engine, 0L,
+                        BlockingDoorbellClient::new,
+                        100L, 1_000L,
+                        DurableAckTiers.REPLICATED,
+                        Long.MIN_VALUE,
+                        CursorWebSocketSendLoop.DEFAULT_MAX_HEAD_FRAME_REJECTIONS);
+                loop.setKeepaliveIntervalMillis(Long.MIN_VALUE);
+                try {
+                    loop.start();
+                    appendFrame(engine);
+                    assertTrue("OK with pending durable table never delivered",
+                            client.okDeliveredLatch.await(5, TimeUnit.SECONDS));
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (client.waitsAfterOk.get() == 0 && System.nanoTime() < deadline) {
+                        Thread.sleep(1);
+                    }
+                    assertTrue("loop never parked after pending durable ACK", client.waitsAfterOk.get() >= 1);
+                    assertEquals(-1, client.lastTimeoutAfterOk);
+                    assertEquals(0, client.pingAttempts.get());
+                } finally {
+                    loop.close();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testIdleTimeoutRoundsPositiveKeepaliveAndDeliversPing() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (CursorSendEngine engine = new CursorSendEngine(tmpDir, 16_384)) {
+                BlockingDoorbellClient client = new BlockingDoorbellClient();
+                CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(
+                        client, engine, 0L,
+                        BlockingDoorbellClient::new,
+                        100L, 1_000L,
+                        DurableAckTiers.NONE,
+                        0L,
+                        CursorWebSocketSendLoop.DEFAULT_MAX_HEAD_FRAME_REJECTIONS);
+                loop.setKeepaliveIntervalMillis(50L);
+                try {
+                    loop.start();
+                    assertTrue("loop never parked on idle wait",
+                            client.firstWaitEntered.await(5, TimeUnit.SECONDS));
+                    int timeout = client.recordedTimeouts.get(0);
+                    assertTrue("expected timeout in [0, 50], got " + timeout, timeout >= 0 && timeout <= 50);
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (client.pingAttempts.get() < 1 && System.nanoTime() < deadline) {
+                        Thread.sleep(5);
+                    }
+                    assertTrue("expected keepalive PING to fire", client.pingAttempts.get() >= 1);
+                } finally {
+                    loop.close();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testIdleTimeoutSelectsShorterTimerWhenOtherKeepaliveSaturates() throws Exception {
+        long[][] pairs = {
+                {Long.MAX_VALUE, 250L},
+                {250L, Long.MAX_VALUE}
+        };
+        for (int i = 0; i < pairs.length; i++) {
+            final long idleKa = pairs[i][0];
+            final long durableKa = pairs[i][1];
+            final String slotDir = tmpDir + "/short-ka-" + i;
+            assertEquals(0, Files.mkdir(slotDir, Files.DIR_MODE_DEFAULT));
+            TestUtils.assertMemoryLeak(() -> {
+                try (CursorSendEngine engine = new CursorSendEngine(slotDir, 16_384)) {
+                    BlockingDoorbellClient client = new BlockingDoorbellClient();
+                    client.deliverOkWithPendingTable = true;
+                    CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(
+                            client, engine, 0L,
+                            BlockingDoorbellClient::new,
+                            100L, 1_000L,
+                            DurableAckTiers.REPLICATED,
+                            durableKa,
+                            CursorWebSocketSendLoop.DEFAULT_MAX_HEAD_FRAME_REJECTIONS);
+                    loop.setKeepaliveIntervalMillis(idleKa);
+                    try {
+                        loop.start();
+                        appendFrame(engine);
+                        assertTrue("OK with pending durable table never delivered",
+                                client.okDeliveredLatch.await(5, TimeUnit.SECONDS));
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                        while (client.waitsAfterOk.get() == 0 && System.nanoTime() < deadline) {
+                            Thread.sleep(1);
+                        }
+                        assertTrue("loop never parked after pending durable ACK", client.waitsAfterOk.get() >= 1);
+                        int timeout = client.lastTimeoutAfterOk;
+                        assertTrue("expected shorter 250 ms timer to win over saturated timer, got " + timeout,
+                                timeout >= 0 && timeout <= 250);
+                    } finally {
+                        loop.close();
+                    }
+                }
+            });
+            cleanDir(slotDir);
+        }
+    }
+
+    private static void cleanDir(String dir) {
+        long find = Files.findFirst(dir);
+        if (find > 0) {
+            try {
+                int rc = 1;
+                while (rc > 0) {
+                    String name = Files.utf8ToString(Files.findName(find));
+                    if (name != null && !".".equals(name) && !"..".equals(name)) {
+                        Files.remove(dir + "/" + name);
+                    }
+                    rc = Files.findNext(find);
+                }
+            } finally {
+                Files.findClose(find);
+            }
+        }
+        Files.remove(dir);
+    }
+
     private static void appendFrame(CursorSendEngine engine) {
         long buf = Unsafe.malloc(16, MemoryTag.NATIVE_DEFAULT);
         try {
@@ -446,13 +637,18 @@ public class CursorWebSocketSendLoopIdleWaitTest {
         final AtomicInteger receiveAttempts = new AtomicInteger();
         final AtomicInteger sentFrames = new AtomicInteger();
         final AtomicInteger waits = new AtomicInteger();
+        final AtomicInteger waitsAfterOk = new AtomicInteger();
         final AtomicInteger pingAttempts = new AtomicInteger();
         final AtomicInteger wakes = new AtomicInteger();
         final AtomicInteger writes = new AtomicInteger();
+        final CopyOnWriteArrayList<Integer> recordedTimeouts = new CopyOnWriteArrayList<>();
+        final CountDownLatch firstWaitEntered = new CountDownLatch(1);
+        final CountDownLatch okDeliveredLatch = new CountDownLatch(1);
         // Counted down once the receive below is held at receiveGate.
         final CountDownLatch receiveHeld = new CountDownLatch(1);
         volatile boolean failFirstSend;
         volatile boolean failPing;
+        volatile int lastTimeoutAfterOk = Integer.MIN_VALUE;
         // Answer the first sent frame with a STATUS_OK naming one table, so a
         // durable-ack loop has a pending entry and starts PINGing.
         volatile boolean deliverOkWithPendingTable;
@@ -464,7 +660,7 @@ public class CursorWebSocketSendLoopIdleWaitTest {
         volatile boolean gateInIdleWindow;
         // Largest send buffer capacity seen at a flush.
         volatile int maxBufferCapacity;
-        private boolean okDelivered;
+        private volatile boolean okDelivered;
         private int receivesSinceSend;
         private final Semaphore doorbell = new Semaphore(0);
 
@@ -474,7 +670,13 @@ public class CursorWebSocketSendLoopIdleWaitTest {
 
         @Override
         public boolean awaitReadableOrWake(int timeoutMillis) {
+            recordedTimeouts.add(timeoutMillis);
+            if (okDelivered) {
+                lastTimeoutAfterOk = timeoutMillis;
+                waitsAfterOk.incrementAndGet();
+            }
             waits.incrementAndGet();
+            firstWaitEntered.countDown();
             try {
                 if (timeoutMillis < 0) {
                     doorbell.acquire();
@@ -554,6 +756,7 @@ public class CursorWebSocketSendLoopIdleWaitTest {
                 } finally {
                     Unsafe.free(p, len, MemoryTag.NATIVE_DEFAULT);
                 }
+                okDeliveredLatch.countDown();
                 return true;
             }
             return false;

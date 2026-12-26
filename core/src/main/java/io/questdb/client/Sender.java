@@ -3300,7 +3300,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * cursor segment ring waiting for ACKs to drain space. Default
          * 30 s. Lower for fail-fast services that prefer surfacing
          * backpressure as an error; raise for offline-tolerant pipelines
-         * that should ride out long server pauses.
+         * that should ride out long server pauses. Values exceeding
+         * {@code Long.MAX_VALUE / 1_000_000L} ms saturate at
+         * {@code Long.MAX_VALUE} ns.
          */
         public LineSenderBuilder sfAppendDeadlineMillis(long millis) {
             if (protocol != PARAMETER_NOT_SET_EXPLICITLY && protocol != PROTOCOL_WEBSOCKET) {
@@ -4118,7 +4120,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             long actualSfAppendDeadlineNanos =
                     sfAppendDeadlineMillis == PARAMETER_NOT_SET_EXPLICITLY
                             ? CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS
-                            : sfAppendDeadlineMillis * 1_000_000L;
+                            : TimeUnit.MILLISECONDS.toNanos(sfAppendDeadlineMillis);
             long actualSfSyncIntervalNanos = sfDurability == SfDurability.PERIODIC
                     ? (sfSyncIntervalMillis == PARAMETER_NOT_SET_EXPLICITLY
                     ? DEFAULT_SF_SYNC_INTERVAL_MILLIS : sfSyncIntervalMillis) * 1_000_000L

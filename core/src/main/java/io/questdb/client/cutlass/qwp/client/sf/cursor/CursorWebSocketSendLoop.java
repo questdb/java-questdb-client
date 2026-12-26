@@ -2087,7 +2087,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * {@code 0} or negative disables it. Set once before {@link #start()}.
      */
     public void setKeepaliveIntervalMillis(long millis) {
-        this.keepaliveIntervalNanos = TimeUnit.MILLISECONDS.toNanos(millis);
+        this.keepaliveIntervalNanos = millis > 0L
+                ? TimeUnit.MILLISECONDS.toNanos(millis)
+                : 0L;
     }
 
     /**
@@ -3570,22 +3572,27 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * configured (or none is pending), i.e. wait without a timeout.
      */
     private int idleTimeoutMillis() {
-        long sinceLastNanos = System.nanoTime() - lastFrameOrPingNanos;
-        long remainingNanos = Long.MAX_VALUE;
-        if (keepaliveIntervalNanos > 0L) {
-            remainingNanos = keepaliveIntervalNanos - sinceLastNanos;
-        }
-        if (durableAckMode && durableAckKeepaliveIntervalNanos > 0L && !pendingDurable.isEmpty()) {
-            remainingNanos = Math.min(remainingNanos, durableAckKeepaliveIntervalNanos - sinceLastNanos);
-        }
-        if (remainingNanos == Long.MAX_VALUE) {
+        boolean hasKeepalive = keepaliveIntervalNanos > 0L;
+        boolean hasDurableKeepalive = durableAckMode
+                && durableAckKeepaliveIntervalNanos > 0L
+                && !pendingDurable.isEmpty();
+        if (!hasKeepalive && !hasDurableKeepalive) {
             return -1;
         }
+        long sinceLastNanos = Math.max(0L, System.nanoTime() - lastFrameOrPingNanos);
+        long intervalNanos;
+        if (hasKeepalive && hasDurableKeepalive) {
+            intervalNanos = Math.min(keepaliveIntervalNanos, durableAckKeepaliveIntervalNanos);
+        } else {
+            intervalNanos = hasKeepalive ? keepaliveIntervalNanos : durableAckKeepaliveIntervalNanos;
+        }
+        long remainingNanos = intervalNanos - sinceLastNanos;
         if (remainingNanos <= 0L) {
             return 0;
         }
-        // Round up so a due PING is never missed by a sub-millisecond early wake.
-        long millis = (remainingNanos + 999_999L) / 1_000_000L;
+        // Round up without (remainingNanos + 999_999L), which overflows signed
+        // long when an interval saturates to Long.MAX_VALUE and sinceLastNanos < 1 ms.
+        long millis = ((remainingNanos - 1L) / 1_000_000L) + 1L;
         return (int) Math.min(Integer.MAX_VALUE, millis);
     }
 
