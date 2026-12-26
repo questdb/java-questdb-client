@@ -57,7 +57,6 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import java.io.IOException;
-import java.net.ServerSocket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -224,28 +223,44 @@ public class CursorWebSocketSendLoopBackoffAndInterruptTest {
     @Test(timeout = 30_000)
     public void testSenderFromConfigWithMaxLongBackoffsRespectsMaxDurationBudgetWithoutSpin() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            int closedPort;
-            try (ServerSocket ss = new ServerSocket(0)) {
-                closedPort = ss.getLocalPort();
-            }
-            String conf = "ws::addr=127.0.0.1:" + closedPort
-                    + ";reconnect_max_duration_millis=50"
-                    + ";reconnect_initial_backoff_millis=" + Long.MAX_VALUE
-                    + ";reconnect_max_backoff_millis=" + Long.MAX_VALUE + ";";
+            // Use a live loopback server returning a retriable 421 role rejection rather
+            // than a closed port: on Windows, connect() to a closed loopback port spends
+            // ~2s in Winsock SYN retries before WSAECONNREFUSED, which both blows past a
+            // tight elapsed bound and exhausts the budget on attempt 1 before connectWithRetry
+            // ever reaches the Long.MAX_VALUE backoff clamp/park path.
+            TestWebSocketServer.WebSocketServerHandler noopHandler = new TestWebSocketServer.WebSocketServerHandler() {
+            };
+            try (TestWebSocketServer server = new TestWebSocketServer(noopHandler)) {
+                server.setRejectWithRole("REPLICA");
+                server.start();
+                Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
 
-            long startNanos = System.nanoTime();
-            try (Sender ignored = Sender.fromConfig(conf)) {
-                Assert.fail("expected LineSenderException against closed port");
-            } catch (LineSenderException expected) {
-                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-                Assert.assertTrue("expected budget-exhaustion summary, got: " + expected.getMessage(),
-                        expected.getMessage().contains("failed after"));
-                Assert.assertTrue("Sender.fromConfig with Long.MAX_VALUE backoffs must honor 50ms budget, took "
-                        + elapsedMs + "ms", elapsedMs < 2_000L);
-                Assert.assertTrue("expected bounded attempts (no 0ms spin), got: " + expected.getMessage(),
-                        expected.getMessage().contains("/ 1 attempts")
-                                || expected.getMessage().contains("/ 2 attempts")
-                                || expected.getMessage().contains("/ 3 attempts"));
+                // 200ms budget gives enough headroom for a cold loopback TCP+421 attempt to
+                // finish well inside the budget on all OSes so connectWithRetry exercises the
+                // saturating backoff clamp/park path rather than exiting with remainingMillis == 0.
+                String conf = "ws::addr=127.0.0.1:" + server.getPort()
+                        + ";reconnect_max_duration_millis=200"
+                        + ";reconnect_initial_backoff_millis=" + Long.MAX_VALUE
+                        + ";reconnect_max_backoff_millis=" + Long.MAX_VALUE + ";";
+
+                long startNanos = System.nanoTime();
+                try (Sender ignored = Sender.fromConfig(conf)) {
+                    Assert.fail("expected LineSenderException after connect budget exhaustion");
+                } catch (LineSenderException expected) {
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                    Assert.assertTrue("expected budget-exhaustion summary, got: " + expected.getMessage(),
+                            expected.getMessage().contains("failed after"));
+                    Assert.assertTrue("Sender.fromConfig with Long.MAX_VALUE backoffs must honor 200ms budget, took "
+                            + elapsedMs + "ms", elapsedMs >= 150L && elapsedMs < 5_000L);
+                    int rejects = server.roleRejectCount();
+                    Assert.assertTrue("expected 1..3 attempts (no 0ms spin), got rejects=" + rejects
+                                    + ", msg=" + expected.getMessage(),
+                            rejects >= 1 && rejects <= 3);
+                    Assert.assertTrue("expected bounded attempts (no 0ms spin), got: " + expected.getMessage(),
+                            expected.getMessage().contains("/ 1 attempts")
+                                    || expected.getMessage().contains("/ 2 attempts")
+                                    || expected.getMessage().contains("/ 3 attempts"));
+                }
             }
         });
     }
