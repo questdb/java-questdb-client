@@ -70,8 +70,10 @@ public final class ConfigView {
 
     private final ObjList<String> normKeys = new ObjList<>();
     private final ObjList<String> normValues = new ObjList<>();
+    private final ConfigString source;
 
     public ConfigView(ConfigString cs) {
+        this.source = cs;
         for (int i = 0, n = cs.size(); i < n; i++) {
             String raw = cs.key(i);
             ConfigSchema.KeySpec spec = ConfigSchema.spec(raw);
@@ -80,7 +82,7 @@ public final class ConfigView {
                 if (hint != null) {
                     throw new IllegalArgumentException("unknown configuration key: " + raw + " " + hint);
                 }
-                throw new IllegalArgumentException("unknown configuration key: " + raw);
+                throw new IllegalArgumentException("unknown configuration key: " + ConfigErrorText.name(raw));
             }
             normKeys.add(spec.canonical);
             normValues.add(cs.value(i));
@@ -93,6 +95,13 @@ public final class ConfigView {
      */
     public static String relocatedHint(String key) {
         return RELOCATED_HINTS.get(key);
+    }
+
+    /**
+     * Returns the underlying parsed {@link ConfigString} backing this view.
+     */
+    public ConfigString source() {
+        return source;
     }
 
     /**
@@ -111,7 +120,7 @@ public final class ConfigView {
         if ("false".equals(v) || "off".equals(v)) {
             return false;
         }
-        throw new IllegalArgumentException("invalid " + key + ": " + v + " (expected true, false, on, off)");
+        throw new IllegalArgumentException("invalid " + key + ": " + ConfigErrorText.value(v) + " (expected true, false, on, off)");
     }
 
     public boolean getBoolOnOff(String key, boolean dflt) {
@@ -125,7 +134,7 @@ public final class ConfigView {
         if ("off".equals(v)) {
             return false;
         }
-        throw new IllegalArgumentException("invalid " + key + ": " + v + " (expected on, off)");
+        throw new IllegalArgumentException("invalid " + key + ": " + ConfigErrorText.value(v) + " (expected on, off)");
     }
 
     /**
@@ -143,7 +152,7 @@ public final class ConfigView {
                 return v;
             }
         }
-        throw new IllegalArgumentException("invalid " + key + ": " + v + " (expected " + join(allowed) + ")");
+        throw new IllegalArgumentException("invalid " + key + ": " + ConfigErrorText.value(v) + " (expected " + join(allowed) + ")");
     }
 
     /**
@@ -158,6 +167,7 @@ public final class ConfigView {
                 continue;
             }
             String value = normValues.getQuick(i);
+            ConfigErrorText.checkSeparated(key, value);
             int start = 0;
             int len = value.length();
             for (int j = 0; j <= len; j++) {
@@ -186,7 +196,7 @@ public final class ConfigView {
         try {
             parsed = Numbers.parseLong(v);
         } catch (NumericException e) {
-            throw new IllegalArgumentException("invalid " + key + ": " + v);
+            throw new IllegalArgumentException("invalid " + key + ": " + ConfigErrorText.value(v));
         }
         ConfigSchema.KeySpec spec = ConfigSchema.spec(key);
         // Schema range first: it is the tighter, key-specific constraint, so
@@ -212,7 +222,7 @@ public final class ConfigView {
         try {
             parsed = Numbers.parseLong(v);
         } catch (NumericException e) {
-            throw new IllegalArgumentException("invalid " + key + ": " + v);
+            throw new IllegalArgumentException("invalid " + key + ": " + ConfigErrorText.value(v));
         }
         ConfigSchema.KeySpec spec = ConfigSchema.spec(key);
         if (outOfRange(spec, parsed)) {
@@ -262,15 +272,15 @@ public final class ConfigView {
         return spec.max != Long.MAX_VALUE && (spec.maxOpen ? v >= spec.max : v > spec.max);
     }
 
-    private static int parsePort(String portStr, String entry) {
+    private static int parsePort(String portStr, String entry, int entryNumber) {
         int port;
         try {
             port = Numbers.parseInt(portStr.trim());
         } catch (NumericException e) {
-            throw new IllegalArgumentException("invalid port in addr: " + entry);
+            throw new IllegalArgumentException("invalid port in addr: " + ConfigErrorText.address(entry, entryNumber));
         }
         if (port < 1 || port > 65535) {
-            throw new IllegalArgumentException("port out of range in addr: " + entry + " (must be 1-65535)");
+            throw new IllegalArgumentException("port out of range in addr: " + ConfigErrorText.address(entry, entryNumber) + " (must be 1-65535)");
         }
         return port;
     }
@@ -288,20 +298,21 @@ public final class ConfigView {
     }
 
     private void parseEntry(String entry, int defaultPort, HashSet<String> seen, HostPortSink sink) {
+        int entryNumber = seen.size() + 1;
         String host;
         int port;
         if (entry.charAt(0) == '[') {
             int closeBracket = entry.indexOf(']');
             if (closeBracket < 0) {
-                throw new IllegalArgumentException("missing closing ']' in IPv6 addr entry: " + entry);
+                throw new IllegalArgumentException("missing closing ']' in IPv6 addr entry: " + ConfigErrorText.address(entry, entryNumber));
             }
             host = entry.substring(1, closeBracket);
             if (closeBracket == entry.length() - 1) {
                 port = defaultPort;
             } else if (entry.charAt(closeBracket + 1) != ':') {
-                throw new IllegalArgumentException("expected ':' after ']' in IPv6 addr entry: " + entry);
+                throw new IllegalArgumentException("expected ':' after ']' in IPv6 addr entry: " + ConfigErrorText.address(entry, entryNumber));
             } else {
-                port = parsePort(entry.substring(closeBracket + 2), entry);
+                port = parsePort(entry.substring(closeBracket + 2), entry, entryNumber);
             }
         } else if (entry.indexOf(':') != entry.lastIndexOf(':')) {
             // Unbracketed multi-colon: bare IPv6 host, default port. A custom
@@ -315,7 +326,7 @@ public final class ConfigView {
                 port = defaultPort;
             } else {
                 host = entry.substring(0, colon).trim();
-                port = parsePort(entry.substring(colon + 1), entry);
+                port = parsePort(entry.substring(colon + 1), entry, entryNumber);
             }
         }
         if (host.isEmpty()) {
@@ -324,7 +335,7 @@ public final class ConfigView {
         // port is numeric and neither hostnames nor IPv6 literals contain '/',
         // so this key is unique per (host, port).
         if (!seen.add(port + "/" + host)) {
-            throw new IllegalArgumentException("duplicate addr entry: " + entry);
+            throw new IllegalArgumentException("duplicate addr entry: " + ConfigErrorText.address(entry, entryNumber));
         }
         sink.accept(host, port);
     }

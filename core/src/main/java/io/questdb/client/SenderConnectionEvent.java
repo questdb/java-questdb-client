@@ -226,8 +226,10 @@ public final class SenderConnectionEvent {
 
         /**
          * Every endpoint in the configured address list was attempted and none
-         * accepted the connection in this sweep. The client will back off and
-         * retry the sweep — bounded by {@code reconnect_max_duration_millis}
+         * accepted the connection in this sweep. With managed discovery a sweep
+         * is one lookup plus one attempt at the primary it names; when the
+         * lookup itself fails, the event has no endpoint. The client will back
+         * off and retry the sweep — bounded by {@code reconnect_max_duration_millis}
          * during a blocking (sync) initial connect, indefinitely otherwise
          * (Invariant B: the background loop never gives up on a wall-clock
          * budget). Fired once per failed sweep.

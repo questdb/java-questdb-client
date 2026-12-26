@@ -33,14 +33,16 @@ import io.questdb.client.cutlass.qwp.client.QwpAuthFailedException;
 import io.questdb.client.cutlass.qwp.client.QwpCredentialUnavailableException;
 import io.questdb.client.cutlass.qwp.client.QwpDurableAckMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpIngressRoleRejectedException;
+import io.questdb.client.cutlass.qwp.client.QwpManagedDiscoveryUnavailableException;
+import io.questdb.client.cutlass.qwp.client.QwpManagedHandshakeRefusedException;
 import io.questdb.client.cutlass.qwp.client.QwpOwnedByMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpRoleMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpVersionMismatchException;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedProtocolException;
 import org.jetbrains.annotations.TestOnly;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
@@ -71,7 +73,10 @@ import java.util.function.Consumer;
  * {@link OrphanScanner#FAILED_SENTINEL_NAME} sentinel into the slot before
  * exiting. Future scans skip the slot until an operator clears the sentinel —
  * bounded automatic retry, then human-in-the-loop. Operational setup failures
- * leave no sentinel so a later orphan scan can retry. JVM/programming Errors
+ * leave no sentinel so a later orphan scan can retry. Nor does a coordinator that
+ * refuses the managed discovery lookup: the refusal says nothing about the rows,
+ * and ends when the certificate or the coordinator's list of allowed names is
+ * corrected. JVM/programming Errors
  * also leave no sentinel and propagate after teardown. A transient all-replica
  * failover window is NOT terminal: it is retried indefinitely (Invariant B),
  * never quarantined on a wall-clock budget or attempt cap.
@@ -224,6 +229,9 @@ public final class BackgroundDrainer implements Runnable {
     private volatile CursorSendEngine engineForTesting;
     @TestOnly
     private Consumer<CursorWebSocketSendLoop> afterAckPollHookForTesting;
+    // Ends a connect of connectWithDurableAckRetry() that blocks; requestStop() cancels it.
+    private final CursorWebSocketSendLoop.ConnectCancellation connectCancellation =
+            new CursorWebSocketSendLoop.ConnectCancellation();
     // Sink for this drainer's SenderError reports. Two feeds: the dataLoss fired
     // when it permanently abandons a slot behind a .failed sentinel, and the
     // non-TERMINAL reports of the drain loop itself -- an unobtainable credential
@@ -381,8 +389,8 @@ public final class BackgroundDrainer implements Runnable {
      * the initial connect, and re-entered from {@link #run()} whenever a
      * mid-drain reconnect sweep hits the same capability gap (each re-entry
      * is a fresh episode -- a successful connect ended the previous one).
-     * The wrapped {@code clientFactory.reconnect()} already walks every
-     * configured endpoint per attempt and only throws
+     * The wrapped {@code clientFactory.reconnect(cancellation)} already walks
+     * every configured endpoint per attempt and only throws
      * {@link QwpDurableAckMismatchException} when none of them advertise
      * durable ack -- i.e. the symptom of a misconfigured cluster or a
      * rolling-upgrade transient. A writable endpoint that answers 101 without
@@ -486,7 +494,15 @@ public final class BackgroundDrainer implements Runnable {
             // to the deadline (which would otherwise busy-loop once past it).
             boolean boundedByBudget = false;
             try {
-                return clientFactory.reconnect();
+                try {
+                    return clientFactory.reconnect(connectCancellation);
+                } catch (Exception e) {
+                    if (stopRequested) {
+                        // The stop breaks the connect, so this failure proves nothing against the slot.
+                        break;
+                    }
+                    throw e;
+                }
             } catch (QwpDurableAckMismatchException | QwpOwnedByMismatchException e) {
                 // Genuine cluster-wide CAPABILITY gap: a server upgraded but does
                 // not advertise durable ack, or it completed the upgrade without
@@ -626,6 +642,55 @@ public final class BackgroundDrainer implements Runnable {
                     outcome = DrainOutcome.FAILED;
                     return null;
                 }
+            } catch (QwpManagedHandshakeRefusedException e) {
+                if (!e.isRetriable()) {
+                    String msg = e.getMessage();
+                    LOG.error("drainer terminal managed handshake refusal for slot {} [status={}, code={}]: {}",
+                            slotPath, e.getStatusCode(), e.getErrorCode(), msg);
+                    lastErrorMessage = msg;
+                    String reason = "managed-handshake-refused: " + msg;
+                    OrphanScanner.markFailed(slotPath, reason);
+                    dispatchDataLoss(reason);
+                    outcome = DrainOutcome.FAILED;
+                    return null;
+                }
+                lastErrorMessage = e.getMessage();
+                capabilityGapAttempts = 0;
+                capabilityGapElapsedNanos = 0L;
+                lastCapabilityGapNanos = 0L;
+                firstDynamicCredentialAuthFailureNanos = 0L;
+                long nowWarn = System.nanoTime();
+                if (nowWarn - lastReplicaWarnNanos >= 5_000_000_000L) {
+                    LOG.warn("drainer slot {}: managed handshake refused [status={}, code={}]; retrying with fresh discovery: {}",
+                            slotPath, e.getStatusCode(), e.getErrorCode(), e.getMessage());
+                    lastReplicaWarnNanos = nowWarn;
+                }
+            } catch (QwpManagedDiscoveryUnavailableException e) {
+                if (e.isRefused()) {
+                    stopOnDiscoveryRefusal(e);
+                    return null;
+                }
+                lastErrorMessage = e.getMessage();
+                capabilityGapAttempts = 0;
+                capabilityGapElapsedNanos = 0L;
+                lastCapabilityGapNanos = 0L;
+                firstDynamicCredentialAuthFailureNanos = 0L;
+                long nowWarn = System.nanoTime();
+                if (nowWarn - lastTransportWarnNanos >= 5_000_000_000L) {
+                    LOG.warn("drainer slot {}: managed discovery unavailable [reason={}, code={}]; retrying after backoff: {}",
+                            slotPath, e.getReason(), e.getCode(), e.getMessage());
+                    lastTransportWarnNanos = nowWarn;
+                }
+            } catch (ManagedProtocolException e) {
+                String msg = e.getMessage();
+                LOG.error("drainer terminal managed protocol violation for slot {} [kind={}]: {}",
+                        slotPath, e.getKind(), msg);
+                lastErrorMessage = msg;
+                String reason = "managed-protocol-violation: " + msg;
+                OrphanScanner.markFailed(slotPath, reason);
+                dispatchDataLoss(reason);
+                outcome = DrainOutcome.FAILED;
+                return null;
             } catch (QwpRoleMismatchException | QwpIngressRoleRejectedException e) {
                 // INVARIANT B: every reachable endpoint is a REPLICA right now.
                 // A replica is promotable and a primary will reappear, so this is
@@ -757,21 +822,23 @@ public final class BackgroundDrainer implements Runnable {
             // the accumulated gap-time runs out; the transient failover path
             // retries indefinitely and just backs off (capped exponential),
             // never busy-looping past an exhausted budget.
-            long jitter = ThreadLocalRandom.current().nextLong(Math.max(1L, backoffMillis));
-            long sleepMillis = backoffMillis + jitter;
+            long sleepMillis = CursorWebSocketSendLoop.backoffWithJitterMillis(backoffMillis);
             if (boundedByBudget) {
-                sleepMillis = Math.min(sleepMillis,
-                        Math.max(0L, (reconnectBudgetNanos - capabilityGapElapsedNanos) / 1_000_000L));
+                long remainingBudgetNanos = capabilityGapElapsedNanos >= reconnectBudgetNanos
+                        ? 0L
+                        : reconnectBudgetNanos - capabilityGapElapsedNanos;
+                sleepMillis = Math.min(sleepMillis, remainingBudgetNanos / 1_000_000L);
             }
             if (sleepMillis > 0L && !stopRequested) {
-                long parkDeadlineNanos = System.nanoTime() + sleepMillis * 1_000_000L;
-                long remaining;
+                long sleepNanos = TimeUnit.MILLISECONDS.toNanos(sleepMillis);
+                long parkStartNanos = System.nanoTime();
+                long parkRemainingNanos;
                 while (!stopRequestedOrInterrupted()
-                        && (remaining = parkDeadlineNanos - System.nanoTime()) > 0L) {
-                    LockSupport.parkNanos(Math.min(remaining, STOP_CHECK_PARK_CHUNK_NANOS));
+                        && (parkRemainingNanos = sleepNanos - Math.max(0L, System.nanoTime() - parkStartNanos)) > 0L) {
+                    LockSupport.parkNanos(Math.min(parkRemainingNanos, STOP_CHECK_PARK_CHUNK_NANOS));
                 }
             }
-            backoffMillis = Math.min(backoffMillis * 2L, reconnectMaxBackoffMillis);
+            backoffMillis = CursorWebSocketSendLoop.nextBackoffMillis(backoffMillis, reconnectMaxBackoffMillis);
         }
         outcome = DrainOutcome.STOPPED;
         return null;
@@ -796,6 +863,12 @@ public final class BackgroundDrainer implements Runnable {
 
     public void requestStop() {
         stopRequested = true;
+        try {
+            connectCancellation.cancel();
+        } catch (RuntimeException e) {
+            // The transport cannot shut down its traffic: the connect runs into its timeout.
+            LOG.debug("drainer slot {}: could not break the connect in flight: {}", slotPath, e.getMessage());
+        }
         // Wake the drainer out of any backoff/poll park immediately so the
         // pool's bounded stop-grace window is spent unwinding (release slot
         // lock, close engine), not sleeping out the remainder of a capped
@@ -902,15 +975,42 @@ public final class BackgroundDrainer implements Runnable {
             // DATA_LOSS without a quarantined path would violate the factory's contract.
             return;
         }
+        reportToErrorSink(SenderError.dataLoss(reason, slotPath));
+    }
+
+    private void reportToErrorSink(SenderError error) {
         SenderErrorHandler sink = errorSink;
         if (sink != null) {
             try {
-                sink.onError(SenderError.dataLoss(reason, slotPath));
+                sink.onError(error);
             } catch (Throwable t) {
-                LOG.warn("drainer error sink threw while reporting abandoned slot {}: {}",
+                LOG.warn("drainer error sink threw while reporting slot {}: {}",
                         slotPath, String.valueOf(t));
             }
         }
+    }
+
+    /**
+     * Ends the drain without the {@code .failed} sentinel, so that the next orphan scan picks the slot up again.
+     */
+    private void stopOnDiscoveryRefusal(QwpManagedDiscoveryUnavailableException e) {
+        String msg = e.getMessage();
+        LOG.error("coordinator refused the drainer of slot {}, the next sender that drains orphans tries again [code={}]: {}",
+                slotPath, e.getCode(), msg);
+        lastErrorMessage = msg;
+        reportToErrorSink(new SenderError(
+                CursorWebSocketSendLoop.discoveryRefusalCategory(e),
+                SenderError.Policy.RETRIABLE,
+                SenderError.NO_STATUS_BYTE,
+                "managed-discovery-refused: " + msg + "; the unsent rows stay in " + slotPath
+                        + " and the next sender that drains orphans tries again",
+                SenderError.NO_MESSAGE_SEQUENCE,
+                SenderError.NO_MESSAGE_SEQUENCE,
+                SenderError.NO_MESSAGE_SEQUENCE,
+                null,
+                System.nanoTime()
+        ));
+        outcome = DrainOutcome.FAILED;
     }
 
     /**
@@ -1203,7 +1303,8 @@ public final class BackgroundDrainer implements Runnable {
                         if (t.getCause() instanceof Error) {
                             throw (Error) t.getCause();
                         }
-                        if (loop.capabilityGapTerminal() != null || loop.authTerminal() != null) {
+                        if (loop.capabilityGapTerminal() != null || loop.authTerminal() != null
+                                || loop.discoveryRefusedTerminal() != null) {
                             // The I/O thread publishes a durable ack before it latches a later terminal.
                             // That publication can land after the poll at the top of this iteration but
                             // before checkError() observes the terminal. Re-read here so recycling the wire
@@ -1216,6 +1317,10 @@ public final class BackgroundDrainer implements Runnable {
                                 LOG.info("drainer fully drained slot {} before recoverable terminal "
                                                 + "(target={}, acked={})",
                                         slotPath, target, ackedAfterTerminal);
+                                return;
+                            }
+                            if (loop.discoveryRefusedTerminal() != null) {
+                                stopOnDiscoveryRefusal(loop.discoveryRefusedTerminal());
                                 return;
                             }
                             // Mid-drain RECOVERABLE terminal: recycle the wire, NOT

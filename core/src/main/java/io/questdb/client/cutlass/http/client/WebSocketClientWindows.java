@@ -27,15 +27,19 @@ package io.questdb.client.cutlass.http.client;
 import io.questdb.client.HttpClientConfiguration;
 import io.questdb.client.network.FDSet;
 import io.questdb.client.network.IOOperation;
+import io.questdb.client.network.Net;
 import io.questdb.client.network.SelectFacade;
+import io.questdb.client.network.SelectFacadeImpl;
 import io.questdb.client.network.SocketFactory;
 import io.questdb.client.std.Misc;
 
 /**
- * Windows-specific WebSocket client using select for I/O waiting.
+ * Windows-specific WebSocket client using select and doorbell-assisted read waits for I/O waiting.
  */
 public class WebSocketClientWindows extends WebSocketClient {
+    private final Object cancelLock = new Object();
     private final SelectFacade sf;
+    private volatile int cancelDoorbell = -1;
     private FDSet fdSet;
 
     public WebSocketClientWindows(HttpClientConfiguration configuration, SocketFactory socketFactory) {
@@ -43,6 +47,10 @@ public class WebSocketClientWindows extends WebSocketClient {
         try {
             this.fdSet = new FDSet(configuration.getWaitQueueCapacity());
             this.sf = configuration.getSelectFacade();
+            this.cancelDoorbell = Net.doorbellCreate();
+            if (cancelDoorbell < 0) {
+                throw new HttpClientException("could not create cancel doorbell [errno=").put(nf.errno()).put(']');
+            }
         } catch (Throwable t) {
             close();
             throw t;
@@ -51,12 +59,40 @@ public class WebSocketClientWindows extends WebSocketClient {
 
     @Override
     public void close() {
+        synchronized (cancelLock) {
+            if (cancelDoorbell >= 0) {
+                Net.doorbellClose(cancelDoorbell);
+                cancelDoorbell = -1;
+            }
+        }
         super.close();
         this.fdSet = Misc.free(fdSet);
     }
 
     @Override
+    public void closeTraffic() {
+        super.closeTraffic();
+        synchronized (cancelLock) {
+            if (cancelDoorbell >= 0) {
+                Net.doorbellRing(cancelDoorbell);
+            }
+        }
+    }
+
+    @Override
     protected void ioWait(int timeout, int op) {
+        dieIfTrafficClosed();
+        // On Windows, shutdown(SD_BOTH) + CancelIoEx does not reliably wake a thread parked
+        // in Winsock select() when the peer is silent. Use WSAEventSelect + cancelDoorbell
+        // for default READ waits so closeTraffic() cancels stalled TLS/upgrade waits promptly.
+        // A ring left over from before disconnect() ends one wait early; every caller then reads or waits again.
+        int db = cancelDoorbell;
+        if (op == IOOperation.READ && sf == SelectFacadeImpl.INSTANCE && db >= 0) {
+            int n = Net.awaitReadableOrRing(socket.getFd(), db, timeout);
+            dieIfTrafficClosed();
+            dieWaiting(n);
+            return;
+        }
         final long readAddr;
         final long writeAddr;
         fdSet.clear();
@@ -69,7 +105,9 @@ public class WebSocketClientWindows extends WebSocketClient {
             readAddr = 0;
             writeAddr = fdSet.address();
         }
-        dieWaiting(sf.select(readAddr, writeAddr, 0, timeout));
+        int n = sf.select(readAddr, writeAddr, 0, timeout);
+        dieIfTrafficClosed();
+        dieWaiting(n);
     }
 
     @Override

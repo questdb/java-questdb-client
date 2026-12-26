@@ -105,8 +105,8 @@ public class CursorWebSocketSendLoopConnectPhaseCloseTest {
     /**
      * BACKSTOP (bounded-await) proof: models the pathological, uninterruptible
      * TOCTOU case where {@code cancel()}'s {@code closeTraffic()} CANNOT break
-     * the in-flight connect (as if cancellation landed after the pre-connect
-     * guard but before native fd creation, making closeTraffic() a no-op). The
+     * the in-flight connect (as if the shutdown landed after the client's last
+     * check but before an untimed native connect, which it does not end). The
      * connect stays parked, so round-2 cancellation does NOT release the latch.
      * Asserts {@code close()} STILL returns within the bounded backstop (does
      * not hang) and surfaces the failed-stop contract: a loud

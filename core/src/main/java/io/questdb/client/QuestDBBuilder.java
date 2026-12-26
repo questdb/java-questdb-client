@@ -25,7 +25,9 @@
 package io.questdb.client;
 
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryConnectConfig;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainerListener;
+import io.questdb.client.impl.ConfigErrorText;
 import io.questdb.client.impl.ConfigString;
 import io.questdb.client.impl.ConfigView;
 import io.questdb.client.impl.QuestDBImpl;
@@ -203,8 +205,12 @@ public final class QuestDBBuilder {
         // side applies the keys it owns and silently ignores the rest, so one
         // string drives both. A malformed config therefore fails here even when
         // a pool min is 0 and nothing connects.
-        Sender.LineSenderBuilder.validateWsConfigString(config);
-        QwpQueryClient.validateConfig(view, "wss".equals(cs.schema()));
+        boolean tls = "wss".equals(cs.schema());
+        DiscoveryConnectConfig discoveryConfig = DiscoveryConnectConfig.fromConfigView(cs, view, tls);
+        // When discovery is enabled, SharedDiscoveryHub loads and validates the discovery PEM files
+        // once in QuestDBImpl; skip redundant disk PEM loading during Sender syntax validation.
+        Sender.LineSenderBuilder.validateWsConfigString(config, discoveryConfig == null);
+        QwpQueryClient.validateConfig(cs, view, tls);
 
         // lazy_connect: tolerate a down server at startup without disabling
         // reads. The ingest side connects asynchronously (writes buffer until the
@@ -242,7 +248,8 @@ public final class QuestDBBuilder {
                 httpTokenProvider,
                 errorHandler,
                 connectionListener,
-                drainerListener
+                drainerListener,
+                discoveryConfig
         );
     }
 
@@ -479,7 +486,7 @@ public final class QuestDBBuilder {
         String schema = ConfigString.parse(config).schema();
         if (!"ws".equals(schema) && !"wss".equals(schema)) {
             throw new IllegalArgumentException(
-                    role + " configuration must use the ws or wss schema; got: " + schema);
+                    role + " configuration must use the ws or wss schema; got: " + ConfigErrorText.name(schema));
         }
     }
 

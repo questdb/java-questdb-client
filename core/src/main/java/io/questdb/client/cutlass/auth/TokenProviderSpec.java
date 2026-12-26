@@ -24,6 +24,7 @@
 
 package io.questdb.client.cutlass.auth;
 
+import io.questdb.client.impl.ConfigErrorText;
 import io.questdb.client.impl.ConfigView;
 
 import java.util.Collections;
@@ -157,7 +158,7 @@ public final class TokenProviderSpec {
                 throw new IllegalArgumentException(KEY_TOKEN_PROVIDER + '=' + AZURE + " requires the " + AZURE_MODULE
                         + " module on the class path or module path; " + supportedValues());
             }
-            throw new IllegalArgumentException("unsupported " + KEY_TOKEN_PROVIDER + ": " + safe(name) + "; "
+            throw new IllegalArgumentException("unsupported " + KEY_TOKEN_PROVIDER + ": " + safe(ConfigErrorText.name(name)) + "; "
                     + supportedValues());
         }
         if (!AZURE.equals(name)) {
@@ -215,7 +216,7 @@ public final class TokenProviderSpec {
 
     private static IllegalArgumentException invalidClientId(String value) {
         return new IllegalArgumentException("invalid " + KEY_AZURE_CLIENT_ID
-                + ": expected a GUID such as 00000000-0000-0000-0000-000000000000, got " + safe(value));
+                + ": expected a GUID such as 00000000-0000-0000-0000-000000000000, got " + safe(ConfigErrorText.name(value)));
     }
 
     // The application ID URI (api://<app-id>) or the client ID of the QuestDB app registration. A trailing
@@ -233,7 +234,7 @@ public final class TokenProviderSpec {
             if (c <= 0x20 || c > 0x7e) {
                 throw new IllegalArgumentException(KEY_AZURE_RESOURCE
                         + " must be an application ID URI (api://<app-id>) or a client ID without spaces or "
-                        + "non-ASCII characters, got " + safe(resource));
+                        + "non-ASCII characters, got " + safe(ConfigErrorText.value(resource)));
             }
         }
         return resource;

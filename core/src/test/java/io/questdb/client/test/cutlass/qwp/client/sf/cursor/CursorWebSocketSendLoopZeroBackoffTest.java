@@ -28,6 +28,7 @@ import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendCounters;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorWebSocketSendLoop;
+import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Rule;
 import org.junit.Test;
@@ -210,5 +211,65 @@ public class CursorWebSocketSendLoopZeroBackoffTest {
                 "a Long.MAX_VALUE reconnect budget must not collapse to zero attempts "
                         + "(pre-fix millis * 1_000_000L overflow)",
                 1, attempts.get());
+    }
+
+    @Test(timeout = 30_000)
+    public void longMinValueBackoffDoesNotUnderflowIntoStall() throws Exception {
+        // Long.MIN_VALUE saturates TimeUnit.MILLISECONDS.toNanos() to Long.MIN_VALUE;
+        // subtracting positive elapsed nanos without a > 0 guard would underflow to
+        // +Long.MAX_VALUE and stall for ~292 years. Passing Long.MIN_VALUE as both
+        // initial and max keeps backoffMillis == Long.MIN_VALUE across every attempt
+        // (since Math.min(Long.MIN_VALUE * 2, Long.MIN_VALUE) == Long.MIN_VALUE).
+        AtomicInteger syncAttempts = new AtomicInteger();
+        long syncStartNanos = System.nanoTime();
+        try {
+            CursorWebSocketSendLoop.connectWithRetry(
+                    () -> {
+                        syncAttempts.incrementAndGet();
+                        throw new IOException("connection refused (test)");
+                    },
+                    200L,
+                    Long.MIN_VALUE,
+                    Long.MIN_VALUE,
+                    "test-connect-min-backoff");
+            Assert.fail("expected LineSenderException on budget exhaustion");
+        } catch (LineSenderException expected) {
+            Assert.assertTrue(expected.getMessage(), expected.getMessage().contains("failed after"));
+        }
+        long syncElapsedMs = (System.nanoTime() - syncStartNanos) / 1_000_000L;
+        Assert.assertTrue("connectWithRetry must enter backoff and retry past attempt 1, got "
+                        + syncAttempts.get() + " attempts",
+                syncAttempts.get() >= 2);
+        Assert.assertTrue("connectWithRetry stalled with Long.MIN_VALUE backoff: " + syncElapsedMs + "ms",
+                syncElapsedMs < 5_000L);
+
+        TestUtils.assertMemoryLeak(() -> {
+            try (CursorSendEngine engine = new CursorSendEngine(
+                    sfDir.newFolder().getAbsolutePath(), 16_384)) {
+                CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(
+                        null, engine, 0,
+                        () -> {
+                            throw new IOException("connection refused (test)");
+                        },
+                        Long.MIN_VALUE,
+                        Long.MIN_VALUE);
+                try {
+                    loop.start();
+                    long deadlineNanos = System.nanoTime() + 5_000_000_000L;
+                    while (loop.getTotalReconnectAttempts() < 1_000
+                            && System.nanoTime() < deadlineNanos) {
+                        Thread.yield();
+                    }
+                    Assert.assertTrue("connectWalk stalled with Long.MIN_VALUE backoff after "
+                                    + loop.getTotalReconnectAttempts() + " attempts",
+                            loop.getTotalReconnectAttempts() >= 1_000);
+                    Assert.assertTrue("loop must still be running", loop.isRunning());
+                    Assert.assertNull("plain connect failures must not latch a terminal",
+                            loop.getTerminalError());
+                } finally {
+                    loop.close();
+                }
+            }
+        });
     }
 }

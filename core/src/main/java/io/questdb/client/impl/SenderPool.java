@@ -32,6 +32,7 @@ import io.questdb.client.SenderError;
 import io.questdb.client.SenderErrorHandler;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainerListener;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.OrphanScanner;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.SegmentBudget;
@@ -165,6 +166,7 @@ public final class SenderPool implements AutoCloseable {
     private final BackgroundDrainerListener drainerListener;
     private final SenderErrorHandler errorHandler;
     private final long idleTimeoutMillis;
+    private final ManagedDiscoveryClient sharedDiscoveryClient;
     private final HttpTokenProvider tokenProvider;
     // Delivery channel for recovery-delegate errors that pass the
     // isRecoveryEventUserRelevant filter. Pool-owned so a slow user handler
@@ -370,7 +372,7 @@ public final class SenderPool implements AutoCloseable {
             long maxLifetimeMillis
     ) {
         this(configurationString, minSize, maxSize, acquireTimeoutMillis,
-                idleTimeoutMillis, maxLifetimeMillis, null, false, null, null, null, null, null, null, null, null);
+                idleTimeoutMillis, maxLifetimeMillis, null, false, null, null, null, null, null, null, null, null, null);
     }
 
     // Test-only constructor exposing the senderFactory seam: production builds
@@ -413,7 +415,7 @@ public final class SenderPool implements AutoCloseable {
     ) {
         this(configurationString, minSize, maxSize, acquireTimeoutMillis,
                 idleTimeoutMillis, maxLifetimeMillis, senderFactory,
-                deferStartupRecovery, null, null, null, null, null, null, null, null);
+                deferStartupRecovery, null, null, null, null, null, null, null, null, null);
     }
 
     // Test-only constructor adding a deterministic fault hook for the ownership
@@ -432,7 +434,7 @@ public final class SenderPool implements AutoCloseable {
     ) {
         this(configurationString, minSize, maxSize, acquireTimeoutMillis,
                 idleTimeoutMillis, maxLifetimeMillis, senderFactory,
-                deferStartupRecovery, null, null, null, postFactoryHook, null, null, null, null);
+                deferStartupRecovery, null, null, null, postFactoryHook, null, null, null, null, null);
     }
 
     @TestOnly
@@ -450,7 +452,7 @@ public final class SenderPool implements AutoCloseable {
                 Long.MAX_VALUE, Long.MAX_VALUE, senderFactory, false,
                 null, null, null, null, recoveryThreadFactory, recoveryWaiter,
                 null,
-                beforeFailedRecoveryJoinHook);
+                beforeFailedRecoveryJoinHook, null);
     }
 
     // Full constructor adding the user-supplied ingest callbacks (error
@@ -494,7 +496,28 @@ public final class SenderPool implements AutoCloseable {
         this(configurationString, minSize, maxSize, acquireTimeoutMillis,
                 idleTimeoutMillis, maxLifetimeMillis, senderFactory,
                 deferStartupRecovery, errorHandler, connectionListener,
-                drainerListener, null, null, null, tokenProvider, null);
+                drainerListener, null, null, null, tokenProvider, null, null);
+    }
+
+    SenderPool(
+            String configurationString,
+            int minSize,
+            int maxSize,
+            long acquireTimeoutMillis,
+            long idleTimeoutMillis,
+            long maxLifetimeMillis,
+            IntFunction<Sender> senderFactory,
+            boolean deferStartupRecovery,
+            SenderErrorHandler errorHandler,
+            SenderConnectionListener connectionListener,
+            BackgroundDrainerListener drainerListener,
+            HttpTokenProvider tokenProvider,
+            ManagedDiscoveryClient sharedDiscoveryClient
+    ) {
+        this(configurationString, minSize, maxSize, acquireTimeoutMillis,
+                idleTimeoutMillis, maxLifetimeMillis, senderFactory,
+                deferStartupRecovery, errorHandler, connectionListener,
+                drainerListener, null, null, null, tokenProvider, null, sharedDiscoveryClient);
     }
 
     private SenderPool(
@@ -513,7 +536,8 @@ public final class SenderPool implements AutoCloseable {
             ThreadFactory recoveryThreadFactory,
             Runnable recoveryWaiter,
             HttpTokenProvider tokenProvider,
-            Runnable beforeFailedRecoveryJoinHook
+            Runnable beforeFailedRecoveryJoinHook,
+            ManagedDiscoveryClient sharedDiscoveryClient
     ) {
         if (minSize < 0 || maxSize < 1 || minSize > maxSize) {
             throw new IllegalArgumentException("invalid pool sizing: min=" + minSize + ", max=" + maxSize);
@@ -522,6 +546,7 @@ public final class SenderPool implements AutoCloseable {
         this.connectionListener = connectionListener;
         this.drainerListener = drainerListener;
         this.tokenProvider = tokenProvider;
+        this.sharedDiscoveryClient = sharedDiscoveryClient;
         this.senderFactory = senderFactory != null ? senderFactory : this::defaultSender;
         // An injected factory (tests) drives recovery too, preserving the
         // white-box recovery seam; production recovery forces OFF-mode connects
@@ -549,7 +574,9 @@ public final class SenderPool implements AutoCloseable {
         // bad config fails at construction even when minSize == 0) and tells
         // us whether SF is on and, if so, the base slot id to derive
         // per-sender ids from.
-        Sender.LineSenderBuilder probe = Sender.builder(configurationString);
+        Sender.LineSenderBuilder probe = sharedDiscoveryClient != null
+                ? Sender.builder(configurationString, sharedDiscoveryClient)
+                : Sender.builder(configurationString);
         if (tokenProvider != null) {
             // Validate fixed-config credentials vs. the provider even when the
             // pool is fully lazy and no sender is built yet.
@@ -1742,12 +1769,27 @@ public final class SenderPool implements AutoCloseable {
             // and second join; restore it only once the shutdown protocol has completed.
             boolean callerWasInterrupted = Thread.interrupted();
             try {
+                if (sharedDiscoveryClient != null) {
+                    try {
+                        sharedDiscoveryClient.abortInFlightLookup(startupRecoveryThread);
+                    } catch (Throwable ignored) {
+                        // Best-effort abort of any blocking discovery socket.
+                    }
+                }
                 callerWasInterrupted |= PoolHousekeeper.joinIgnoringCallerInterrupts(
                         startupRecoveryThread, PoolHousekeeper.STOP_TIMEOUT_MILLIS);
                 if (startupRecoveryThread.isAlive()) {
                     // The closed flag reaches the driver only between operations. Interrupt an overrun and
-                    // spend a second bounded join giving its finally/close path time to release the slot flock.
+                    // abort any in-flight discovery socket, then spend a second bounded join giving its
+                    // finally/close path time to release the slot flock.
                     startupRecoveryThread.interrupt();
+                    if (sharedDiscoveryClient != null) {
+                        try {
+                            sharedDiscoveryClient.abortInFlightLookup(startupRecoveryThread);
+                        } catch (Throwable ignored) {
+                            // Best-effort abort.
+                        }
+                    }
                     callerWasInterrupted |= PoolHousekeeper.joinIgnoringCallerInterrupts(
                             startupRecoveryThread, PoolHousekeeper.STOP_TIMEOUT_MILLIS);
                 }
@@ -2120,8 +2162,11 @@ public final class SenderPool implements AutoCloseable {
     }
 
     private Sender buildManagedSlotSender(int slotIndex, boolean forRecovery) {
+        Sender.LineSenderBuilder baseBuilder = sharedDiscoveryClient != null
+                ? Sender.builder(configurationString, sharedDiscoveryClient)
+                : Sender.builder(configurationString);
         if (!storeAndForward) {
-            return applyUserCallbacks(applyTokenProvider(applySegmentBudget(Sender.builder(configurationString)))).build();
+            return applyUserCallbacks(applyTokenProvider(applySegmentBudget(baseBuilder))).build();
         }
         // Give this pooled sender its own slot dir <sf_dir>/<base>-<index>
         // so concurrent SF senders sharing one sf_dir never collide on
@@ -2144,7 +2189,7 @@ public final class SenderPool implements AutoCloseable {
         // per-sender drainer is an additional path that only runs when
         // drain_orphans=on; foreign leftovers under other names are drained
         // only by that path.
-        Sender.LineSenderBuilder builder = applySegmentBudget(Sender.builder(configurationString))
+        Sender.LineSenderBuilder builder = applySegmentBudget(baseBuilder)
                 .senderId(slotBaseId + "-" + slotIndex)
                 .orphanDrainExcludeManagedSlots(slotBaseId, maxSize);
         if (forRecovery) {

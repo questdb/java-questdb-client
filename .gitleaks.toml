@@ -13,4 +13,8 @@ regexes = [
     # "the sample nonce". Tests send it in hand-written WebSocket upgrade requests.
     # It is a public handshake nonce, not a credential.
     '''dGhlIHNhbXBsZSBub25jZQ==''',
+
+    # Synthetic non-secret PEM marker fragments in DiscoveryConnectConfigTest
+    # verifying that inline PEM markers are rejected in wss:: connect strings.
+    '''-----BEGIN PRIVATE KEY-----MIIB\.\.\.",\s+"-----BEGIN RSA PRIVATE KEY-----abc",\s+"-----BEGIN CERTIFICATE-----xyz",\s+"foo-----END PRIVATE KEY-----''',
 ]

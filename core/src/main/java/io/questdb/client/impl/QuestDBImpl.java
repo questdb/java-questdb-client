@@ -32,6 +32,9 @@ import io.questdb.client.Sender;
 import io.questdb.client.SenderConnectionListener;
 import io.questdb.client.SenderErrorHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryConnectConfig;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient;
+import io.questdb.client.cutlass.qwp.client.managed.SharedDiscoveryHub;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainerListener;
 import org.jetbrains.annotations.TestOnly;
 
@@ -52,6 +55,7 @@ public final class QuestDBImpl implements QuestDB {
     private final PoolHousekeeper housekeeper;
     private final QueryClientPool queryPool;
     private final SenderPool senderPool;
+    private final SharedDiscoveryHub sharedDiscoveryHub;
     private volatile boolean closed;
 
     public QuestDBImpl(
@@ -96,7 +100,31 @@ public final class QuestDBImpl implements QuestDB {
         this(ingestConfig, queryConfig, senderMin, senderMax, queryMin, queryMax,
                 acquireTimeoutMillis, idleTimeoutMillis, maxLifetimeMillis,
                 housekeeperIntervalMillis, queryCloseTimeoutMillis, null, null,
-                tokenProvider, errorHandler, connectionListener, drainerListener);
+                tokenProvider, errorHandler, connectionListener, drainerListener, null, null);
+    }
+
+    public QuestDBImpl(
+            String ingestConfig,
+            String queryConfig,
+            int senderMin,
+            int senderMax,
+            int queryMin,
+            int queryMax,
+            long acquireTimeoutMillis,
+            long idleTimeoutMillis,
+            long maxLifetimeMillis,
+            long housekeeperIntervalMillis,
+            long queryCloseTimeoutMillis,
+            HttpTokenProvider tokenProvider,
+            SenderErrorHandler errorHandler,
+            SenderConnectionListener connectionListener,
+            BackgroundDrainerListener drainerListener,
+            DiscoveryConnectConfig discoveryConfig
+    ) {
+        this(ingestConfig, queryConfig, senderMin, senderMax, queryMin, queryMax,
+                acquireTimeoutMillis, idleTimeoutMillis, maxLifetimeMillis,
+                housekeeperIntervalMillis, queryCloseTimeoutMillis, null, null,
+                tokenProvider, errorHandler, connectionListener, drainerListener, discoveryConfig, null);
     }
 
     // Test-only constructor exposing the senderFactory and connectHook seams:
@@ -123,7 +151,7 @@ public final class QuestDBImpl implements QuestDB {
         this(ingestConfig, queryConfig, senderMin, senderMax, queryMin, queryMax,
                 acquireTimeoutMillis, idleTimeoutMillis, maxLifetimeMillis,
                 housekeeperIntervalMillis, QueryClientPool.DEFAULT_CLOSE_QUERY_TIMEOUT_MILLIS,
-                senderFactory, connectHook, null, null, null, null);
+                senderFactory, connectHook, null, null, null, null, null, null);
     }
 
     // Full constructor adding the ingest-side errorHandler/connectionListener/
@@ -148,12 +176,23 @@ public final class QuestDBImpl implements QuestDB {
             HttpTokenProvider tokenProvider,
             SenderErrorHandler errorHandler,
             SenderConnectionListener connectionListener,
-            BackgroundDrainerListener drainerListener
+            BackgroundDrainerListener drainerListener,
+            DiscoveryConnectConfig discoveryConfig,
+            ManagedDiscoveryClient injectedDiscoveryClient
     ) {
+        SharedDiscoveryHub builtDiscoveryHub = null;
         SenderPool builtSenderPool = null;
         QueryClientPool builtQueryPool = null;
         PoolHousekeeper builtHousekeeper = null;
         try {
+            ManagedDiscoveryClient sharedClient = null;
+            if (injectedDiscoveryClient != null) {
+                builtDiscoveryHub = new SharedDiscoveryHub(injectedDiscoveryClient, false);
+                sharedClient = builtDiscoveryHub.sharedClient();
+            } else if (discoveryConfig != null) {
+                builtDiscoveryHub = new SharedDiscoveryHub(discoveryConfig);
+                sharedClient = builtDiscoveryHub.sharedClient();
+            }
             builtSenderPool = new SenderPool(
                     ingestConfig, senderMin, senderMax, acquireTimeoutMillis,
                     idleTimeoutMillis, maxLifetimeMillis, senderFactory,
@@ -161,12 +200,25 @@ public final class QuestDBImpl implements QuestDB {
                     // build() never blocks on a slow / reachable-but-not-acking
                     // server; the housekeeper drives it via runStartupRecoveryStep().
                     true,
-                    errorHandler, connectionListener, drainerListener, tokenProvider);
+                    errorHandler, connectionListener, drainerListener, tokenProvider, sharedClient);
             builtQueryPool = new QueryClientPool(
                     queryConfig, queryMin, queryMax, acquireTimeoutMillis,
-                    idleTimeoutMillis, maxLifetimeMillis, connectHook, null, tokenProvider);
+                    idleTimeoutMillis, maxLifetimeMillis, connectHook, null, tokenProvider, sharedClient);
             builtQueryPool.closeQueryTimeoutMillis(queryCloseTimeoutMillis);
-            builtHousekeeper = new PoolHousekeeper(builtSenderPool, builtQueryPool, housekeeperIntervalMillis);
+            final ManagedDiscoveryClient discoveryForAbort = sharedClient;
+            final PoolHousekeeper[] hkRef = new PoolHousekeeper[1];
+            builtHousekeeper = new PoolHousekeeper(
+                    builtSenderPool,
+                    builtQueryPool,
+                    housekeeperIntervalMillis,
+                    discoveryForAbort == null ? null : () -> {
+                        PoolHousekeeper hk = hkRef[0];
+                        if (hk != null) {
+                            discoveryForAbort.abortInFlightLookup(hk.thread());
+                        }
+                    }
+            );
+            hkRef[0] = builtHousekeeper;
             builtHousekeeper.start();
         } catch (Throwable e) {
             // Catch Throwable, not just RuntimeException: this orchestrator is the
@@ -185,13 +237,15 @@ public final class QuestDBImpl implements QuestDB {
             // from QueryClientPool.close()'s `new ArrayList<>(all)`, or an Error
             // from the housekeeper join) must never skip the remaining closes. The
             // SenderPool -- owner of the flock/mmap/I/O-thread resources -- is
-            // closed last, so an unguarded earlier failure would strand exactly
-            // the resources this catch exists to reclaim.
+            // closed before the shared discovery hub so pooled senders tear down
+            // cleanly before the shared discovery client and watch close.
             closeQuietly(builtHousekeeper);
             closeQuietly(builtQueryPool);
             closeQuietly(builtSenderPool);
+            closeQuietly(builtDiscoveryHub);
             throw e;
         }
+        this.sharedDiscoveryHub = builtDiscoveryHub;
         this.senderPool = builtSenderPool;
         this.queryPool = builtQueryPool;
         this.housekeeper = builtHousekeeper;
@@ -240,6 +294,13 @@ public final class QuestDBImpl implements QuestDB {
         // recovery drain (C1 fix #1). This only raises the flag; full pool
         // teardown still happens in senderPool.close() further down.
         senderPool.markClosing();
+        if (sharedDiscoveryHub != null && housekeeper != null) {
+            try {
+                sharedDiscoveryHub.sharedClient().abortInFlightLookup(housekeeper.thread());
+            } catch (Throwable ignored) {
+                // Best-effort abort of any blocking discovery lookup on the housekeeper thread.
+            }
+        }
         // Independently guarded so a Throwable from one teardown step cannot skip
         // the rest. senderPool is closed last and owns the flock/mmap/I/O-thread
         // resources, so it must run even if housekeeper.stop()/queryPool.close()
@@ -247,6 +308,12 @@ public final class QuestDBImpl implements QuestDB {
         closeQuietly(housekeeper);
         closeQuietly(queryPool);
         closeQuietly(senderPool);
+        closeQuietly(sharedDiscoveryHub);
+    }
+
+    @TestOnly
+    public SharedDiscoveryHub getSharedDiscoveryHubForTesting() {
+        return sharedDiscoveryHub;
     }
 
     @TestOnly

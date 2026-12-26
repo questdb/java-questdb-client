@@ -203,10 +203,10 @@ public class OidcDeviceAuth implements QuietCloseable {
     // First non-zero back-off between token store reads; it doubles per consecutive failure, up to
     // MAX_STORE_LOAD_RETRY_INTERVAL_MILLIS. Same floor as the refresh back-off above, and the same kind of
     // stampede guard. The FIRST failure arms a ZERO-length back-off, so the very next call still re-reads the
-    // store: a one-shot fault - notably a carried interrupt flag, which makes the InterruptibleChannel under
-    // FileTokenStore throw on a thread that merely carries it - must recover on the next call rather than wait
-    // this out. Anything that survives that free retry needs an operator (a chmod, a remount), so waiting is
-    // no longer costing a recovery that was about to happen anyway.
+    // store: a one-shot fault - a home directory that is mounted a moment later, or a custom store that fails
+    // on a thread carrying an interrupt - must recover on the next call rather than wait this out. Anything
+    // that survives that free retry needs an operator (a chmod, a remount), so waiting is no longer costing a
+    // recovery that was about to happen anyway.
     private static final long MIN_STORE_LOAD_RETRY_INTERVAL_MILLIS = 5_000L;
     private static final int POLL_PENDING = 1;
     private static final long POLL_SLEEP_SLICE_MILLIS = 100;

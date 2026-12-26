@@ -42,6 +42,12 @@ import io.questdb.client.cutlass.http.client.WebSocketUpgradeException;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.line.array.DoubleArray;
 import io.questdb.client.cutlass.line.array.LongArray;
+import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryClient;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoverySnapshot;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedBinding;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedConnectFencer;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedCursor;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.AckWaiters;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainer;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainerListener;
@@ -149,8 +155,9 @@ public class QwpWebSocketSender implements Sender {
     public static final int DEFAULT_AUTO_FLUSH_BYTES = 8 * 1024 * 1024;
     public static final long DEFAULT_AUTO_FLUSH_INTERVAL_NANOS = 100_000_000L; // 100ms
     public static final int DEFAULT_AUTO_FLUSH_ROWS = 1_000;
-    // Finite fallback (ms) for BACKGROUND (drainer) TCP connects when the
-    // user left connect_timeout unset. See effectiveConnectTimeoutMs.
+    // Finite fallback (ms) for BACKGROUND (drainer) and all managed TCP
+    // connects when the user left connect_timeout unset. See
+    // effectiveConnectTimeoutMs.
     public static final int DEFAULT_BACKGROUND_CONNECT_TIMEOUT_MS = 15_000;
     // Default for schema_ttl_millis: longest a batch converts against a cached
     // table schema the server has not confirmed, while the wire is up; see
@@ -191,6 +198,9 @@ public class QwpWebSocketSender implements Sender {
     private static final int DEFAULT_BUFFER_SIZE = 8192;
     private static final int DEFAULT_MICROBATCH_BUFFER_SIZE = 1024 * 1024; // 1MB
     private static final Logger LOG = LoggerFactory.getLogger(QwpWebSocketSender.class);
+    // A managed connect that takes longer opens a discovery watch, which counts
+    // against the coordinator's session limits. A healthy connect ends sooner.
+    private static final long MANAGED_WATCH_DELAY_MILLIS = 1_000L;
     private static final int MAX_TABLE_NAME_LENGTH = 127;
     // sf-client.md section 4.4 floor: drop-oldest under bursts needs a wide
     // enough window to preserve the trailing category distribution.
@@ -255,6 +265,7 @@ public class QwpWebSocketSender implements Sender {
     // Background drainer walks never report here.
     private final QwpConnectionHealthTracker healthTracker = new QwpConnectionHealthTracker();
     private final QwpHostHealthTracker hostTracker;
+    private final ManagedConnectFencer managedConnectFencer = new ManagedConnectFencer();
     // Per-table encoded body byte counts captured during flushPendingRows' combined
     // encode. flushPendingRowsSplit uses them both for preflight sizing and to walk
     // the staged body slices without encoding the batch a second time. Cleared and
@@ -282,8 +293,8 @@ public class QwpWebSocketSender implements Sender {
     // UNRESOLVED_SCHEMA_BINDING when unresolved, or the pinned QwpSchemaBinding.
     private Object activeSchemaBinding = UNRESOLVED_SCHEMA_BINDING;
     private long authTimeoutMs = DEFAULT_AUTH_TIMEOUT_MS;
-    // Upper bound (ms) on each TCP connect attempt. 0 (default) falls back to
-    // the OS connect timeout. Applied to every WebSocketClient before connect.
+    // Upper bound (ms) on each TCP connect attempt. 0 (default) means not set,
+    // see effectiveConnectTimeoutMs. Applied to every WebSocketClient before connect.
     private int connectTimeoutMs = 0;
     // Double-buffering for async I/O
     private MicrobatchBuffer buffer0;
@@ -325,6 +336,10 @@ public class QwpWebSocketSender implements Sender {
     // Track max global symbol ID used in current batch (for delta calculation)
     private int currentBatchMaxSymbolId = -1;
     private volatile int currentEndpointIdx = -1;
+    private volatile ManagedBinding currentManagedBinding;
+    private ManagedDiscoveryClient managedDiscoveryClient;
+    private boolean ownsManagedDiscoveryClient;
+    private long managedLookupTimeoutMs = 5_000L;
     private QwpTableBuffer currentTableBuffer;
     // Tracks currentTableBuffer.getBufferedBytes() at the last point pendingBytes
     // was made consistent (end of sendRow(), or right after a table switch).
@@ -729,11 +744,25 @@ public class QwpWebSocketSender implements Sender {
             long autoFlushIntervalNanos,
             Supplier<String> authorizationHeaderSupplier
     ) {
-        if (endpoints == null || endpoints.isEmpty()) {
+        this(endpoints, tlsConfig, autoFlushRows, autoFlushBytes, autoFlushIntervalNanos, authorizationHeaderSupplier, false);
+    }
+
+    private QwpWebSocketSender(
+            List<Endpoint> endpoints,
+            ClientTlsConfiguration tlsConfig,
+            int autoFlushRows,
+            int autoFlushBytes,
+            long autoFlushIntervalNanos,
+            Supplier<String> authorizationHeaderSupplier,
+            boolean allowEmptyEndpoints
+    ) {
+        if (!allowEmptyEndpoints && (endpoints == null || endpoints.isEmpty())) {
             throw new IllegalArgumentException("endpoints must be non-empty");
         }
-        this.endpoints = Collections.unmodifiableList(new ArrayList<>(endpoints));
-        this.hostTracker = new QwpHostHealthTracker(this.endpoints.size());
+        this.endpoints = endpoints == null || endpoints.isEmpty()
+                ? Collections.<Endpoint>emptyList()
+                : Collections.unmodifiableList(new ArrayList<>(endpoints));
+        this.hostTracker = this.endpoints.isEmpty() ? null : new QwpHostHealthTracker(this.endpoints.size());
         this.authorizationHeaderSupplier = authorizationHeaderSupplier;
         this.tlsConfig = tlsConfig;
         this.encoder = new QwpWebSocketEncoder(DEFAULT_BUFFER_SIZE);
@@ -1375,19 +1404,76 @@ public class QwpWebSocketSender implements Sender {
                 DEFAULT_SCHEMA_TTL_MILLIS);
     }
 
-    /**
-     * Master connect entry point — accepts the poison-frame detector threshold,
-     * symbol-dictionary recycle knobs, idle keepalive PING cadence, auto-create owner
-     * ({@code owned_by}), and schema contract ({@code schema_mode}, {@code schema_wait_millis},
-     * {@code schema_ttl_millis}).
-     * <p>
-     * Named apart from {@code connect} for the reason given on
-     * {@link #connectWithCredentialSupplier(List, ClientTlsConfiguration, int, int, long, Supplier,
-     * int, CursorSendEngine, long, long, long, long, Sender.InitialConnectMode, SenderErrorHandler,
-     * int, long, long, int, SenderConnectionListener, int)}.
-     *
-     * @throws LineSenderException if a symbol-dictionary recycle or schema setting is out of range
-     */
+    public static QwpWebSocketSender connectWithCredentialSupplier(
+            List<Endpoint> endpoints,
+            ClientTlsConfiguration tlsConfig,
+            int autoFlushRows,
+            int autoFlushBytes,
+            long autoFlushIntervalNanos,
+            Supplier<String> authorizationHeaderSupplier,
+            int durableAckTiers,
+            CursorSendEngine cursorEngine,
+            long closeFlushTimeoutMillis,
+            long reconnectMaxDurationMillis,
+            long reconnectInitialBackoffMillis,
+            long reconnectMaxBackoffMillis,
+            Sender.InitialConnectMode initialConnectMode,
+            SenderErrorHandler errorHandler,
+            int errorInboxCapacity,
+            long durableAckKeepaliveIntervalMillis,
+            long authTimeoutMs,
+            int connectTimeoutMs,
+            SenderConnectionListener connectionListener,
+            int connectionListenerInboxCapacity,
+            int maxFrameRejections,
+            long poisonMinEscalationWindowMillis,
+            long catchUpCapGapMinEscalationWindowMillis,
+            boolean symbolDictResetEnabled,
+            int symbolDictResetThresholdSymbols,
+            long symbolDictResetMaxWaitMillis,
+            long keepaliveIntervalMillis,
+            @Nullable String ownedBy,
+            @Nullable ManagedDiscoveryClient managedDiscoveryClient,
+            long managedLookupTimeoutMs
+    ) {
+        return connectWithCredentialSupplier(
+                endpoints,
+                tlsConfig,
+                autoFlushRows,
+                autoFlushBytes,
+                autoFlushIntervalNanos,
+                authorizationHeaderSupplier,
+                durableAckTiers,
+                cursorEngine,
+                closeFlushTimeoutMillis,
+                reconnectMaxDurationMillis,
+                reconnectInitialBackoffMillis,
+                reconnectMaxBackoffMillis,
+                initialConnectMode,
+                errorHandler,
+                errorInboxCapacity,
+                durableAckKeepaliveIntervalMillis,
+                authTimeoutMs,
+                connectTimeoutMs,
+                connectionListener,
+                connectionListenerInboxCapacity,
+                maxFrameRejections,
+                poisonMinEscalationWindowMillis,
+                catchUpCapGapMinEscalationWindowMillis,
+                symbolDictResetEnabled,
+                symbolDictResetThresholdSymbols,
+                symbolDictResetMaxWaitMillis,
+                keepaliveIntervalMillis,
+                ownedBy,
+                Sender.SchemaMode.AUTO,
+                DEFAULT_SCHEMA_WAIT_MILLIS,
+                DEFAULT_SCHEMA_TTL_MILLIS,
+                managedDiscoveryClient,
+                managedLookupTimeoutMs,
+                false
+        );
+    }
+
     public static QwpWebSocketSender connectWithCredentialSupplier(
             List<Endpoint> endpoints,
             ClientTlsConfiguration tlsConfig,
@@ -1421,6 +1507,93 @@ public class QwpWebSocketSender implements Sender {
             long schemaWaitMillis,
             long schemaTtlMillis
     ) {
+        return connectWithCredentialSupplier(
+                endpoints,
+                tlsConfig,
+                autoFlushRows,
+                autoFlushBytes,
+                autoFlushIntervalNanos,
+                authorizationHeaderSupplier,
+                durableAckTiers,
+                cursorEngine,
+                closeFlushTimeoutMillis,
+                reconnectMaxDurationMillis,
+                reconnectInitialBackoffMillis,
+                reconnectMaxBackoffMillis,
+                initialConnectMode,
+                errorHandler,
+                errorInboxCapacity,
+                durableAckKeepaliveIntervalMillis,
+                authTimeoutMs,
+                connectTimeoutMs,
+                connectionListener,
+                connectionListenerInboxCapacity,
+                maxFrameRejections,
+                poisonMinEscalationWindowMillis,
+                catchUpCapGapMinEscalationWindowMillis,
+                symbolDictResetEnabled,
+                symbolDictResetThresholdSymbols,
+                symbolDictResetMaxWaitMillis,
+                keepaliveIntervalMillis,
+                ownedBy,
+                schemaMode,
+                schemaWaitMillis,
+                schemaTtlMillis,
+                null,
+                5_000L,
+                false
+        );
+    }
+
+    /**
+     * Master connect entry point — accepts the poison-frame detector threshold,
+     * symbol-dictionary recycle knobs, idle keepalive PING cadence, auto-create owner
+     * ({@code owned_by}), schema contract ({@code schema_mode}, {@code schema_wait_millis},
+     * {@code schema_ttl_millis}), and optional managed failover discovery client.
+     * <p>
+     * Named apart from {@code connect} for the reason given on
+     * {@link #connectWithCredentialSupplier(List, ClientTlsConfiguration, int, int, long, Supplier,
+     * int, CursorSendEngine, long, long, long, long, Sender.InitialConnectMode, SenderErrorHandler,
+     * int, long, long, int, SenderConnectionListener, int)}.
+     *
+     * @throws LineSenderException if a symbol-dictionary recycle, schema, or managed setting is out of range
+     */
+    public static QwpWebSocketSender connectWithCredentialSupplier(
+            List<Endpoint> endpoints,
+            ClientTlsConfiguration tlsConfig,
+            int autoFlushRows,
+            int autoFlushBytes,
+            long autoFlushIntervalNanos,
+            Supplier<String> authorizationHeaderSupplier,
+            int durableAckTiers,
+            CursorSendEngine cursorEngine,
+            long closeFlushTimeoutMillis,
+            long reconnectMaxDurationMillis,
+            long reconnectInitialBackoffMillis,
+            long reconnectMaxBackoffMillis,
+            Sender.InitialConnectMode initialConnectMode,
+            SenderErrorHandler errorHandler,
+            int errorInboxCapacity,
+            long durableAckKeepaliveIntervalMillis,
+            long authTimeoutMs,
+            int connectTimeoutMs,
+            SenderConnectionListener connectionListener,
+            int connectionListenerInboxCapacity,
+            int maxFrameRejections,
+            long poisonMinEscalationWindowMillis,
+            long catchUpCapGapMinEscalationWindowMillis,
+            boolean symbolDictResetEnabled,
+            int symbolDictResetThresholdSymbols,
+            long symbolDictResetMaxWaitMillis,
+            long keepaliveIntervalMillis,
+            @Nullable String ownedBy,
+            Sender.SchemaMode schemaMode,
+            long schemaWaitMillis,
+            long schemaTtlMillis,
+            @Nullable ManagedDiscoveryClient managedDiscoveryClient,
+            long managedLookupTimeoutMs,
+            boolean ownsManagedDiscoveryClient
+    ) {
         if (symbolDictResetThresholdSymbols <= 0
                 || symbolDictResetThresholdSymbols > QwpConstants.MAX_SYMBOL_DICTIONARY_SIZE / 2) {
             throw new LineSenderException("symbol_dict_reset_threshold must be > 0 and <= ")
@@ -1434,6 +1607,9 @@ public class QwpWebSocketSender implements Sender {
             throw new LineSenderException("symbol_dict_reset_max_wait_millis is out of range: ")
                     .put(symbolDictResetMaxWaitMillis);
         }
+        if (managedDiscoveryClient != null && managedLookupTimeoutMs <= 0L) {
+            throw new LineSenderException("managedLookupTimeoutMs must be > 0: ").put(managedLookupTimeoutMs);
+        }
         if (schemaTtlMillis <= 0) {
             throw new LineSenderException("schema_ttl_millis must be > 0: ")
                     .put(schemaTtlMillis);
@@ -1441,10 +1617,16 @@ public class QwpWebSocketSender implements Sender {
         QwpWebSocketSender sender = new QwpWebSocketSender(
                 endpoints, tlsConfig,
                 autoFlushRows, autoFlushBytes, autoFlushIntervalNanos,
-                authorizationHeaderSupplier
+                authorizationHeaderSupplier,
+                managedDiscoveryClient != null
         );
         try {
-            sender.durableAckTiers = durableAckTiers;
+            sender.managedDiscoveryClient = managedDiscoveryClient;
+            sender.ownsManagedDiscoveryClient = ownsManagedDiscoveryClient;
+            sender.managedLookupTimeoutMs = managedLookupTimeoutMs;
+            sender.durableAckTiers = managedDiscoveryClient != null
+                    ? (DurableAckTiers.REPLICATED | DurableAckTiers.LEGACY_TRUE)
+                    : durableAckTiers;
             sender.ownedBy = ownedBy;
             sender.authTimeoutMs = authTimeoutMs;
             sender.connectTimeoutMs = connectTimeoutMs;
@@ -1492,6 +1674,32 @@ public class QwpWebSocketSender implements Sender {
             Misc.freeSuppressing(sender, t);
             throw t;
         }
+        return sender;
+    }
+
+    @TestOnly
+    public static QwpWebSocketSender createManagedForTesting(
+            ManagedDiscoveryClient discoveryClient,
+            long lookupTimeoutMs
+    ) {
+        return createManagedForTesting(discoveryClient, lookupTimeoutMs, null);
+    }
+
+    @TestOnly
+    public static QwpWebSocketSender createManagedForTesting(
+            ManagedDiscoveryClient discoveryClient,
+            long lookupTimeoutMs,
+            @Nullable Supplier<String> authorizationHeaderSupplier
+    ) {
+        QwpWebSocketSender sender = new QwpWebSocketSender(
+                Collections.emptyList(), null,
+                DEFAULT_AUTO_FLUSH_ROWS, DEFAULT_AUTO_FLUSH_BYTES, DEFAULT_AUTO_FLUSH_INTERVAL_NANOS,
+                authorizationHeaderSupplier,
+                true
+        );
+        sender.managedDiscoveryClient = discoveryClient;
+        sender.managedLookupTimeoutMs = lookupTimeoutMs;
+        sender.durableAckTiers = DurableAckTiers.REPLICATED | DurableAckTiers.LEGACY_TRUE;
         return sender;
     }
 
@@ -1916,20 +2124,23 @@ public class QwpWebSocketSender implements Sender {
      * <ul>
      *   <li>bounded drain: up to {@code close_flush_timeout} when the server
      *       is slow or unreachable ({@code <= 0} opts out);</li>
-     *   <li>I/O loop stop: the shutdown-latch await is untimed, but the loop
-     *       exits promptly unless the I/O thread sits inside a blocking
-     *       native connect — bounded by {@code connect_timeout}, or by the
-     *       OS SYN-retry deadline (60-130s on Linux) when the default
-     *       {@code 0} is in effect. Background drainer walks never delay
-     *       this stop: they run lock-free on private round cursors and
-     *       never hold anything the foreground waits on (see
-     *       {@link #buildAndConnect});</li>
+     *   <li>I/O loop stop: normally immediate, also while the I/O thread
+     *       connects, because {@code close()} breaks a native connect and a
+     *       coordinator lookup. Bounded by 30s when the I/O thread sits in a
+     *       wait that nothing breaks, such as a host name lookup or a token
+     *       provider's request to an identity provider. {@code close()} then
+     *       throws, and the slot stays locked until the I/O thread exits.
+     *       Background drainer walks never delay this stop: they run
+     *       lock-free on private round cursors and never hold anything the
+     *       foreground waits on (see {@link #buildAndConnect});</li>
      *   <li>drainer pool: drainers still in their connect-retry phase are
-     *       stop-signaled immediately (exit within ~50ms); drainers actively
-     *       replaying frames get a 2.5s grace window plus a 0.5s stop window
-     *       — worst case ~3s when a drainer sits in a blocking native
-     *       connect (15s background deadline) and must be abandoned to exit
-     *       on its own;</li>
+     *       stop-signaled immediately, which also breaks a connect or a
+     *       coordinator lookup that blocks (exit within ~50ms); drainers
+     *       actively replaying frames get a 2.5s grace window plus a 0.5s
+     *       stop window — worst case ~3s, also when a drainer sits in a wait
+     *       that nothing breaks, such as a host name lookup or a token
+     *       provider's request to an identity provider, and must be abandoned
+     *       to exit on its own;</li>
      *   <li>SF manager stop: normally immediate, bounded by 5s when its worker
      *       is stuck in a filesystem operation. On timeout the slot remains
      *       locked rather than being exposed to a stale worker.</li>
@@ -1940,7 +2151,7 @@ public class QwpWebSocketSender implements Sender {
         if (!closed) {
             closed = true;
             // Interrupt-neutral for the duration, the same shape QwpQueryClient.close() and
-            // FileTokenStore.load()/save() use. PoolHousekeeper.stop() interrupts a housekeeper blocked in
+            // FileTokenStore.clear() use. PoolHousekeeper.stop() interrupts a housekeeper blocked in
             // a pooled credential pull, while SenderPool's provider-free private driver may interrupt an
             // unexpected overrun in a direct recovery operation. The interrupted thread can then run
             // senderPool.reapIdle() or a startup-recovery step's finally, both of which close a delegate.
@@ -2787,6 +2998,18 @@ public class QwpWebSocketSender implements Sender {
     @TestOnly
     public CursorSendEngine getCursorEngineForTesting() {
         return cursorEngine;
+    }
+
+    public ManagedBinding getCurrentManagedBinding() {
+        return currentManagedBinding;
+    }
+
+    public ManagedConnectFencer getManagedConnectFencer() {
+        return managedConnectFencer;
+    }
+
+    public ManagedDiscoveryClient getManagedDiscoveryClient() {
+        return managedDiscoveryClient;
     }
 
     @TestOnly
@@ -4340,21 +4563,28 @@ public class QwpWebSocketSender implements Sender {
 
     /**
      * Resolves the connect timeout for one {@code buildAndConnect} walk.
-     * Foreground connects honour the configured value verbatim: 0 (the
-     * default) keeps the historical untimed native connect, bounded only by
-     * the OS (SYN retries, 60-130s on Linux). Background (drainer) connects
-     * get a finite fallback instead: during an outage a drainer is routinely
-     * parked inside a blocking native connect that neither unpark nor
-     * interrupt cancels, so the drainer pool's shutdownNow path (~3s into
-     * sender.close()) reliably lands on the failed-stop protocol -- the
-     * WebSocket client and microbatch buffers are deliberately leaked and
-     * the slot lock is held until the OS deadline resolves the connect. A
-     * finite background deadline bounds that window to seconds without
-     * changing foreground semantics. Exposed for unit tests.
+     * Foreground connects to fixed addresses honour the configured value
+     * verbatim: 0 (the default) keeps the historical untimed native connect,
+     * bounded only by the OS (SYN retries, 60-130s on Linux). The others are
+     * {@code isBounded} and get a finite fallback instead.
+     * <p>
+     * Managed connects: the primary that a lookup named can lose its host, and
+     * the discovery watch that would cancel the connect is not guaranteed, so
+     * only the timeout brings the sender to the next lookup and the new
+     * primary.
+     * <p>
+     * Background (drainer) connects: during an outage a drainer is routinely
+     * parked inside a blocking native connect. close() breaks it by shutting
+     * down the socket, but a shutdown that precedes the native connect by a
+     * moment does not end an untimed one, and a platform may ignore it. The
+     * drainer pool then abandons the drainer (~3s into sender.close()), which
+     * holds its buffers and the slot lock until the OS deadline resolves the
+     * connect. A finite background deadline bounds that window to seconds.
+     * Exposed for unit tests.
      */
     @TestOnly
-    public static int effectiveConnectTimeoutMs(boolean background, int configuredMs) {
-        return background && configuredMs <= 0 ? DEFAULT_BACKGROUND_CONNECT_TIMEOUT_MS : configuredMs;
+    public static int effectiveConnectTimeoutMs(boolean isBounded, int configuredMs) {
+        return isBounded && configuredMs <= 0 ? DEFAULT_BACKGROUND_CONNECT_TIMEOUT_MS : configuredMs;
     }
 
     /**
@@ -4401,6 +4631,9 @@ public class QwpWebSocketSender implements Sender {
      *       ({@link #DEFAULT_BACKGROUND_CONNECT_TIMEOUT_MS}) plus
      *       {@code auth_timeout_ms} -- see
      *       {@link #effectiveConnectTimeoutMs(boolean, int)}.</li>
+     *   <li>managed walk, foreground or background: one primary lookup within
+     *       the lookup timeout (default 5s), then the primary as its only
+     *       endpoint, with the timeouts of a background walk.</li>
      * </ul>
      * <p>
      * Concurrency policy -- no network I/O under a sender-wide lock for
@@ -4498,7 +4731,330 @@ public class QwpWebSocketSender implements Sender {
         }
     }
 
+    private WebSocketClient connectWalkManaged(ReconnectSupplier ctx, CursorWebSocketSendLoop.ConnectCancellation cancellation) {
+        final boolean background = ctx.isBackground();
+        if (ctx.hadConnectedManaged) {
+            ManagedBinding prior = currentManagedBinding;
+            if (!background && prior != null) {
+                dispatchConnectionEvent(
+                        SenderConnectionEvent.Kind.DISCONNECTED,
+                        prior.parsedHost(), prior.parsedPort(),
+                        null, SenderConnectionEvent.NO_PORT,
+                        SenderConnectionEvent.NO_ATTEMPT_NUMBER,
+                        roundSeq,
+                        null);
+            }
+            ctx.hadConnectedManaged = false;
+        }
+        if (!background) {
+            roundSeq++;
+        }
+        if (ctx.isAborted()) {
+            throw new LineSenderException(ctx.abortMessage());
+        }
+        if (tlsConfig == null && clientFactoryOverride == null) {
+            throw new QwpManagedHandshakeRefusedException(
+                    0,
+                    "unsupported_configuration",
+                    null,
+                    false,
+                    "managed QWP requires direct TLS (wss://)"
+            );
+        }
+
+        // Resolve Authorization header once for this connect attempt (same cancellation hook as unmanaged).
+        if (cancellation != null) {
+            cancellation.publishCredentialPull(Thread.currentThread());
+            if (cancellation.isCancelled()) {
+                cancellation.clearCredentialPull();
+                throw new LineSenderException(ctx.abortMessage());
+            }
+        }
+        String authHeader;
+        try {
+            authHeader = authorizationHeaderSupplier == null ? null : authorizationHeaderSupplier.get();
+        } catch (RuntimeException e) {
+            throw new QwpCredentialUnavailableException(e);
+        } finally {
+            if (cancellation != null) {
+                cancellation.clearCredentialPull();
+            }
+        }
+
+        // Mandatory fresh quorum-linearizable discovery lookup on EVERY new connect/reconnect (D-36).
+        // NEVER fall back to a cached primary binding when discovery is unavailable.
+        if (cancellation != null) {
+            final Thread lookupThread = Thread.currentThread();
+            cancellation.publishCredentialPull(lookupThread);
+            final ManagedDiscoveryClient discovery = managedDiscoveryClient;
+            cancellation.publishCancelAction(() -> discovery.abortInFlightLookup(lookupThread));
+            if (cancellation.isCancelled()) {
+                cancellation.clearCancelAction();
+                cancellation.clearCredentialPull();
+                throw new LineSenderException(ctx.abortMessage());
+            }
+        }
+        // No endpoint until a lookup names the primary.
+        String host = null;
+        int port = SenderConnectionEvent.NO_PORT;
+        long attemptNumber = SenderConnectionEvent.NO_ATTEMPT_NUMBER;
+        boolean isEndpointAttempted = false;
+        ManagedConnectFencer.ConnectAttempt attempt = null;
+        ManagedDiscoveryClient.WatchHandle watch = null;
+        try {
+            ManagedDiscoveryClient.LookupResult lookup;
+            try {
+                watch = watchManagedConnect();
+                lookup = managedDiscoveryClient.lookupFresh(managedLookupTimeoutMs);
+            } finally {
+                if (cancellation != null) {
+                    cancellation.clearCancelAction();
+                    cancellation.clearCredentialPull();
+                }
+            }
+
+            attempt = managedConnectFencer.beginConnect(lookup);
+            ManagedBinding binding = attempt.binding();
+            host = binding.parsedHost();
+            port = binding.parsedPort();
+            String path = binding.parsedPath();
+            if (!background) {
+                attemptNumber = ++roundConnectAttemptSeq;
+            }
+            boolean isAuthRetryAvailable = hasDynamicCredential();
+
+            while (true) {
+                if (ctx.isAborted()) {
+                    throw new LineSenderException(ctx.abortMessage());
+                }
+                if (attempt.isCancelled()) {
+                    throw new QwpManagedDiscoveryUnavailableException(
+                            QwpManagedDiscoveryUnavailableException.Reason.CANCELLED,
+                            "superseded",
+                            "in-flight managed connect cancelled by newer withdrawal or binding"
+                    );
+                }
+
+                WebSocketClient newClient = newWebSocketClient();
+                isEndpointAttempted = true;
+                try {
+                    newClient.setQwpMaxVersion(QwpConstants.VERSION);
+                    newClient.setQwpClientId(QwpConstants.CLIENT_ID);
+                    newClient.setQwpDurableAckTiers(DurableAckTiers.REPLICATED | DurableAckTiers.LEGACY_TRUE);
+                    if (!background && schemaMode != Sender.SchemaMode.OFF) {
+                        newClient.requestQwpSchema();
+                    }
+                    newClient.setQwpOwnedBy(ownedBy);
+                    newClient.setQwpManagedBinding(binding);
+                    newClient.setTlsPeerName(binding.tlsIdentity());
+                    newClient.setConnectTimeout(effectiveConnectTimeoutMs(true, connectTimeoutMs));
+
+                    if (cancellation != null) {
+                        cancellation.publish(newClient);
+                        if (cancellation.isCancelled()) {
+                            throw new LineSenderException(ctx.abortMessage());
+                        }
+                    }
+                    attempt.registerCancelCallback(newClient::closeTraffic);
+                    if (attempt.isCancelled()) {
+                        throw new QwpManagedDiscoveryUnavailableException(
+                                QwpManagedDiscoveryUnavailableException.Reason.CANCELLED,
+                                "superseded",
+                                "in-flight managed connect cancelled before dial"
+                        );
+                    }
+
+                    newClient.connect(host, port);
+                    if (attempt.isCancelled()) {
+                        throw new QwpManagedDiscoveryUnavailableException(
+                                QwpManagedDiscoveryUnavailableException.Reason.CANCELLED,
+                                "superseded",
+                                "in-flight managed connect cancelled before HTTP upgrade"
+                        );
+                    }
+                    int upgradeTimeoutMs = (int) Math.min(authTimeoutMs, Integer.MAX_VALUE);
+                    newClient.upgrade(path, upgradeTimeoutMs, authHeader);
+                    // Clear callback BEFORE checking isCancelled() to establish strict Dekker pairing
+                    // with ManagedConnectFencer.ConnectAttempt.cancel() (cancelled.CAS -> cancelCallback.getAndSet(null)),
+                    // so a racing cancellation cannot closeTraffic() on a socket that this thread returns as connected.
+                    attempt.clearCancelCallback();
+                    if (attempt.isCancelled()) {
+                        throw new QwpManagedDiscoveryUnavailableException(
+                                QwpManagedDiscoveryUnavailableException.Reason.CANCELLED,
+                                "superseded",
+                                "in-flight managed connect cancelled before application bytes"
+                        );
+                    }
+                    clearInFlight(cancellation);
+                } catch (QwpManagedDiscoveryUnavailableException | QwpManagedHandshakeRefusedException e) {
+                    attempt.clearCancelCallback();
+                    newClient.close();
+                    clearInFlight(cancellation);
+                    throw e;
+                } catch (HttpClientException e) {
+                    attempt.clearCancelCallback();
+                    newClient.close();
+                    clearInFlight(cancellation);
+                    if (attempt.isCancelled()) {
+                        throw new QwpManagedDiscoveryUnavailableException(
+                                QwpManagedDiscoveryUnavailableException.Reason.CANCELLED,
+                                "superseded",
+                                "in-flight managed connect aborted after newer withdrawal"
+                        );
+                    }
+                    HttpClientException classified = QwpUpgradeFailures.classify(newClient, host, port, e);
+                    if (classified instanceof QwpAuthFailedException) {
+                        QwpAuthFailedException rejection = (QwpAuthFailedException) classified;
+                        if (isAuthRetryAvailable && rejection.isTokenRefreshable() && !attempt.isCancelled()) {
+                            isAuthRetryAvailable = false;
+                            // A 401 that earns a retry is not an endpoint failure, see connectWalk().
+                            isEndpointAttempted = false;
+                            String refreshed = refreshCredentialAfterRejection(authHeader, rejection, ctx, cancellation);
+                            if (refreshed != null && !refreshed.equals(authHeader)) {
+                                authHeader = refreshed;
+                                continue;
+                            }
+                        }
+                        if (!background) {
+                            dispatchConnectionEvent(
+                                    SenderConnectionEvent.Kind.AUTH_FAILED,
+                                    host, port, null, SenderConnectionEvent.NO_PORT,
+                                    attemptNumber, roundSeq, classified);
+                        }
+                    }
+                    throw classified;
+                } catch (Exception e) {
+                    attempt.clearCancelCallback();
+                    newClient.close();
+                    clearInFlight(cancellation);
+                    if (attempt.isCancelled()) {
+                        throw new QwpManagedDiscoveryUnavailableException(
+                                QwpManagedDiscoveryUnavailableException.Reason.CANCELLED,
+                                "superseded",
+                                "in-flight managed connect aborted after newer withdrawal"
+                        );
+                    }
+                    throw e;
+                } catch (Error e) {
+                    attempt.clearCancelCallback();
+                    closeQuietlyOnError(newClient);
+                    clearInFlight(cancellation);
+                    throw e;
+                }
+
+                try {
+                    if (!newClient.isServerDurableAckEnabled()) {
+                        newClient.close();
+                        throw new QwpManagedHandshakeRefusedException(
+                                101,
+                                "unsupported_configuration",
+                                "durable_ack",
+                                true,
+                                "managed QWP server did not confirm X-QWP-Durable-Ack"
+                        );
+                    }
+                    if (!background && schemaMode == Sender.SchemaMode.STRICT && !newClient.isQwpSchemaEnabled()) {
+                        newClient.close();
+                        throw new QwpSchemaMismatchException(host, port);
+                    }
+                    ctx.hadConnectedManaged = true;
+                    if (background) {
+                        return newClient;
+                    }
+                    ManagedBinding prevBinding = currentManagedBinding;
+                    currentManagedBinding = binding;
+                    SenderConnectionEvent.Kind successKind;
+                    String prevHost = null;
+                    int prevPort = SenderConnectionEvent.NO_PORT;
+                    if (!hasEverConnected) {
+                        successKind = SenderConnectionEvent.Kind.CONNECTED;
+                        hasEverConnected = true;
+                    } else if (prevBinding.parsedHost().equals(host) && prevBinding.parsedPort() == port) {
+                        // The events describe endpoints: a restarted primary has a new grant owner
+                        // but the same address.
+                        successKind = SenderConnectionEvent.Kind.RECONNECTED;
+                    } else {
+                        successKind = SenderConnectionEvent.Kind.FAILED_OVER;
+                        prevHost = prevBinding.parsedHost();
+                        prevPort = prevBinding.parsedPort();
+                    }
+                    dispatchConnectionEvent(
+                            successKind, host, port, prevHost, prevPort,
+                            attemptNumber, roundSeq, null);
+                    applyServerBatchSizeLimit(newClient.getServerMaxBatchSize());
+                    return newClient;
+                } catch (Error e) {
+                    closeQuietlyOnError(newClient);
+                    throw e;
+                }
+            }
+        } catch (RuntimeException e) {
+            // The one place a failed round reports its events, matching connectWalk(): a rejected
+            // credential has already sent AUTH_FAILED, and an aborted round is not a failed sweep.
+            if (!background && !(e instanceof QwpAuthFailedException)) {
+                if (isEndpointAttempted) {
+                    dispatchConnectionEvent(
+                            SenderConnectionEvent.Kind.ENDPOINT_ATTEMPT_FAILED,
+                            host, port, null, SenderConnectionEvent.NO_PORT,
+                            attemptNumber, roundSeq, e);
+                }
+                if (!ctx.isAborted()) {
+                    dispatchConnectionEvent(
+                            SenderConnectionEvent.Kind.ALL_ENDPOINTS_UNREACHABLE,
+                            host, port, null, SenderConnectionEvent.NO_PORT,
+                            SenderConnectionEvent.NO_ATTEMPT_NUMBER, roundSeq, e);
+                }
+            }
+            throw e;
+        } finally {
+            if (watch != null) {
+                try {
+                    watch.close();
+                } catch (Throwable t) {
+                    // The round's outcome stands, also a client that is connected already.
+                    LOG.error("Error closing managed discovery watch: {}", String.valueOf(t));
+                }
+            }
+            managedConnectFencer.finishAttempt(attempt);
+        }
+    }
+
+    /**
+     * Starts the watch that cancels a managed connect round when the coordinators withdraw its primary. The round
+     * closes it.
+     *
+     * @return {@code null} when the watch cannot start: the round goes on without it, bounded by its timeouts
+     */
+    private ManagedDiscoveryClient.WatchHandle watchManagedConnect() {
+        final ManagedDiscoveryClient.WatchListener listener = new ManagedDiscoveryClient.WatchListener() {
+            @Override
+            public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                try {
+                    managedConnectFencer.observeProjection(cursor, snapshot);
+                } catch (RuntimeException e) {
+                    LOG.warn("managed discovery watch rejected projection at {}: {}", cursor, e.getMessage());
+                }
+            }
+
+            @Override
+            public void onResnapshotRequired(String reason) {
+                // The watch attaches again on its own.
+                LOG.debug("managed discovery watch requires resnapshot [reason={}]", reason);
+            }
+        };
+        try {
+            return managedDiscoveryClient.watch(null, listener, MANAGED_WATCH_DELAY_MILLIS);
+        } catch (RuntimeException | OutOfMemoryError e) {
+            // OutOfMemoryError: the JVM cannot create a thread.
+            LOG.warn("managed discovery watch could not start, connecting without it: {}", String.valueOf(e));
+            return null;
+        }
+    }
+
     private WebSocketClient connectWalk(ReconnectSupplier ctx, CursorWebSocketSendLoop.ConnectCancellation cancellation) {
+        if (managedDiscoveryClient != null) {
+            return connectWalkManaged(ctx, cancellation);
+        }
         // Background (drainer) factories share this connect walk -- endpoint
         // list and hostTracker HEALTH state (never the shared round: a
         // background sweep walks its own RoundCursor and records with
@@ -5156,6 +5712,14 @@ public class QwpWebSocketSender implements Sender {
                     terminalError = captureCloseError(terminalError, t);
                 }
             }
+            if (ownsManagedDiscoveryClient && managedDiscoveryClient != null) {
+                try {
+                    managedDiscoveryClient.close();
+                } catch (Throwable t) {
+                    LOG.error("Error closing managed discovery client: {}", String.valueOf(t));
+                    terminalError = captureCloseError(terminalError, t);
+                }
+            }
             LOG.info("QwpWebSocketSender closed");
             return terminalError;
         } finally {
@@ -5220,8 +5784,12 @@ public class QwpWebSocketSender implements Sender {
     }
 
     private Endpoint currentEndpoint() {
+        ManagedBinding mb = currentManagedBinding;
+        if (mb != null) {
+            return new Endpoint(mb.parsedHost(), mb.parsedPort());
+        }
         int idx = currentEndpointIdx;
-        return idx < 0 ? null : endpoints.get(idx);
+        return idx < 0 || idx >= endpoints.size() ? null : endpoints.get(idx);
     }
 
     /**
@@ -5587,21 +6155,17 @@ public class QwpWebSocketSender implements Sender {
                     host, port, client.getServerQwpVersion(), serverMaxBatchSize, effectiveAutoFlushBytes);
             hasLoopEverConnected = true;
         } else {
-            // Deferred connect: the I/O thread will drive it, on the sender's
-            // true initial connect (hasInitialConnectRun still false here) or
-            // on a post-initial re-entry such as the recycle's step 7. Either
-            // way the encoder keeps whatever version was already negotiated
-            // (V1 -- the only supported wire version today); a re-entry never
-            // resets it. The per-batch symbol-dict watermark still gets reset
-            // for consistency with the sync path; the post-connect replay
-            // path needs no producer-side reset signal (see below).
-            Endpoint ep = endpoints.get(0);
-            if (hasInitialConnectRun) {
-                LOG.info("Reconnect deferred to I/O thread [firstHost={}, firstPort={}, endpointCount={}]",
-                        ep.host, ep.port, endpoints.size());
+            if (managedDiscoveryClient != null) {
+                LOG.info("Managed QWP connect deferred to I/O thread (will resolve primary via fresh discovery lookup)");
             } else {
-                LOG.info("Initial connect deferred to I/O thread [firstHost={}, firstPort={}, endpointCount={}]",
-                        ep.host, ep.port, endpoints.size());
+                Endpoint ep = endpoints.get(0);
+                if (hasInitialConnectRun) {
+                    LOG.info("Reconnect deferred to I/O thread [firstHost={}, firstPort={}, endpointCount={}]",
+                            ep.host, ep.port, endpoints.size());
+                } else {
+                    LOG.info("Initial connect deferred to I/O thread [firstHost={}, firstPort={}, endpointCount={}]",
+                            ep.host, ep.port, endpoints.size());
+                }
             }
         }
         // Server starts fresh on each connection, so reset the per-batch
@@ -8360,6 +8924,7 @@ public class QwpWebSocketSender implements Sender {
          */
         private final java.util.function.BooleanSupplier abortCheck;
         private final String abortMessage;
+        private boolean hadConnectedManaged;
         private int previousIdx = -1;
 
         private ReconnectSupplier() {

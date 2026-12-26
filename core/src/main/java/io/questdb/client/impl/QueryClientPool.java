@@ -28,6 +28,7 @@ import io.questdb.client.ConnectionHealth;
 import io.questdb.client.HttpTokenProvider;
 import io.questdb.client.QueryException;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient;
 import org.jetbrains.annotations.TestOnly;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -93,6 +94,7 @@ public final class QueryClientPool implements AutoCloseable {
     private final int maxSize;
     private final int minSize;
     private final AtomicInteger nextSlotIndex = new AtomicInteger();
+    private final ManagedDiscoveryClient sharedDiscoveryClient;
     private final HttpTokenProvider tokenProvider;
     private final Condition workerReleased;
     private volatile boolean closed;
@@ -167,12 +169,29 @@ public final class QueryClientPool implements AutoCloseable {
             Consumer<QueryWorker> startHook,
             HttpTokenProvider tokenProvider
     ) {
+        this(configurationString, minSize, maxSize, acquireTimeoutMillis,
+                idleTimeoutMillis, maxLifetimeMillis, connectHook, startHook, tokenProvider, null);
+    }
+
+    QueryClientPool(
+            String configurationString,
+            int minSize,
+            int maxSize,
+            long acquireTimeoutMillis,
+            long idleTimeoutMillis,
+            long maxLifetimeMillis,
+            Consumer<QwpQueryClient> connectHook,
+            Consumer<QueryWorker> startHook,
+            HttpTokenProvider tokenProvider,
+            ManagedDiscoveryClient sharedDiscoveryClient
+    ) {
         if (minSize < 0 || maxSize < 1 || minSize > maxSize) {
             throw new IllegalArgumentException("invalid pool sizing: min=" + minSize + ", max=" + maxSize);
         }
         this.connectHook = connectHook != null ? connectHook : QwpQueryClient::connect;
         this.startHook = startHook != null ? startHook : QueryWorker::start;
         this.tokenProvider = tokenProvider;
+        this.sharedDiscoveryClient = sharedDiscoveryClient;
         this.configurationString = configurationString;
         this.minSize = minSize;
         this.maxSize = maxSize;
@@ -630,6 +649,9 @@ public final class QueryClientPool implements AutoCloseable {
     private QueryWorker createUnlocked() {
         QwpQueryClient client = QwpQueryClient.fromConfig(configurationString);
         try {
+            if (sharedDiscoveryClient != null) {
+                client.useSharedManagedDiscovery(sharedDiscoveryClient);
+            }
             if (tokenProvider != null) {
                 client.withBearerTokenProvider(tokenProvider);
             }

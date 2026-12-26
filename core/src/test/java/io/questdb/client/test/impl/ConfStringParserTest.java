@@ -60,6 +60,14 @@ public final class ConfStringParserTest {
     }
 
     @Test
+    public void testErrorReplacesValue() {
+        String config = "http::token=abc;;def\n;";
+        int pos = assertNextKeyOk(config, assertSchemaOk(config, "http"), "token");
+        Assert.assertEquals(-1, ConfStringParser.value(config, pos, sink));
+        TestUtils.assertEquals("invalid character '\\u000a' at position 20", sink);
+    }
+
+    @Test
     public void testIncompleteKeyNoValue() {
         String config = "http::host";
         int pos = assertSchemaOk(config, "http");
