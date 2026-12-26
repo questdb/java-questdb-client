@@ -71,6 +71,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -747,8 +748,8 @@ public class QwpTopologyDiscoveryIntegrationTest {
                 assertPostSnapshotActiveWatchCount(executor, coordCert, caPath, sR1, false, 1);
 
                 // Case 2: Quorum becomes unavailable while server is paused right after sendServerFrame().
-                // activeWatchCount() must not report a false-positive 1; it must wait for handleWatch()'s
-                // post-send quorum check to close the session and observe 0.
+                // activeWatchCount() must wait for handleWatch()'s session monitor block and observe 0
+                // (never a false-positive 1 during the post-send window).
                 assertPostSnapshotActiveWatchCount(executor, coordCert, caPath, sR1, true, 0);
             } finally {
                 executor.shutdownNow();
@@ -767,12 +768,15 @@ public class QwpTopologyDiscoveryIntegrationTest {
     ) throws Exception {
         CountDownLatch inHook = new CountDownLatch(1);
         CountDownLatch releaseHook = new CountDownLatch(1);
+        AtomicInteger inHookActiveCount = new AtomicInteger(-1);
+        AtomicBoolean hookReleased = new AtomicBoolean(false);
         try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID)) {
             c5.setState(cursor(AUTH_ID, 1L), DiscoverySnapshot.noActive("none", Collections.singletonList(sR1)));
             c5.setAfterWatchSnapshotSendHook(() -> {
+                inHookActiveCount.set(c5.activeWatchCount());
                 inHook.countDown();
                 try {
-                    releaseHook.await(5, TimeUnit.SECONDS);
+                    hookReleased.set(releaseHook.await(30, TimeUnit.SECONDS));
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
@@ -798,6 +802,8 @@ public class QwpTopologyDiscoveryIntegrationTest {
                             snapshotReceived.await(5, TimeUnit.SECONDS));
                     Assert.assertTrue("server must have entered post-send hook",
                             inHook.await(5, TimeUnit.SECONDS));
+                    Assert.assertEquals("watch must not count as active before snapshotSent is committed",
+                            0, inHookActiveCount.get());
 
                     Future<?> quorumFuture = null;
                     if (triggerQuorumUnavailable) {
@@ -823,6 +829,10 @@ public class QwpTopologyDiscoveryIntegrationTest {
                         return countFuture.isDone() || (t != null && t.getState() == Thread.State.BLOCKED);
                     }, 5_000L);
 
+                    if (quorumFuture != null) {
+                        Assert.assertFalse("setQuorumUnavailable must wait for handleWatch to release session monitor",
+                                quorumFuture.isDone());
+                    }
                     Assert.assertFalse("activeWatchCount must wait for handleWatch to finish its session monitor block",
                             countFuture.isDone());
                     releaseHook.countDown();
@@ -831,6 +841,14 @@ public class QwpTopologyDiscoveryIntegrationTest {
                     }
                     Assert.assertEquals("unexpected activeWatchCount after initial snapshot delivery",
                             expectedCount, countFuture.get(5, TimeUnit.SECONDS).intValue());
+                    Assert.assertTrue("post-send hook timed out before release", hookReleased.get());
+
+                    if (!triggerQuorumUnavailable) {
+                        c5.setAfterWatchSnapshotSendHook(null);
+                        c5.setQuorumUnavailable(true);
+                        Assert.assertEquals("closed watch must immediately stop counting as active",
+                                0, c5.activeWatchCount());
+                    }
                 } finally {
                     releaseHook.countDown();
                     c5.setAfterWatchSnapshotSendHook(null);
