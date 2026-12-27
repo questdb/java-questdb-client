@@ -676,10 +676,13 @@ public class QwpTopologyDiscoveryIntegrationTest {
                     // Closing the non-owning view must NOT close the underlying hub!
                     view.close();
 
-                    CountDownLatch listener2Saw = new CountDownLatch(1);
+                    CountDownLatch listener2SawInitial = new CountDownLatch(1);
+                    CountDownLatch listener2SawUpdate = new CountDownLatch(1);
+                    AtomicInteger listener1Calls = new AtomicInteger();
                     ManagedDiscoveryClient.WatchHandle h1 = view.watch(null, new ManagedDiscoveryClient.WatchListener() {
                         @Override
                         public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                            listener1Calls.incrementAndGet();
                             throw new RuntimeException("boom in listener 1");
                         }
 
@@ -690,7 +693,12 @@ public class QwpTopologyDiscoveryIntegrationTest {
                     ManagedDiscoveryClient.WatchHandle h2 = view.watch(null, new ManagedDiscoveryClient.WatchListener() {
                         @Override
                         public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
-                            listener2Saw.countDown();
+                            if (cursor.index() >= 1L) {
+                                listener2SawInitial.countDown();
+                            }
+                            if (cursor.index() >= 2L) {
+                                listener2SawUpdate.countDown();
+                            }
                         }
 
                         @Override
@@ -699,8 +707,17 @@ public class QwpTopologyDiscoveryIntegrationTest {
                     });
                     try {
                         Assert.assertTrue("throwing listener 1 must not prevent listener 2 from receiving snapshot",
-                                listener2Saw.await(5, TimeUnit.SECONDS));
+                                listener2SawInitial.await(5, TimeUnit.SECONDS));
                         Assert.assertEquals("hub must hold exactly 1 upstream watch", 1, c5.activeWatchCount());
+
+                        // Push a live topology update while both listeners are attached so the hub's
+                        // watch fan-out loop (not only initial replay) is deterministically exercised.
+                        c5.setState(cursor(AUTH_ID, 2L), DiscoverySnapshot.noActive("none", Collections.singletonList(sR1)));
+                        Assert.assertTrue("throwing listener 1 must not prevent listener 2 from receiving live update",
+                                listener2SawUpdate.await(5, TimeUnit.SECONDS));
+                        Assert.assertTrue("throwing listener 1 must be invoked for both initial and live projections",
+                                listener1Calls.get() >= 2);
+                        Assert.assertEquals("hub must still hold exactly 1 upstream watch", 1, c5.activeWatchCount());
                     } finally {
                         h1.close();
                         h2.close();

@@ -36,7 +36,6 @@ import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManagerFactory;
 import java.io.BufferedInputStream;
@@ -47,6 +46,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
@@ -100,11 +101,15 @@ public final class TestC5DiscoveryServer implements Closeable {
     private final List<WatchSession> activeWatches = new CopyOnWriteArrayList<>();
     private final Set<String> allowedSans = Collections.synchronizedSet(new HashSet<>());
     private final String authorityId;
-    // Lock ordering: eventBroadcastLock -> WatchSession (at most one) -> stateLock -> revokedSans/allowedSans.
+    // Lock ordering: eventBroadcastLock -> WatchSession (at most one) -> stateLock -> allowedSans.
+    // lifecycleLock is an independent leaf lock guarding running/openSockets/worker-start transitions
+    // (never nested with stateLock or WatchSession), so acceptLoop() is never stalled while a hook holds stateLock.
+    // Emergency close() interrupts active hook threads, joins acceptThread, snapshots activeWatches/openSockets,
+    // and closes plain TCP rawSockets outside eventBroadcastLock, WatchSession, and JSSE locks.
     private final Object eventBroadcastLock = new Object();
     private final Object lifecycleLock = new Object();
     private final AtomicInteger lookupCount = new AtomicInteger();
-    private final Set<SSLSocket> openSockets = new HashSet<>();
+    private final Set<Socket> openSockets = new HashSet<>();
     private volatile Runnable acceptLoopExitHook;
     private volatile boolean skipAuthorityValidation;
     private volatile WatchSessionHook afterWatchRegisterHook;
@@ -113,12 +118,14 @@ public final class TestC5DiscoveryServer implements Closeable {
     private final AtomicInteger refusedSessionCount = new AtomicInteger();
     private final AtomicInteger refusedWatchCount = new AtomicInteger();
     private final boolean requireMtls;
-    private final Set<String> revokedSans = Collections.synchronizedSet(new HashSet<>());
+    private final Set<String> revokedSans = new HashSet<>();
     private final SecureRandom rng = new SecureRandom();
     private final AtomicBoolean running = new AtomicBoolean(true);
-    private final SSLServerSocket serverSocket;
+    private final ServerSocket serverSocket;
     private final Map<String, AtomicInteger> sessionsByPrincipal = new ConcurrentHashMap<>();
+    private final SSLContext sslContext;
     private final Object stateLock = new Object();
+    private final boolean wantClientAuth;
     private final Map<String, AtomicInteger> watchesByPrincipal = new ConcurrentHashMap<>();
     private final Thread acceptThread;
 
@@ -155,22 +162,18 @@ public final class TestC5DiscoveryServer implements Closeable {
     ) throws Exception {
         this.authorityId = authorityId;
         this.requireMtls = requireMtls;
+        this.wantClientAuth = !requireMtls && clientCa != null;
         if (allowedSanList != null) {
             this.allowedSans.addAll(Arrays.asList(allowedSanList));
         }
 
-        SSLContext ctx = buildServerSslContext(serverCert, clientCa);
+        this.sslContext = buildServerSslContext(serverCert, clientCa);
         // Pin explicitly to IPv4 loopback (127.0.0.1) so discovery connect strings targeting 127.0.0.1
         // always reach this listener even under -Djava.net.preferIPv6Addresses=true.
-        SSLServerSocket ss = (SSLServerSocket) ctx.getServerSocketFactory()
-                .createServerSocket(0, 50, TestPorts.ipv4Loopback());
+        // Accept plain TCP sockets and wrap each into an SSLSocket in handleClient() so emergency
+        // close() can close rawSocket without deadlocking on JSSE's SSLSocketOutputRecord lock.
+        ServerSocket ss = new ServerSocket(0, 50, TestPorts.ipv4Loopback());
         try {
-            ss.setEnabledProtocols(new String[]{"TLSv1.3"});
-            if (requireMtls) {
-                ss.setNeedClientAuth(true);
-            } else if (clientCa != null) {
-                ss.setWantClientAuth(true);
-            }
             ss.setSoTimeout(100);
             this.serverSocket = ss;
             this.acceptThread = new Thread(this::acceptLoop, "test-c5-discovery-accept");
@@ -218,15 +221,15 @@ public final class TestC5DiscoveryServer implements Closeable {
             activeWatches.clear();
         }
         while (toClose.hasNext()) {
-            toClose.next().closeQuietly();
+            toClose.next().abortQuietly();
         }
         // Also close any pre-watch (mid-handshake / HTTP upgrade / lookup) sockets without
-        // acquiring WatchSession monitors so Case 3b non-blocking watch teardown stays intact.
-        List<SSLSocket> socketsToClose;
+        // acquiring WatchSession monitors or JSSE locks so Case 3b non-blocking teardown stays intact.
+        List<Socket> socketsToClose;
         synchronized (lifecycleLock) {
             socketsToClose = new ArrayList<>(openSockets);
         }
-        for (SSLSocket sock : socketsToClose) {
+        for (Socket sock : socketsToClose) {
             closeQuietly(sock);
         }
     }
@@ -275,10 +278,17 @@ public final class TestC5DiscoveryServer implements Closeable {
 
     public void revokeIdentity(String san) {
         assertNotInWatchHook("revokeIdentity");
-        revokedSans.add(san);
-        for (WatchSession w : activeWatches) {
-            if (san.equals(w.principal)) {
-                w.closeWithCode(1008);
+        synchronized (eventBroadcastLock) {
+            Iterator<WatchSession> targets;
+            synchronized (stateLock) {
+                revokedSans.add(san);
+                targets = activeWatches.iterator();
+            }
+            while (targets.hasNext()) {
+                WatchSession w = targets.next();
+                if (san.equals(w.principal)) {
+                    w.closeWithCode(1008);
+                }
             }
         }
     }
@@ -626,7 +636,10 @@ public final class TestC5DiscoveryServer implements Closeable {
         out.flush();
     }
 
-    private static void closeQuietly(SSLSocket socket) {
+    private static void closeQuietly(Socket socket) {
+        if (socket == null) {
+            return;
+        }
         try {
             socket.close();
         } catch (IOException ignored) {
@@ -637,19 +650,19 @@ public final class TestC5DiscoveryServer implements Closeable {
         try {
             while (running.get()) {
                 try {
-                    SSLSocket client = (SSLSocket) serverSocket.accept();
-                    Thread worker = new Thread(() -> handleClient(client), "test-c5-discovery-conn");
+                    Socket rawClient = serverSocket.accept();
+                    Thread worker = new Thread(() -> handleClient(rawClient), "test-c5-discovery-conn");
                     worker.setDaemon(true);
                     boolean started;
                     synchronized (lifecycleLock) {
                         started = running.get();
                         if (started) {
-                            openSockets.add(client);
+                            openSockets.add(rawClient);
                             worker.start();
                         }
                     }
                     if (!started) {
-                        closeQuietly(client);
+                        closeQuietly(rawClient);
                         break;
                     }
                 } catch (SocketTimeoutException ignored) {
@@ -662,6 +675,12 @@ public final class TestC5DiscoveryServer implements Closeable {
             if (hook != null) {
                 hook.run();
             }
+        }
+    }
+
+    private boolean isRevoked(String san) {
+        synchronized (stateLock) {
+            return revokedSans.contains(san);
         }
     }
 
@@ -687,9 +706,24 @@ public final class TestC5DiscoveryServer implements Closeable {
         return encodeUnavailableReply(reqId, snap.state.reason());
     }
 
-    private void handleClient(SSLSocket socket) {
+    private void handleClient(Socket rawSocket) {
         String sessionPrincipal = null;
+        SSLSocket socket = null;
         try {
+            rawSocket.setSoTimeout(5_000);
+            socket = (SSLSocket) sslContext.getSocketFactory().createSocket(
+                    rawSocket,
+                    rawSocket.getInetAddress().getHostAddress(),
+                    rawSocket.getPort(),
+                    true
+            );
+            socket.setUseClientMode(false);
+            socket.setEnabledProtocols(new String[]{"TLSv1.3"});
+            if (requireMtls) {
+                socket.setNeedClientAuth(true);
+            } else if (wantClientAuth) {
+                socket.setWantClientAuth(true);
+            }
             socket.setSoTimeout(5_000);
             socket.startHandshake();
 
@@ -743,7 +777,7 @@ public final class TestC5DiscoveryServer implements Closeable {
                     return;
                 }
                 lastObservedIdentity = provenSan;
-                if (revokedSans.contains(provenSan) || !allowedSans.contains(provenSan)) {
+                if (isRevoked(provenSan) || !allowedSans.contains(provenSan)) {
                     writeHttpError(out, 403, "not_authorized");
                     socket.close();
                     return;
@@ -814,10 +848,16 @@ public final class TestC5DiscoveryServer implements Closeable {
                     socket.close();
                     return;
                 }
+                final AtomicBoolean watchSlotReleased = new AtomicBoolean(false);
+                final Runnable releaseWatchSlot = () -> {
+                    if (watchSlotReleased.compareAndSet(false, true)) {
+                        watchesByPrincipal.get(principal).decrementAndGet();
+                    }
+                };
                 try {
-                    handleWatch(socket, in, out, principal, reqId);
+                    handleWatch(rawSocket, socket, in, out, principal, reqId, releaseWatchSlot);
                 } finally {
-                    watchesByPrincipal.get(principal).decrementAndGet();
+                    releaseWatchSlot.run();
                 }
             } else {
                 StrictMc1Json.requireExactKeys(
@@ -841,9 +881,9 @@ public final class TestC5DiscoveryServer implements Closeable {
         } catch (Exception ignored) {
             closeQuietly(socket);
         } finally {
-            closeQuietly(socket);
+            closeQuietly(rawSocket);
             synchronized (lifecycleLock) {
-                openSockets.remove(socket);
+                openSockets.remove(rawSocket);
             }
             if (sessionPrincipal != null) {
                 sessionsByPrincipal.get(sessionPrincipal).decrementAndGet();
@@ -875,8 +915,16 @@ public final class TestC5DiscoveryServer implements Closeable {
         }
     }
 
-    private void handleWatch(SSLSocket socket, InputStream in, OutputStream out, String principal, String reqId) throws IOException {
-        WatchSession session = new WatchSession(socket, out, principal);
+    private void handleWatch(
+            Socket rawSocket,
+            SSLSocket socket,
+            InputStream in,
+            OutputStream out,
+            String principal,
+            String reqId,
+            Runnable releaseWatchSlot
+    ) throws IOException {
+        WatchSession session = new WatchSession(rawSocket, socket, out, principal, releaseWatchSlot);
         try {
             synchronized (session) {
                 boolean established = false;
@@ -890,7 +938,6 @@ public final class TestC5DiscoveryServer implements Closeable {
                         DiscoveryState initial = discoveryState;
                         if (initial.quorumUnavailable || initial.state == null || initial.cursor == null || !initial.state.isOk()) {
                             unavailable = true;
-                            session.closed.set(true);
                         } else {
                             activeWatches.add(session);
                             runWatchHook(this.afterWatchRegisterHook, session);
@@ -902,7 +949,6 @@ public final class TestC5DiscoveryServer implements Closeable {
                             if (snap.quorumUnavailable || snap.state == null || snap.cursor == null || !snap.state.isOk()) {
                                 activeWatches.remove(session);
                                 unavailable = true;
-                                session.closed.set(true);
                             }
                         }
                     }
@@ -910,9 +956,14 @@ public final class TestC5DiscoveryServer implements Closeable {
                         return;
                     }
                     if (unavailable) {
+                        session.releaseWatchSlot();
                         String unavail = encodeUnavailableReply(reqId, "authority_unavailable");
                         sendServerFrame(out, 0x1, unavail.getBytes(StandardCharsets.UTF_8));
                         sendClose(out, 1000);
+                        try {
+                            socket.close();
+                        } catch (IOException ignored) {
+                        }
                         return;
                     }
                     String snapJson = encodeSnapshotFrame(reqId, snap.cursor, shuffleForEgress(snap.state.snapshot()));
@@ -921,7 +972,7 @@ public final class TestC5DiscoveryServer implements Closeable {
                     if (!running.get()) {
                         return;
                     }
-                    if (requireMtls && revokedSans.contains(principal)) {
+                    if (requireMtls && isRevoked(principal)) {
                         session.closeWithCode(1008);
                         return;
                     }
@@ -933,6 +984,7 @@ public final class TestC5DiscoveryServer implements Closeable {
                     established = true;
                 } finally {
                     if (!established) {
+                        session.releaseWatchSlot();
                         session.closed.set(true);
                     }
                 }
@@ -972,8 +1024,8 @@ public final class TestC5DiscoveryServer implements Closeable {
                 }
             }
         } finally {
+            session.closeFromReader();
             activeWatches.remove(session);
-            session.closeQuietly();
         }
     }
 
@@ -1038,14 +1090,18 @@ public final class TestC5DiscoveryServer implements Closeable {
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private final OutputStream out;
         private final String principal;
+        private final Socket rawSocket;
+        private final Runnable releaseWatchSlot;
         private final SSLSocket socket;
         // Guarded by this (WatchSession monitor).
         private boolean snapshotSent;
 
-        WatchSession(SSLSocket socket, OutputStream out, String principal) {
+        WatchSession(Socket rawSocket, SSLSocket socket, OutputStream out, String principal, Runnable releaseWatchSlot) {
+            this.rawSocket = rawSocket;
             this.socket = socket;
             this.out = out;
             this.principal = principal;
+            this.releaseWatchSlot = releaseWatchSlot;
         }
 
         @Override
@@ -1053,15 +1109,35 @@ public final class TestC5DiscoveryServer implements Closeable {
             return !closed.get() && snapshotSent;
         }
 
-        void closeQuietly() {
+        void abortQuietly() {
+            releaseWatchSlot();
             closed.set(true);
             try {
-                socket.close();
+                rawSocket.close();
+            } catch (IOException ignored) {
+            }
+        }
+
+        synchronized void closeFromReader() {
+            releaseWatchSlot();
+            boolean firstClose = closed.compareAndSet(false, true);
+            if (firstClose) {
+                try {
+                    socket.close();
+                } catch (IOException ignored) {
+                }
+            }
+            try {
+                rawSocket.close();
             } catch (IOException ignored) {
             }
         }
 
         synchronized void closeWithCode(int code) {
+            if (closed.get()) {
+                return;
+            }
+            releaseWatchSlot();
             if (closed.compareAndSet(false, true)) {
                 try {
                     sendClose(out, code);
@@ -1071,7 +1147,15 @@ public final class TestC5DiscoveryServer implements Closeable {
                     socket.close();
                 } catch (IOException ignored) {
                 }
+                try {
+                    rawSocket.close();
+                } catch (IOException ignored) {
+                }
             }
+        }
+
+        void releaseWatchSlot() {
+            releaseWatchSlot.run();
         }
 
         synchronized void sendEvent(String streamId, ManagedCursor prev, ManagedCursor cur, DiscoverySnapshot snapshot) {
@@ -1087,7 +1171,7 @@ public final class TestC5DiscoveryServer implements Closeable {
             try {
                 sendServerFrame(out, 0x1, StrictMc1Json.encodeCanonical(frame).getBytes(StandardCharsets.UTF_8));
             } catch (IOException e) {
-                closeQuietly();
+                abortQuietly();
             }
         }
 
@@ -1098,7 +1182,7 @@ public final class TestC5DiscoveryServer implements Closeable {
             try {
                 sendServerFrame(out, 0x9, payload);
             } catch (IOException e) {
-                closeQuietly();
+                abortQuietly();
             }
         }
 
@@ -1109,11 +1193,15 @@ public final class TestC5DiscoveryServer implements Closeable {
             try {
                 sendServerFrame(out, opcode, payload);
             } catch (IOException e) {
-                closeQuietly();
+                abortQuietly();
             }
         }
 
         synchronized void sendResnapshotAndClose(String reason) {
+            if (closed.get()) {
+                return;
+            }
+            releaseWatchSlot();
             if (closed.compareAndSet(false, true)) {
                 Map<String, Object> frame = new LinkedHashMap<>();
                 frame.put("kind", "resnapshot_required");
@@ -1125,6 +1213,10 @@ public final class TestC5DiscoveryServer implements Closeable {
                 }
                 try {
                     socket.close();
+                } catch (IOException ignored) {
+                }
+                try {
+                    rawSocket.close();
                 } catch (IOException ignored) {
                 }
             }

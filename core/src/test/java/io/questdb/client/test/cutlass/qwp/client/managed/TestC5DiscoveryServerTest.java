@@ -39,10 +39,12 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManagerFactory;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -52,6 +54,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.KeyStore;
 import java.security.SecureRandom;
+import java.security.cert.Certificate;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -68,6 +71,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
  * Concurrency and framing tests for {@link TestC5DiscoveryServer} (#188, #189, #190).
@@ -740,6 +744,351 @@ public class TestC5DiscoveryServerTest {
         });
     }
 
+    @Test
+    public void testResnapshotAndRevocationFramesNotTruncatedByReaderLoop() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            CertAndKey ca = ManagedTestPki.createCa("c5-resnapshot-race-ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(
+                    ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            DiscoveryServer r1 = replica(NODE_R1, 19443);
+
+            // Build a single 1,208-byte client burst: 1 PING followed by 200 empty masked PONGs
+            // (6 bytes each). Fits inside one TLS 1.3 record and inside TestC5DiscoveryServer's
+            // 8 KiB BufferedInputStream so the server drains all bytes immediately without
+            // leaving unconsumed kernel receive-buffer data (which triggers TCP RST on Windows).
+            ByteArrayOutputStream burstBuf = new ByteArrayOutputStream(8 + 200 * 6);
+            burstBuf.write(buildMaskedClientFrame(0x9, new byte[]{0x42, 0x24}));
+            byte[] emptyPong = buildMaskedClientFrame(0xA, new byte[0]);
+            for (int i = 0; i < 200; i++) {
+                burstBuf.write(emptyPong);
+            }
+            byte[] pingAndPongBurst = burstBuf.toByteArray();
+
+            // Part 1: sendResnapshotToAllWatches() while reader loop is actively draining PONGs.
+            SSLContext trustOnlySsl = buildTrustOnlyClientSslContext(ca);
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID)) {
+                c5.setState(cursor(1L), DiscoverySnapshot.noActive("none", Collections.singletonList(r1)));
+                for (int iter = 0; iter < 40; iter++) {
+                    final int iteration = iter;
+                    try (RawWatchConn w = openRawWatch(trustOnlySsl, c5.getPort(), null, 0)) {
+                        RawFrame snap = w.readServerFrame();
+                        Assert.assertEquals(0x1, snap.opcode);
+                        Assert.assertTrue("expected snapshot frame, got: " + snap.text(),
+                                snap.text().contains("\"kind\":\"snapshot\""));
+                        awaitTrue(() -> c5.activeWatchCount() == 1, 5_000L,
+                                () -> "activeWatchCount did not reach 1 at iter " + iteration);
+
+                        w.writeRaw(pingAndPongBurst);
+                        RawFrame pong = w.readServerFrame();
+                        Assert.assertEquals("expected PONG reply to probe PING at iter " + iteration, 0xA, pong.opcode);
+
+                        c5.sendResnapshotToAllWatches("watch_lagged");
+
+                        RawFrame frame = readNextNonPongFrame(w);
+                        Assert.assertEquals("resnapshot frame must not be truncated at iter " + iteration, 0x1, frame.opcode);
+                        String text = frame.text();
+                        Assert.assertTrue("expected resnapshot_required at iter " + iteration + ", got: " + text,
+                                text.contains("\"kind\":\"resnapshot_required\"") && text.contains("\"watch_lagged\""));
+                    }
+                    awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L,
+                            () -> "activeWatchCount did not return to 0 after resnapshot iter " + iteration);
+                }
+            }
+
+            // Part 2: mTLS revokeIdentity() Close(1008) while reader loop is actively draining PONGs.
+            for (int iter = 0; iter < 20; iter++) {
+                final int iteration = iter;
+                String san = "client-" + iteration + ".internal";
+                CertAndKey clientCert = ManagedTestPki.issueLeaf(ca, "client-" + iteration, new String[]{san}, null, null);
+                SSLContext mtlsSsl = buildMtlsClientSslContext(ca, clientCert);
+                try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, ca, true, AUTH_ID, san)) {
+                    c5.setState(cursor(1L), DiscoverySnapshot.noActive("none", Collections.singletonList(r1)));
+                    try (RawWatchConn w = openRawWatch(mtlsSsl, c5.getPort(), san, 0)) {
+                        RawFrame snap = w.readServerFrame();
+                        Assert.assertEquals(0x1, snap.opcode);
+                        Assert.assertTrue(snap.text().contains("\"kind\":\"snapshot\""));
+                        awaitTrue(() -> c5.activeWatchCount() == 1, 5_000L,
+                                () -> "activeWatchCount did not reach 1 at revoke iter " + iteration);
+
+                        w.writeRaw(pingAndPongBurst);
+                        RawFrame pong = w.readServerFrame();
+                        Assert.assertEquals("expected PONG reply at revoke iter " + iteration, 0xA, pong.opcode);
+
+                        c5.revokeIdentity(san);
+
+                        RawFrame closeFrame = readNextNonPongFrame(w);
+                        Assert.assertEquals("revocation Close(1008) must not be truncated at iter " + iteration,
+                                0x8, closeFrame.opcode);
+                        Assert.assertTrue("Close frame must carry 2-byte status code at iter " + iteration,
+                                closeFrame.payload.length >= 2);
+                        int code = ((closeFrame.payload[0] & 0xFF) << 8) | (closeFrame.payload[1] & 0xFF);
+                        Assert.assertEquals("expected WS Close(1008) at iter " + iteration, 1008, code);
+                    }
+                    awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L,
+                            () -> "activeWatchCount did not return to 0 after revoke iter " + iteration);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCloseUnblocksStalledNonWatchAndBlockedWatchWritePromptly() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            CertAndKey ca = ManagedTestPki.createCa("c5-close-unblock-ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(
+                    ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            SSLContext clientSsl = buildTrustOnlyClientSslContext(ca);
+
+            // Part 1: Stalled non-watch TLS client blocked in server's readHttpHeaders().
+            TestC5DiscoveryServer c5NonWatch = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID);
+            SSLSocket stalledNonWatch = null;
+            try {
+                stalledNonWatch = (SSLSocket) clientSsl.getSocketFactory().createSocket();
+                stalledNonWatch.connect(new InetSocketAddress("127.0.0.1", c5NonWatch.getPort()), 5_000);
+                stalledNonWatch.setEnabledProtocols(new String[]{"TLSv1.3"});
+                stalledNonWatch.setSoTimeout(3_000);
+                stalledNonWatch.startHandshake();
+
+                long closeStartNanos = System.nanoTime();
+                c5NonWatch.close();
+                long closeElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closeStartNanos);
+                Assert.assertTrue("close() with stalled non-watch socket took " + closeElapsedMs + "ms",
+                        closeElapsedMs < 2_000L);
+
+                try {
+                    int b = stalledNonWatch.getInputStream().read();
+                    Assert.assertEquals("expected EOF on stalled non-watch socket after server close()", -1, b);
+                } catch (SocketTimeoutException timeout) {
+                    Assert.fail("server close() left stalled non-watch socket open until read timeout");
+                } catch (IOException expectedOnAbruptClose) {
+                    // Connection reset / SSL close after server closes rawSocket is expected.
+                }
+            } finally {
+                if (stalledNonWatch != null) {
+                    try {
+                        stalledNonWatch.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+                c5NonWatch.close();
+            }
+
+            // Part 2: Unread watch whose server-side setState() is blocked in TLS socketWrite0.
+            // Closing the server must close rawSocket directly without deadlocking on JSSE's
+            // SSLSocketOutputRecord lock or WatchSession's monitor.
+            List<DiscoveryServer> bigCluster = new ArrayList<>(64);
+            for (int i = 0; i < 64; i++) {
+                bigCluster.add(replica(String.format("20000000-0000-4000-8000-%012d", i + 1), 19443 + i));
+            }
+            DiscoverySnapshot largeSnap = DiscoverySnapshot.noActive("none", bigCluster);
+
+            TestC5DiscoveryServer c5BlockedWrite = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID);
+            RawWatchConn unreadWatch = null;
+            AtomicBoolean stopWriter = new AtomicBoolean(false);
+            AtomicLong activeSetStateStartNanos = new AtomicLong(0L);
+            Thread writer = null;
+            try {
+                c5BlockedWrite.setState(cursor(1L), largeSnap);
+                unreadWatch = openRawWatch(clientSsl, c5BlockedWrite.getPort(), null, 4096);
+                awaitTrue(() -> c5BlockedWrite.activeWatchCount() == 1, 5_000L,
+                        () -> "unread watch did not become active");
+
+                writer = new Thread(() -> {
+                    long idx = 1L;
+                    while (!stopWriter.get()) {
+                        idx++;
+                        activeSetStateStartNanos.set(System.nanoTime());
+                        try {
+                            c5BlockedWrite.setState(cursor(idx), largeSnap);
+                        } finally {
+                            activeSetStateStartNanos.set(0L);
+                        }
+                    }
+                }, "test-c5-blocked-write-flood");
+                writer.setDaemon(true);
+                writer.start();
+
+                awaitTrue(() -> {
+                    long started = activeSetStateStartNanos.get();
+                    return started != 0L && (System.nanoTime() - started) >= TimeUnit.MILLISECONDS.toNanos(150);
+                }, 10_000L, () -> "setState() writer never blocked on full TCP send buffer");
+
+                stopWriter.set(true);
+                long closeStartNanos = System.nanoTime();
+                c5BlockedWrite.close();
+                long closeElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closeStartNanos);
+                Assert.assertTrue("close() while watch write is blocked took " + closeElapsedMs + "ms",
+                        closeElapsedMs < 2_000L);
+
+                writer.join(2_000L);
+                Assert.assertFalse("blocked setState() writer must exit promptly after c5.close()",
+                        writer.isAlive());
+            } finally {
+                stopWriter.set(true);
+                if (unreadWatch != null) {
+                    try {
+                        unreadWatch.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+                c5BlockedWrite.close();
+                if (writer != null) {
+                    writer.join(5_000L);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLookupHookErrorClosesServerSocketPromptly() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            CertAndKey ca = ManagedTestPki.createCa("c5-lookup-error-ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(
+                    ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            SSLContext clientSsl = buildTrustOnlyClientSslContext(ca);
+            DiscoveryServer r1 = replica(NODE_R1, 19443);
+
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID)) {
+                c5.setState(cursor(1L), DiscoverySnapshot.noActive("none", Collections.singletonList(r1)));
+                c5.setOnLookupHook(() -> {
+                    throw new AssertionError("injected lookup hook error");
+                });
+
+                try (RawWatchConn conn = openUpgradedRawConn(clientSsl, c5.getPort(), null, 0)) {
+                    conn.socket.setSoTimeout(3_000);
+                    long startNanos = System.nanoTime();
+                    conn.sendLookupRequest();
+                    try {
+                        int b = conn.in.read();
+                        Assert.assertEquals("expected EOF after server lookup hook Error, got byte " + b, -1, b);
+                    } catch (SocketTimeoutException timeout) {
+                        Assert.fail("server leaked open socket after Error in onLookupHook until client read timeout");
+                    } catch (IOException expectedOnAbruptClose) {
+                        // Connection reset / SSL close after server closes rawSocket is expected.
+                    }
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                    Assert.assertTrue("peer must observe socket close promptly, took " + elapsedMs + "ms",
+                            elapsedMs < 1_500L);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testUnavailableWatchNeverCountsAsActiveAndReleasesWatchSlot() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            CertAndKey ca = ManagedTestPki.createCa("c5-unavail-slot-ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(
+                    ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            SSLContext clientSsl = buildTrustOnlyClientSslContext(ca);
+            DiscoveryServer r1 = replica(NODE_R1, 19443);
+
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID)) {
+                c5.setLimitsPerIdentity(100, 1);
+                c5.setState(cursor(1L), DiscoverySnapshot.noActive("none", Collections.singletonList(r1)));
+                c5.setQuorumUnavailable(true);
+
+                for (int i = 0; i < 10; i++) {
+                    try (RawWatchConn w = openRawWatch(clientSsl, c5.getPort(), null, 0)) {
+                        RawFrame reply = w.readServerFrame();
+                        Assert.assertEquals(0x1, reply.opcode);
+                        Assert.assertTrue("expected authority_unavailable at attempt " + i + ", got: " + reply.text(),
+                                reply.text().contains("\"authority_unavailable\""));
+                        Assert.assertEquals("unavailable watch must never count as active", 0, c5.activeWatchCount());
+                        Assert.assertEquals("unavailable watch must not consume watch capacity", 0, c5.refusedWatchCount());
+                    }
+                }
+
+                c5.setQuorumUnavailable(false);
+                try (RawWatchConn w1 = openRawWatch(clientSsl, c5.getPort(), null, 0)) {
+                    RawFrame snap1 = w1.readServerFrame();
+                    Assert.assertEquals(0x1, snap1.opcode);
+                    Assert.assertTrue("w1 must receive snapshot, got: " + snap1.text(),
+                            snap1.text().contains("\"kind\":\"snapshot\""));
+                    awaitTrue(() -> c5.activeWatchCount() == 1, 5_000L,
+                            () -> "w1 did not become active");
+
+                    // Prove no slot underflow: while w1 holds the single watch slot, w2 must be refused.
+                    try (RawWatchConn w2 = openRawWatch(clientSsl, c5.getPort(), null, 0)) {
+                        RawFrame refused = w2.readServerFrame();
+                        Assert.assertEquals(0x1, refused.opcode);
+                        Assert.assertTrue("w2 must be refused with capacity_exhausted, got: " + refused.text(),
+                                refused.text().contains("\"code\":\"capacity_exhausted\""));
+                        Assert.assertEquals(1, c5.refusedWatchCount());
+                    }
+                }
+                awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L,
+                        () -> "activeWatchCount did not return to 0 after closing w1");
+            }
+        });
+    }
+
+    @Test
+    public void testWatchSlotReleasedBeforeServerInitiatedResnapshotClose() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            CertAndKey ca = ManagedTestPki.createCa("c5-resnapshot-slot-ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(
+                    ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            SSLContext clientSsl = buildTrustOnlyClientSslContext(ca);
+            DiscoveryServer r1 = replica(NODE_R1, 19443);
+
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID)) {
+                c5.setLimitsPerIdentity(100, 1);
+                c5.setState(cursor(1L), DiscoverySnapshot.noActive("none", Collections.singletonList(r1)));
+
+                for (int iter = 0; iter < 15; iter++) {
+                    final int iteration = iter;
+                    try (RawWatchConn w1 = openRawWatch(clientSsl, c5.getPort(), null, 0);
+                         RawWatchConn w2 = openUpgradedRawConn(clientSsl, c5.getPort(), null, 0)) {
+                        RawFrame snap1 = w1.readServerFrame();
+                        Assert.assertEquals(0x1, snap1.opcode);
+                        Assert.assertTrue(snap1.text().contains("\"kind\":\"snapshot\""));
+                        awaitTrue(() -> c5.activeWatchCount() == 1, 5_000L,
+                                () -> "w1 did not become active at iter " + iteration);
+
+                        c5.sendResnapshotToAllWatches("watch_lagged");
+
+                        RawFrame resnap = w1.readServerFrame();
+                        Assert.assertEquals(0x1, resnap.opcode);
+                        Assert.assertTrue("expected resnapshot_required at iter " + iteration + ", got: " + resnap.text(),
+                                resnap.text().contains("\"kind\":\"resnapshot_required\""));
+
+                        // Keep w1 open and immediately subscribe w2: watch slot must already be freed
+                        // before resnapshot_required was emitted.
+                        w2.sendWatchSubscribe();
+                        RawFrame snap2 = w2.readServerFrame();
+                        Assert.assertEquals(0x1, snap2.opcode);
+                        Assert.assertTrue("w2 must attach without capacity_exhausted at iter " + iteration + ", got: " + snap2.text(),
+                                snap2.text().contains("\"kind\":\"snapshot\""));
+                        Assert.assertEquals("zero spurious capacity refusals expected at iter " + iteration,
+                                0, c5.refusedWatchCount());
+                    }
+                    awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L,
+                            () -> "activeWatchCount did not return to 0 after slot-release iter " + iteration);
+                }
+
+                // Prove no watch-slot underflow after 15 immediate handoffs.
+                try (RawWatchConn w1 = openRawWatch(clientSsl, c5.getPort(), null, 0)) {
+                    RawFrame snap1 = w1.readServerFrame();
+                    Assert.assertEquals(0x1, snap1.opcode);
+                    Assert.assertTrue(snap1.text().contains("\"kind\":\"snapshot\""));
+                    awaitTrue(() -> c5.activeWatchCount() == 1, 5_000L,
+                            () -> "final w1 did not become active");
+
+                    try (RawWatchConn w2 = openRawWatch(clientSsl, c5.getPort(), null, 0)) {
+                        RawFrame refused = w2.readServerFrame();
+                        Assert.assertEquals(0x1, refused.opcode);
+                        Assert.assertTrue("final w2 must see capacity_exhausted, got: " + refused.text(),
+                                refused.text().contains("\"code\":\"capacity_exhausted\""));
+                        Assert.assertEquals(1, c5.refusedWatchCount());
+                    }
+                }
+                awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L,
+                        () -> "activeWatchCount did not return to 0 after final check");
+            }
+        });
+    }
+
     private static void assertThrowsIse(List<String> failures, String expectedMethod, Runnable action) {
         try {
             action.run();
@@ -754,6 +1103,10 @@ public class TestC5DiscoveryServerTest {
     }
 
     private static void awaitTrue(Check cond, long timeoutMs) throws Exception {
+        awaitTrue(cond, timeoutMs, () -> "condition not satisfied within " + timeoutMs + "ms");
+    }
+
+    private static void awaitTrue(Check cond, long timeoutMs, Supplier<String> message) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
         while (System.nanoTime() < deadline) {
             if (cond.ok()) {
@@ -761,7 +1114,55 @@ public class TestC5DiscoveryServerTest {
             }
             Thread.sleep(20);
         }
-        Assert.fail("condition not satisfied within " + timeoutMs + "ms");
+        if (cond.ok()) {
+            return;
+        }
+        Assert.fail(message.get());
+    }
+
+    private static SSLContext buildMtlsClientSslContext(CertAndKey ca, CertAndKey clientCert) throws Exception {
+        KeyStore ks = KeyStore.getInstance("PKCS12");
+        ks.load(null, null);
+        ks.setKeyEntry("client", clientCert.privateKey, new char[0], new Certificate[]{clientCert.cert, ca.cert});
+        KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        kmf.init(ks, new char[0]);
+
+        KeyStore ts = KeyStore.getInstance("PKCS12");
+        ts.load(null, null);
+        ts.setCertificateEntry("ca", ca.cert);
+        TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        tmf.init(ts);
+
+        SSLContext ctx = SSLContext.getInstance("TLSv1.3");
+        ctx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), new SecureRandom());
+        return ctx;
+    }
+
+    private static byte[] buildMaskedClientFrame(int opcode, byte[] payload) {
+        int len = payload.length;
+        if (len > 65535) {
+            throw new IllegalArgumentException("masked client frame payload exceeds 65535 bytes: " + len);
+        }
+        byte[] mask = new byte[]{0x12, 0x34, 0x56, 0x78};
+        int headerLen = (len <= 125 ? 2 : 4) + 4;
+        byte[] frame = new byte[headerLen + len];
+        frame[0] = (byte) (0x80 | (opcode & 0x0F));
+        int off;
+        if (len <= 125) {
+            frame[1] = (byte) (0x80 | len);
+            off = 2;
+        } else {
+            frame[1] = (byte) (0x80 | 126);
+            frame[2] = (byte) ((len >>> 8) & 0xFF);
+            frame[3] = (byte) (len & 0xFF);
+            off = 4;
+        }
+        System.arraycopy(mask, 0, frame, off, 4);
+        off += 4;
+        for (int i = 0; i < len; i++) {
+            frame[off + i] = (byte) (payload[i] ^ mask[i & 3]);
+        }
+        return frame;
     }
 
     private static SSLContext buildTrustOnlyClientSslContext(CertAndKey ca) throws Exception {
@@ -795,6 +1196,127 @@ public class TestC5DiscoveryServerTest {
         long before = writesCompleted.get();
         Thread.sleep(100);
         return writesCompleted.get() == before && hasStackFrame(wt, "sendServerFrame");
+    }
+
+    private static RawWatchConn openRawWatch(
+            SSLContext ssl,
+            int port,
+            String identityHeader,
+            int recvBufBytes
+    ) throws IOException {
+        RawWatchConn conn = openUpgradedRawConn(ssl, port, identityHeader, recvBufBytes);
+        try {
+            conn.sendWatchSubscribe();
+            return conn;
+        } catch (Throwable t) {
+            try {
+                conn.close();
+            } catch (IOException ignored) {
+            }
+            if (t instanceof IOException) {
+                throw (IOException) t;
+            }
+            if (t instanceof RuntimeException) {
+                throw (RuntimeException) t;
+            }
+            if (t instanceof Error) {
+                throw (Error) t;
+            }
+            throw new IOException(t);
+        }
+    }
+
+    private static RawWatchConn openUpgradedRawConn(
+            SSLContext ssl,
+            int port,
+            String identityHeader,
+            int recvBufBytes
+    ) throws IOException {
+        SSLSocket socket = (SSLSocket) ssl.getSocketFactory().createSocket();
+        try {
+            if (recvBufBytes > 0) {
+                socket.setReceiveBufferSize(recvBufBytes);
+            }
+            socket.connect(new InetSocketAddress("127.0.0.1", port), 5_000);
+            socket.setEnabledProtocols(new String[]{"TLSv1.3"});
+            socket.setSoTimeout(5_000);
+            socket.startHandshake();
+
+            OutputStream out = socket.getOutputStream();
+            InputStream in = socket.getInputStream();
+            StringBuilder req = new StringBuilder();
+            req.append("GET /v1/discovery HTTP/1.1\r\n")
+                    .append("Host: 127.0.0.1\r\n")
+                    .append("Upgrade: websocket\r\n")
+                    .append("Connection: Upgrade\r\n")
+                    .append("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+                    .append("Sec-WebSocket-Version: 13\r\n");
+            if (identityHeader != null) {
+                req.append("X-QuestDB-Identity: ").append(identityHeader).append("\r\n");
+            }
+            req.append("\r\n");
+            out.write(req.toString().getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+
+            int state = 0;
+            StringBuilder hdr = new StringBuilder();
+            while (state < 4) {
+                int b = in.read();
+                if (b < 0) {
+                    throw new EOFException("unexpected EOF during upgrade");
+                }
+                hdr.append((char) b);
+                if ((state == 0 && b == '\r')
+                        || (state == 1 && b == '\n')
+                        || (state == 2 && b == '\r')
+                        || (state == 3 && b == '\n')) {
+                    state++;
+                } else {
+                    state = (b == '\r') ? 1 : 0;
+                }
+            }
+            if (!hdr.toString().startsWith("HTTP/1.1 101 ")) {
+                throw new IOException("expected HTTP 101 upgrade response, got: " + hdr);
+            }
+            return new RawWatchConn(socket, in, out);
+        } catch (Throwable t) {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+            }
+            if (t instanceof IOException) {
+                throw (IOException) t;
+            }
+            if (t instanceof RuntimeException) {
+                throw (RuntimeException) t;
+            }
+            if (t instanceof Error) {
+                throw (Error) t;
+            }
+            throw new IOException(t);
+        }
+    }
+
+    private static byte[] readExact(InputStream in, int len) throws IOException {
+        byte[] buf = new byte[len];
+        int off = 0;
+        while (off < len) {
+            int n = in.read(buf, off, len - off);
+            if (n < 0) {
+                throw new EOFException("unexpected EOF after " + off + "/" + len + " bytes");
+            }
+            off += n;
+        }
+        return buf;
+    }
+
+    private static RawFrame readNextNonPongFrame(RawWatchConn conn) throws IOException {
+        while (true) {
+            RawFrame f = conn.readServerFrame();
+            if (f.opcode != 0xA) {
+                return f;
+            }
+        }
     }
 
     private static void performWatchUpgradeAndSubscribe(SSLSocket socket) throws IOException {
@@ -858,32 +1380,100 @@ public class TestC5DiscoveryServerTest {
     }
 
     private static void sendMaskedClientTextFrame(OutputStream out, byte[] payload) throws IOException {
-        byte[] mask = new byte[]{0x12, 0x34, 0x56, 0x78};
-        int len = payload.length;
-        int headerLen = (len <= 125 ? 2 : 4) + 4;
-        byte[] frame = new byte[headerLen + len];
-        frame[0] = (byte) 0x81;
-        int off;
-        if (len <= 125) {
-            frame[1] = (byte) (0x80 | len);
-            off = 2;
-        } else {
-            frame[1] = (byte) (0x80 | 126);
-            frame[2] = (byte) ((len >>> 8) & 0xFF);
-            frame[3] = (byte) (len & 0xFF);
-            off = 4;
-        }
-        System.arraycopy(mask, 0, frame, off, 4);
-        off += 4;
-        for (int i = 0; i < len; i++) {
-            frame[off + i] = (byte) (payload[i] ^ mask[i & 3]);
-        }
-        out.write(frame);
+        out.write(buildMaskedClientFrame(0x1, payload));
         out.flush();
     }
 
     @FunctionalInterface
     private interface Check {
         boolean ok() throws Exception;
+    }
+
+    private static final class RawFrame {
+        final int opcode;
+        final byte[] payload;
+
+        RawFrame(int opcode, byte[] payload) {
+            this.opcode = opcode;
+            this.payload = payload;
+        }
+
+        String text() {
+            return new String(payload, StandardCharsets.UTF_8);
+        }
+    }
+
+    private static final class RawWatchConn implements AutoCloseable {
+        final InputStream in;
+        final OutputStream out;
+        final SSLSocket socket;
+
+        RawWatchConn(SSLSocket socket, InputStream in, OutputStream out) {
+            this.socket = socket;
+            this.in = in;
+            this.out = out;
+        }
+
+        @Override
+        public void close() throws IOException {
+            socket.close();
+        }
+
+        RawFrame readServerFrame() throws IOException {
+            byte[] hdr = readExact(in, 2);
+            int opcode = hdr[0] & 0x0F;
+            long len = hdr[1] & 0x7F;
+            if (len == 126) {
+                byte[] ext = readExact(in, 2);
+                len = ((ext[0] & 0xFF) << 8) | (ext[1] & 0xFF);
+            } else if (len == 127) {
+                byte[] ext = readExact(in, 8);
+                len = 0L;
+                for (int i = 0; i < 8; i++) {
+                    len = (len << 8) | (ext[i] & 0xFFL);
+                }
+            }
+            if (len < 0 || len > 16 * 1024 * 1024) {
+                throw new IOException("unreasonable server frame length: " + len);
+            }
+            byte[] body = readExact(in, (int) len);
+            return new RawFrame(opcode, body);
+        }
+
+        void sendLookupRequest() throws IOException {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("authority_id", AUTH_ID);
+            payload.put("cluster", "prod");
+            payload.put("database_id", DB_ID);
+            payload.put("storage_namespace", STORAGE_NS);
+
+            Map<String, Object> env = new LinkedHashMap<>();
+            env.put("format", StrictMc1Json.FORMAT_MC1);
+            env.put("request_id", "req-raw-lookup-1");
+            env.put("payload", payload);
+            byte[] json = StrictMc1Json.encodeCanonical(env).getBytes(StandardCharsets.UTF_8);
+            sendMaskedClientTextFrame(out, json);
+        }
+
+        void sendWatchSubscribe() throws IOException {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("authority_id", AUTH_ID);
+            payload.put("cluster", "prod");
+            payload.put("database_id", DB_ID);
+            payload.put("resume_after", null);
+            payload.put("storage_namespace", STORAGE_NS);
+
+            Map<String, Object> env = new LinkedHashMap<>();
+            env.put("format", StrictMc1Json.FORMAT_MC1);
+            env.put("request_id", "req-raw-watch-1");
+            env.put("payload", payload);
+            byte[] json = StrictMc1Json.encodeCanonical(env).getBytes(StandardCharsets.UTF_8);
+            sendMaskedClientTextFrame(out, json);
+        }
+
+        void writeRaw(byte[] bytes) throws IOException {
+            out.write(bytes);
+            out.flush();
+        }
     }
 }
