@@ -88,7 +88,8 @@ import java.util.function.LongSupplier;
  *       a restart. While they are incomplete or do not belong together, it keeps the last good set.</li>
  *   <li>{@link #lookupFresh(long)} ALWAYS queries the coordinator quorum within the supplied
  *       deadline and NEVER returns a cached binding when quorum is unavailable. It asks a busy
- *       coordinator ({@code capacity_exhausted}, {@code rate_limited}) again until the deadline.</li>
+ *       coordinator ({@code capacity_exhausted}, {@code rate_limited}) again until the deadline. It reports the refusal
+ *       of one coordinator only when no other names the primary or confirms that there is none.</li>
  *   <li>{@link #watch(ManagedCursor, WatchListener)} validates snapshot/event cursor monotonicity,
  *       rejects regressions and scope mismatches, detects {@code stream_id} restarts and broken
  *       predecessor chains, handles {@code ResnapshotRequired}, and marks diagnostic staleness
@@ -949,23 +950,33 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                         break;
                     }
                     if (result.outcome() == LookupResult.Outcome.REFUSED) {
-                        return lookupRefused(
-                                result.errorCode(),
-                                result.reason(),
-                                describe(endpoint, "replied " + result.reason()),
+                        state.recordFailure(
+                                lookupRefused(
+                                        result.errorCode(),
+                                        result.reason(),
+                                        describe(endpoint, "replied " + result.reason()),
+                                        null
+                                ),
+                                false,
                                 null
                         );
+                        break;
                     }
                     return result;
                 }
             } catch (UpgradeRefusedException e) {
                 if (isDefinitiveUpgradeRefusalStatus(e.status)) {
-                    return lookupRefused(
-                            e.errorCode != null ? e.errorCode : defaultUpgradeRefusalCode(e.status),
-                            e.getMessage(),
-                            describe(endpoint, "answered: " + e.getMessage()),
-                            e
+                    state.recordFailure(
+                            lookupRefused(
+                                    e.errorCode != null ? e.errorCode : defaultUpgradeRefusalCode(e.status),
+                                    e.getMessage(),
+                                    describe(endpoint, "answered: " + e.getMessage()),
+                                    e
+                            ),
+                            false,
+                            null
                     );
+                    continue;
                 }
                 String reason = e.errorCode != null
                         ? e.errorCode
@@ -984,7 +995,12 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 );
             } catch (ManagedProtocolException e) {
                 if (e.getKind() == ManagedProtocolException.Kind.REDIRECT_REFUSED) {
-                    return LookupResult.refused("not_authorized", e.getMessage(), describe(endpoint, "redirected: " + e.getMessage()), e);
+                    state.recordFailure(
+                            LookupResult.refused("not_authorized", e.getMessage(), describe(endpoint, "redirected: " + e.getMessage()), e),
+                            false,
+                            null
+                    );
+                    continue;
                 }
                 LOG.warn("managed discovery protocol violation from {}: {}", endpoint, e.getMessage());
                 state.recordFailure(
@@ -1037,16 +1053,21 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         return out;
     }
 
-    /**
-     * The outcome of a lookup that no coordinator answered, one failure per coordinator. A healthy follower replies
-     * {@code authority_unavailable} just like a coordinator without a quorum, so such replies decide the outcome only
-     * when all coordinators gave one.
-     */
     private static List<LookupResult> collectNonNullFailures(EndpointAttemptState[] states) {
         return collectAllFailures(states);
     }
 
+    /**
+     * The outcome of a lookup that no coordinator answered, one failure per coordinator. The first refusal in the listed
+     * order decides it. A healthy follower replies {@code authority_unavailable} just like a coordinator without a quorum,
+     * so such replies decide the outcome only when all coordinators gave one.
+     */
     private LookupResult combineFailures(List<LookupResult> failures) {
+        for (int i = 0, n = failures.size(); i < n; i++) {
+            if (failures.get(i).isRefused()) {
+                return failures.get(i);
+            }
+        }
         // health() shows only the start of the text: what went wrong for the client itself comes first.
         failures.sort(Comparator.comparing(LookupResult::isQuorumUnavailable));
         final LookupResult first = failures.get(0);

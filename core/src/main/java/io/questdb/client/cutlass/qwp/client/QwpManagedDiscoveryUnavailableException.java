@@ -65,9 +65,9 @@ public final class QwpManagedDiscoveryUnavailableException extends HttpClientExc
         /**
          * The lookup failed for one of three reasons:
          * <ul>
-         * <li>No coordinator named the primary, and at least one gave no usable answer: it could not be reached,
-         * failed the TLS handshake, timed out, broke the protocol, was too busy or was not tried in time. The message
-         * names each of them.</li>
+         * <li>No coordinator named the primary or refused the client, and at least one gave no usable answer: it could
+         * not be reached, failed the TLS handshake, timed out, broke the protocol, was too busy or was not tried in
+         * time. The message names each of them.</li>
          * <li>The client was closed ({@code client_closed}) or the thread interrupted ({@code request_cancelled}).
          * The message has only that code and names no coordinator.</li>
          * <li>The application brings its own discovery client, and that one returned null, or an unavailable result

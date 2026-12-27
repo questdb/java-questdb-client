@@ -1000,7 +1000,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
                     QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY, "boot_pending",
                     "no active primary published (boot_pending)");
 
-            // A refusal is reported alone, whatever the coordinators listed before and after it do.
+            // When no other coordinator names the primary, a refusal is reported alone, wherever it is listed.
             String[][] refusals = {
                     // address, text, error
                     {forbidding.address(), " answered: HTTP upgrade refused with status 403 (not_authorized)", "UpgradeRefusedException"},
@@ -1010,9 +1010,9 @@ public class CoordinatorDiscoveryClientMtlsTest {
             for (String[] refusal : refusals) {
                 String address = refusal[0];
                 String[][] lists = {
-                        {address, down.address(), untouched.address()},
-                        {down.address(), address, untouched.address()},
-                        {follower.address(), down.address(), address, untouched.address()},
+                        {address, down.address(), follower.address()},
+                        {down.address(), address, follower.address()},
+                        {follower.address(), down.address(), address},
                 };
                 for (String[] list : lists) {
                     assertLookupFails(configOf(list), QwpManagedDiscoveryUnavailableException.Reason.REFUSED, "not_authorized",
@@ -1021,7 +1021,8 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 }
             }
 
-            // The client is closed, or its thread interrupted, while the second coordinator holds the lookup.
+            // The client is closed, or its thread interrupted, while the last but one holds the lookup. That also wins over a
+            // refusal before it.
             final AtomicReference<CoordinatorDiscoveryClient> client = new AtomicReference<>();
             final Thread lookupThread = Thread.currentThread();
             final CountDownLatch release = new CountDownLatch(1);
@@ -1033,11 +1034,11 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 lookupThread.interrupt();
                 awaitQuietly(release);
             })) {
-                client.set(new CoordinatorDiscoveryClient(configOf(down.address(), closing.address(), untouched.address())));
+                client.set(new CoordinatorDiscoveryClient(configOf(forbidding.address(), closing.address(), untouched.address())));
                 assertUnavailable(client.get().lookupFresh(60_000L), failed, "client_closed",
                         "managed discovery unavailable (client_closed)" + NO_FALLBACK);
                 try (CoordinatorDiscoveryClient interrupted = new CoordinatorDiscoveryClient(
-                        configOf(down.address(), interrupting.address(), untouched.address()))) {
+                        configOf(forbidding.address(), interrupting.address(), untouched.address()))) {
                     assertUnavailable(interrupted.lookupFresh(60_000L), failed, "request_cancelled",
                             "managed discovery unavailable (request_cancelled)" + NO_FALLBACK);
                 } finally {
@@ -1862,7 +1863,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
         }
 
         // 2. WebSocket WireErrorReply transient codes ("capacity_exhausted", "rate_limited", "authority_unavailable")
-        //    must fail over to healthy peer; non-transient WireErrorReply ("not_authorized") returns REFUSED immediately.
+        //    must fail over to healthy peer; non-transient WireErrorReply ("not_authorized") returns REFUSED.
         String[] transientWireCodes = new String[]{"capacity_exhausted", "rate_limited", "authority_unavailable"};
         for (int i = 0; i < transientWireCodes.length; i++) {
             final String code = transientWireCodes[i];
@@ -2176,7 +2177,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
 
     /**
      * One letter per coordinator, in the listed order: L leader, Q leader that is busy when it is asked first, B busy
-     * twice and a follower after that, F follower, S silent, H busy and then silent, R refused port. Three go silent
+     * twice and a follower after that, F follower, S silent, H busy and then silent, R refuses the client. Three go silent
      * later, and each step before that takes 10,000 ms: T after the TLS handshake, U after the upgrade, E in the middle of
      * its error response to the upgrade.
      */
@@ -2198,6 +2199,13 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 {"BSL", 0L, 15_000L},
                 {"BBBBL", 0L, 30_000L},
                 {"BBLBB", 0L, 20_000L},
+                // A refusal takes no time from the others, and is final.
+                {"RL", 0L, 60_000L},
+                {"LR", 0L, 30_000L},
+                {"RSL", 0L, 30_000L},
+                {"RLB", 0L, 30_000L},
+                {"BRL", 0L, 30_000L},
+                {"QR", 0L, 60_000L},
                 // The leader is asked again after the last coordinator.
                 {"Q", 0L, 60_000L},
                 {"QF", 0L, 60_000L},
@@ -2914,6 +2922,71 @@ public class CoordinatorDiscoveryClientMtlsTest {
                     h.close();
                     preInitRelease.countDown();
                 }
+            }
+        }
+    }
+
+    @Test
+    public void testRefusalDoesNotHideTheOtherCoordinators() throws Exception {
+        final QwpManagedDiscoveryUnavailableException.Reason refused = QwpManagedDiscoveryUnavailableException.Reason.REFUSED;
+        final ManagedBinding binding = bindingFor(NODE_A, 1L, 1L, 9443);
+        final String activeReply = lookupReplyJson("$ID", "active", cursor(1L, 5L), binding, "none");
+        final String[][] refusals = {
+                // answer, code, text, error
+                {httpError(403, "not_authorized"), "not_authorized", " answered: HTTP upgrade refused with status 403 (not_authorized)",
+                        "UpgradeRefusedException"},
+                {httpStatus(302), "not_authorized", " redirected: coordinator discovery endpoint attempted HTTP redirect (302)",
+                        "ManagedProtocolException"},
+                {lookupReplyJson("$ID", "refused", null, null, "binding_unverified"), "not_authorized", " replied binding_unverified"},
+                {wireErrorReplyJson("$ID", "authority_mismatch"), "authority_mismatch", " replied authority_mismatch"},
+                // The reason is that of a busy coordinator, which would be asked again.
+                {lookupReplyJson("$ID", "refused", null, null, "capacity_exhausted"), "capacity_exhausted", " replied capacity_exhausted"},
+        };
+        for (int i = 0; i < refusals.length; i++) {
+            final String[] refusal = refusals[i];
+            final String[] errors = Arrays.copyOfRange(refusal, 3, refusal.length);
+            final ManualClock clock = new ManualClock();
+            try (ScriptedCoordinator refusing = new ScriptedCoordinator(serverMtlsContext, refusal[0]);
+                 ScriptedCoordinator refusingToo = new ScriptedCoordinator(serverMtlsContext, refusals[(i + 1) % refusals.length][0]);
+                 ScriptedCoordinator follower = new ScriptedCoordinator(serverMtlsContext, unavailableReply("authority_unavailable"));
+                 ScriptedCoordinator active = new ScriptedCoordinator(serverMtlsContext, activeReply);
+                 ScriptedCoordinator noActive = new ScriptedCoordinator(
+                         serverMtlsContext, lookupReplyJson("$ID", "no_active", cursor(1L, 5L), null, "boot_pending"));
+                 ScriptedCoordinator busyOnce = new ScriptedCoordinator(serverMtlsContext, httpStatus(429), activeReply);
+                 ScriptedCoordinator busy = stayingBusy(serverMtlsContext, clock, httpStatus(429));
+                 ScriptedCoordinator untouched = new ScriptedCoordinator(serverMtlsContext, activeReply)) {
+                try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(
+                        refusing.address(), follower.address(), active.address(), untouched.address()))) {
+                    for (int lookup = 1; lookup <= 3; lookup++) {
+                        ManagedDiscoveryClient.LookupResult res = client.lookupFresh(60_000L);
+                        Assert.assertTrue(refusal[0] + ", got " + res, res.isActive());
+                        Assert.assertEquals(binding, res.binding());
+                        Assert.assertEquals(refusal[0], lookup, refusing.asks.get());
+                    }
+                }
+                Assert.assertEquals(0, untouched.asks.get());
+
+                assertLookupFails(configOf(refusing.address(), noActive.address()),
+                        QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY, "boot_pending",
+                        "no active primary published (boot_pending)");
+                Assert.assertEquals(refusal[0], 4, refusing.asks.get());
+
+                // The refusing one is not asked again with the busy one.
+                try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(refusing.address(), busyOnce.address()))) {
+                    ManagedDiscoveryClient.LookupResult res = client.lookupFresh(60_000L);
+                    Assert.assertTrue(refusal[0] + ", got " + res, res.isActive());
+                }
+                Assert.assertEquals(refusal[0], 5, refusing.asks.get());
+                Assert.assertEquals(2, busyOnce.asks.get());
+
+                // Without a primary the first refusal decides, but only after the busy one had its chances.
+                final String text = "managed discovery refused (" + refusal[1] + "): coordinator " + refusing.address() + refusal[2];
+                assertLookupFails(configOf(refusing.address(), refusingToo.address()), refused, refusal[1], text, errors);
+                Assert.assertEquals(refusal[0], 6, refusing.asks.get());
+                Assert.assertEquals(1, refusingToo.asks.get());
+                assertLookupFails(configOf(follower.address(), refusing.address(), busy.address()), clock, refused, refusal[1], text, errors);
+                Assert.assertEquals(refusal[0], 7, refusing.asks.get());
+                Assert.assertEquals(2, busy.asks.get());
             }
         }
     }
@@ -5004,7 +5077,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
 
     /**
      * @param rows the arguments of {@link #lookupInOrder}. The leader is in time when its last step takes 1 ms less, and
-     *             too late when it takes all of it.
+     *             too late when it takes all of it. Then a refusal decides the lookup, if there was one.
      */
     private static void assertLeaderShares(Object[][] rows) throws Exception {
         // The lookups spend most of their time waiting for a follower to close and in the pauses before they ask again.
@@ -5025,7 +5098,8 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 ManagedDiscoveryClient.LookupResult inTime = results.get(2 * i).get(60, TimeUnit.SECONDS);
                 Assert.assertTrue(Arrays.toString(rows[i]) + " in time: " + inTime, inTime.isActive());
                 ManagedDiscoveryClient.LookupResult late = results.get(2 * i + 1).get(60, TimeUnit.SECONDS);
-                Assert.assertTrue(Arrays.toString(rows[i]) + " too late: " + late, late.isUnavailable());
+                boolean isRefusing = ((String) rows[i][0]).indexOf('R') >= 0;
+                Assert.assertTrue(Arrays.toString(rows[i]) + " too late: " + late, isRefusing ? late.isRefused() : late.isUnavailable());
             }
         } finally {
             pool.shutdownNow();
@@ -5267,11 +5341,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
         try {
             for (int i = 0; i < addresses.length; i++) {
                 final char kind = order.charAt(i);
-                if (kind == 'R') {
-                    ClosedPort refused = new ClosedPort();
-                    coordinators.add(refused);
-                    addresses[i] = refused.address();
-                } else if (kind == 'S') {
+                if (kind == 'S') {
                     ListeningPort silent = new ListeningPort();
                     coordinators.add(silent);
                     addresses[i] = silent.address();
@@ -5281,6 +5351,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
                             : kind == 'Q' ? new String[]{busy, leader}
                             : kind == 'B' || kind == 'H' ? new String[]{busy, busy, follower}
                             : kind == 'E' ? new String[]{"HTTP/1.1 503 X\r\nContent-Length: 5\r\n\r\n"}
+                            : kind == 'R' ? new String[]{httpStatus(403)}
                             : new String[]{follower};
                     ScriptedCoordinator coordinator = new ScriptedCoordinator(serverMtlsContext, answers) {
                         @Override
