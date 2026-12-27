@@ -24,9 +24,12 @@
 
 package io.questdb.client.test.cutlass.qwp.client;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.Socket;
 
 public final class TestPorts {
 
@@ -78,6 +81,99 @@ public final class TestPorts {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * A loopback TCP port that refuses new connections with {@code ECONNREFUSED} while
+     * remaining reserved in the kernel's port table for the lifetime of this handle.
+     * <p>
+     * Holds an established loopback connection ({@code 127.0.0.1:port <-> 127.0.0.1:peer})
+     * with no listening socket on {@code port}. Because {@code port} stays occupied by the
+     * open connection, ephemeral {@code bind(0)} allocations will not hand it out to another
+     * process, and a client connecting to {@code 127.0.0.1:port} receives a TCP RST instead
+     * of hitting a close-then-connect TOCTOU race. A socket that is only bound without
+     * connecting is insufficient because macOS silently drops SYNs to {@code TCPS_CLOSED}
+     * sockets, causing connect timeouts.
+     * <p>
+     * Platform notes: on Linux, {@code SO_REUSEADDR=false} on the held socket also blocks
+     * explicit {@code SO_REUSEADDR=true} binds on the same port; on BSD/macOS and Windows,
+     * an unrelated process explicitly binding this exact port with {@code SO_REUSEADDR=true}
+     * could still bind, and Windows incurs TCP SYN-retry latency (~1-2s) on refused loopback
+     * dials. Prefer an injected dial hook (e.g. {@code SocketConnector}) when a real kernel
+     * {@code connect(2)} syscall is not under test.
+     */
+    public static final class ClosedPort implements Closeable {
+        private final Socket peer;
+        private final Socket socket;
+
+        public ClosedPort() throws IOException {
+            Socket local = new Socket();
+            Socket accepted = null;
+            try {
+                local.setReuseAddress(false);
+                InetAddress loopback = InetAddress.getByName("127.0.0.1");
+                local.bind(new InetSocketAddress(loopback, 0));
+                try (ServerSocket listener = new ServerSocket()) {
+                    listener.setReuseAddress(false);
+                    listener.bind(new InetSocketAddress(loopback, 0), 1);
+                    listener.setSoTimeout(5_000);
+                    local.connect(listener.getLocalSocketAddress(), 5_000);
+                    accepted = listener.accept();
+                }
+                this.socket = local;
+                this.peer = accepted;
+            } catch (Throwable t) {
+                closeQuietly(accepted, t);
+                closeQuietly(local, t);
+                if (t instanceof IOException) {
+                    throw (IOException) t;
+                }
+                if (t instanceof RuntimeException) {
+                    throw (RuntimeException) t;
+                }
+                throw (Error) t;
+            }
+        }
+
+        private static void closeQuietly(Socket s, Throwable primary) {
+            if (s != null) {
+                try {
+                    s.close();
+                } catch (IOException suppressed) {
+                    primary.addSuppressed(suppressed);
+                }
+            }
+        }
+
+        public String address() {
+            return "127.0.0.1:" + port();
+        }
+
+        @Override
+        public void close() throws IOException {
+            IOException first = null;
+            try {
+                socket.close();
+            } catch (IOException e) {
+                first = e;
+            }
+            try {
+                peer.close();
+            } catch (IOException e) {
+                if (first == null) {
+                    first = e;
+                } else {
+                    first.addSuppressed(e);
+                }
+            }
+            if (first != null) {
+                throw first;
+            }
+        }
+
+        public int port() {
+            return socket.getLocalPort();
         }
     }
 }

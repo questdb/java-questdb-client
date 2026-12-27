@@ -821,7 +821,8 @@ public class CoordinatorDiscoveryClientTest {
         );
         final ManagedCursor cur = cursor(AUTH_ID, 5L);
 
-        // Bind server ONLY on IPv4 127.0.0.1 so IPv6 ::1 on the same port refuses connections immediately!
+        // Bind server on IPv4 127.0.0.1 and deterministically refuse IPv6 ::1 in SocketConnector so the
+        // test does not assume ::1:<port> is unoccupied by another IPV6_V6ONLY listener on the host.
         final InetAddress ipv4Loopback = InetAddress.getByName("127.0.0.1");
         final InetAddress ipv6Loopback = InetAddress.getByName("::1");
         final CountDownLatch watchServerRelease = new CountDownLatch(1);
@@ -850,8 +851,13 @@ public class CoordinatorDiscoveryClientTest {
             // 1. Verified deduplication: [::1, ::1, 127.0.0.1, 127.0.0.1] dials ::1 ONCE and 127.0.0.1 ONCE (2 total, not 4!).
             final AtomicInteger resolveCalls = new AtomicInteger();
             final List<InetSocketAddress> dialedEndpoints = new CopyOnWriteArrayList<InetSocketAddress>();
+            final List<Socket> refusedV6Sockets = new CopyOnWriteArrayList<Socket>();
             CoordinatorDiscoveryClient.SocketConnector recordingConnector = (socket, endpoint, timeoutMs) -> {
                 dialedEndpoints.add(endpoint);
+                if (ipv6Loopback.equals(endpoint.getAddress())) {
+                    refusedV6Sockets.add(socket);
+                    throw new ConnectException("Connection refused");
+                }
                 socket.connect(endpoint, timeoutMs);
             };
             CoordinatorDiscoveryClient.HostResolver v6ThenV4 = host -> {
@@ -874,9 +880,13 @@ public class CoordinatorDiscoveryClientTest {
                         expectedDialOrder,
                         dialedEndpoints
                 );
+                Assert.assertEquals(1, refusedV6Sockets.size());
+                Assert.assertTrue("refused ::1 candidate socket must be closed", refusedV6Sockets.get(0).isClosed());
+                assertActiveLookupTrackingEmpty(client);
 
                 // 2. Watch also fails over across multi-IP DNS [::1, 127.0.0.1] and attaches cleanly!
                 dialedEndpoints.clear();
+                refusedV6Sockets.clear();
                 CountDownLatch watchAttached = new CountDownLatch(1);
                 ManagedDiscoveryClient.WatchHandle handle = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
                     @Override
@@ -897,6 +907,8 @@ public class CoordinatorDiscoveryClientTest {
                             expectedDialOrder,
                             dialedEndpoints
                     );
+                    Assert.assertEquals(1, refusedV6Sockets.size());
+                    Assert.assertTrue("watch refused ::1 candidate socket must be closed", refusedV6Sockets.get(0).isClosed());
                 } finally {
                     watchServerRelease.countDown();
                     handle.close();
@@ -904,7 +916,8 @@ public class CoordinatorDiscoveryClientTest {
             }
         }
 
-        // 3. Reverse direction: bind ONLY on IPv6 ::1 so IPv4 127.0.0.1 refuses and IPv6 ::1 succeeds!
+        // 3. Reverse direction: bind server on IPv6 ::1 and deterministically refuse IPv4 127.0.0.1 so
+        //    IPv4->IPv6 failover does not depend on 127.0.0.1:<port> being unoccupied on the host.
         boolean ipv6Available = false;
         MockLbServer ipv6Server = null;
         try {
@@ -920,13 +933,36 @@ public class CoordinatorDiscoveryClientTest {
         }
         if (ipv6Available) {
             try (MockLbServer srv = ipv6Server) {
+                final int v6Port = srv.port();
                 CoordinatorDiscoveryConfig cfg = CoordinatorDiscoveryConfig.fromConnectString(
-                        "wss::discovery=" + LB_HOST + ":" + srv.port() + ";discovery_tls_roots=" + caPath + ";"
+                        "wss::discovery=" + LB_HOST + ":" + v6Port + ";discovery_tls_roots=" + caPath + ";"
                 );
+                final List<InetSocketAddress> v4ToV6Dialed = new CopyOnWriteArrayList<InetSocketAddress>();
+                final List<Socket> refusedV4Sockets = new CopyOnWriteArrayList<Socket>();
+                CoordinatorDiscoveryClient.SocketConnector v4RefuseThenRealV6 = (socket, endpoint, timeoutMs) -> {
+                    v4ToV6Dialed.add(endpoint);
+                    if (ipv4Loopback.equals(endpoint.getAddress())) {
+                        refusedV4Sockets.add(socket);
+                        throw new ConnectException("Connection refused");
+                    }
+                    socket.connect(endpoint, timeoutMs);
+                };
                 CoordinatorDiscoveryClient.HostResolver v4ThenV6 = host -> new InetAddress[]{ipv4Loopback, ipv6Loopback};
-                try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(cfg, System::nanoTime, v4ThenV6)) {
+                try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                        cfg, System::nanoTime, v4ThenV6, v4RefuseThenRealV6)) {
                     ManagedDiscoveryClient.LookupResult res = client.lookupFresh(5_000L);
                     Assert.assertTrue("IPv4->IPv6 failover must succeed, got " + res, res.isActive());
+                    Assert.assertEquals(
+                            "IPv4->IPv6 failover must dial 127.0.0.1 first then ::1",
+                            Arrays.asList(
+                                    new InetSocketAddress(ipv4Loopback, v6Port),
+                                    new InetSocketAddress(ipv6Loopback, v6Port)
+                            ),
+                            v4ToV6Dialed
+                    );
+                    Assert.assertEquals(1, refusedV4Sockets.size());
+                    Assert.assertTrue("refused 127.0.0.1 candidate socket must be closed", refusedV4Sockets.get(0).isClosed());
+                    assertActiveLookupTrackingEmpty(client);
                 }
             }
         }

@@ -403,7 +403,8 @@ public class QwpWebSocketSenderTest {
     @Test
     public void testConnectToClosedPort() throws Exception {
         assertMemoryLeak(() -> {
-            try (AutoCloseable ignored = QwpWebSocketSender.connect("127.0.0.1", 1)) {
+            try (TestPorts.ClosedPort closed = new TestPorts.ClosedPort();
+                 AutoCloseable ignored = QwpWebSocketSender.connect("127.0.0.1", closed.port())) {
                 Assert.fail("Expected LineSenderException");
             } catch (LineSenderException e) {
                 Assert.assertTrue(e.getMessage().contains("Failed to connect"));

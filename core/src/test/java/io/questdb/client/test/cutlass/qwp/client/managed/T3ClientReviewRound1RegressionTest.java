@@ -59,6 +59,7 @@ import io.questdb.client.cutlass.qwp.client.sf.cursor.SlotLockContentionExceptio
 import io.questdb.client.impl.ConfigErrorText;
 import io.questdb.client.impl.ConfigString;
 import io.questdb.client.impl.ConfigView;
+import io.questdb.client.test.cutlass.qwp.client.TestPorts.ClosedPort;
 import io.questdb.client.test.cutlass.qwp.client.managed.ManagedTestPki.CertAndKey;
 import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
@@ -857,17 +858,15 @@ public class T3ClientReviewRound1RegressionTest {
 
                     // Part 2: QuestDBImpl.close() aborts housekeeper SF recovery lookupFresh(5000) promptly
                     // and releases the SF slot flock BEFORE close() returns!
-                    int deadPort;
-                    try (ServerSocket tmpSock = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
-                        deadPort = tmpSock.getLocalPort();
-                    }
-                    try (Sender seeder = Sender.fromConfig("ws::addr=127.0.0.1:" + deadPort
-                            + ";sf_dir=" + sfDir
-                            + ";sender_id=default-0;initial_connect_retry=async;close_flush_timeout_millis=100;")) {
-                        seeder.table("t").longColumn("v", 1L).atNow();
-                        seeder.flush();
-                    } catch (RuntimeException ignored) {
-                        // close() flush timeout leaves stranded durable data in <sfDir>/default-0.
+                    try (ClosedPort deadPort = new ClosedPort()) {
+                        try (Sender seeder = Sender.fromConfig("ws::addr=" + deadPort.address()
+                                + ";sf_dir=" + sfDir
+                                + ";sender_id=default-0;initial_connect_retry=async;close_flush_timeout_millis=100;")) {
+                            seeder.table("t").longColumn("v", 1L).atNow();
+                            seeder.flush();
+                        } catch (RuntimeException ignored) {
+                            // close() flush timeout leaves stranded durable data in <sfDir>/default-0.
+                        }
                     }
                     Path slot0 = sfDir.resolve("default-0");
                     String qdbCfg = "wss::discovery=127.0.0.1:" + blackhole2.getLocalPort()

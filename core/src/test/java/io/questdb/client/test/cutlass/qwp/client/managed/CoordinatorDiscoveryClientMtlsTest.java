@@ -54,6 +54,7 @@ import io.questdb.client.cutlass.qwp.client.managed.ManagedScope;
 import io.questdb.client.cutlass.qwp.client.managed.PrimaryProjection;
 import io.questdb.client.cutlass.qwp.client.managed.SharedDiscoveryHub;
 import io.questdb.client.cutlass.qwp.client.managed.StrictMc1Json;
+import io.questdb.client.test.cutlass.qwp.client.TestPorts.ClosedPort;
 import io.questdb.client.test.cutlass.qwp.client.managed.ManagedTestPki.CertAndKey;
 import io.questdb.client.test.tools.TestUtils;
 import org.junit.AfterClass;
@@ -5682,33 +5683,6 @@ public class CoordinatorDiscoveryClientMtlsTest {
 
         private String address() {
             return "127.0.0.1:" + serverSocket.getLocalPort();
-        }
-    }
-
-    /**
-     * An address that refuses connections: the local end of an open connection. It stays taken, so that no other
-     * process can start to listen on it. A socket that is only bound is not enough, macOS lets connects to it time out.
-     */
-    private static final class ClosedPort implements Closeable {
-        private final Socket peer;
-        private final Socket socket = new Socket();
-
-        private ClosedPort() throws IOException {
-            socket.bind(new InetSocketAddress("127.0.0.1", 0));
-            try (ServerSocket listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
-                socket.connect(listener.getLocalSocketAddress(), 5_000);
-                peer = listener.accept();
-            }
-        }
-
-        @Override
-        public void close() throws IOException {
-            socket.close();
-            peer.close();
-        }
-
-        private String address() {
-            return "127.0.0.1:" + socket.getLocalPort();
         }
     }
 
