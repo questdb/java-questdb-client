@@ -414,10 +414,10 @@ public class TestPortsTest {
 
     public static final class LatePreferIpv6PropertyProbe {
         public static void main(String[] args) {
-            Assert.assertFalse("probe must start without -Djava.net.preferIPv6Addresses=true",
-                    Boolean.parseBoolean(System.getProperty("java.net.preferIPv6Addresses")));
+            Assert.assertEquals("probe must start with explicit -Djava.net.preferIPv6Addresses=false",
+                    "false", System.getProperty("java.net.preferIPv6Addresses"));
             InetAddress loopback = InetAddress.getLoopbackAddress();
-            Assert.assertFalse("loopback must initially be IPv4 when preferIPv6Addresses is unset, got: " + loopback,
+            Assert.assertFalse("loopback must initially be IPv4 when preferIPv6Addresses is false, got: " + loopback,
                     loopback instanceof Inet6Address);
 
             boolean hostSupportsIpv6 = false;
