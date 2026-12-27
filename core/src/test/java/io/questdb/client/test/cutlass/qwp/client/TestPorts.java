@@ -142,11 +142,10 @@ public final class TestPorts {
             Socket accepted = null;
             try {
                 local.setReuseAddress(false);
-                InetAddress loopback = InetAddress.getByName("127.0.0.1");
-                local.bind(new InetSocketAddress(loopback, 0));
+                local.bind(new InetSocketAddress(IPV4_LOOPBACK, 0));
                 try (ServerSocket listener = new ServerSocket()) {
                     listener.setReuseAddress(false);
-                    listener.bind(new InetSocketAddress(loopback, 0), 4);
+                    listener.bind(new InetSocketAddress(IPV4_LOOPBACK, 0), 4);
                     local.connect(listener.getLocalSocketAddress(), 5_000);
                     SocketAddress expectedRemote = local.getLocalSocketAddress();
                     long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);

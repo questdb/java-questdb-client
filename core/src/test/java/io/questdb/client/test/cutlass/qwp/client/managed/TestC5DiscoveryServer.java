@@ -30,7 +30,9 @@ import io.questdb.client.cutlass.qwp.client.managed.DiscoverySnapshot;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedCursor;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient.LookupResult;
 import io.questdb.client.cutlass.qwp.client.managed.StrictMc1Json;
+import io.questdb.client.test.cutlass.qwp.client.TestPorts;
 import io.questdb.client.test.cutlass.qwp.client.managed.ManagedTestPki.CertAndKey;
+import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
@@ -155,8 +157,10 @@ public final class TestC5DiscoveryServer implements Closeable {
         }
 
         SSLContext ctx = buildServerSslContext(serverCert, clientCa);
+        // Pin explicitly to IPv4 loopback (127.0.0.1) so discovery connect strings targeting 127.0.0.1
+        // always reach this listener even under -Djava.net.preferIPv6Addresses=true.
         this.serverSocket = (SSLServerSocket) ctx.getServerSocketFactory()
-                .createServerSocket(0, 50, InetAddress.getLoopbackAddress());
+                .createServerSocket(0, 50, TestPorts.ipv4Loopback());
         this.serverSocket.setEnabledProtocols(new String[]{"TLSv1.3"});
         if (requireMtls) {
             this.serverSocket.setNeedClientAuth(true);
@@ -200,11 +204,11 @@ public final class TestC5DiscoveryServer implements Closeable {
         while (toClose.hasNext()) {
             toClose.next().closeQuietly();
         }
-        try {
-            acceptThread.join(2_000L);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
+        TestWebSocketServer.joinUninterruptibly(acceptThread, 2_000L);
+    }
+
+    public InetAddress getBindAddress() {
+        return serverSocket.getInetAddress();
     }
 
     public int getPort() {
@@ -588,6 +592,13 @@ public final class TestC5DiscoveryServer implements Closeable {
         while (running.get()) {
             try {
                 SSLSocket client = (SSLSocket) serverSocket.accept();
+                if (!running.get()) {
+                    try {
+                        client.close();
+                    } catch (IOException ignored) {
+                    }
+                    break;
+                }
                 Thread worker = new Thread(() -> handleClient(client), "test-c5-discovery-conn");
                 worker.setDaemon(true);
                 worker.start();

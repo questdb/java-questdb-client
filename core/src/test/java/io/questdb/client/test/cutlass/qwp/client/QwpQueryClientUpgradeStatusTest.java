@@ -31,7 +31,6 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.OutputStream;
-import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -57,7 +56,7 @@ public class QwpQueryClientUpgradeStatusTest {
     }
 
     private static void runOneShotStatus(int statusCode, boolean expectAuthFailed) throws Exception {
-        ServerSocket listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        ServerSocket listener = TestPorts.openEphemeralLoopbackServerSocket();
         int port = listener.getLocalPort();
         AtomicBoolean accepted = new AtomicBoolean();
         String response = "HTTP/1.1 " + statusCode + ' ' + reason(statusCode) + "\r\n"

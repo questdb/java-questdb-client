@@ -28,6 +28,7 @@ import io.questdb.client.Sender;
 import io.questdb.client.cutlass.http.client.HttpClientException;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.qwp.client.QwpRoleMismatchException;
+import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -35,7 +36,6 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
-import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -116,11 +116,12 @@ public class QwpWebSocketSenderMultiEndpointTest {
         final AtomicInteger upgradeCount = new AtomicInteger();
         private final Mode mode;
         private final ServerSocket socket;
+        private volatile Thread acceptThread;
         private volatile boolean running = true;
 
         FakeUpgradeServer(Mode mode) throws IOException {
             this.mode = mode;
-            this.socket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+            this.socket = TestPorts.openEphemeralLoopbackServerSocket();
         }
 
         int port() {
@@ -130,13 +131,18 @@ public class QwpWebSocketSenderMultiEndpointTest {
         void start() {
             Thread t = new Thread(this::loop, "fake-upgrade-" + mode);
             t.setDaemon(true);
+            acceptThread = t;
             t.start();
         }
 
         @Override
         public void close() throws IOException {
             running = false;
-            socket.close();
+            try {
+                socket.close();
+            } finally {
+                TestWebSocketServer.joinUninterruptibly(acceptThread, 5_000L);
+            }
         }
 
         private void loop() {

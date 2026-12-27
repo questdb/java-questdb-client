@@ -402,11 +402,11 @@ public class ReconnectTest {
         private final java.util.List<Socket> openSockets = new java.util.concurrent.CopyOnWriteArrayList<>();
 
         Auth401AfterFirstConnectionFixture() throws IOException {
-            // Bind the listener up front on an OS-assigned loopback port and
+            // Bind the listener up front on an OS-assigned IPv4 loopback port and
             // hold it for the fixture's lifetime; read it back via getPort().
             // Owning the port from allocation to teardown avoids the bind race
             // a pre-selected port would carry.
-            this.serverSocket = new ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress());
+            this.serverSocket = TestPorts.openEphemeralLoopbackServerSocket();
         }
 
         int getPort() {
@@ -540,17 +540,11 @@ public class ReconnectTest {
                 serverSocket.close();
             } catch (IOException ignored) {
             }
+            TestWebSocketServer.joinUninterruptibly(acceptThread, 5_000L);
             for (Socket s : openSockets) {
                 try {
                     s.close();
                 } catch (IOException ignored) {
-                }
-            }
-            if (acceptThread != null) {
-                try {
-                    acceptThread.join(2000);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
                 }
             }
         }

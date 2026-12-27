@@ -25,6 +25,8 @@
 package io.questdb.client.test.cutlass.auth;
 
 import io.questdb.client.std.str.StringSink;
+import io.questdb.client.test.cutlass.qwp.client.TestPorts;
+import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -62,7 +64,7 @@ public class MockOidcServer implements Closeable {
 
     public MockOidcServer(Handler handler) throws IOException {
         this.handler = handler;
-        this.serverSocket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        this.serverSocket = TestPorts.openEphemeralLoopbackServerSocket();
         this.acceptThread = new Thread(this::acceptLoop, "mock-oidc-accept");
         this.acceptThread.setDaemon(true);
         this.acceptThread.start();
@@ -141,10 +143,12 @@ public class MockOidcServer implements Closeable {
     public void close() throws IOException {
         // tear the server down deterministically so a test's threads are gone before its assertions (and
         // assertMemoryLeak's native-memory check) run, instead of lingering as daemon threads that can
-        // perturb a later test: stop accepting, drop every connection (which unblocks a handler reading a
-        // socket), then interrupt and join the accept and connection threads (interrupt wakes a stalled
-        // handler that is sleeping on the response body)
+        // perturb a later test: stop accepting and join acceptThread FIRST so no new sockets or handler
+        // threads can be registered after shutdown begins, then drop every connection (which unblocks a
+        // handler reading a socket), then interrupt and join all connection threads (interrupt wakes a
+        // stalled handler that is sleeping on the response body)
         serverSocket.close();
+        interruptAndJoin(acceptThread);
         synchronized (connSockets) {
             for (Socket s : connSockets) {
                 try {
@@ -154,7 +158,6 @@ public class MockOidcServer implements Closeable {
                 }
             }
         }
-        interruptAndJoin(acceptThread);
         synchronized (connThreads) {
             for (Thread t : connThreads) {
                 interruptAndJoin(t);
@@ -192,6 +195,10 @@ public class MockOidcServer implements Closeable {
         return connSockets.size();
     }
 
+    public InetAddress getBindAddress() {
+        return serverSocket.getInetAddress();
+    }
+
     public String httpUrl(String path) {
         return "http://127.0.0.1:" + port() + path;
     }
@@ -206,11 +213,7 @@ public class MockOidcServer implements Closeable {
 
     private static void interruptAndJoin(Thread t) {
         t.interrupt();
-        try {
-            t.join(5_000);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
+        TestWebSocketServer.joinUninterruptibly(t, 5_000L);
     }
 
     private static String readLine(InputStream in) throws IOException {

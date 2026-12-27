@@ -28,7 +28,9 @@ import io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.test.cutlass.qwp.client.QwpEgressFrames;
+import io.questdb.client.test.cutlass.qwp.client.TestPorts;
 import io.questdb.client.test.cutlass.qwp.client.managed.ManagedTestPki.CertAndKey;
+import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
@@ -50,12 +52,14 @@ import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.cert.Certificate;
+import java.util.ArrayList;
 import java.util.Base64;
-import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -75,8 +79,11 @@ final class TestManagedQwpQueryServer implements Closeable {
     private final Thread acceptThread;
     private final List<ClientConn> activeConns = new CopyOnWriteArrayList<>();
     private final String clusterId;
+    private final Set<Thread> connThreads = new HashSet<>();
+    private final Object lifecycleLock = new Object();
     private final String nodeId;
     private final long nodeMarkerValue;
+    private final Set<SSLSocket> openSockets = new HashSet<>();
     private final AtomicInteger queryCount = new AtomicInteger();
     private final AtomicInteger readHandshakes = new AtomicInteger();
     private final AtomicBoolean running = new AtomicBoolean(true);
@@ -119,8 +126,10 @@ final class TestManagedQwpQueryServer implements Closeable {
         SSLContext ctx = SSLContext.getInstance("TLSv1.3");
         ctx.init(kmf.getKeyManagers(), null, new SecureRandom());
 
+        // Pin explicitly to IPv4 loopback (127.0.0.1) so snapshots advertising 127.0.0.1 and the
+        // AF_INET native Net transport always reach this listener under -Djava.net.preferIPv6Addresses=true.
         this.serverSocket = (SSLServerSocket) ctx.getServerSocketFactory()
-                .createServerSocket(0, 50, InetAddress.getLoopbackAddress());
+                .createServerSocket(0, 50, TestPorts.ipv4Loopback());
         this.serverSocket.setEnabledProtocols(new String[]{"TLSv1.3"});
         this.serverSocket.setSoTimeout(100);
 
@@ -131,16 +140,30 @@ final class TestManagedQwpQueryServer implements Closeable {
 
     @Override
     public void close() {
-        running.set(false);
+        synchronized (lifecycleLock) {
+            running.set(false);
+        }
         try {
             serverSocket.close();
         } catch (IOException ignored) {
         }
+        // Join acceptThread first so no new sockets or worker threads can be registered after this point.
+        TestWebSocketServer.joinUninterruptibly(acceptThread, 5_000L);
         disconnectAll();
-        try {
-            acceptThread.join(2_000L);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        List<SSLSocket> socketsToClose;
+        List<Thread> workersToJoin;
+        synchronized (lifecycleLock) {
+            socketsToClose = new ArrayList<>(openSockets);
+            workersToJoin = new ArrayList<>(connThreads);
+        }
+        for (SSLSocket sock : socketsToClose) {
+            closeQuietly(sock);
+        }
+        for (Thread worker : workersToJoin) {
+            worker.interrupt();
+        }
+        for (Thread worker : workersToJoin) {
+            TestWebSocketServer.joinUninterruptibly(worker, 5_000L);
         }
     }
 
@@ -151,8 +174,32 @@ final class TestManagedQwpQueryServer implements Closeable {
         activeConns.clear();
     }
 
+    InetAddress getBindAddress() {
+        return serverSocket.getInetAddress();
+    }
+
     int getPort() {
         return serverSocket.getLocalPort();
+    }
+
+    boolean hasLiveThreads() {
+        if (acceptThread.isAlive()) {
+            return true;
+        }
+        synchronized (lifecycleLock) {
+            for (Thread worker : connThreads) {
+                if (worker.isAlive()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    int openSocketCount() {
+        synchronized (lifecycleLock) {
+            return openSockets.size();
+        }
     }
 
     long nodeMarkerValue() {
@@ -324,20 +371,35 @@ final class TestManagedQwpQueryServer implements Closeable {
         out.flush();
     }
 
+    private static void closeQuietly(SSLSocket sock) {
+        try {
+            sock.close();
+        } catch (IOException ignored) {
+        }
+    }
+
     private void acceptLoop() {
         while (running.get()) {
             try {
                 SSLSocket sock = (SSLSocket) serverSocket.accept();
                 if (rejectConnections) {
-                    try {
-                        sock.close();
-                    } catch (IOException ignored) {
-                    }
+                    closeQuietly(sock);
                     continue;
                 }
-                Thread t = new Thread(() -> handleConn(sock), "test-qwp-node-conn");
-                t.setDaemon(true);
-                t.start();
+                Thread worker = new Thread(() -> handleConn(sock), "test-qwp-node-conn");
+                worker.setDaemon(true);
+                boolean started;
+                synchronized (lifecycleLock) {
+                    started = running.get() && !rejectConnections;
+                    if (started) {
+                        openSockets.add(sock);
+                        connThreads.add(worker);
+                        worker.start();
+                    }
+                }
+                if (!started) {
+                    closeQuietly(sock);
+                }
             } catch (SocketTimeoutException ignored) {
             } catch (IOException ignored) {
             }
@@ -397,8 +459,14 @@ final class TestManagedQwpQueryServer implements Closeable {
                 out.write(resp.getBytes(StandardCharsets.US_ASCII));
                 out.flush();
 
+                if (!running.get()) {
+                    return;
+                }
                 conn = new ClientConn(sock, out);
                 activeConns.add(conn);
+                if (!running.get()) {
+                    return;
+                }
                 conn.sendBinary(buildServerInfoFrame(role, clusterId, nodeId, zoneId));
                 serveReadLoop(sock, in, conn);
             } else {
@@ -429,19 +497,28 @@ final class TestManagedQwpQueryServer implements Closeable {
                 out.write(resp.toString().getBytes(StandardCharsets.US_ASCII));
                 out.flush();
 
+                if (!running.get()) {
+                    return;
+                }
                 conn = new ClientConn(sock, out);
                 activeConns.add(conn);
+                if (!running.get()) {
+                    return;
+                }
                 serveWriteLoop(sock, in, conn);
             }
         } catch (Exception ignored) {
-            try {
-                sock.close();
-            } catch (IOException ignored2) {
-            }
+            closeQuietly(sock);
         } finally {
             if (conn != null) {
                 activeConns.remove(conn);
                 conn.closeQuietly();
+            } else {
+                closeQuietly(sock);
+            }
+            synchronized (lifecycleLock) {
+                openSockets.remove(sock);
+                connThreads.remove(Thread.currentThread());
             }
         }
     }

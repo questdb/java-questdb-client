@@ -39,20 +39,26 @@ import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.impl.QueryClientPool;
 import io.questdb.client.impl.QueryWorker;
 import io.questdb.client.impl.QuestDBImpl;
+import io.questdb.client.test.cutlass.qwp.client.TestPorts;
 import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -198,6 +204,108 @@ public class QueryWorkerBusyShutdownTest {
     @Test(timeout = 60_000)
     public void testShutdownStopsWorkerAfterConsumedInterruptAndConnectionLoss() throws Exception {
         assertShutdownAfterConsumedInterrupt(false, true);
+    }
+
+    @Test(timeout = 30_000)
+    public void testStallingEndpointBindsIpv4LoopbackUnderPreferIpv6Addresses() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            verifyStallingEndpointInCurrentJvm();
+
+            // Also run inside a child JVM with -Djava.net.preferIPv6Addresses=true so this test
+            // catches any regression back to InetAddress.getLoopbackAddress() under default mvn test flags.
+            Path output = Files.createTempFile("qdb-stalling-ipv4-bind-probe", ".log");
+            Process process = null;
+            try {
+                String java = System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
+                String classpath = buildChildClasspath();
+                ProcessBuilder pb = new ProcessBuilder(
+                        java,
+                        "-ea",
+                        "-Djava.net.preferIPv6Addresses=true",
+                        "-cp",
+                        classpath,
+                        StallingEndpointIpv4BindProbe.class.getName()
+                );
+                pb.redirectErrorStream(true);
+                pb.redirectOutput(output.toFile());
+                process = pb.start();
+                boolean finished = process.waitFor(20, TimeUnit.SECONDS);
+                if (!finished) {
+                    process.destroyForcibly();
+                    process.waitFor(5, TimeUnit.SECONDS);
+                    String logs = new String(Files.readAllBytes(output), StandardCharsets.UTF_8);
+                    Assert.fail("child JVM probe timed out under -Djava.net.preferIPv6Addresses=true:\n" + logs);
+                }
+                int exitCode = process.exitValue();
+                if (exitCode != 0) {
+                    String logs = new String(Files.readAllBytes(output), StandardCharsets.UTF_8);
+                    Assert.fail("child JVM probe failed (exit=" + exitCode + ") under -Djava.net.preferIPv6Addresses=true:\n" + logs);
+                }
+            } finally {
+                if (process != null && process.isAlive()) {
+                    process.destroyForcibly();
+                }
+                Files.deleteIfExists(output);
+            }
+        });
+    }
+
+    private static String buildChildClasspath() {
+        String cp = System.getProperty("java.class.path", "");
+        String mp = System.getProperty("jdk.module.path", "");
+        if (mp == null || mp.isEmpty()) {
+            return cp;
+        }
+        if (cp == null || cp.isEmpty()) {
+            return mp;
+        }
+        return cp + File.pathSeparator + mp;
+    }
+
+    private static void verifyStallingEndpointInCurrentJvm() throws Exception {
+        InetAddress ipv4Loopback = TestPorts.ipv4Loopback();
+        StallingEndpoint stalling = new StallingEndpoint();
+        Socket client = new Socket();
+        boolean closedInterrupted = false;
+        try {
+            Assert.assertEquals("StallingEndpoint must bind explicit IPv4 loopback 127.0.0.1",
+                    ipv4Loopback, stalling.bindAddress());
+            client.setSoTimeout(5_000);
+            client.connect(new InetSocketAddress(ipv4Loopback, stalling.port()), 5_000);
+            Assert.assertTrue("StallingEndpoint must accept connections dialed on 127.0.0.1",
+                    stalling.awaitAccept(5, TimeUnit.SECONDS));
+
+            // Close on an interrupted thread to verify close() preserves the interrupt flag,
+            // stops the acceptor thread, and closes accepted sockets without leaking.
+            Thread.currentThread().interrupt();
+            try {
+                stalling.close();
+                closedInterrupted = Thread.currentThread().isInterrupted();
+            } finally {
+                Thread.interrupted();
+            }
+            Assert.assertTrue("StallingEndpoint.close() must preserve caller interrupt flag", closedInterrupted);
+            Assert.assertFalse("StallingEndpoint acceptor thread must stop before close() returns",
+                    stalling.isAcceptorAlive());
+            try {
+                int r = client.getInputStream().read();
+                Assert.assertEquals("StallingEndpoint.close() must close accepted sockets", -1, r);
+            } catch (IOException expected) {
+                // TCP RST also confirms the server closed the accepted socket promptly.
+            }
+        } finally {
+            try {
+                client.close();
+            } catch (IOException ignored) {
+            }
+            stalling.close();
+        }
+    }
+
+    public static final class StallingEndpointIpv4BindProbe {
+        public static void main(String[] args) throws Exception {
+            verifyStallingEndpointInCurrentJvm();
+        }
     }
 
     private static void assertShutdownAfterConsumedInterrupt(boolean isHandlerHeld, boolean isConnectionDropped)
@@ -487,15 +595,34 @@ public class QueryWorkerBusyShutdownTest {
      */
     private static final class StallingEndpoint implements AutoCloseable {
         private final CountDownLatch accepted = new CountDownLatch(1);
-        private final List<Socket> held = new CopyOnWriteArrayList<>();
+        private final Thread acceptor;
+        private final List<Socket> held = new ArrayList<>();
+        private final Object lock = new Object();
         private final ServerSocket serverSocket;
+        private boolean closed;
 
         StallingEndpoint() throws IOException {
-            serverSocket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
-            Thread acceptor = new Thread(() -> {
+            // Pin explicitly to IPv4 loopback (127.0.0.1) to match the AF_INET native Net transport
+            // even under -Djava.net.preferIPv6Addresses=true.
+            serverSocket = TestPorts.openEphemeralLoopbackServerSocket();
+            acceptor = new Thread(() -> {
                 try {
                     while (true) {
-                        held.add(serverSocket.accept());
+                        Socket s = serverSocket.accept();
+                        boolean closeImmediately;
+                        synchronized (lock) {
+                            closeImmediately = closed;
+                            if (!closeImmediately) {
+                                held.add(s);
+                            }
+                        }
+                        if (closeImmediately) {
+                            try {
+                                s.close();
+                            } catch (IOException ignored) {
+                            }
+                            break;
+                        }
                         accepted.countDown();
                     }
                 } catch (IOException ignored) {
@@ -508,14 +635,45 @@ public class QueryWorkerBusyShutdownTest {
 
         @Override
         public void close() throws IOException {
-            serverSocket.close();
-            for (Socket s : held) {
-                s.close();
+            List<Socket> toClose;
+            synchronized (lock) {
+                closed = true;
+                toClose = new ArrayList<>(held);
+                held.clear();
+            }
+            IOException first = null;
+            try {
+                serverSocket.close();
+            } catch (IOException e) {
+                first = e;
+            }
+            for (Socket s : toClose) {
+                try {
+                    s.close();
+                } catch (IOException e) {
+                    if (first == null) {
+                        first = e;
+                    } else {
+                        first.addSuppressed(e);
+                    }
+                }
+            }
+            TestWebSocketServer.joinUninterruptibly(acceptor, 5_000L);
+            if (first != null) {
+                throw first;
             }
         }
 
         boolean awaitAccept(long timeout, TimeUnit unit) throws InterruptedException {
             return accepted.await(timeout, unit);
+        }
+
+        InetAddress bindAddress() {
+            return serverSocket.getInetAddress();
+        }
+
+        boolean isAcceptorAlive() {
+            return acceptor.isAlive();
         }
 
         int port() {

@@ -27,13 +27,14 @@ package io.questdb.client.test.impl;
 import io.questdb.client.impl.QueryClientPool;
 import io.questdb.client.std.MemoryTag;
 import io.questdb.client.std.Unsafe;
+import io.questdb.client.test.cutlass.qwp.client.TestPorts;
+import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.IOException;
 import java.io.OutputStream;
-import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -114,18 +115,23 @@ public class QueryClientPoolLeakTest {
         private final String roleHeader;
         private final ServerSocket socket;
         private final int statusCode;
+        private volatile Thread acceptThread;
         private volatile boolean running = true;
 
         FakeStatusServer(int statusCode, String roleHeader) throws IOException {
             this.statusCode = statusCode;
             this.roleHeader = roleHeader;
-            this.socket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+            this.socket = TestPorts.openEphemeralLoopbackServerSocket();
         }
 
         @Override
         public void close() throws IOException {
             running = false;
-            socket.close();
+            try {
+                socket.close();
+            } finally {
+                TestWebSocketServer.joinUninterruptibly(acceptThread, 5_000L);
+            }
         }
 
         int port() {
@@ -135,6 +141,7 @@ public class QueryClientPoolLeakTest {
         void start() {
             Thread t = new Thread(this::loop, "fake-status-" + statusCode);
             t.setDaemon(true);
+            acceptThread = t;
             t.start();
         }
 

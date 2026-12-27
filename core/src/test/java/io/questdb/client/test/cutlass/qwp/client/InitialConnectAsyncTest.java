@@ -685,11 +685,11 @@ public class InitialConnectAsyncTest {
         private volatile boolean running;
 
         Always401Fixture() throws IOException {
-            // Bind the listener up front on an OS-assigned loopback port and
+            // Bind the listener up front on an OS-assigned IPv4 loopback port and
             // hold it for the fixture's lifetime; read it back via getPort().
             // Owning the port from allocation to teardown avoids the bind race
             // a pre-selected port would carry.
-            this.serverSocket = new ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress());
+            this.serverSocket = TestPorts.openEphemeralLoopbackServerSocket();
         }
 
         int getPort() {
@@ -704,18 +704,12 @@ public class InitialConnectAsyncTest {
             } catch (IOException ignored) {
                 // best-effort
             }
+            TestWebSocketServer.joinUninterruptibly(acceptThread, 5_000L);
             for (Socket s : openSockets) {
                 try {
                     s.close();
                 } catch (IOException ignored) {
                     // best-effort
-                }
-            }
-            if (acceptThread != null) {
-                try {
-                    acceptThread.join(1_000);
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
                 }
             }
         }

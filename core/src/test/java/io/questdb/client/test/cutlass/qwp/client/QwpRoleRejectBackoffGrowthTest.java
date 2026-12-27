@@ -25,12 +25,12 @@
 package io.questdb.client.test.cutlass.qwp.client;
 
 import io.questdb.client.Sender;
+import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.IOException;
 import java.io.OutputStream;
-import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -130,9 +130,10 @@ public class QwpRoleRejectBackoffGrowthTest {
         final CopyOnWriteArrayList<Long> attemptNanos = new CopyOnWriteArrayList<>();
         private final ServerSocket socket;
         private final AtomicBoolean running = new AtomicBoolean(true);
+        private volatile Thread acceptThread;
 
         RoleRejectServer() throws IOException {
-            this.socket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+            this.socket = TestPorts.openEphemeralLoopbackServerSocket();
         }
 
         int port() {
@@ -142,13 +143,18 @@ public class QwpRoleRejectBackoffGrowthTest {
         void start() {
             Thread t = new Thread(this::loop, "role-reject-backoff-server");
             t.setDaemon(true);
+            acceptThread = t;
             t.start();
         }
 
         @Override
         public void close() throws IOException {
             running.set(false);
-            socket.close();
+            try {
+                socket.close();
+            } finally {
+                TestWebSocketServer.joinUninterruptibly(acceptThread, 5_000L);
+            }
         }
 
         private void loop() {

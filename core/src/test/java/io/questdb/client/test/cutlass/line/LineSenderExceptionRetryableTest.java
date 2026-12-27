@@ -28,6 +28,7 @@ import io.questdb.client.LineSenderSchemaException;
 import io.questdb.client.Sender;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.test.cutlass.auth.MockOidcServer;
+import io.questdb.client.test.cutlass.qwp.client.TestPorts;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -181,18 +182,14 @@ public class LineSenderExceptionRetryableTest {
             // The sender's other retryable=true site: the give-up throw after the retry budget is spent on a
             // transport error rather than a status. It reaches the caller through a different constructor
             // call than the status path, so it needs its own assertion.
-            final int deadPort;
-            try (java.net.ServerSocket probe = new java.net.ServerSocket(0, 1,
-                    java.net.InetAddress.getLoopbackAddress())) {
-                deadPort = probe.getLocalPort();
-            }
-            try (Sender sender = Sender.builder(Sender.Transport.HTTP)
-                    .address("127.0.0.1:" + deadPort)
-                    .protocolVersion(Sender.PROTOCOL_VERSION_V1)
-                    .httpTimeoutMillis(1_000)
-                    .retryTimeoutMillis(100)
-                    .disableAutoFlush()
-                    .build()) {
+            try (TestPorts.ClosedPort dead = new TestPorts.ClosedPort();
+                 Sender sender = Sender.builder(Sender.Transport.HTTP)
+                         .address(dead.address())
+                         .protocolVersion(Sender.PROTOCOL_VERSION_V1)
+                         .httpTimeoutMillis(1_000)
+                         .retryTimeoutMillis(100)
+                         .disableAutoFlush()
+                         .build()) {
                 sender.table("t").longColumn("v", 1L).atNow();
                 try {
                     sender.flush();

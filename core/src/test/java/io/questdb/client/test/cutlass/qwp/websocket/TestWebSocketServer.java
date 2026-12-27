@@ -610,8 +610,11 @@ public class TestWebSocketServer implements Closeable {
         }
     }
 
-    // Package-private for TestWebSocketServerHandshakeTest.
-    static void joinUninterruptibly(Thread thread, long timeoutMillis) {
+    /**
+     * Joins {@code thread} up to {@code timeoutMillis} without returning early on interrupts,
+     * restoring the caller's interrupt flag on exit.
+     */
+    public static void joinUninterruptibly(Thread thread, long timeoutMillis) {
         if (thread == null || thread == Thread.currentThread()) {
             return;
         }
