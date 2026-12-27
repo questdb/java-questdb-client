@@ -768,12 +768,12 @@ public class QwpTopologyDiscoveryIntegrationTest {
     ) throws Exception {
         CountDownLatch inHook = new CountDownLatch(1);
         CountDownLatch releaseHook = new CountDownLatch(1);
-        AtomicInteger inHookActiveCount = new AtomicInteger(-1);
+        AtomicBoolean inHookActive = new AtomicBoolean(true);
         AtomicBoolean hookReleased = new AtomicBoolean(false);
         try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID)) {
             c5.setState(cursor(AUTH_ID, 1L), DiscoverySnapshot.noActive("none", Collections.singletonList(sR1)));
-            c5.setAfterWatchSnapshotSendHook(() -> {
-                inHookActiveCount.set(c5.activeWatchCount());
+            c5.setAfterWatchSnapshotSendHook(session -> {
+                inHookActive.set(session.isActive());
                 inHook.countDown();
                 try {
                     hookReleased.set(releaseHook.await(30, TimeUnit.SECONDS));
@@ -802,8 +802,8 @@ public class QwpTopologyDiscoveryIntegrationTest {
                             snapshotReceived.await(5, TimeUnit.SECONDS));
                     Assert.assertTrue("server must have entered post-send hook",
                             inHook.await(5, TimeUnit.SECONDS));
-                    Assert.assertEquals("watch must not count as active before snapshotSent is committed",
-                            0, inHookActiveCount.get());
+                    Assert.assertFalse("watch must not count as active before snapshotSent is committed",
+                            inHookActive.get());
 
                     Future<?> quorumFuture = null;
                     if (triggerQuorumUnavailable) {

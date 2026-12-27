@@ -59,6 +59,7 @@ import java.util.Base64;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -93,12 +94,16 @@ public final class TestC5DiscoveryServer implements Closeable {
     )));
     private static final byte[] WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11".getBytes(StandardCharsets.US_ASCII);
 
+    private final Set<Thread> activeHookThreads = ConcurrentHashMap.newKeySet();
     private final List<WatchSession> activeWatches = new CopyOnWriteArrayList<>();
     private final Set<String> allowedSans = Collections.synchronizedSet(new HashSet<>());
     private final String authorityId;
+    // Lock ordering: eventBroadcastLock -> WatchSession (at most one) -> stateLock -> revokedSans/allowedSans.
+    private final Object eventBroadcastLock = new Object();
     private final AtomicInteger lookupCount = new AtomicInteger();
     private volatile boolean skipAuthorityValidation;
-    private volatile Runnable afterWatchSnapshotSendHook;
+    private volatile WatchSessionHook afterWatchSnapshotSendHook;
+    private volatile WatchSessionHook beforeWatchSnapshotHook;
     private volatile Runnable onLookupHook;
     private final AtomicInteger refusedSessionCount = new AtomicInteger();
     private final AtomicInteger refusedWatchCount = new AtomicInteger();
@@ -166,6 +171,7 @@ public final class TestC5DiscoveryServer implements Closeable {
     }
 
     public int activeWatchCount() {
+        assertNotInWatchHook("activeWatchCount");
         int count = 0;
         for (WatchSession w : activeWatches) {
             if (w.isActive()) {
@@ -177,15 +183,23 @@ public final class TestC5DiscoveryServer implements Closeable {
 
     @Override
     public void close() {
-        running.set(false);
+        assertNotInWatchHook("close");
+        Iterator<WatchSession> toClose;
+        synchronized (stateLock) {
+            running.set(false);
+            toClose = activeWatches.iterator();
+            activeWatches.clear();
+        }
         try {
             serverSocket.close();
         } catch (IOException ignored) {
         }
-        for (WatchSession w : activeWatches) {
-            w.closeQuietly();
+        for (Thread t : activeHookThreads) {
+            t.interrupt();
         }
-        activeWatches.clear();
+        while (toClose.hasNext()) {
+            toClose.next().closeQuietly();
+        }
         try {
             acceptThread.join(2_000L);
         } catch (InterruptedException e) {
@@ -218,6 +232,7 @@ public final class TestC5DiscoveryServer implements Closeable {
     }
 
     public void revokeIdentity(String san) {
+        assertNotInWatchHook("revokeIdentity");
         revokedSans.add(san);
         for (WatchSession w : activeWatches) {
             if (san.equals(w.principal)) {
@@ -227,12 +242,14 @@ public final class TestC5DiscoveryServer implements Closeable {
     }
 
     public void sendPingToAllWatches(byte[] payload) {
+        assertNotInWatchHook("sendPingToAllWatches");
         for (WatchSession w : activeWatches) {
             w.sendPing(payload);
         }
     }
 
     public void sendResnapshotToAllWatches(String reason) {
+        assertNotInWatchHook("sendResnapshotToAllWatches");
         for (WatchSession w : activeWatches) {
             w.sendResnapshotAndClose(reason);
         }
@@ -248,13 +265,20 @@ public final class TestC5DiscoveryServer implements Closeable {
     }
 
     public void setQuorumUnavailable(boolean unavailable) {
-        synchronized (stateLock) {
-            DiscoveryState cur = discoveryState;
-            discoveryState = new DiscoveryState(unavailable, cur.cursor, cur.state);
-        }
-        if (unavailable) {
-            for (WatchSession w : activeWatches) {
-                w.sendResnapshotAndClose("authority_unavailable");
+        assertNotInWatchHook("setQuorumUnavailable");
+        synchronized (eventBroadcastLock) {
+            Iterator<WatchSession> targets = null;
+            synchronized (stateLock) {
+                DiscoveryState cur = discoveryState;
+                discoveryState = new DiscoveryState(unavailable, cur.cursor, cur.state);
+                if (unavailable) {
+                    targets = activeWatches.iterator();
+                }
+            }
+            if (targets != null) {
+                while (targets.hasNext()) {
+                    targets.next().sendResnapshotAndClose("authority_unavailable");
+                }
             }
         }
     }
@@ -264,17 +288,25 @@ public final class TestC5DiscoveryServer implements Closeable {
     }
 
     public void setState(ManagedCursor cursor, LookupResult state) {
-        ManagedCursor prev;
-        boolean unavailable;
-        synchronized (stateLock) {
-            DiscoveryState cur = discoveryState;
-            prev = cur.cursor;
-            unavailable = cur.quorumUnavailable;
-            discoveryState = new DiscoveryState(unavailable, cursor, state);
-        }
-        if (prev != null && !unavailable && state != null && state.isOk()) {
-            for (WatchSession w : activeWatches) {
-                w.sendEvent(streamId, prev, cursor, shuffleForEgress(state.snapshot()));
+        assertNotInWatchHook("setState");
+        synchronized (eventBroadcastLock) {
+            ManagedCursor prev;
+            boolean unavailable;
+            Iterator<WatchSession> targets = null;
+            synchronized (stateLock) {
+                DiscoveryState cur = discoveryState;
+                prev = cur.cursor;
+                unavailable = cur.quorumUnavailable;
+                discoveryState = new DiscoveryState(unavailable, cursor, state);
+                if (prev != null && !unavailable && state != null && state.isOk()) {
+                    targets = activeWatches.iterator();
+                }
+            }
+            if (targets != null) {
+                DiscoverySnapshot snapshot = state.snapshot();
+                while (targets.hasNext()) {
+                    targets.next().sendEvent(streamId, prev, cursor, shuffleForEgress(snapshot));
+                }
             }
         }
     }
@@ -287,8 +319,38 @@ public final class TestC5DiscoveryServer implements Closeable {
         this.onLookupHook = hook;
     }
 
-    void setAfterWatchSnapshotSendHook(Runnable hook) {
+    /**
+     * Installs a hook invoked inside {@code handleWatch()}'s {@code synchronized (session)} block
+     * immediately after writing and flushing the initial snapshot frame and before post-send checks
+     * and {@code snapshotSent = true}.
+     *
+     * <p><strong>Monitor-held contract:</strong> the hook executes while holding the attaching
+     * {@code WatchSession}'s monitor. Do NOT call server methods that iterate {@code activeWatches}
+     * or acquire {@code eventBroadcastLock} ({@link #activeWatchCount()}, {@link #setState},
+     * {@link #setQuorumUnavailable(boolean)}, {@link #revokeIdentity(String)},
+     * {@link #sendPingToAllWatches(byte[])}, {@link #sendResnapshotToAllWatches(String)}, or
+     * {@link #close()}) from inside the hook; doing so fails fast with
+     * {@link IllegalStateException} to prevent multi-watch AB-BA deadlocks. Query the passed
+     * {@link WatchSessionProbe} for single-session state and dispatch server-wide calls from
+     * another thread. Any blocking wait inside the hook should remain interruptible and be released
+     * before {@link #close()}; {@link #close()} interrupts active hook threads and closes sessions
+     * without waiting on session monitors.
+     */
+    void setAfterWatchSnapshotSendHook(WatchSessionHook hook) {
         this.afterWatchSnapshotSendHook = hook;
+    }
+
+    /**
+     * Installs a hook invoked inside {@code handleWatch()}'s {@code synchronized (session)} block
+     * immediately before the server atomically reads {@code discoveryState} and registers the
+     * session in {@code activeWatches} under {@code stateLock}.
+     *
+     * <p>Subject to the same monitor-held contract, {@link IllegalStateException} re-entrancy
+     * guard, and {@link #close()} interruption semantics as
+     * {@link #setAfterWatchSnapshotSendHook(WatchSessionHook)}.
+     */
+    void setBeforeWatchSnapshotHook(WatchSessionHook hook) {
+        this.beforeWatchSnapshotHook = hook;
     }
 
     public void setState(ManagedCursor cursor, DiscoverySnapshot snapshot) {
@@ -480,24 +542,27 @@ public final class TestC5DiscoveryServer implements Closeable {
         sendServerFrame(out, 0x8, payload);
     }
 
-    private static synchronized void sendServerFrame(OutputStream out, int opcode, byte[] payload) throws IOException {
+    // Callers sharing an OutputStream across threads must serialize writes externally
+    // (WatchSession synchronizes on its own monitor; lookup/pre-watch writes are single-threaded).
+    private static void sendServerFrame(OutputStream out, int opcode, byte[] payload) throws IOException {
         int len = payload.length;
-        ByteArrayOutputStream frame = new ByteArrayOutputStream(len + 10);
-        frame.write(0x80 | (opcode & 0x0F));
+        int headerLen = len <= 125 ? 2 : (len <= 65535 ? 4 : 10);
+        byte[] frame = new byte[headerLen + len];
+        frame[0] = (byte) (0x80 | (opcode & 0x0F));
         if (len <= 125) {
-            frame.write(len);
+            frame[1] = (byte) len;
         } else if (len <= 65535) {
-            frame.write(126);
-            frame.write((len >>> 8) & 0xFF);
-            frame.write(len & 0xFF);
+            frame[1] = 126;
+            frame[2] = (byte) ((len >>> 8) & 0xFF);
+            frame[3] = (byte) (len & 0xFF);
         } else {
-            frame.write(127);
-            for (int i = 7; i >= 0; i--) {
-                frame.write((int) (((long) len >>> (i * 8)) & 0xFFL));
+            frame[1] = 127;
+            for (int i = 0; i < 8; i++) {
+                frame[2 + i] = (byte) (((long) len >>> ((7 - i) * 8)) & 0xFFL);
             }
         }
-        frame.write(payload);
-        out.write(frame.toByteArray());
+        System.arraycopy(payload, 0, frame, headerLen, len);
+        out.write(frame);
         out.flush();
     }
 
@@ -710,41 +775,76 @@ public final class TestC5DiscoveryServer implements Closeable {
         }
     }
 
+    private void assertNotInWatchHook(String method) {
+        if (activeHookThreads.contains(Thread.currentThread())) {
+            throw new IllegalStateException(
+                    method + "() must not be called from a TestC5DiscoveryServer watch hook while holding a WatchSession monitor"
+            );
+        }
+    }
+
+    private void runWatchHook(WatchSessionHook hook, WatchSession session) {
+        if (hook == null) {
+            return;
+        }
+        Thread current = Thread.currentThread();
+        activeHookThreads.add(current);
+        try {
+            if (!running.get()) {
+                return;
+            }
+            hook.onWatchSession(session);
+        } finally {
+            activeHookThreads.remove(current);
+        }
+    }
+
     private void handleWatch(SSLSocket socket, InputStream in, OutputStream out, String principal, String reqId) throws IOException {
         WatchSession session = new WatchSession(socket, out, principal);
         try {
             synchronized (session) {
-                if (!running.get() || (requireMtls && revokedSans.contains(principal))) {
-                    return;
+                boolean established = false;
+                try {
+                    runWatchHook(this.beforeWatchSnapshotHook, session);
+                    DiscoveryState snap;
+                    synchronized (stateLock) {
+                        if (!running.get() || (requireMtls && revokedSans.contains(principal))) {
+                            return;
+                        }
+                        snap = discoveryState;
+                        if (snap.quorumUnavailable || snap.state == null || snap.cursor == null || !snap.state.isOk()) {
+                            session.closed.set(true);
+                        } else {
+                            activeWatches.add(session);
+                        }
+                    }
+                    if (session.closed.get()) {
+                        String unavail = encodeUnavailableReply(reqId, "authority_unavailable");
+                        sendServerFrame(out, 0x1, unavail.getBytes(StandardCharsets.UTF_8));
+                        sendClose(out, 1000);
+                        return;
+                    }
+                    String snapJson = encodeSnapshotFrame(reqId, snap.cursor, shuffleForEgress(snap.state.snapshot()));
+                    sendServerFrame(out, 0x1, snapJson.getBytes(StandardCharsets.UTF_8));
+                    runWatchHook(this.afterWatchSnapshotSendHook, session);
+                    if (!running.get()) {
+                        return;
+                    }
+                    if (requireMtls && revokedSans.contains(principal)) {
+                        session.closeWithCode(1008);
+                        return;
+                    }
+                    if (discoveryState.quorumUnavailable) {
+                        session.sendResnapshotAndClose("authority_unavailable");
+                        return;
+                    }
+                    session.snapshotSent = true;
+                    established = true;
+                } finally {
+                    if (!established) {
+                        session.closed.set(true);
+                    }
                 }
-                activeWatches.add(session);
-                DiscoveryState snap = discoveryState;
-                if (snap.quorumUnavailable || snap.state == null || snap.cursor == null || !snap.state.isOk()) {
-                    session.closed.set(true);
-                    String unavail = encodeUnavailableReply(reqId, "authority_unavailable");
-                    sendServerFrame(out, 0x1, unavail.getBytes(StandardCharsets.UTF_8));
-                    sendClose(out, 1000);
-                    return;
-                }
-                String snapJson = encodeSnapshotFrame(reqId, snap.cursor, shuffleForEgress(snap.state.snapshot()));
-                sendServerFrame(out, 0x1, snapJson.getBytes(StandardCharsets.UTF_8));
-                Runnable hook = this.afterWatchSnapshotSendHook;
-                if (hook != null) {
-                    hook.run();
-                }
-                if (!running.get()) {
-                    session.closed.set(true);
-                    return;
-                }
-                if (requireMtls && revokedSans.contains(principal)) {
-                    session.closeWithCode(1008);
-                    return;
-                }
-                if (discoveryState.quorumUnavailable) {
-                    session.sendResnapshotAndClose("authority_unavailable");
-                    return;
-                }
-                session.snapshotSent = true;
             }
             socket.setSoTimeout(200);
             while (running.get() && !session.closed.get()) {
@@ -825,7 +925,25 @@ public final class TestC5DiscoveryServer implements Closeable {
         }
     }
 
-    private static final class WatchSession {
+    /**
+     * Read-only view of the single watch session currently invoking a {@link WatchSessionHook}.
+     * Safe to query from inside a hook even in multi-watch tests because it inspects only the
+     * session whose monitor the calling thread already holds, without iterating {@code activeWatches}.
+     */
+    interface WatchSessionProbe {
+        boolean isActive();
+    }
+
+    /**
+     * Test hook invoked from {@link TestC5DiscoveryServer}'s watch handshake while holding the
+     * attaching {@code WatchSession}'s monitor.
+     */
+    @FunctionalInterface
+    interface WatchSessionHook {
+        void onWatchSession(WatchSessionProbe session);
+    }
+
+    private static final class WatchSession implements WatchSessionProbe {
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private final OutputStream out;
         private final String principal;
@@ -839,11 +957,12 @@ public final class TestC5DiscoveryServer implements Closeable {
             this.principal = principal;
         }
 
-        synchronized boolean isActive() {
+        @Override
+        public synchronized boolean isActive() {
             return !closed.get() && snapshotSent;
         }
 
-        synchronized void closeQuietly() {
+        void closeQuietly() {
             closed.set(true);
             try {
                 socket.close();
