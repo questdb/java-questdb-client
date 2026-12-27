@@ -38,7 +38,12 @@ import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 public final class TestPorts {
     private static final InetAddress IPV4_LOOPBACK = createIpv4Loopback();
@@ -53,19 +58,37 @@ public final class TestPorts {
      * dual-stack hosts.
      */
     public static void assertPreferIpv6LoopbackActiveIfHostSupportsIpv6() {
-        if (!Boolean.parseBoolean(System.getProperty("java.net.preferIPv6Addresses"))) {
+        assertPreferIpv6LoopbackActiveIfHostSupportsIpv6(
+                Boolean.parseBoolean(System.getProperty("java.net.preferIPv6Addresses")),
+                TestPorts::isIpv6LoopbackBindable,
+                InetAddress::getLoopbackAddress
+        );
+    }
+
+    static void assertPreferIpv6LoopbackActiveIfHostSupportsIpv6(
+            boolean preferIpv6Addresses,
+            BooleanSupplier ipv6BindableSupplier,
+            Supplier<InetAddress> loopbackAddressSupplier
+    ) {
+        if (!preferIpv6Addresses) {
             return;
         }
-        boolean ipv6Bindable = false;
+        if (ipv6BindableSupplier.getAsBoolean()) {
+            InetAddress loopback = loopbackAddressSupplier.get();
+            if (!(loopback instanceof Inet6Address)) {
+                throw new AssertionError("expected InetAddress.getLoopbackAddress() to return IPv6 ::1 under "
+                        + "-Djava.net.preferIPv6Addresses=true on IPv6-capable host, got: "
+                        + loopback);
+            }
+        }
+    }
+
+    static boolean isIpv6LoopbackBindable() {
         try (ServerSocket probe = new ServerSocket(0, 1, InetAddress.getByName("::1"))) {
-            ipv6Bindable = probe.getLocalPort() > 0;
+            return probe.getLocalPort() > 0;
         } catch (IOException ignored) {
             // Host does not support IPv6 loopback; JVM falls back to 127.0.0.1.
-        }
-        if (ipv6Bindable && !(InetAddress.getLoopbackAddress() instanceof Inet6Address)) {
-            throw new AssertionError("expected InetAddress.getLoopbackAddress() to return IPv6 ::1 under "
-                    + "-Djava.net.preferIPv6Addresses=true on IPv6-capable host, got: "
-                    + InetAddress.getLoopbackAddress());
+            return false;
         }
     }
 
@@ -136,24 +159,45 @@ public final class TestPorts {
 
     /**
      * Runs {@code probeMainClass} in a fresh child JVM with {@code -ea} and
-     * {@code -Djava.net.preferIPv6Addresses=true}, capturing combined stdout/stderr and failing
-     * with the full child output on timeout or non-zero exit. Safely awaits forced child termination
-     * before deleting the temporary log file so cleanup never leaks handles or masks a primary failure.
+     * {@code -Djava.net.preferIPv6Addresses=true}, forwarding optional {@code probeArgs},
+     * capturing combined stdout/stderr and failing with the full child output on timeout or
+     * non-zero exit. Safely awaits forced child termination before deleting the temporary log
+     * file so cleanup never leaks handles or masks a primary failure.
      */
-    public static void runForkedIpv6PreferredProbe(Class<?> probeMainClass, long timeoutSeconds) throws Exception {
+    public static void runForkedIpv6PreferredProbe(
+            Class<?> probeMainClass,
+            long timeoutSeconds,
+            String... probeArgs
+    ) throws Exception {
+        if (probeMainClass == null) {
+            throw new IllegalArgumentException("probeMainClass must not be null");
+        }
+        if (timeoutSeconds <= 0L) {
+            throw new IllegalArgumentException("timeoutSeconds must be > 0: " + timeoutSeconds);
+        }
+        if (probeArgs != null) {
+            for (int i = 0; i < probeArgs.length; i++) {
+                if (probeArgs[i] == null) {
+                    throw new IllegalArgumentException("probeArgs[" + i + "] must not be null");
+                }
+            }
+        }
         Path output = Files.createTempFile("qdb-ipv4-bind-probe-", ".log");
         Process process = null;
         try {
             String java = System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
             String classpath = buildChildClasspath();
-            ProcessBuilder pb = new ProcessBuilder(
-                    java,
-                    "-ea",
-                    "-Djava.net.preferIPv6Addresses=true",
-                    "-cp",
-                    classpath,
-                    probeMainClass.getName()
-            );
+            List<String> command = new ArrayList<String>(6 + (probeArgs != null ? probeArgs.length : 0));
+            command.add(java);
+            command.add("-ea");
+            command.add("-Djava.net.preferIPv6Addresses=true");
+            command.add("-cp");
+            command.add(classpath);
+            command.add(probeMainClass.getName());
+            if (probeArgs != null) {
+                Collections.addAll(command, probeArgs);
+            }
+            ProcessBuilder pb = new ProcessBuilder(command);
             pb.redirectErrorStream(true);
             pb.redirectOutput(output.toFile());
             process = pb.start();
@@ -171,8 +215,15 @@ public final class TestPorts {
                         + " failed (exit=" + exitCode + ") under -Djava.net.preferIPv6Addresses=true:\n" + logs);
             }
         } finally {
-            if (process != null && process.isAlive()) {
-                destroyAndAwaitExit(process);
+            if (process != null) {
+                if (process.isAlive()) {
+                    destroyAndAwaitExit(process);
+                }
+                try {
+                    process.getOutputStream().close();
+                } catch (IOException ignored) {
+                    // Best-effort pipe fd cleanup; never mask a primary failure.
+                }
             }
             try {
                 Files.deleteIfExists(output);

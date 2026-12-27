@@ -32,7 +32,6 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -42,8 +41,6 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
@@ -438,31 +435,7 @@ public class TestWebSocketServerHandshakeTest {
 
             // Also verify in a child JVM with -Djava.net.preferIPv6Addresses=true so this test
             // catches any regression back to InetAddress.getLoopbackAddress() under default mvn test flags.
-            Path output = Files.createTempFile("qdb-ws-ipv4-bind-probe", ".log");
-            Process process = null;
-            try {
-                String java = System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
-                String classpath = buildChildClasspath();
-                process = new ProcessBuilder(
-                        java,
-                        "-Djava.net.preferIPv6Addresses=true",
-                        "-cp", classpath,
-                        Ipv4LoopbackBindProbe.class.getName()
-                )
-                        .redirectErrorStream(true)
-                        .redirectOutput(output.toFile())
-                        .start();
-                assertTrue("IPv4 loopback child probe timed out", process.waitFor(60, TimeUnit.SECONDS));
-                String childLog = new String(Files.readAllBytes(output), StandardCharsets.UTF_8);
-                assertEquals("IPv4 loopback child probe failed under -Djava.net.preferIPv6Addresses=true:\n" + childLog,
-                        0, process.exitValue());
-            } finally {
-                if (process != null) {
-                    process.destroyForcibly();
-                    process.waitFor(5, TimeUnit.SECONDS);
-                }
-                Files.deleteIfExists(output);
-            }
+            TestPorts.runForkedIpv6PreferredProbe(Ipv4LoopbackBindProbe.class, 30L);
         });
     }
 
@@ -832,18 +805,6 @@ public class TestWebSocketServerHandshakeTest {
         return false;
     }
 
-    private static String buildChildClasspath() {
-        String cp = System.getProperty("java.class.path", "");
-        String mp = System.getProperty("jdk.module.path", "");
-        if (mp == null || mp.isEmpty()) {
-            return cp;
-        }
-        if (cp == null || cp.isEmpty()) {
-            return mp;
-        }
-        return cp + File.pathSeparator + mp;
-    }
-
     private static SSLContext createTrustAllSslContext() throws Exception {
         SSLContext ctx = SSLContext.getInstance("TLS");
         ctx.init(null, new TrustManager[]{new X509TrustManager() {
@@ -864,6 +825,7 @@ public class TestWebSocketServerHandshakeTest {
     }
 
     private static void verifyIpv4LoopbackBindInCurrentJvm() throws Exception {
+        TestPorts.assertPreferIpv6LoopbackActiveIfHostSupportsIpv6();
         InetAddress ipv4Loopback = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
         try (TestWebSocketServer plain = new TestWebSocketServer(NOOP_HANDLER);
              TestWebSocketServer tls = TestWebSocketServer.tls(NOOP_HANDLER)) {
@@ -916,8 +878,10 @@ public class TestWebSocketServerHandshakeTest {
         assertTrue("findUnusedPorts must return distinct ports", ports[0] != ports[1]);
     }
 
-    public static class Ipv4LoopbackBindProbe {
+    public static final class Ipv4LoopbackBindProbe {
         public static void main(String[] args) throws Exception {
+            assertTrue("child probe must run with -Djava.net.preferIPv6Addresses=true",
+                    Boolean.parseBoolean(System.getProperty("java.net.preferIPv6Addresses")));
             verifyIpv4LoopbackBindInCurrentJvm();
         }
     }
