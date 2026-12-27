@@ -106,4 +106,57 @@ public class TestPortsTest {
             // expected
         }
     }
+
+    @Test(timeout = 30_000)
+    public void testRunForkedIpv6PreferredProbeHandlesSuccessFailureAndTimeout() throws Exception {
+        // 1. Success path: child runs with -Djava.net.preferIPv6Addresses=true and passes.
+        TestPorts.runForkedIpv6PreferredProbe(PassingIpv6Probe.class, 20L);
+
+        // 2. Non-zero exit path: surfaces captured child stdout/stderr in AssertionError.
+        try {
+            TestPorts.runForkedIpv6PreferredProbe(FailingProbe.class, 20L);
+            Assert.fail("expected AssertionError for failing child probe");
+        } catch (AssertionError expected) {
+            Assert.assertTrue("must include exit code and child logs, got: " + expected.getMessage(),
+                    expected.getMessage().contains("exit=7")
+                            && expected.getMessage().contains("PROBE_MARKER_FAIL"));
+        }
+
+        // 3. Timeout path: forcibly terminates child, awaits exit promptly, and reports timeout.
+        long startNanos = System.nanoTime();
+        try {
+            TestPorts.runForkedIpv6PreferredProbe(SleepingProbe.class, 2L);
+            Assert.fail("expected AssertionError for timed-out child probe");
+        } catch (AssertionError expected) {
+            long elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            Assert.assertTrue("must report timeout, got: " + expected.getMessage(),
+                    expected.getMessage().contains("timed out"));
+            Assert.assertTrue("timed-out child must be forcibly terminated promptly, took " + elapsedMs + "ms",
+                    elapsedMs < 10_000L);
+        }
+    }
+
+    public static final class FailingProbe {
+        public static void main(String[] args) {
+            System.out.println("PROBE_MARKER_FAIL");
+            System.out.flush();
+            System.exit(7);
+        }
+    }
+
+    public static final class PassingIpv6Probe {
+        public static void main(String[] args) {
+            Assert.assertTrue("preferIPv6Addresses must be true",
+                    Boolean.parseBoolean(System.getProperty("java.net.preferIPv6Addresses")));
+            TestPorts.assertPreferIpv6LoopbackActiveIfHostSupportsIpv6();
+        }
+    }
+
+    public static final class SleepingProbe {
+        public static void main(String[] args) throws InterruptedException {
+            System.out.println("PROBE_MARKER_SLEEP");
+            System.out.flush();
+            Thread.sleep(60_000L);
+        }
+    }
 }

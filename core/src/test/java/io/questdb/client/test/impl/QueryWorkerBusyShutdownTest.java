@@ -311,6 +311,8 @@ public class QueryWorkerBusyShutdownTest {
 
     public static final class StallingEndpointIpv4BindProbe {
         public static void main(String[] args) throws Exception {
+            Assert.assertTrue("child probe must run with -Djava.net.preferIPv6Addresses=true",
+                    Boolean.parseBoolean(System.getProperty("java.net.preferIPv6Addresses")));
             verifyStallingEndpointInCurrentJvm();
         }
     }

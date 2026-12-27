@@ -168,13 +168,15 @@ public class ManagedTestServersIpv4LoopbackTest {
             }
 
             // 3. TestC5DiscoveryServer: raw TCP client stalls before TLS ClientHello.
+            // Client SO_TIMEOUT (2s) is strictly below the server's 5s handshake SO_TIMEOUT so deleting
+            // openSockets closure in TestC5DiscoveryServer.close() deterministically fails assertPeerClosedPromptly.
             TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(leaf, null, false, AUTH_ID);
             Socket stalledC5Client = new Socket();
             boolean c5Interrupted;
             boolean c5AcceptAlive;
             long c5CloseMs;
             try {
-                stalledC5Client.setSoTimeout(5_000);
+                stalledC5Client.setSoTimeout(2_000);
                 stalledC5Client.connect(new InetSocketAddress(TestPorts.ipv4Loopback(), c5.getPort()), 5_000);
                 awaitTrue(() -> c5.openSocketCount() == 1,
                         "TestC5DiscoveryServer never accepted stalled handshake socket");
@@ -190,13 +192,29 @@ public class ManagedTestServersIpv4LoopbackTest {
                     Thread.interrupted();
                 }
                 Assert.assertTrue("TestC5DiscoveryServer.close() must close mid-handshake socket promptly, took "
-                        + c5CloseMs + "ms", c5CloseMs < 3_000L);
+                        + c5CloseMs + "ms", c5CloseMs < 2_000L);
                 Assert.assertTrue("TestC5DiscoveryServer.close() must preserve caller interrupt flag", c5Interrupted);
                 Assert.assertFalse("TestC5DiscoveryServer acceptThread must terminate before close() returns", c5AcceptAlive);
                 assertPeerClosedPromptly(stalledC5Client, "TestC5DiscoveryServer");
             } finally {
                 closeQuietly(stalledC5Client);
                 c5.close();
+            }
+
+            // 4. TestManagedQwpQueryServer.setRejectConnections(true) also closes mid-handshake openSockets promptly.
+            TestManagedQwpQueryServer rejectServer = new TestManagedQwpQueryServer(
+                    leaf, "cluster-1", NODE_R1, QwpEgressMsgKind.ROLE_PRIMARY, "eu-west-1a", 2L, "t");
+            Socket stalledRejectClient = new Socket();
+            try {
+                stalledRejectClient.setSoTimeout(2_000);
+                stalledRejectClient.connect(new InetSocketAddress(TestPorts.ipv4Loopback(), rejectServer.getPort()), 5_000);
+                awaitTrue(() -> rejectServer.openSocketCount() == 1,
+                        "rejectServer never accepted stalled handshake socket");
+                rejectServer.setRejectConnections(true);
+                assertPeerClosedPromptly(stalledRejectClient, "TestManagedQwpQueryServer.setRejectConnections");
+            } finally {
+                closeQuietly(stalledRejectClient);
+                rejectServer.close();
             }
         });
     }
@@ -355,6 +373,12 @@ public class ManagedTestServersIpv4LoopbackTest {
                 out.flush();
                 Assert.assertTrue("MockOidcServer never entered stalled handler",
                         inHandler.await(5, TimeUnit.SECONDS));
+                // Read the chunked HTTP response headers written by MockOidcServer.writeResponse() right
+                // before it enters Thread.sleep(30_000), proving the worker is inside the stall sleep when
+                // close() runs rather than exiting earlier on socket close.
+                String respHead = readResponseHead(client.getInputStream());
+                Assert.assertTrue("expected chunked 200 OK headers before stall sleep, got: " + respHead,
+                        respHead.startsWith("HTTP/1.1 200 OK\r\n"));
 
                 long startNanos = System.nanoTime();
                 Thread.currentThread().interrupt();
@@ -380,6 +404,7 @@ public class ManagedTestServersIpv4LoopbackTest {
 
     private static void assertPeerClosedPromptly(Socket client, String label) throws IOException {
         byte[] buf = new byte[256];
+        long startNanos = System.nanoTime();
         try {
             InputStream in = client.getInputStream();
             while (in.read(buf) >= 0) {
@@ -390,6 +415,8 @@ public class ManagedTestServersIpv4LoopbackTest {
         } catch (IOException expected) {
             // TCP RST after close() also confirms the server closed the socket promptly.
         }
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        Assert.assertTrue(label + " took too long to close peer socket: " + elapsedMs + "ms", elapsedMs < 2_000L);
     }
 
     private static boolean awaitLatchUninterruptibly(CountDownLatch latch, long timeoutMillis) {
@@ -589,6 +616,8 @@ public class ManagedTestServersIpv4LoopbackTest {
 
     public static final class ManagedServersIpv4BindProbe {
         public static void main(String[] args) throws Exception {
+            Assert.assertTrue("child probe must run with -Djava.net.preferIPv6Addresses=true",
+                    Boolean.parseBoolean(System.getProperty("java.net.preferIPv6Addresses")));
             verifyAllServersInCurrentJvm();
         }
     }
