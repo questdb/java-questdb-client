@@ -278,8 +278,23 @@ public final class TestC5DiscoveryServer implements Closeable {
         return refusedWatchCount.get();
     }
 
+    /**
+     * Revokes an mTLS client SAN identity, closing any active watch sessions for that SAN with
+     * WebSocket {@code Close(1008)} and rejecting subsequent upgrades and watches for it.
+     *
+     * <p>Only supported on mTLS-enforcing servers ({@code requireMtls == true}); open-mode servers
+     * authenticate by peer IP rather than client certificate SAN and ignore {@code revokedSans}.
+     *
+     * @throws IllegalStateException if invoked from a watch hook or on an open-mode server
+     * @throws NullPointerException  if {@code san} is {@code null}
+     */
     public void revokeIdentity(String san) {
         assertNotInWatchHook("revokeIdentity");
+        if (!requireMtls) {
+            throw new IllegalStateException(
+                    "revokeIdentity() is only supported when requireMtls is enabled"
+            );
+        }
         Objects.requireNonNull(san, "san");
         synchronized (eventBroadcastLock) {
             Iterator<WatchSession> targets;
@@ -668,7 +683,7 @@ public final class TestC5DiscoveryServer implements Closeable {
             try {
                 // Bound JSSE's post-close_notify inbound wait (JDK 11+ SSLSocketImpl.close()
                 // waits up to SO_TIMEOUT for peer close_notify, which would otherwise stall
-                // server-initiated closes for 5s during attach or 200ms during watch).
+                // server-initiated closes for up to 5s in handleClient() or 200ms in handleWatch()).
                 socket.setSoTimeout(1);
             } catch (IOException ignored) {
             }
@@ -747,6 +762,7 @@ public final class TestC5DiscoveryServer implements Closeable {
     private void handleClient(Socket rawSocket) {
         String sessionPrincipal = null;
         SSLSocket socket = null;
+        boolean delegatedToWatch = false;
         try {
             rawSocket.setSoTimeout(5_000);
             socket = (SSLSocket) sslContext.getSocketFactory().createSocket(
@@ -774,7 +790,6 @@ public final class TestC5DiscoveryServer implements Closeable {
             String[] reqLine = lines[0].split(" ");
             if (reqLine.length < 3 || !"GET".equals(reqLine[0]) || !"/v1/discovery".equals(reqLine[1])) {
                 writeHttpError(out, 403, "not_authorized");
-                socket.close();
                 return;
             }
 
@@ -783,14 +798,12 @@ public final class TestC5DiscoveryServer implements Closeable {
                 int colon = lines[i].indexOf(':');
                 if (colon <= 0) {
                     writeHttpError(out, 400, "invalid_message");
-                    socket.close();
                     return;
                 }
                 String name = lines[i].substring(0, colon).trim().toLowerCase(Locale.ROOT);
                 String val = lines[i].substring(colon + 1).trim();
                 if (!ALLOWED_HEADERS.contains(name)) {
                     writeHttpError(out, 400, "invalid_message");
-                    socket.close();
                     return;
                 }
                 headers.put(name, val);
@@ -800,7 +813,6 @@ public final class TestC5DiscoveryServer implements Closeable {
             String authHeader = headers.get("x-questdb-authority");
             if (!skipAuthorityValidation && authHeader != null && !authorityId.equals(authHeader)) {
                 writeHttpError(out, 409, "authority_mismatch");
-                socket.close();
                 return;
             }
 
@@ -811,13 +823,11 @@ public final class TestC5DiscoveryServer implements Closeable {
                 String provenSan = provenSan(leaf, headers.get("x-questdb-identity"));
                 if (provenSan == null) {
                     writeHttpError(out, 403, "not_authorized");
-                    socket.close();
                     return;
                 }
                 lastObservedIdentity = provenSan;
                 if (isRevoked(provenSan) || !allowedSans.contains(provenSan)) {
                     writeHttpError(out, 403, "not_authorized");
-                    socket.close();
                     return;
                 }
                 principal = provenSan;
@@ -830,7 +840,6 @@ public final class TestC5DiscoveryServer implements Closeable {
             if (!acquire(sessionsByPrincipal, principal, maxSessionsPerIdentity)) {
                 refusedSessionCount.incrementAndGet();
                 writeHttpError(out, 429, "capacity_exhausted");
-                socket.close();
                 return;
             }
             sessionPrincipal = principal;
@@ -838,7 +847,6 @@ public final class TestC5DiscoveryServer implements Closeable {
             String secKey = headers.get("sec-websocket-key");
             if (secKey == null) {
                 writeHttpError(out, 400, "invalid_message");
-                socket.close();
                 return;
             }
             String accept = computeAccept(secKey);
@@ -852,7 +860,6 @@ public final class TestC5DiscoveryServer implements Closeable {
 
             String msgText = readMaskedClientTextFrame(in, out);
             if (msgText == null) {
-                socket.close();
                 return;
             }
             Map<String, Object> env = StrictMc1Json.parseObject(
@@ -864,13 +871,11 @@ public final class TestC5DiscoveryServer implements Closeable {
             Object reqAuth = payload.get("authority_id");
             if (!skipAuthorityValidation && reqAuth instanceof String && !authorityId.equals(reqAuth)) {
                 sendServerFrame(out, 0x1, encodeRefusedReply(reqId, "authority_mismatch").getBytes(StandardCharsets.UTF_8));
-                socket.close();
                 return;
             }
             Object reqCluster = payload.get("cluster");
             if (expectedCluster != null && reqCluster instanceof String && !expectedCluster.equals(reqCluster)) {
                 sendServerFrame(out, 0x1, encodeRefusedReply(reqId, "not_authorized").getBytes(StandardCharsets.UTF_8));
-                socket.close();
                 return;
             }
 
@@ -883,7 +888,6 @@ public final class TestC5DiscoveryServer implements Closeable {
                     refusedWatchCount.incrementAndGet();
                     sendServerFrame(out, 0x1, encodeErrorReply(reqId, "capacity_exhausted").getBytes(StandardCharsets.UTF_8));
                     sendClose(out, 1008);
-                    socket.close();
                     return;
                 }
                 final AtomicBoolean watchSlotReleased = new AtomicBoolean(false);
@@ -893,6 +897,7 @@ public final class TestC5DiscoveryServer implements Closeable {
                     }
                 };
                 try {
+                    delegatedToWatch = true;
                     handleWatch(rawSocket, socket, in, out, principal, reqId, releaseWatchSlot);
                 } finally {
                     releaseWatchSlot.run();
@@ -914,17 +919,23 @@ public final class TestC5DiscoveryServer implements Closeable {
                     readMaskedClientTextFrame(in, out);
                 } catch (IOException ignored) {
                 }
-                socket.close();
             }
         } catch (Exception ignored) {
-            closeQuietly(socket);
+            // Socket is closed promptly in finally.
         } finally {
-            closeQuietly(rawSocket);
-            synchronized (lifecycleLock) {
-                openSockets.remove(rawSocket);
-            }
             if (sessionPrincipal != null) {
                 sessionsByPrincipal.get(sessionPrincipal).decrementAndGet();
+            }
+            try {
+                if (!delegatedToWatch) {
+                    closeTlsSocketPromptly(socket, rawSocket);
+                } else {
+                    closeQuietly(rawSocket);
+                }
+            } finally {
+                synchronized (lifecycleLock) {
+                    openSockets.remove(rawSocket);
+                }
             }
         }
     }

@@ -1749,12 +1749,261 @@ public class TestC5DiscoveryServerTest {
         });
     }
 
+    @Test
+    public void testRevokeIdentityFailsFastInOpenModeWithoutEvictingWatches() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Path dir = tmp.newFolder("c5-revoke-open-mode").toPath();
+            CertAndKey ca = ManagedTestPki.createCa("c5-revoke-open-ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(
+                    ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            Path caPath = ca.writeCert(dir, "ca.pem");
+            SSLContext trustOnlySsl = buildTrustOnlyClientSslContext(ca);
+            DiscoveryServer r1 = replica(NODE_R1, 19443);
+            DiscoverySnapshot snap = DiscoverySnapshot.noActive("none", Collections.singletonList(r1));
+
+            // Test both pure open mode (clientCa == null) and wantClientAuth open mode (clientCa != null).
+            for (boolean withClientCa : new boolean[]{false, true}) {
+                CertAndKey clientCa = withClientCa ? ca : null;
+                String[] allowedSans = withClientCa ? new String[]{"client.internal"} : new String[0];
+                try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, clientCa, false, AUTH_ID, allowedSans)) {
+                    c5.setState(cursor(1L), snap);
+
+                    try (RawWatchConn w1 = openRawWatch(trustOnlySsl, c5.getPort(), null, 0)) {
+                        RawFrame s1 = w1.readServerFrame();
+                        Assert.assertEquals(0x1, s1.opcode);
+                        Assert.assertTrue("expected snapshot(1), got: " + s1.text(),
+                                s1.text().contains("\"kind\":\"snapshot\"") && s1.text().contains("\"index\":\"1\""));
+                        awaitTrue(() -> c5.activeWatchCount() == 1, 5_000L,
+                                () -> "open-mode watch did not become active (withClientCa=" + withClientCa + ")");
+
+                        // Calling revokeIdentity("127.0.0.1") on an open-mode server must fail fast
+                        // without evicting the active IP watch or mutating revokedSans.
+                        try {
+                            c5.revokeIdentity("127.0.0.1");
+                            Assert.fail("revokeIdentity() must fail fast with IllegalStateException in open mode");
+                        } catch (IllegalStateException expected) {
+                            Assert.assertTrue("expected requireMtls message, got: " + expected.getMessage(),
+                                    expected.getMessage() != null
+                                            && expected.getMessage().contains("requireMtls")
+                                            && !expected.getMessage().contains("watch hook"));
+                        }
+
+                        // Mode check precedes argument null check (consistent with watch-hook precondition).
+                        try {
+                            c5.revokeIdentity(null);
+                            Assert.fail("revokeIdentity(null) must still throw IllegalStateException in open mode");
+                        } catch (IllegalStateException expected) {
+                            Assert.assertTrue("expected requireMtls message, got: " + expected.getMessage(),
+                                    expected.getMessage() != null && expected.getMessage().contains("requireMtls"));
+                        }
+
+                        Assert.assertEquals("failed revokeIdentity() must not evict active open-mode watch",
+                                1, c5.activeWatchCount());
+
+                        // Active open-mode watch must continue receiving events normally (not Close(1008)).
+                        c5.setState(cursor(2L), snap);
+                        RawFrame ev2 = w1.readServerFrame();
+                        Assert.assertEquals("open-mode watch must receive event frame, not Close(1008)", 0x1, ev2.opcode);
+                        Assert.assertTrue("expected event(2), got: " + ev2.text(),
+                                ev2.text().contains("\"kind\":\"event\"") && ev2.text().contains("\"index\":\"2\""));
+
+                        // Subsequent lookups and new watches from 127.0.0.1 continue to succeed.
+                        String cfg = "wss::discovery=127.0.0.1:" + c5.getPort() + ";discovery_tls_roots=" + caPath + ";";
+                        try (CoordinatorDiscoveryClient client = ManagedDiscoveryClient.fromConfig(cfg)) {
+                            LookupResult lookup = client.lookupFresh(5_000L);
+                            Assert.assertTrue("open-mode lookup must still succeed after failed revokeIdentity()",
+                                    lookup.isOk());
+                            Assert.assertEquals(2L, lookup.cursor().index());
+                        }
+                        try (RawWatchConn w2 = openRawWatch(trustOnlySsl, c5.getPort(), null, 0)) {
+                            RawFrame s2 = w2.readServerFrame();
+                            Assert.assertEquals(0x1, s2.opcode);
+                            Assert.assertTrue("second open-mode watch must receive snapshot(2), got: " + s2.text(),
+                                    s2.text().contains("\"kind\":\"snapshot\"") && s2.text().contains("\"index\":\"2\""));
+                        }
+                    }
+                    awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L,
+                            () -> "activeWatchCount did not return to 0");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testHandleClientRejectionAndExceptionClosesPromptlyWhenPeerStaysOpen() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Path dir = tmp.newFolder("c5-handle-client-prompt-close").toPath();
+            CertAndKey ca = ManagedTestPki.createCa("c5-prompt-close-ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(
+                    ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            Path caPath = ca.writeCert(dir, "ca.pem");
+            SSLContext trustOnlySsl = buildTrustOnlyClientSslContext(ca);
+            DiscoveryServer r1 = replica(NODE_R1, 19443);
+            DiscoverySnapshot snap = DiscoverySnapshot.noActive("none", Collections.singletonList(r1));
+
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID)) {
+                c5.setState(cursor(1L), snap);
+                c5.setExpectedCluster("prod");
+                String cfg = "wss::discovery=127.0.0.1:" + c5.getPort() + ";discovery_tls_roots=" + caPath + ";";
+
+                try (CoordinatorDiscoveryClient client = ManagedDiscoveryClient.fromConfig(cfg)) {
+                    // Case 1a: Pre-sessionPrincipal HTTP 409 authority_mismatch while peer stays open.
+                    try (SSLSocket s = connectTls(trustOnlySsl, c5.getPort())) {
+                        String req = "GET /v1/discovery HTTP/1.1\r\n"
+                                + "Host: 127.0.0.1\r\n"
+                                + "Upgrade: websocket\r\n"
+                                + "Connection: Upgrade\r\n"
+                                + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                                + "Sec-WebSocket-Version: 13\r\n"
+                                + "X-QuestDB-Authority: 99999999-9999-4999-8999-999999999999\r\n\r\n";
+                        String resp = sendHttpAndReadResponse(s, req);
+                        Assert.assertTrue("expected HTTP 409 authority_mismatch, got: " + resp,
+                                resp.startsWith("HTTP/1.1 409 ") && resp.contains("\"authority_mismatch\""));
+                        // Keep s open without sending TLS close_notify.
+                        awaitTrue(() -> c5.openSocketCount() == 0, 2_000L,
+                                () -> "HTTP 409 authority_mismatch stalled in server socket.close()");
+                    }
+
+                    // Case 1b: Pre-sessionPrincipal HTTP 400 forbidden header while peer stays open.
+                    try (SSLSocket s = connectTls(trustOnlySsl, c5.getPort())) {
+                        String req = "GET /v1/discovery HTTP/1.1\r\n"
+                                + "Host: 127.0.0.1\r\n"
+                                + "Authorization: Bearer forbidden\r\n\r\n";
+                        String resp = sendHttpAndReadResponse(s, req);
+                        Assert.assertTrue("expected HTTP 400 invalid_message, got: " + resp,
+                                resp.startsWith("HTTP/1.1 400 ") && resp.contains("\"invalid_message\""));
+                        awaitTrue(() -> c5.openSocketCount() == 0, 2_000L,
+                                () -> "HTTP 400 forbidden header stalled in server socket.close()");
+                    }
+
+                    // Case 2: Post-sessionPrincipal HTTP 400 missing Sec-WebSocket-Key with tight
+                    // maxSessionsPerIdentity=1; server must close socket and release session slot
+                    // promptly while peer keeps socket open.
+                    c5.setLimitsPerIdentity(1, 1);
+                    try (SSLSocket s = connectTls(trustOnlySsl, c5.getPort())) {
+                        String req = "GET /v1/discovery HTTP/1.1\r\n"
+                                + "Host: 127.0.0.1\r\n\r\n";
+                        String resp = sendHttpAndReadResponse(s, req);
+                        Assert.assertTrue("expected HTTP 400 invalid_message, got: " + resp,
+                                resp.startsWith("HTTP/1.1 400 ") && resp.contains("\"invalid_message\""));
+                        awaitTrue(() -> c5.openSocketCount() == 0, 2_000L,
+                                () -> "missing Sec-WebSocket-Key stalled in server socket.close()");
+                        LookupResult next = client.lookupFresh(5_000L);
+                        Assert.assertTrue("session slot must be released promptly after HTTP 400: " + next.failure(),
+                                next.isOk());
+                        Assert.assertEquals(0, c5.refusedSessionCount());
+                    }
+
+                    // Case 3a: Post-sessionPrincipal WS refused (authority_mismatch) while peer stays open.
+                    try (RawWatchConn conn = openUpgradedRawConn(trustOnlySsl, c5.getPort(), null, 0)) {
+                        conn.sendLookupRequest("99999999-9999-4999-8999-999999999999", "prod");
+                        RawFrame refused = conn.readServerFrame();
+                        Assert.assertEquals(0x1, refused.opcode);
+                        Assert.assertTrue("expected refused(authority_mismatch), got: " + refused.text(),
+                                refused.text().contains("\"outcome\":\"refused\"")
+                                        && refused.text().contains("\"reason\":\"authority_mismatch\""));
+                        awaitTrue(() -> c5.openSocketCount() == 0, 2_000L,
+                                () -> "WS authority_mismatch refused stalled in server socket.close()");
+                        LookupResult next = client.lookupFresh(5_000L);
+                        Assert.assertTrue("session slot must be released promptly after WS authority_mismatch",
+                                next.isOk());
+                        Assert.assertEquals(0, c5.refusedSessionCount());
+                    }
+
+                    // Case 3b: Post-sessionPrincipal WS refused (expectedCluster mismatch) while peer stays open.
+                    try (RawWatchConn conn = openUpgradedRawConn(trustOnlySsl, c5.getPort(), null, 0)) {
+                        conn.sendLookupRequest(AUTH_ID, "wrong-cluster");
+                        RawFrame refused = conn.readServerFrame();
+                        Assert.assertEquals(0x1, refused.opcode);
+                        Assert.assertTrue("expected refused(not_authorized), got: " + refused.text(),
+                                refused.text().contains("\"outcome\":\"refused\"")
+                                        && refused.text().contains("\"reason\":\"not_authorized\""));
+                        awaitTrue(() -> c5.openSocketCount() == 0, 2_000L,
+                                () -> "WS expectedCluster refused stalled in server socket.close()");
+                        LookupResult next = client.lookupFresh(5_000L);
+                        Assert.assertTrue("session slot must be released promptly after WS cluster refusal",
+                                next.isOk());
+                        Assert.assertEquals(0, c5.refusedSessionCount());
+                    }
+
+                    // Case 4: Post-sessionPrincipal watch capacity_exhausted + Close(1008) while peer stays open.
+                    c5.setLimitsPerIdentity(1, 0);
+                    try (RawWatchConn conn = openRawWatch(trustOnlySsl, c5.getPort(), null, 0)) {
+                        RawFrame err = conn.readServerFrame();
+                        Assert.assertEquals(0x1, err.opcode);
+                        Assert.assertTrue("expected capacity_exhausted error, got: " + err.text(),
+                                err.text().contains("\"code\":\"capacity_exhausted\""));
+                        RawFrame closeFrame = conn.readServerFrame();
+                        Assert.assertEquals(0x8, closeFrame.opcode);
+                        Assert.assertTrue("Close frame must carry 2-byte status code", closeFrame.payload.length >= 2);
+                        int code = ((closeFrame.payload[0] & 0xFF) << 8) | (closeFrame.payload[1] & 0xFF);
+                        Assert.assertEquals(1008, code);
+                        Assert.assertEquals(1, c5.refusedWatchCount());
+
+                        // Keep conn open without sending TLS close_notify.
+                        awaitTrue(() -> c5.openSocketCount() == 0, 2_000L,
+                                () -> "watch capacity_exhausted stalled in server socket.close()");
+                        LookupResult next = client.lookupFresh(5_000L);
+                        Assert.assertTrue("session slot must be released promptly after watch capacity_exhausted: " + next.failure(),
+                                next.isOk());
+                        Assert.assertEquals(0, c5.refusedSessionCount());
+                    }
+
+                    // Case 5: RuntimeException in onLookupHook entering catch(Exception) while peer stays open.
+                    c5.setLimitsPerIdentity(1, 1);
+                    AtomicLong hookCalls = new AtomicLong(0);
+                    c5.setOnLookupHook(() -> {
+                        hookCalls.incrementAndGet();
+                        throw new RuntimeException("injected lookup runtime exception");
+                    });
+                    try (RawWatchConn conn = openUpgradedRawConn(trustOnlySsl, c5.getPort(), null, 0)) {
+                        conn.sendLookupRequest();
+                        awaitTrue(() -> c5.openSocketCount() == 0, 2_000L,
+                                () -> "RuntimeException in onLookupHook stalled in server catch closeQuietly()");
+                        Assert.assertEquals("onLookupHook must have executed once", 1L, hookCalls.get());
+                        c5.setOnLookupHook(null);
+                        LookupResult next = client.lookupFresh(5_000L);
+                        Assert.assertTrue("session slot must be released promptly after onLookupHook RuntimeException: " + next.failure(),
+                                next.isOk());
+                        Assert.assertEquals(0, c5.refusedSessionCount());
+                    } finally {
+                        c5.setOnLookupHook(null);
+                    }
+
+                    // Case 6: Malformed JSON entering catch(Exception) while peer stays open.
+                    try (RawWatchConn conn = openUpgradedRawConn(trustOnlySsl, c5.getPort(), null, 0)) {
+                        sendMaskedClientTextFrame(conn.out, "{malformed-json".getBytes(StandardCharsets.UTF_8));
+                        awaitTrue(() -> c5.openSocketCount() == 0, 2_000L,
+                                () -> "malformed JSON catch(Exception) stalled in server closeQuietly()");
+                        LookupResult next = client.lookupFresh(5_000L);
+                        Assert.assertTrue("session slot must be released promptly after malformed JSON",
+                                next.isOk());
+                        Assert.assertEquals(0, c5.refusedSessionCount());
+                    }
+
+                    // Case 7: Client sends WS Close(1000) (msgText == null) but keeps TLS socket open.
+                    try (RawWatchConn conn = openUpgradedRawConn(trustOnlySsl, c5.getPort(), null, 0)) {
+                        conn.writeRaw(buildMaskedClientFrame(0x8, new byte[]{0x03, (byte) 0xE8}));
+                        awaitTrue(() -> c5.openSocketCount() == 0, 2_000L,
+                                () -> "msgText == null (client WS Close) stalled in server socket.close()");
+                        LookupResult next = client.lookupFresh(5_000L);
+                        Assert.assertTrue("session slot must be released promptly after client WS Close",
+                                next.isOk());
+                        Assert.assertEquals(0, c5.refusedSessionCount());
+                    }
+                }
+            }
+        });
+    }
+
     private static void assertThrowsIse(List<String> failures, String expectedMethod, Runnable action) {
         try {
             action.run();
             failures.add(expectedMethod + " did not throw IllegalStateException");
         } catch (IllegalStateException e) {
-            if (e.getMessage() == null || !e.getMessage().contains(expectedMethod)) {
+            if (e.getMessage() == null
+                    || !e.getMessage().contains(expectedMethod)
+                    || !e.getMessage().contains("watch hook")) {
                 failures.add(expectedMethod + " threw unexpected message: " + e.getMessage());
             }
         } catch (Throwable t) {
@@ -1834,6 +2083,32 @@ public class TestC5DiscoveryServerTest {
         SSLContext ctx = SSLContext.getInstance("TLSv1.3");
         ctx.init(null, tmf.getTrustManagers(), new SecureRandom());
         return ctx;
+    }
+
+    private static SSLSocket connectTls(SSLContext ssl, int port) throws IOException {
+        SSLSocket socket = (SSLSocket) ssl.getSocketFactory().createSocket();
+        try {
+            socket.connect(new InetSocketAddress("127.0.0.1", port), 5_000);
+            socket.setEnabledProtocols(new String[]{"TLSv1.3"});
+            socket.setSoTimeout(5_000);
+            socket.startHandshake();
+            return socket;
+        } catch (Throwable t) {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+            }
+            if (t instanceof IOException) {
+                throw (IOException) t;
+            }
+            if (t instanceof RuntimeException) {
+                throw (RuntimeException) t;
+            }
+            if (t instanceof Error) {
+                throw (Error) t;
+            }
+            throw new IOException(t);
+        }
     }
 
     private static ManagedCursor cursor(long index) {
@@ -2039,6 +2314,40 @@ public class TestC5DiscoveryServerTest {
         );
     }
 
+    private static String sendHttpAndReadResponse(SSLSocket socket, String request) throws IOException {
+        OutputStream out = socket.getOutputStream();
+        InputStream in = socket.getInputStream();
+        out.write(request.getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+
+        int state = 0;
+        ByteArrayOutputStream hdrBuf = new ByteArrayOutputStream(256);
+        while (state < 4) {
+            int b = in.read();
+            if (b < 0) {
+                throw new EOFException("unexpected EOF reading HTTP response headers");
+            }
+            hdrBuf.write(b);
+            if ((state == 0 && b == '\r')
+                    || (state == 1 && b == '\n')
+                    || (state == 2 && b == '\r')
+                    || (state == 3 && b == '\n')) {
+                state++;
+            } else {
+                state = (b == '\r') ? 1 : 0;
+            }
+        }
+        String headers = new String(hdrBuf.toByteArray(), StandardCharsets.US_ASCII);
+        int contentLength = 0;
+        for (String line : headers.split("\r\n")) {
+            if (line.regionMatches(true, 0, "Content-Length:", 0, "Content-Length:".length())) {
+                contentLength = Integer.parseInt(line.substring("Content-Length:".length()).trim());
+            }
+        }
+        byte[] body = contentLength > 0 ? readExact(in, contentLength) : new byte[0];
+        return headers + new String(body, StandardCharsets.UTF_8);
+    }
+
     private static void sendMaskedClientTextFrame(OutputStream out, byte[] payload) throws IOException {
         out.write(buildMaskedClientFrame(0x1, payload));
         out.flush();
@@ -2101,9 +2410,13 @@ public class TestC5DiscoveryServerTest {
         }
 
         void sendLookupRequest() throws IOException {
+            sendLookupRequest(AUTH_ID, "prod");
+        }
+
+        void sendLookupRequest(String authorityId, String cluster) throws IOException {
             Map<String, Object> payload = new LinkedHashMap<>();
-            payload.put("authority_id", AUTH_ID);
-            payload.put("cluster", "prod");
+            payload.put("authority_id", authorityId);
+            payload.put("cluster", cluster);
             payload.put("database_id", DB_ID);
             payload.put("storage_namespace", STORAGE_NS);
 
