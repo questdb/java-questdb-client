@@ -205,9 +205,7 @@ public final class TestPorts {
             List<String> command = new ArrayList<String>(6 + (probeArgs != null ? probeArgs.length : 0));
             command.add(java);
             command.add("-ea");
-            if (preferIpv6Addresses) {
-                command.add("-Djava.net.preferIPv6Addresses=true");
-            }
+            command.add("-Djava.net.preferIPv6Addresses=" + preferIpv6Addresses);
             command.add("-cp");
             command.add(classpath);
             command.add(probeMainClass.getName());

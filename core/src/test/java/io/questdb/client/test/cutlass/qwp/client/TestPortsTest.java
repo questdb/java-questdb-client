@@ -186,6 +186,7 @@ public class TestPortsTest {
             TestPorts.destroyAndAwaitExit(midWaitProcess);
             Assert.assertTrue("destroyForcibly must be invoked", midWaitProcess.destroyForciblyCalled.get());
             Assert.assertFalse("process must be awaited until not alive", midWaitProcess.isAlive());
+            Assert.assertFalse("interrupt flag must be clear during waitFor", midWaitProcess.sawInterruptedDuringWait.get());
             Assert.assertEquals("waitFor must retry after InterruptedException", 2, midWaitProcess.waitCalls.get());
             Assert.assertTrue("interrupt status must be restored after mid-wait interrupt",
                     Thread.currentThread().isInterrupted());
@@ -193,14 +194,18 @@ public class TestPortsTest {
             Thread.interrupted();
         }
 
-        // 2. Pre-interrupted caller: clears flag during wait loop, awaits exit, and restores interrupt flag on return.
-        StubInterruptibleProcess preInterruptedProcess = new StubInterruptibleProcess(1);
+        // 2. Pre-interrupted caller (zero mid-wait interrupts): clears flag before waitFor, awaits exit in one call,
+        // and preserves the pre-existing interrupt status on return.
+        StubInterruptibleProcess preInterruptedProcess = new StubInterruptibleProcess(0);
         Thread.currentThread().interrupt();
         try {
             TestPorts.destroyAndAwaitExit(preInterruptedProcess);
             Assert.assertTrue("destroyForcibly must be invoked", preInterruptedProcess.destroyForciblyCalled.get());
             Assert.assertFalse("process must be awaited until not alive", preInterruptedProcess.isAlive());
-            Assert.assertEquals("waitFor must retry after InterruptedException", 2, preInterruptedProcess.waitCalls.get());
+            Assert.assertFalse("pre-existing interrupt flag must be cleared before waitFor",
+                    preInterruptedProcess.sawInterruptedDuringWait.get());
+            Assert.assertEquals("waitFor must complete in a single call once pre-existing interrupt is cleared",
+                    1, preInterruptedProcess.waitCalls.get());
             Assert.assertTrue("pre-existing interrupt status must be preserved",
                     Thread.currentThread().isInterrupted());
         } finally {
@@ -422,6 +427,9 @@ public class TestPortsTest {
                 // IPv4-only host; mismatch path is already covered by the 3-arg unit test.
             }
 
+            // While java.net.preferIPv6Addresses is false, the 0-arg check must be a no-op even on IPv6-capable hosts.
+            TestPorts.assertPreferIpv6LoopbackActiveIfHostSupportsIpv6();
+
             System.setProperty("java.net.preferIPv6Addresses", "true");
             if (hostSupportsIpv6) {
                 try {
@@ -477,6 +485,7 @@ public class TestPortsTest {
         private final AtomicBoolean alive = new AtomicBoolean(true);
         private final AtomicBoolean destroyForciblyCalled = new AtomicBoolean(false);
         private final int interruptsBeforeExit;
+        private final AtomicBoolean sawInterruptedDuringWait = new AtomicBoolean(false);
         private final AtomicInteger waitCalls = new AtomicInteger(0);
 
         private StubInterruptibleProcess(int interruptsBeforeExit) {
@@ -530,6 +539,9 @@ public class TestPortsTest {
 
         @Override
         public boolean waitFor(long timeout, TimeUnit unit) throws InterruptedException {
+            if (Thread.currentThread().isInterrupted()) {
+                sawInterruptedDuringWait.set(true);
+            }
             int call = waitCalls.incrementAndGet();
             if (call <= interruptsBeforeExit) {
                 throw new InterruptedException("simulated mid-wait interrupt #" + call);
