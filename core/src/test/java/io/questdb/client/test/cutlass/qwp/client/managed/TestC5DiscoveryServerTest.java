@@ -1392,6 +1392,9 @@ public class TestC5DiscoveryServerTest {
                     LookupResult nullStateLookup = client.lookupFresh(500L);
                     Assert.assertEquals(LookupResult.Outcome.UNAVAILABLE, nullStateLookup.outcome());
                     Assert.assertEquals("authority_unavailable", nullStateLookup.reason());
+                    Assert.assertTrue("expected wire authority_unavailable reply, not transport error: " + nullStateLookup.failure(),
+                            nullStateLookup.isQuorumUnavailable());
+                    Assert.assertNull(nullStateLookup.failureCause());
                     try (RawWatchConn wNullState = openRawWatch(clientSsl, c5.getPort(), null, 0)) {
                         RawFrame reply = wNullState.readServerFrame();
                         Assert.assertEquals(0x1, reply.opcode);
@@ -1418,6 +1421,9 @@ public class TestC5DiscoveryServerTest {
                     LookupResult nullCursorOkLookup = client.lookupFresh(500L);
                     Assert.assertEquals(LookupResult.Outcome.UNAVAILABLE, nullCursorOkLookup.outcome());
                     Assert.assertEquals("authority_unavailable", nullCursorOkLookup.reason());
+                    Assert.assertTrue("expected wire authority_unavailable reply, not transport error: " + nullCursorOkLookup.failure(),
+                            nullCursorOkLookup.isQuorumUnavailable());
+                    Assert.assertNull(nullCursorOkLookup.failureCause());
                     try (RawWatchConn wNullCursorOk = openRawWatch(clientSsl, c5.getPort(), null, 0)) {
                         RawFrame reply = wNullCursorOk.readServerFrame();
                         Assert.assertEquals(0x1, reply.opcode);
@@ -1433,11 +1439,17 @@ public class TestC5DiscoveryServerTest {
                     LookupResult quorumOverridesRefused = client.lookupFresh(500L);
                     Assert.assertEquals(LookupResult.Outcome.UNAVAILABLE, quorumOverridesRefused.outcome());
                     Assert.assertEquals("authority_unavailable", quorumOverridesRefused.reason());
+                    Assert.assertTrue("expected wire authority_unavailable reply, not transport error: " + quorumOverridesRefused.failure(),
+                            quorumOverridesRefused.isQuorumUnavailable());
+                    Assert.assertNull(quorumOverridesRefused.failureCause());
 
                     c5.setState(cursor(10L), snap);
                     LookupResult quorumOverridesOk = client.lookupFresh(500L);
                     Assert.assertEquals(LookupResult.Outcome.UNAVAILABLE, quorumOverridesOk.outcome());
                     Assert.assertEquals("authority_unavailable", quorumOverridesOk.reason());
+                    Assert.assertTrue("expected wire authority_unavailable reply, not transport error: " + quorumOverridesOk.failure(),
+                            quorumOverridesOk.isQuorumUnavailable());
+                    Assert.assertNull(quorumOverridesOk.failureCause());
 
                     c5.setQuorumUnavailable(false);
                     LookupResult restoredLookup = client.lookupFresh(5_000L);
