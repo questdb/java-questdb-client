@@ -3170,7 +3170,10 @@ public class CoordinatorDiscoveryClientMtlsTest {
         final ManagedBinding binding = bindingFor(NODE_A, 1L, 1L, 9443);
         final ManualClock clock = new ManualClock();
         final AtomicReference<Socket> tcpSocket = new AtomicReference<>();
-        final SSLContext slowContext = buildSslContext(new File(pkiDir, "client.p12"), new X509TrustManager() {
+        // Explicitly negotiate TLS 1.3 (1-RTT handshake): on JDK 8, SSLContext.getInstance("TLS") defaults to TLS 1.2
+        // (2-RTT), where the server's ChangeCipherSpec/Finished flight cannot arrive until after checkServerTrusted() returns.
+        final SSLContext tls13ServerContext = buildSslContext("TLSv1.3", new File(pkiDir, "server.p12"), new File(pkiDir, "trust.p12"));
+        final SSLContext slowContext = buildSslContext("TLSv1.3", new File(pkiDir, "client.p12"), new X509TrustManager() {
             @Override
             public void checkClientTrusted(X509Certificate[] chain, String authType) {
                 throw new UnsupportedOperationException();
@@ -3196,11 +3199,15 @@ public class CoordinatorDiscoveryClientMtlsTest {
         });
         final SSLContext context = new ScriptedSslContext((tcp, host, port, autoClose) -> {
             boolean isFirst = tcpSocket.compareAndSet(null, tcp);
-            return (isFirst ? slowContext : clientMtlsContext).getSocketFactory().createSocket(tcp, host, port, autoClose);
+            SSLSocket socket = (SSLSocket) (isFirst ? slowContext : clientMtlsContext).getSocketFactory().createSocket(tcp, host, port, autoClose);
+            if (isFirst) {
+                socket.setEnabledProtocols(new String[]{"TLSv1.3"});
+            }
+            return socket;
         });
         final ExecutorService pool = Executors.newCachedThreadPool();
         try (ScriptedCoordinator active = new ScriptedCoordinator(
-                serverMtlsContext, lookupReplyJson("$ID", "active", cursor(1L, 5L), binding, "none"));
+                tls13ServerContext, lookupReplyJson("$ID", "active", cursor(1L, 5L), binding, "none"));
              ScriptedCoordinator follower = new ScriptedCoordinator(serverMtlsContext, unavailableReply("authority_unavailable"));
              CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
                      configOf(context, active.address(), follower.address()), clock)) {
@@ -5804,16 +5811,20 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     private static SSLContext buildSslContext(File keyStoreFile, File trustStoreFile) throws Exception {
+        return buildSslContext("TLS", keyStoreFile, trustStoreFile);
+    }
+
+    private static SSLContext buildSslContext(String protocol, File keyStoreFile, File trustStoreFile) throws Exception {
         KeyStore ts = KeyStore.getInstance("PKCS12");
         try (FileInputStream fis = new FileInputStream(trustStoreFile)) {
             ts.load(fis, PASS);
         }
         TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
         tmf.init(ts);
-        return buildSslContext(keyStoreFile, tmf.getTrustManagers());
+        return buildSslContext(protocol, keyStoreFile, tmf.getTrustManagers());
     }
 
-    private static SSLContext buildSslContext(File keyStoreFile, TrustManager... trustManagers) throws Exception {
+    private static SSLContext buildSslContext(String protocol, File keyStoreFile, TrustManager... trustManagers) throws Exception {
         KeyManagerFactory kmf = null;
         if (keyStoreFile != null) {
             KeyStore ks = KeyStore.getInstance("PKCS12");
@@ -5823,7 +5834,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
             kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
             kmf.init(ks, PASS);
         }
-        SSLContext ctx = SSLContext.getInstance("TLS");
+        SSLContext ctx = SSLContext.getInstance(protocol);
         ctx.init(kmf == null ? null : kmf.getKeyManagers(), trustManagers, new SecureRandom());
         return ctx;
     }

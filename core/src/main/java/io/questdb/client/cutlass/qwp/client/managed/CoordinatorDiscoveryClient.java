@@ -2225,8 +2225,9 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             long leftMs = remainingMillis(deadlineNanos);
             if (leftMs > 0L) {
                 lateBytes = -1;
-                if (leftMs < getSoTimeout()) {
-                    setSoTimeout((int) leftMs);
+                int currentTimeout = getSoTimeout();
+                if (currentTimeout == 0 || leftMs < currentTimeout) {
+                    setSoTimeout((int) Math.min(leftMs, Integer.MAX_VALUE));
                 }
                 return len;
             }
