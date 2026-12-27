@@ -83,7 +83,7 @@ public final class TestPorts {
         }
     }
 
-    static boolean isIpv6LoopbackBindable() {
+    private static boolean isIpv6LoopbackBindable() {
         try (ServerSocket probe = new ServerSocket(0, 1, InetAddress.getByName("::1"))) {
             return probe.getLocalPort() > 0;
         } catch (IOException ignored) {
@@ -169,6 +169,16 @@ public final class TestPorts {
             long timeoutSeconds,
             String... probeArgs
     ) throws Exception {
+        runForkedProbe(probeMainClass, timeoutSeconds, true, null, probeArgs);
+    }
+
+    static void runForkedProbe(
+            Class<?> probeMainClass,
+            long timeoutSeconds,
+            boolean preferIpv6Addresses,
+            Path logTempDir,
+            String... probeArgs
+    ) throws Exception {
         if (probeMainClass == null) {
             throw new IllegalArgumentException("probeMainClass must not be null");
         }
@@ -182,7 +192,12 @@ public final class TestPorts {
                 }
             }
         }
-        Path output = Files.createTempFile("qdb-ipv4-bind-probe-", ".log");
+        Path output = logTempDir != null
+                ? Files.createTempFile(logTempDir, "qdb-ipv4-bind-probe-", ".log")
+                : Files.createTempFile("qdb-ipv4-bind-probe-", ".log");
+        String modeDesc = preferIpv6Addresses
+                ? " under -Djava.net.preferIPv6Addresses=true"
+                : "";
         Process process = null;
         try {
             String java = System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
@@ -190,7 +205,9 @@ public final class TestPorts {
             List<String> command = new ArrayList<String>(6 + (probeArgs != null ? probeArgs.length : 0));
             command.add(java);
             command.add("-ea");
-            command.add("-Djava.net.preferIPv6Addresses=true");
+            if (preferIpv6Addresses) {
+                command.add("-Djava.net.preferIPv6Addresses=true");
+            }
             command.add("-cp");
             command.add(classpath);
             command.add(probeMainClass.getName());
@@ -203,16 +220,17 @@ public final class TestPorts {
             process = pb.start();
             boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
             if (!finished) {
+                // Terminate before reading logs so a chatty timed-out child cannot grow the file while readAllBytes drains it.
                 destroyAndAwaitExit(process);
                 String logs = new String(Files.readAllBytes(output), StandardCharsets.UTF_8);
                 throw new AssertionError("child JVM probe " + probeMainClass.getSimpleName()
-                        + " timed out after " + timeoutSeconds + "s under -Djava.net.preferIPv6Addresses=true:\n" + logs);
+                        + " timed out after " + timeoutSeconds + "s" + modeDesc + ":\n" + logs);
             }
             int exitCode = process.exitValue();
             if (exitCode != 0) {
                 String logs = new String(Files.readAllBytes(output), StandardCharsets.UTF_8);
                 throw new AssertionError("child JVM probe " + probeMainClass.getSimpleName()
-                        + " failed (exit=" + exitCode + ") under -Djava.net.preferIPv6Addresses=true:\n" + logs);
+                        + " failed (exit=" + exitCode + ")" + modeDesc + ":\n" + logs);
             }
         } finally {
             if (process != null) {
@@ -253,7 +271,7 @@ public final class TestPorts {
         }
     }
 
-    private static void destroyAndAwaitExit(Process process) {
+    static void destroyAndAwaitExit(Process process) {
         process.destroyForcibly();
         boolean interrupted = Thread.interrupted();
         long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
