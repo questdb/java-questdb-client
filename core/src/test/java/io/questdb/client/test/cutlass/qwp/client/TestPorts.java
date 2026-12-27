@@ -30,6 +30,9 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketAddress;
+import java.net.SocketTimeoutException;
+import java.util.concurrent.TimeUnit;
 
 public final class TestPorts {
 
@@ -116,10 +119,23 @@ public final class TestPorts {
                 local.bind(new InetSocketAddress(loopback, 0));
                 try (ServerSocket listener = new ServerSocket()) {
                     listener.setReuseAddress(false);
-                    listener.bind(new InetSocketAddress(loopback, 0), 1);
-                    listener.setSoTimeout(5_000);
+                    listener.bind(new InetSocketAddress(loopback, 0), 4);
                     local.connect(listener.getLocalSocketAddress(), 5_000);
-                    accepted = listener.accept();
+                    SocketAddress expectedRemote = local.getLocalSocketAddress();
+                    long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                    while (true) {
+                        long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+                        if (remainingMs <= 0L) {
+                            throw new SocketTimeoutException("timed out accepting loopback peer for ClosedPort");
+                        }
+                        listener.setSoTimeout((int) Math.min(remainingMs, Integer.MAX_VALUE));
+                        Socket candidate = listener.accept();
+                        if (expectedRemote.equals(candidate.getRemoteSocketAddress())) {
+                            accepted = candidate;
+                            break;
+                        }
+                        candidate.close();
+                    }
                 }
                 this.socket = local;
                 this.peer = accepted;
@@ -174,6 +190,10 @@ public final class TestPorts {
 
         public int port() {
             return socket.getLocalPort();
+        }
+
+        boolean isClosed() {
+            return socket.isClosed() && peer.isClosed();
         }
     }
 }

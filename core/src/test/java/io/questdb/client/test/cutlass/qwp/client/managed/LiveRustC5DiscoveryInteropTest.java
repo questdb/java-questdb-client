@@ -305,10 +305,19 @@ public class LiveRustC5DiscoveryInteropTest {
                     }
 
                     // 6. Restart voters 2 & 3 -> quorum recovers -> lookupFresh returns monotonic cursor >= c1.
+                    //    Write restart logs to separate files so bind-collision detection inspects only restart output.
+                    logs[1] = attemptDir.resolve("voter-2-restart.log");
+                    logs[2] = attemptDir.resolve("voter-3-restart.log");
                     procs[1] = spawnVoter(bin, "run", cfgPaths[1], logs[1]);
                     procs[2] = spawnVoter(bin, "run", cfgPaths[2], logs[2]);
 
-                    LookupResult recovered = awaitDefinitiveLookup(client, 20_000L, procs, logs, false);
+                    LookupResult recovered = awaitDefinitiveLookup(
+                            client,
+                            20_000L,
+                            procs,
+                            logs,
+                            attempt < MAX_BIND_RETRIES - 1
+                    );
                     Assert.assertTrue("after quorum recovery, lookupFresh must return NoActive, got " + recovered,
                             recovered.isNoActive());
                     ManagedCursor c2 = recovered.cursor();
@@ -340,10 +349,10 @@ public class LiveRustC5DiscoveryInteropTest {
         while (System.currentTimeMillis() < deadline) {
             checkVotersAlive(procs, logs, retryOnBindCollision);
             last = client.lookupFresh(2_000L);
+            checkVotersAlive(procs, logs, retryOnBindCollision);
             if (!last.isUnavailable()) {
                 return last;
             }
-            checkVotersAlive(procs, logs, retryOnBindCollision);
             Thread.sleep(150L);
         }
         Assert.fail(formatVoterDiagnostics("timed out waiting for real Rust C5 quorum; last=" + last, procs, logs));
@@ -355,19 +364,32 @@ public class LiveRustC5DiscoveryInteropTest {
             Path[] logs,
             boolean retryOnBindCollision
     ) throws IOException, PortBindCollisionException {
+        boolean anyDead = false;
+        boolean allDeadWereBindCollisions = true;
+        int firstNonBindDeadIdx = -1;
         for (int i = 0; i < procs.length; i++) {
             Process p = procs[i];
             if (p != null && !p.isAlive()) {
-                if (retryOnBindCollision && hasBindCollision(logs)) {
-                    throw new PortBindCollisionException();
+                anyDead = true;
+                if (!retryOnBindCollision || !hasBindCollision(logs[i])) {
+                    allDeadWereBindCollisions = false;
+                    if (firstNonBindDeadIdx < 0) {
+                        firstNonBindDeadIdx = i;
+                    }
                 }
-                Assert.fail(formatVoterDiagnostics(
-                        "voter-" + (i + 1) + " exited prematurely (exit=" + p.exitValue() + ")",
-                        procs,
-                        logs
-                ));
             }
         }
+        if (!anyDead) {
+            return;
+        }
+        if (allDeadWereBindCollisions) {
+            throw new PortBindCollisionException();
+        }
+        Assert.fail(formatVoterDiagnostics(
+                "voter-" + (firstNonBindDeadIdx + 1) + " exited prematurely (exit=" + procs[firstNonBindDeadIdx].exitValue() + ")",
+                procs,
+                logs
+        ));
     }
 
     private static String formatVoterDiagnostics(String headline, Process[] procs, Path[] logs) throws IOException {
@@ -386,19 +408,14 @@ public class LiveRustC5DiscoveryInteropTest {
         return diag.toString();
     }
 
-    private static boolean hasBindCollision(Path[] logs) throws IOException {
-        for (int i = 0; i < logs.length; i++) {
-            if (logs[i] == null || !Files.exists(logs[i])) {
-                continue;
-            }
-            String content = new String(Files.readAllBytes(logs[i]), StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
-            if (content.contains("address already in use")
-                    || content.contains("eaddrinuse")
-                    || content.contains("only one usage of each socket address")) {
-                return true;
-            }
+    private static boolean hasBindCollision(Path log) throws IOException {
+        if (log == null || !Files.exists(log)) {
+            return false;
         }
-        return false;
+        String content = new String(Files.readAllBytes(log), StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
+        return content.contains("address already in use")
+                || content.contains("eaddrinuse")
+                || content.contains("only one usage of each socket address");
     }
 
     private static LookupResult awaitUnavailableLookup(ManagedDiscoveryClient client, long timeoutMs) throws Exception {
@@ -430,9 +447,9 @@ public class LiveRustC5DiscoveryInteropTest {
             try {
                 for (int i = 0; i < n; i++) {
                     ServerSocket ss = new ServerSocket();
+                    this.sockets[i] = ss;
                     ss.setReuseAddress(false);
                     ss.bind(new InetSocketAddress(ipv4Loopback, 0), 1);
-                    this.sockets[i] = ss;
                     this.ports[i] = ss.getLocalPort();
                 }
             } catch (Throwable t) {

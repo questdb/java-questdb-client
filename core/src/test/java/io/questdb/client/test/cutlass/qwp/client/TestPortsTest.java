@@ -27,19 +27,32 @@ package io.questdb.client.test.cutlass.qwp.client;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.net.BindException;
 import java.net.ConnectException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
 
 public class TestPortsTest {
 
     @Test
-    public void testClosedPortRefusesConnectionsAndClosesIdempotently() throws Exception {
+    public void testClosedPortReservesPortRefusesConnectionsAndClosesBothSockets() throws Exception {
         TestPorts.ClosedPort closed = new TestPorts.ClosedPort();
         try {
+            Assert.assertFalse("ClosedPort sockets must stay open while held", closed.isClosed());
             int port = closed.port();
             Assert.assertTrue("port must be in [1, 65535], got " + port, port > 0 && port <= 65_535);
             Assert.assertEquals("127.0.0.1:" + port, closed.address());
+
+            // Verify the port is actually held in the kernel port table (not released like findUnusedPort()).
+            try (ServerSocket conflict = new ServerSocket()) {
+                conflict.setReuseAddress(false);
+                conflict.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 1);
+                Assert.fail("expected BindException because ClosedPort must hold 127.0.0.1:" + port + " reserved");
+            } catch (BindException expected) {
+                // expected
+            }
 
             try (Socket probe = new Socket()) {
                 probe.connect(new InetSocketAddress("127.0.0.1", port), 5_000);
@@ -49,7 +62,9 @@ public class TestPortsTest {
             }
         } finally {
             closed.close();
+            Assert.assertTrue("close() must close both underlying sockets", closed.isClosed());
             closed.close();
+            Assert.assertTrue("close() must remain idempotent", closed.isClosed());
         }
     }
 }
