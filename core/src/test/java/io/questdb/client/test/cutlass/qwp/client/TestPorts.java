@@ -40,7 +40,7 @@ public final class TestPorts {
     }
 
     public static int findUnusedPort() {
-        try (ServerSocket s = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+        try (ServerSocket s = new ServerSocket(0, 50, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}))) {
             return s.getLocalPort();
         } catch (IOException e) {
             throw new RuntimeException("failed to allocate an ephemeral port", e);
@@ -67,8 +67,9 @@ public final class TestPorts {
         ServerSocket[] sockets = new ServerSocket[n];
         int[] ports = new int[n];
         try {
+            InetAddress ipv4Loopback = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
             for (int i = 0; i < n; i++) {
-                sockets[i] = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+                sockets[i] = new ServerSocket(0, 50, ipv4Loopback);
                 ports[i] = sockets[i].getLocalPort();
             }
             return ports;

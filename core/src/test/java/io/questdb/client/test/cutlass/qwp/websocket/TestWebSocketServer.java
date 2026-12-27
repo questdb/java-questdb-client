@@ -34,9 +34,11 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -62,6 +64,7 @@ public class TestWebSocketServer implements Closeable {
     // Upper bound on how long a connection a handler dropped keeps draining the client, waiting for it to hang
     // up, before its read thread closes the socket anyway. See ClientHandler.lingerThenClose().
     private static final long HANDLER_DROP_LINGER_MILLIS = 5_000;
+    private static final InetAddress IPV4_LOOPBACK = ipv4Loopback();
     private static final Logger LOG = LoggerFactory.getLogger(TestWebSocketServer.class);
     private static final String WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     // Number of upgrades the authorization validator rejected, over the server's lifetime.
@@ -103,7 +106,7 @@ public class TestWebSocketServer implements Closeable {
     // liveConnections it never decrements, so a test can confirm how many clients
     // connected even after they have all disconnected.
     private final AtomicInteger totalHandshakes = new AtomicInteger();
-    private Thread acceptThread;
+    private volatile Thread acceptThread;
     // When non-null, decides every upgrade from its Authorization header value ("" when absent): a positive
     // return is the HTTP status to reject with (e.g. 401, 403), zero or less accepts. Lets a test model a
     // server that validates tokens - expired, revoked or rotated - rather than one that rejects blindly.
@@ -233,11 +236,13 @@ public class TestWebSocketServer implements Closeable {
         // lifetime, then read the OS-assigned ephemeral port back via getPort().
         // Owning the socket from allocation to teardown closes the window in
         // which another process could grab a pre-selected port before start()
-        // binds it. Pinning to loopback keeps client "localhost" connections
-        // routed here rather than to a wildcard listener on the same port.
+        // binds it. Pinning explicitly to IPv4 loopback (127.0.0.1) matches the
+        // IPv4-only native Net transport (AF_INET) even when the JVM runs with
+        // -Djava.net.preferIPv6Addresses=true, under which getLoopbackAddress()
+        // would return ::1.
         serverSocket = tls
-                ? TestTls.serverSocketFactory().createServerSocket(requestedPort, 50, java.net.InetAddress.getLoopbackAddress())
-                : new ServerSocket(requestedPort, 50, java.net.InetAddress.getLoopbackAddress());
+                ? TestTls.serverSocketFactory().createServerSocket(requestedPort, 50, IPV4_LOOPBACK)
+                : new ServerSocket(requestedPort, 50, IPV4_LOOPBACK);
         serverSocket.setSoTimeout(100);
         this.port = serverSocket.getLocalPort();
     }
@@ -275,18 +280,19 @@ public class TestWebSocketServer implements Closeable {
             // ignore
         }
 
-        if (acceptThread != null) {
-            try {
-                acceptThread.join(5000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }
+        joinUninterruptibly(acceptThread, 5000);
 
         for (ClientHandler client : clients) {
             client.close();
         }
         clients.clear();
+    }
+
+    /**
+     * Returns the loopback address the listener is bound to (always IPv4 {@code 127.0.0.1}).
+     */
+    public InetAddress getBindAddress() {
+        return serverSocket.getInetAddress();
     }
 
     /**
@@ -596,6 +602,58 @@ public class TestWebSocketServer implements Closeable {
         frames.write(payload, 0, length);
     }
 
+    private static InetAddress ipv4Loopback() {
+        try {
+            return InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
+        } catch (UnknownHostException e) {
+            throw new AssertionError("invalid IPv4 loopback literal", e);
+        }
+    }
+
+    private static void joinUninterruptibly(Thread thread, long timeoutMillis) {
+        if (thread == null || thread == Thread.currentThread()) {
+            return;
+        }
+        boolean interrupted = Thread.interrupted();
+        final long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        try {
+            while (thread.isAlive()) {
+                long remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0L) {
+                    break;
+                }
+                // Pass at least 1 ms while nanoseconds remain so join(0) never waits indefinitely.
+                long waitMillis = Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos));
+                try {
+                    thread.join(waitMillis);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    // Package-private for TestWebSocketServerHandshakeTest.
+    boolean isAcceptThreadAlive() {
+        Thread t = acceptThread;
+        return t != null && t.isAlive();
+    }
+
+    // Package-private for TestWebSocketServerHandshakeTest.
+    int openClientSocketCount() {
+        int open = 0;
+        for (ClientHandler client : clients) {
+            if (!client.socket.isClosed()) {
+                open++;
+            }
+        }
+        return open;
+    }
+
     private static boolean isReadPath(String path) {
         return path != null && path.startsWith("/read");
     }
@@ -682,7 +740,7 @@ public class TestWebSocketServer implements Closeable {
         private InputStream in;
         private boolean isClosed;
         private OutputStream out;
-        private Thread readThread;
+        private volatile Thread readThread;
         // Request path from the WebSocket upgrade GET line (e.g. /write/v4,
         // /read/v1). Captured during the handshake so the post-upgrade logic can
         // distinguish ingest from egress connections.
@@ -701,7 +759,8 @@ public class TestWebSocketServer implements Closeable {
         @Override
         public void close() {
             running.set(false);
-            if (Thread.currentThread() == readThread) {
+            Thread thread = readThread;
+            if (Thread.currentThread() == thread) {
                 // A handler is dropping the connection from one of its own callbacks: "ack, then drop the
                 // wire". A plain socket.close() here aborts the connection with an RST whenever the client has
                 // frames in flight that this thread has not read yet - the normal case mid-stream, as clients
@@ -724,7 +783,7 @@ public class TestWebSocketServer implements Closeable {
                 // FIN after the frames already written, never an RST: closing with unread input
                 // resets the connection and purges anything still queued for the peer.
                 socket.shutdownOutput();
-                if (readThread == Thread.currentThread()) {
+                if (thread == Thread.currentThread()) {
                     drainInput();
                 }
             } catch (IOException e) {
@@ -735,13 +794,7 @@ public class TestWebSocketServer implements Closeable {
             } catch (IOException e) {
                 // ignore
             }
-            if (readThread != null && readThread != Thread.currentThread()) {
-                try {
-                    readThread.join(5000);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            }
+            joinUninterruptibly(thread, 5000);
         }
 
         private void drainInput() throws IOException {
@@ -1249,6 +1302,12 @@ public class TestWebSocketServer implements Closeable {
                 } finally {
                     if (droppedByHandler) {
                         lingerThenClose();
+                    } else {
+                        try {
+                            socket.close();
+                        } catch (IOException e) {
+                            // ignore
+                        }
                     }
                 }
             }, "WebSocket-Client-" + socket.getPort());

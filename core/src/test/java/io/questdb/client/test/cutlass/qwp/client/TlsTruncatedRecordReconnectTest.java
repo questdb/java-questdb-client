@@ -128,7 +128,7 @@ public class TlsTruncatedRecordReconnectTest {
 
         TruncatingProxy(int upstreamPort) throws IOException {
             this.upstreamPort = upstreamPort;
-            this.listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+            this.listener = new ServerSocket(0, 50, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
             Thread acceptor = new Thread(this::acceptLoop, "truncating-proxy-accept");
             acceptor.setDaemon(true);
             acceptor.start();
@@ -148,7 +148,7 @@ public class TlsTruncatedRecordReconnectTest {
                 while (true) {
                     Socket client = listener.accept();
                     accepts.incrementAndGet();
-                    Socket upstream = new Socket(InetAddress.getLoopbackAddress(), upstreamPort);
+                    Socket upstream = new Socket(InetAddress.getByAddress(new byte[]{127, 0, 0, 1}), upstreamPort);
                     start(() -> pump(client, upstream), "truncating-proxy-up");
                     start(() -> pumpServerRecords(upstream, client), "truncating-proxy-down");
                 }
