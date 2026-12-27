@@ -567,10 +567,7 @@ public class CoordinatorDiscoveryClientTest {
         Path dir = tmp.newFolder("dial-abort-leak").toPath();
         CertAndKey ca = ManagedTestPki.createCa("abort-leak-ca");
         Path caPath = ca.writeCert(dir, "ca.pem");
-        int closedPort;
-        try (ServerSocket ss = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
-            closedPort = ss.getLocalPort();
-        }
+        final int closedPort = 8443;
         CoordinatorDiscoveryConfig cfg = CoordinatorDiscoveryConfig.fromConnectString(
                 "wss::discovery=127.0.0.1:" + closedPort + ";discovery_tls_roots=" + caPath + ";"
         );
@@ -579,6 +576,11 @@ public class CoordinatorDiscoveryClientTest {
         final AtomicReference<Thread> workerRef = new AtomicReference<Thread>();
         final AtomicInteger clockCalls = new AtomicInteger();
         final AtomicBoolean abortTriggered = new AtomicBoolean();
+        final AtomicInteger unexpectedDialCalls = new AtomicInteger();
+        CoordinatorDiscoveryClient.SocketConnector forbidDialConnector = (socket, endpoint, timeoutMs) -> {
+            unexpectedDialCalls.incrementAndGet();
+            throw new ConnectException("unexpected dial after abort");
+        };
         // Trigger abortInFlightLookup right when dialResolvedAddresses reads remainingMillis (after top-of-loop abort check,
         // before activeLookupSockets.add / activeLookupSocketsByThread.put / post-put abort check).
         CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(cfg, () -> {
@@ -592,7 +594,7 @@ public class CoordinatorDiscoveryClientTest {
                 }
             }
             return now;
-        }, host -> new InetAddress[]{InetAddress.getByName("127.0.0.1")});
+        }, host -> new InetAddress[]{InetAddress.getByName("127.0.0.1")}, forbidDialConnector);
         clientRef.set(client);
         try {
             for (int iter = 0; iter < 3; iter++) {
@@ -603,7 +605,9 @@ public class CoordinatorDiscoveryClientTest {
                 workerRef.set(worker);
                 worker.start();
                 worker.join(5_000L);
+                Assert.assertFalse("abort worker thread must finish", worker.isAlive());
                 Assert.assertTrue("abort hook must have fired in dial window", abortTriggered.get());
+                Assert.assertEquals("post-registration abort must prevent socketConnector.connect", 0, unexpectedDialCalls.get());
                 Assert.assertNotNull(resRef.get());
                 Assert.assertTrue(resRef.get().isUnavailable());
                 Assert.assertNotNull(resRef.get().failure());
@@ -673,24 +677,31 @@ public class CoordinatorDiscoveryClientTest {
         ManagedDiscoveryClient.LookupResult sanMismatch = runSingleAttemptCheck(caPath, wrongSanCtx, conn -> conn.readUpgradeRequest());
         Assert.assertTrue(sanMismatch.isUnavailable());
 
-        // 6. ConnectStep.DIAL (ConnectException on closed port): ZERO retry (1 dial attempt only)!
-        final int closedPort;
-        try (ServerSocket ss = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
-            closedPort = ss.getLocalPort();
-        }
+        // 6. ConnectStep.DIAL (ConnectException): ZERO retry (1 dial attempt only)!
+        //    Use a deterministic SocketConnector rather than a closed ephemeral ServerSocket to avoid close-then-connect TOCTOU races.
+        final int closedPort = 8443;
         final List<InetSocketAddress> dialEndpoints = new CopyOnWriteArrayList<InetSocketAddress>();
-        CoordinatorDiscoveryClient.SocketConnector countingConnector = (socket, endpoint, timeoutMs) -> {
+        final List<Socket> dialSockets = new CopyOnWriteArrayList<Socket>();
+        final List<Integer> dialTimeouts = new CopyOnWriteArrayList<Integer>();
+        CoordinatorDiscoveryClient.SocketConnector refusingConnector = (socket, endpoint, timeoutMs) -> {
+            dialSockets.add(socket);
             dialEndpoints.add(endpoint);
-            socket.connect(endpoint, timeoutMs);
+            dialTimeouts.add(Integer.valueOf(timeoutMs));
+            throw new ConnectException("Connection refused");
         };
         CoordinatorDiscoveryConfig closedCfg = CoordinatorDiscoveryConfig.fromConnectString(
                 "wss::discovery=" + LB_HOST + ":" + closedPort + ";discovery_tls_roots=" + caPath + ";"
         );
         try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
-                closedCfg, System::nanoTime, fixedResolver(LB_HOST, "127.0.0.1"), countingConnector)) {
+                closedCfg, System::nanoTime, fixedResolver(LB_HOST, "127.0.0.1"), refusingConnector)) {
             ManagedDiscoveryClient.LookupResult dialFail = client.lookupFresh(5_000L);
             Assert.assertTrue(dialFail.isUnavailable());
             Assert.assertEquals("authority_unavailable", dialFail.reason());
+            Assert.assertNotNull(dialFail.failure());
+            Assert.assertTrue(
+                    "ConnectStep.DIAL failure message must report dial refusal, got: " + dialFail.failure(),
+                    dialFail.failure().contains("could not be reached: Connection refused")
+            );
             Assert.assertNotNull(dialFail.failureCause());
             Assert.assertTrue(
                     "ConnectStep.DIAL failure cause must wrap ConnectException, got " + dialFail.failureCause(),
@@ -701,6 +712,14 @@ public class CoordinatorDiscoveryClientTest {
                     Collections.singletonList(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), closedPort)),
                     dialEndpoints
             );
+            Assert.assertEquals(1, dialSockets.size());
+            Assert.assertTrue("failed dial candidate socket must be closed", dialSockets.get(0).isClosed());
+            Assert.assertEquals(1, dialTimeouts.size());
+            Assert.assertTrue(
+                    "dial timeout must be bounded within lookup budget, got " + dialTimeouts.get(0),
+                    dialTimeouts.get(0).intValue() > 0 && dialTimeouts.get(0).intValue() <= 5_000
+            );
+            assertActiveLookupTrackingEmpty(client);
         }
 
         // 7. ConnectStep.TLS TCP RST during TLS handshake (raw TCP accept + SO_LINGER=0): ZERO retry!
