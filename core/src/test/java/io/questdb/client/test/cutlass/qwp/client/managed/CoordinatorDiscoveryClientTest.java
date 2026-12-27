@@ -1212,13 +1212,10 @@ public class CoordinatorDiscoveryClientTest {
 
         Path dir = tmp.newFolder("dial-per-ip-timeout-nodelay").toPath();
         CertAndKey ca = ManagedTestPki.createCa("dial-budget-ca");
-        CertAndKey lbCert = ManagedTestPki.issueLeaf(ca, "coord-lb", new String[]{LB_HOST}, null, null);
         Path caPath = ca.writeCert(dir, "ca.pem");
-        SSLContext serverCtx = TestC5DiscoveryServer.buildServerSslContext(lbCert, null);
 
-        final int closedPort = 8443;
         CoordinatorDiscoveryConfig deadCfg = CoordinatorDiscoveryConfig.fromConnectString(
-                "wss::discovery=" + LB_HOST + ":" + closedPort + ";discovery_tls_roots=" + caPath + ";"
+                "wss::discovery=" + LB_HOST + ":8443;discovery_tls_roots=" + caPath + ";"
         );
         final InetAddress ip0 = InetAddress.getByAddress(LB_HOST, new byte[]{10, (byte) 254, 2, 1});
         final InetAddress ip1 = InetAddress.getByAddress(LB_HOST, new byte[]{10, (byte) 254, 2, 2});
@@ -1229,7 +1226,6 @@ public class CoordinatorDiscoveryClientTest {
         //    division below cap, and uncapped full remaining budget for the final IP.
         assertPerIpDialBudgetAndTcpNoDelay(
                 deadCfg,
-                closedPort,
                 new InetAddress[]{ip0, ip1, ip2, ip3},
                 25_000L,
                 new long[]{
@@ -1240,7 +1236,8 @@ public class CoordinatorDiscoveryClientTest {
                 },
                 new boolean[]{true, false, false, false},
                 Arrays.asList(5_000, 5_000, 4_500, 8_000),
-                "authority_unavailable"
+                "authority_unavailable",
+                null
         );
 
         // 2. Exact 5_000 ms cap boundary (4_999 vs 5_000 vs 5_001 -> 5_000) while remainingIps > 1,
@@ -1249,22 +1246,21 @@ public class CoordinatorDiscoveryClientTest {
         final long[] zeroAdvance3 = new long[]{0L, 0L, 0L};
         final boolean[] allRefuse3 = new boolean[]{false, false, false};
         assertPerIpDialBudgetAndTcpNoDelay(
-                deadCfg, closedPort, threeIps, 14_997L, zeroAdvance3, allRefuse3,
-                Arrays.asList(4_999, 5_000, 14_997), "authority_unavailable"
+                deadCfg, threeIps, 14_997L, zeroAdvance3, allRefuse3,
+                Arrays.asList(4_999, 5_000, 14_997), "authority_unavailable", null
         );
         assertPerIpDialBudgetAndTcpNoDelay(
-                deadCfg, closedPort, threeIps, 15_000L, zeroAdvance3, allRefuse3,
-                Arrays.asList(5_000, 5_000, 15_000), "authority_unavailable"
+                deadCfg, threeIps, 15_000L, zeroAdvance3, allRefuse3,
+                Arrays.asList(5_000, 5_000, 15_000), "authority_unavailable", null
         );
         assertPerIpDialBudgetAndTcpNoDelay(
-                deadCfg, closedPort, threeIps, 15_003L, zeroAdvance3, allRefuse3,
-                Arrays.asList(5_000, 5_000, 15_003), "authority_unavailable"
+                deadCfg, threeIps, 15_003L, zeroAdvance3, allRefuse3,
+                Arrays.asList(5_000, 5_000, 15_003), "authority_unavailable", null
         );
 
         // 3. Integer-division truncation and shrinking budget when all slices stay below the 5s cap.
         assertPerIpDialBudgetAndTcpNoDelay(
                 deadCfg,
-                closedPort,
                 threeIps,
                 1_000L,
                 new long[]{
@@ -1274,80 +1270,126 @@ public class CoordinatorDiscoveryClientTest {
                 },
                 allRefuse3,
                 Arrays.asList(333, 450, 700),
-                "authority_unavailable"
+                "authority_unavailable",
+                null
         );
 
         // 4. Floor at 1 ms when addrRemainingMs < remainingIps (must never pass 0 == infinite connect timeout),
         //    including sub-millisecond remaining nanos.
         assertPerIpDialBudgetAndTcpNoDelay(
                 deadCfg,
-                closedPort,
                 new InetAddress[]{ip0, ip1, ip2, ip3},
                 2L,
                 new long[]{0L, 0L, 0L, 0L},
                 new boolean[]{false, false, false, false},
                 Arrays.asList(1, 1, 1, 2),
-                "authority_unavailable"
+                "authority_unavailable",
+                null
         );
         assertPerIpDialBudgetAndTcpNoDelay(
                 deadCfg,
-                closedPort,
                 threeIps,
                 2L,
                 new long[]{1_500_000L, 0L, 0L},
                 allRefuse3,
                 Arrays.asList(1, 1, 1),
-                "authority_unavailable"
+                "authority_unavailable",
+                null
         );
 
         // 5. Single resolved IP gets full budget (> 5s) immediately, and remaining budget > Integer.MAX_VALUE
         //    clamps to Integer.MAX_VALUE on the final IP instead of overflowing int.
         assertPerIpDialBudgetAndTcpNoDelay(
                 deadCfg,
-                closedPort,
                 new InetAddress[]{ip0},
                 12_000L,
                 new long[]{0L},
                 new boolean[]{false},
                 Collections.singletonList(12_000),
-                "authority_unavailable"
+                "authority_unavailable",
+                null
         );
         assertPerIpDialBudgetAndTcpNoDelay(
                 deadCfg,
-                closedPort,
                 new InetAddress[]{ip0, ip1},
                 (long) Integer.MAX_VALUE + 10_000L,
                 new long[]{0L, 0L},
                 new boolean[]{false, false},
                 Arrays.asList(5_000, Integer.MAX_VALUE),
-                "authority_unavailable"
+                "authority_unavailable",
+                null
         );
 
-        // 6. Exhausting the deadline mid-walk stops dialing remaining IPs and returns request_timeout.
+        // 6a. Mid-walk deadline exhaustion with timeoutError != null, nonTimeoutError == null.
         assertPerIpDialBudgetAndTcpNoDelay(
                 deadCfg,
-                closedPort,
                 threeIps,
                 1_000L,
                 new long[]{TimeUnit.MILLISECONDS.toNanos(1_000L), 0L, 0L},
                 new boolean[]{true, false, false},
                 Collections.singletonList(333),
-                "request_timeout"
+                "request_timeout",
+                null
         );
 
-        // 7. Live multi-IP failover on both lookupFresh() and watch(): verify TCP_NODELAY == true before
-        //    real socket.connect(...) and exact perIpTimeoutMs through successful TLS/WS completion.
+        // 6b. Mid-walk deadline exhaustion with timeoutError == null, nonTimeoutError != null:
+        //     must still stop before ip1, classify as request_timeout, and preserve ConnectException as suppressed.
+        assertPerIpDialBudgetAndTcpNoDelay(
+                deadCfg,
+                threeIps,
+                1_000L,
+                new long[]{TimeUnit.MILLISECONDS.toNanos(1_000L), 0L, 0L},
+                allRefuse3,
+                Collections.singletonList(333),
+                "request_timeout",
+                ConnectException.class
+        );
+
+        // 6c. Mid-walk deadline exhaustion with both nonTimeoutError != null (step 0) and timeoutError != null (step 1):
+        //     must stop before ip2, classify as request_timeout, and attach ConnectException as suppressed on timeoutError.
+        assertPerIpDialBudgetAndTcpNoDelay(
+                deadCfg,
+                threeIps,
+                1_000L,
+                new long[]{
+                        TimeUnit.MILLISECONDS.toNanos(100L),
+                        TimeUnit.MILLISECONDS.toNanos(900L),
+                        0L
+                },
+                new boolean[]{false, true, false},
+                Arrays.asList(333, 450),
+                "request_timeout",
+                ConnectException.class
+        );
+    }
+
+    @Test
+    public void testDialResolvedAddressesLiveFailoverWatchAndRotatedRetryPerIpBudget() throws Exception {
+        Path dir = tmp.newFolder("dial-live-watch-rotated-budget").toPath();
+        CertAndKey ca = ManagedTestPki.createCa("dial-live-ca");
+        CertAndKey lbCert = ManagedTestPki.issueLeaf(ca, "coord-lb", new String[]{LB_HOST}, null, null);
+        Path caPath = ca.writeCert(dir, "ca.pem");
+        SSLContext serverCtx = TestC5DiscoveryServer.buildServerSslContext(lbCert, null);
+
         final ManagedBinding binding = makeBinding(NODE_P1, 1L, 1L, 9443, "p1.internal");
         final DiscoverySnapshot snapshot = new DiscoverySnapshot(
                 PrimaryProjection.active(binding),
                 Collections.singletonList(primary(NODE_P1, 1L, 1L, 9443, "p1.internal", "us-east-1a", true))
         );
         final ManagedCursor cur = cursor(AUTH_ID, 7L);
+        final InetAddress ip0 = InetAddress.getByAddress(LB_HOST, new byte[]{10, (byte) 254, 2, 1});
+        final InetAddress ip1 = InetAddress.getByAddress(LB_HOST, new byte[]{10, (byte) 254, 2, 2});
+        final InetAddress ip2 = InetAddress.getByAddress(LB_HOST, new byte[]{10, (byte) 254, 2, 3});
         final InetAddress ipv4Loopback = InetAddress.getByName("127.0.0.1");
+        final AtomicBoolean return503Once = new AtomicBoolean(false);
         final CountDownLatch watchServerRelease = new CountDownLatch(1);
 
         try (MockLbServer ipv4Server = new MockLbServer(serverCtx, false, ipv4Loopback, conn -> {
             Map<String, String> headers = conn.readUpgradeRequest();
+            if (return503Once.compareAndSet(true, false)) {
+                conn.sendHttpJsonError(503, "Service Unavailable", "authority_unavailable", Long.valueOf(0L));
+                return;
+            }
             conn.send101(headers.get("sec-websocket-key"), AUTH_ID);
             String reqJson = conn.readClientTextFrame();
             String reqId = extractRequestId(reqJson);
@@ -1366,34 +1408,27 @@ public class CoordinatorDiscoveryClientTest {
             CoordinatorDiscoveryConfig liveCfg = CoordinatorDiscoveryConfig.fromConnectString(
                     "wss::discovery=" + LB_HOST + ":" + livePort + ";discovery_tls_roots=" + caPath + ";"
             );
+
+            // 1. Live lookupFresh(18_000L) and watch(WATCH_ATTACH_TIMEOUT_MILLIS = 10_000L) at dialStartOffset == 0.
             final AtomicLong manualClockNanos = new AtomicLong(1_000_000_000L);
             final AtomicReference<long[]> stepAdvanceRef = new AtomicReference<long[]>(new long[]{
                     TimeUnit.MILLISECONDS.toNanos(10_000L),
                     TimeUnit.MILLISECONDS.toNanos(500L),
                     0L
             });
-            final List<InetSocketAddress> dialedEndpoints = new CopyOnWriteArrayList<InetSocketAddress>();
-            final List<Integer> dialedTimeouts = new CopyOnWriteArrayList<Integer>();
-            final List<Boolean> dialedTcpNoDelay = new CopyOnWriteArrayList<Boolean>();
-            final List<Boolean> dialedConnectedBefore = new CopyOnWriteArrayList<Boolean>();
-            final List<Socket> failedSockets = new CopyOnWriteArrayList<Socket>();
-
+            final DialRecorder recorder = new DialRecorder();
             CoordinatorDiscoveryClient.HostResolver resolver = host -> {
                 Assert.assertEquals(LB_HOST, host);
                 return new InetAddress[]{ip0, ip1, ipv4Loopback};
             };
             CoordinatorDiscoveryClient.SocketConnector liveConnector = (socket, endpoint, timeoutMs) -> {
-                int idx = dialedEndpoints.size();
-                dialedEndpoints.add(endpoint);
-                dialedTimeouts.add(Integer.valueOf(timeoutMs));
-                dialedTcpNoDelay.add(Boolean.valueOf(socket.getTcpNoDelay()));
-                dialedConnectedBefore.add(Boolean.valueOf(socket.isConnected()));
+                int idx = recorder.record(socket, endpoint, timeoutMs);
                 long[] advances = stepAdvanceRef.get();
                 if (idx < advances.length && advances[idx] != 0L) {
                     manualClockNanos.addAndGet(advances[idx]);
                 }
                 if (!ipv4Loopback.equals(endpoint.getAddress())) {
-                    failedSockets.add(socket);
+                    recorder.recordFailed(socket);
                     throw new ConnectException("Connection refused");
                 }
                 socket.connect(endpoint, timeoutMs);
@@ -1403,32 +1438,17 @@ public class CoordinatorDiscoveryClientTest {
                     new InetSocketAddress(ip1, livePort),
                     new InetSocketAddress(ipv4Loopback, livePort)
             );
-            final List<Boolean> allTrue3 = Arrays.asList(Boolean.TRUE, Boolean.TRUE, Boolean.TRUE);
-            final List<Boolean> allFalse3 = Arrays.asList(Boolean.FALSE, Boolean.FALSE, Boolean.FALSE);
 
             try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
                     liveCfg, manualClockNanos::get, resolver, liveConnector)) {
                 ManagedDiscoveryClient.LookupResult res = client.lookupFresh(18_000L);
                 Assert.assertTrue("live multi-IP failover must succeed, got " + res, res.isActive());
                 Assert.assertEquals(binding, res.binding());
-                Assert.assertEquals(expectedLiveOrder, dialedEndpoints);
-                Assert.assertEquals(Arrays.asList(5_000, 4_000, 7_500), dialedTimeouts);
-                Assert.assertEquals("TCP_NODELAY must be enabled before connect on every lookup dial",
-                        allTrue3, dialedTcpNoDelay);
-                Assert.assertEquals("socket must not be connected before SocketConnector.connect",
-                        allFalse3, dialedConnectedBefore);
-                Assert.assertEquals(2, failedSockets.size());
-                for (int i = 0; i < failedSockets.size(); i++) {
-                    Assert.assertTrue("failed lookup candidate socket must be closed", failedSockets.get(i).isClosed());
-                }
+                recorder.assertRecorded(expectedLiveOrder, Arrays.asList(5_000, 4_000, 7_500), 2, "live lookup");
                 assertActiveLookupTrackingEmpty(client);
 
                 // Watch attach path uses WATCH_ATTACH_TIMEOUT_MILLIS (10_000 ms): [10_000/3, 10_000/2, 10_000].
-                dialedEndpoints.clear();
-                dialedTimeouts.clear();
-                dialedTcpNoDelay.clear();
-                dialedConnectedBefore.clear();
-                failedSockets.clear();
+                recorder.clear();
                 stepAdvanceRef.set(new long[]{0L, 0L, 0L});
 
                 final CountDownLatch watchAttached = new CountDownLatch(1);
@@ -1446,20 +1466,57 @@ public class CoordinatorDiscoveryClientTest {
                 });
                 try {
                     Assert.assertTrue("watch must attach on live final IP", watchAttached.await(5, TimeUnit.SECONDS));
-                    Assert.assertEquals(expectedLiveOrder, dialedEndpoints);
-                    Assert.assertEquals(Arrays.asList(3_333, 5_000, 10_000), dialedTimeouts);
-                    Assert.assertEquals("TCP_NODELAY must be enabled before connect on every watch dial",
-                            allTrue3, dialedTcpNoDelay);
-                    Assert.assertEquals("socket must not be connected before SocketConnector.connect",
-                            allFalse3, dialedConnectedBefore);
-                    Assert.assertEquals(2, failedSockets.size());
-                    for (int i = 0; i < failedSockets.size(); i++) {
-                        Assert.assertTrue("failed watch candidate socket must be closed", failedSockets.get(i).isClosed());
-                    }
+                    recorder.assertRecorded(expectedLiveOrder, Arrays.asList(3_333, 5_000, 10_000), 2, "live watch");
                 } finally {
                     watchServerRelease.countDown();
                     handle.close();
                 }
+            }
+
+            // 2. Rotated multi-IP retry (dialStartOffset == 1): remainingIps MUST use stepIdx, not addrIdx.
+            //    Attempt 0 hits ipv4Loopback (addrIdx=0, 12_000/3 = 4_000) -> 503 retryable.
+            //    Attempt 1 starts at addrIdx=1: [ip1 (step 0, rem=3 -> 4_000), ip2 (step 1, addrIdx=2, rem=2 -> 5_000 cap,
+            //    blackholed for its allotted timeoutMs), ipv4Loopback (step 2, addrIdx=0, rem=1 -> uncapped 7_000 -> OK)].
+            //    If remainingIps mistakenly used addrIdx, ip2 (addrIdx=2) would get all 12_000 ms and starve ipv4Loopback!
+            return503Once.set(true);
+            manualClockNanos.set(1_000_000_000L);
+            recorder.clear();
+            CoordinatorDiscoveryClient.HostResolver rotatedResolver = host -> {
+                Assert.assertEquals(LB_HOST, host);
+                return new InetAddress[]{ipv4Loopback, ip1, ip2};
+            };
+            CoordinatorDiscoveryClient.SocketConnector rotatedConnector = (socket, endpoint, timeoutMs) -> {
+                recorder.record(socket, endpoint, timeoutMs);
+                InetAddress addr = endpoint.getAddress();
+                if (ip1.equals(addr)) {
+                    recorder.recordFailed(socket);
+                    throw new ConnectException("Connection refused");
+                }
+                if (ip2.equals(addr)) {
+                    recorder.recordFailed(socket);
+                    manualClockNanos.addAndGet(TimeUnit.MILLISECONDS.toNanos(timeoutMs));
+                    throw new SocketTimeoutException("connect timed out");
+                }
+                socket.connect(endpoint, timeoutMs);
+            };
+            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                    liveCfg, manualClockNanos::get, rotatedResolver, rotatedConnector)) {
+                ManagedDiscoveryClient.LookupResult res = client.lookupFresh(12_000L);
+                Assert.assertTrue("rotated retry must cap non-final ip2 and succeed on final ipv4Loopback, got " + res,
+                        res.isActive());
+                Assert.assertEquals(binding, res.binding());
+                recorder.assertRecorded(
+                        Arrays.asList(
+                                new InetSocketAddress(ipv4Loopback, livePort),
+                                new InetSocketAddress(ip1, livePort),
+                                new InetSocketAddress(ip2, livePort),
+                                new InetSocketAddress(ipv4Loopback, livePort)
+                        ),
+                        Arrays.asList(4_000, 4_000, 5_000, 7_000),
+                        2,
+                        "rotated retry"
+                );
+                assertActiveLookupTrackingEmpty(client);
             }
         }
     }
@@ -2465,36 +2522,35 @@ public class CoordinatorDiscoveryClientTest {
 
     private static void assertPerIpDialBudgetAndTcpNoDelay(
             CoordinatorDiscoveryConfig cfg,
-            int port,
             final InetAddress[] resolvedIps,
             long lookupTimeoutMs,
             final long[] stepAdvanceNanos,
             final boolean[] stepTimeout,
             List<Integer> expectedTimeouts,
-            String expectedReason
+            String expectedReason,
+            Class<? extends Throwable> expectedTimeoutSuppressedCause
     ) throws Exception {
+        Assert.assertEquals("expected single-endpoint config", 1, cfg.endpoints().size());
+        Assert.assertEquals("stepAdvanceNanos length must match resolvedIps", resolvedIps.length, stepAdvanceNanos.length);
+        Assert.assertEquals("stepTimeout length must match resolvedIps", resolvedIps.length, stepTimeout.length);
+        Assert.assertTrue("expectedTimeouts size cannot exceed resolvedIps", expectedTimeouts.size() <= resolvedIps.length);
+
+        final int port = cfg.endpoints().get(0).port();
         final AtomicLong manualClockNanos = new AtomicLong(1_000_000_000L);
-        final List<InetSocketAddress> dialedEndpoints = new ArrayList<InetSocketAddress>();
-        final List<Integer> dialedTimeouts = new ArrayList<Integer>();
-        final List<Boolean> dialedTcpNoDelay = new ArrayList<Boolean>();
-        final List<Boolean> dialedConnectedBefore = new ArrayList<Boolean>();
-        final List<Socket> attemptedSockets = new ArrayList<Socket>();
+        final DialRecorder recorder = new DialRecorder();
 
         CoordinatorDiscoveryClient.HostResolver resolver = host -> {
             Assert.assertEquals(LB_HOST, host);
             return resolvedIps;
         };
         CoordinatorDiscoveryClient.SocketConnector connector = (socket, endpoint, timeoutMs) -> {
-            int idx = dialedEndpoints.size();
-            attemptedSockets.add(socket);
-            dialedEndpoints.add(endpoint);
-            dialedTimeouts.add(Integer.valueOf(timeoutMs));
-            dialedTcpNoDelay.add(Boolean.valueOf(socket.getTcpNoDelay()));
-            dialedConnectedBefore.add(Boolean.valueOf(socket.isConnected()));
-            if (idx < stepAdvanceNanos.length && stepAdvanceNanos[idx] != 0L) {
+            int idx = recorder.record(socket, endpoint, timeoutMs);
+            Assert.assertTrue("unexpected extra dial step " + idx, idx < resolvedIps.length);
+            recorder.recordFailed(socket);
+            if (stepAdvanceNanos[idx] != 0L) {
                 manualClockNanos.addAndGet(stepAdvanceNanos[idx]);
             }
-            if (idx < stepTimeout.length && stepTimeout[idx]) {
+            if (stepTimeout[idx]) {
                 throw new SocketTimeoutException("connect timed out");
             }
             throw new ConnectException("Connection refused");
@@ -2508,6 +2564,16 @@ public class CoordinatorDiscoveryClientTest {
             if ("request_timeout".equals(expectedReason)) {
                 Assert.assertTrue("expected SocketTimeoutException cause, got " + res.failureCause(),
                         res.failureCause() instanceof SocketTimeoutException);
+                Throwable[] suppressed = res.failureCause().getSuppressed();
+                if (expectedTimeoutSuppressedCause == null) {
+                    Assert.assertEquals("expected no suppressed error on timeout cause", 0, suppressed.length);
+                } else {
+                    Assert.assertEquals("expected 1 suppressed error on timeout cause", 1, suppressed.length);
+                    Assert.assertTrue(
+                            "expected suppressed " + expectedTimeoutSuppressedCause.getSimpleName() + ", got " + suppressed[0],
+                            expectedTimeoutSuppressedCause.isInstance(suppressed[0])
+                    );
+                }
             } else {
                 Assert.assertNotNull(res.failureCause());
                 Assert.assertTrue("expected ConnectException root cause, got " + res.failureCause().getCause(),
@@ -2515,22 +2581,10 @@ public class CoordinatorDiscoveryClientTest {
             }
 
             List<InetSocketAddress> expectedEndpoints = new ArrayList<InetSocketAddress>(expectedTimeouts.size());
-            List<Boolean> expectedAllTrue = new ArrayList<Boolean>(expectedTimeouts.size());
-            List<Boolean> expectedAllFalse = new ArrayList<Boolean>(expectedTimeouts.size());
             for (int i = 0; i < expectedTimeouts.size(); i++) {
                 expectedEndpoints.add(new InetSocketAddress(resolvedIps[i], port));
-                expectedAllTrue.add(Boolean.TRUE);
-                expectedAllFalse.add(Boolean.FALSE);
             }
-            Assert.assertEquals(expectedEndpoints, dialedEndpoints);
-            Assert.assertEquals(expectedTimeouts, dialedTimeouts);
-            Assert.assertEquals("TCP_NODELAY must be true before connect on every dial",
-                    expectedAllTrue, dialedTcpNoDelay);
-            Assert.assertEquals("socket must not be connected before SocketConnector.connect",
-                    expectedAllFalse, dialedConnectedBefore);
-            for (int i = 0; i < attemptedSockets.size(); i++) {
-                Assert.assertTrue("failed candidate socket must be closed", attemptedSockets.get(i).isClosed());
-            }
+            recorder.assertRecorded(expectedEndpoints, expectedTimeouts, expectedTimeouts.size(), expectedReason);
             assertActiveLookupTrackingEmpty(client);
         }
     }
@@ -2650,6 +2704,55 @@ public class CoordinatorDiscoveryClientTest {
         env.put("format", "mc/1");
         env.put("request_id", reqId);
         return StrictMc1Json.encodeCanonical(env);
+    }
+
+    private static final class DialRecorder {
+        private final List<Boolean> connectedBeforeConnect = new CopyOnWriteArrayList<Boolean>();
+        private final List<InetSocketAddress> endpoints = new CopyOnWriteArrayList<InetSocketAddress>();
+        private final List<Socket> failedSockets = new CopyOnWriteArrayList<Socket>();
+        private final List<Boolean> tcpNoDelay = new CopyOnWriteArrayList<Boolean>();
+        private final List<Integer> timeouts = new CopyOnWriteArrayList<Integer>();
+
+        private void assertRecorded(
+                List<InetSocketAddress> expectedEndpoints,
+                List<Integer> expectedTimeouts,
+                int expectedFailedClosed,
+                String label
+        ) {
+            Assert.assertEquals(label + ": expectedEndpoints and expectedTimeouts size mismatch",
+                    expectedEndpoints.size(), expectedTimeouts.size());
+            Assert.assertEquals(label + ": dialed endpoints", expectedEndpoints, endpoints);
+            Assert.assertEquals(label + ": dialed timeouts", expectedTimeouts, timeouts);
+            List<Boolean> expectedAllTrue = Collections.nCopies(expectedEndpoints.size(), Boolean.TRUE);
+            List<Boolean> expectedAllFalse = Collections.nCopies(expectedEndpoints.size(), Boolean.FALSE);
+            Assert.assertEquals(label + ": TCP_NODELAY must be true before connect", expectedAllTrue, tcpNoDelay);
+            Assert.assertEquals(label + ": socket must not be connected before connect", expectedAllFalse, connectedBeforeConnect);
+            Assert.assertEquals(label + ": failed candidate socket count", expectedFailedClosed, failedSockets.size());
+            for (int i = 0; i < failedSockets.size(); i++) {
+                Assert.assertTrue(label + ": failed candidate socket must be closed", failedSockets.get(i).isClosed());
+            }
+        }
+
+        private void clear() {
+            endpoints.clear();
+            timeouts.clear();
+            tcpNoDelay.clear();
+            connectedBeforeConnect.clear();
+            failedSockets.clear();
+        }
+
+        private int record(Socket socket, InetSocketAddress endpoint, int timeoutMs) throws IOException {
+            int idx = endpoints.size();
+            endpoints.add(endpoint);
+            timeouts.add(Integer.valueOf(timeoutMs));
+            tcpNoDelay.add(Boolean.valueOf(socket.getTcpNoDelay()));
+            connectedBeforeConnect.add(Boolean.valueOf(socket.isConnected()));
+            return idx;
+        }
+
+        private void recordFailed(Socket socket) {
+            failedSockets.add(socket);
+        }
     }
 
     private interface LbHandler {
