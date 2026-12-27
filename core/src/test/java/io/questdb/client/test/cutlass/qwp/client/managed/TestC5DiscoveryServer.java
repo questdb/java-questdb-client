@@ -762,7 +762,6 @@ public final class TestC5DiscoveryServer implements Closeable {
     private void handleClient(Socket rawSocket) {
         String sessionPrincipal = null;
         SSLSocket socket = null;
-        boolean delegatedToWatch = false;
         try {
             rawSocket.setSoTimeout(5_000);
             socket = (SSLSocket) sslContext.getSocketFactory().createSocket(
@@ -897,7 +896,6 @@ public final class TestC5DiscoveryServer implements Closeable {
                     }
                 };
                 try {
-                    delegatedToWatch = true;
                     handleWatch(rawSocket, socket, in, out, principal, reqId, releaseWatchSlot);
                 } finally {
                     releaseWatchSlot.run();
@@ -927,11 +925,7 @@ public final class TestC5DiscoveryServer implements Closeable {
                 sessionsByPrincipal.get(sessionPrincipal).decrementAndGet();
             }
             try {
-                if (!delegatedToWatch) {
-                    closeTlsSocketPromptly(socket, rawSocket);
-                } else {
-                    closeQuietly(rawSocket);
-                }
+                closeTlsSocketPromptly(socket, rawSocket);
             } finally {
                 synchronized (lifecycleLock) {
                     openSockets.remove(rawSocket);

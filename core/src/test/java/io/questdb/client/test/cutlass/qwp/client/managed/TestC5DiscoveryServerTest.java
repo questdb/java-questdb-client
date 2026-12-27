@@ -1888,10 +1888,7 @@ public class TestC5DiscoveryServerTest {
                                 resp.startsWith("HTTP/1.1 400 ") && resp.contains("\"invalid_message\""));
                         awaitTrue(() -> c5.openSocketCount() == 0, 2_000L,
                                 () -> "missing Sec-WebSocket-Key stalled in server socket.close()");
-                        LookupResult next = client.lookupFresh(5_000L);
-                        Assert.assertTrue("session slot must be released promptly after HTTP 400: " + next.failure(),
-                                next.isOk());
-                        Assert.assertEquals(0, c5.refusedSessionCount());
+                        assertLookupSucceedsAndCloses(c5, client, "HTTP 400 missing Sec-WebSocket-Key");
                     }
 
                     // Case 3a: Post-sessionPrincipal WS refused (authority_mismatch) while peer stays open.
@@ -1904,10 +1901,7 @@ public class TestC5DiscoveryServerTest {
                                         && refused.text().contains("\"reason\":\"authority_mismatch\""));
                         awaitTrue(() -> c5.openSocketCount() == 0, 2_000L,
                                 () -> "WS authority_mismatch refused stalled in server socket.close()");
-                        LookupResult next = client.lookupFresh(5_000L);
-                        Assert.assertTrue("session slot must be released promptly after WS authority_mismatch",
-                                next.isOk());
-                        Assert.assertEquals(0, c5.refusedSessionCount());
+                        assertLookupSucceedsAndCloses(c5, client, "WS authority_mismatch");
                     }
 
                     // Case 3b: Post-sessionPrincipal WS refused (expectedCluster mismatch) while peer stays open.
@@ -1920,10 +1914,7 @@ public class TestC5DiscoveryServerTest {
                                         && refused.text().contains("\"reason\":\"not_authorized\""));
                         awaitTrue(() -> c5.openSocketCount() == 0, 2_000L,
                                 () -> "WS expectedCluster refused stalled in server socket.close()");
-                        LookupResult next = client.lookupFresh(5_000L);
-                        Assert.assertTrue("session slot must be released promptly after WS cluster refusal",
-                                next.isOk());
-                        Assert.assertEquals(0, c5.refusedSessionCount());
+                        assertLookupSucceedsAndCloses(c5, client, "WS cluster refusal");
                     }
 
                     // Case 4: Post-sessionPrincipal watch capacity_exhausted + Close(1008) while peer stays open.
@@ -1943,10 +1934,7 @@ public class TestC5DiscoveryServerTest {
                         // Keep conn open without sending TLS close_notify.
                         awaitTrue(() -> c5.openSocketCount() == 0, 2_000L,
                                 () -> "watch capacity_exhausted stalled in server socket.close()");
-                        LookupResult next = client.lookupFresh(5_000L);
-                        Assert.assertTrue("session slot must be released promptly after watch capacity_exhausted: " + next.failure(),
-                                next.isOk());
-                        Assert.assertEquals(0, c5.refusedSessionCount());
+                        assertLookupSucceedsAndCloses(c5, client, "watch capacity_exhausted");
                     }
 
                     // Case 5: RuntimeException in onLookupHook entering catch(Exception) while peer stays open.
@@ -1962,10 +1950,7 @@ public class TestC5DiscoveryServerTest {
                                 () -> "RuntimeException in onLookupHook stalled in server catch closeQuietly()");
                         Assert.assertEquals("onLookupHook must have executed once", 1L, hookCalls.get());
                         c5.setOnLookupHook(null);
-                        LookupResult next = client.lookupFresh(5_000L);
-                        Assert.assertTrue("session slot must be released promptly after onLookupHook RuntimeException: " + next.failure(),
-                                next.isOk());
-                        Assert.assertEquals(0, c5.refusedSessionCount());
+                        assertLookupSucceedsAndCloses(c5, client, "onLookupHook RuntimeException");
                     } finally {
                         c5.setOnLookupHook(null);
                     }
@@ -1975,10 +1960,7 @@ public class TestC5DiscoveryServerTest {
                         sendMaskedClientTextFrame(conn.out, "{malformed-json".getBytes(StandardCharsets.UTF_8));
                         awaitTrue(() -> c5.openSocketCount() == 0, 2_000L,
                                 () -> "malformed JSON catch(Exception) stalled in server closeQuietly()");
-                        LookupResult next = client.lookupFresh(5_000L);
-                        Assert.assertTrue("session slot must be released promptly after malformed JSON",
-                                next.isOk());
-                        Assert.assertEquals(0, c5.refusedSessionCount());
+                        assertLookupSucceedsAndCloses(c5, client, "malformed JSON");
                     }
 
                     // Case 7: Client sends WS Close(1000) (msgText == null) but keeps TLS socket open.
@@ -1986,14 +1968,43 @@ public class TestC5DiscoveryServerTest {
                         conn.writeRaw(buildMaskedClientFrame(0x8, new byte[]{0x03, (byte) 0xE8}));
                         awaitTrue(() -> c5.openSocketCount() == 0, 2_000L,
                                 () -> "msgText == null (client WS Close) stalled in server socket.close()");
-                        LookupResult next = client.lookupFresh(5_000L);
-                        Assert.assertTrue("session slot must be released promptly after client WS Close",
-                                next.isOk());
-                        Assert.assertEquals(0, c5.refusedSessionCount());
+                        assertLookupSucceedsAndCloses(c5, client, "client WS Close");
+                    }
+
+                    // Case 8: Normal lookup completion where peer sends WS Close(1000) after reading
+                    // the reply but keeps the TLS socket open without TLS close_notify. Without
+                    // closeTlsSocketPromptly(), socket.close() would stall for the 500ms lookup
+                    // SO_TIMEOUT instead of closing in ~1-2ms.
+                    try (RawWatchConn conn = openUpgradedRawConn(trustOnlySsl, c5.getPort(), null, 0)) {
+                        conn.sendLookupRequest();
+                        RawFrame reply = conn.readServerFrame();
+                        Assert.assertEquals(0x1, reply.opcode);
+                        Assert.assertTrue("expected lookup ok reply, got: " + reply.text(),
+                                reply.text().contains("\"outcome\":\"ok\""));
+                        conn.writeRaw(buildMaskedClientFrame(0x8, new byte[]{0x03, (byte) 0xE8}));
+                        awaitTrue(() -> c5.openSocketCount() == 0, 350L,
+                                () -> "normal lookup completion stalled in server socket.close() for 500ms SO_TIMEOUT");
+                        assertLookupSucceedsAndCloses(c5, client, "normal lookup completion");
                     }
                 }
             }
         });
+    }
+
+    private static void assertLookupSucceedsAndCloses(
+            TestC5DiscoveryServer c5,
+            CoordinatorDiscoveryClient client,
+            String context
+    ) throws Exception {
+        LookupResult next = client.lookupFresh(5_000L);
+        Assert.assertTrue("session slot must be released promptly after " + context + ": " + next.failure(),
+                next.isOk());
+        Assert.assertEquals("unexpected session refusal after " + context, 0, c5.refusedSessionCount());
+        // Wait for the lookup worker to finish tearing down (decrementing sessionsByPrincipal and
+        // removing rawSocket from openSockets) before the next maxSessionsPerIdentity=1 case opens
+        // a non-retrying raw socket.
+        awaitTrue(() -> c5.openSocketCount() == 0, 2_000L,
+                () -> "lookup worker did not finish closing after " + context);
     }
 
     private static void assertThrowsIse(List<String> failures, String expectedMethod, Runnable action) {
