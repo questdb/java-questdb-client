@@ -664,6 +664,108 @@ public class T3ClientReviewRound1RegressionTest {
     }
 
     /**
+     * Regression for close() racing an active execute() parked in onBatch(): close() must not
+     * call takeEvent() or events.poll() while executing.get() is true (violating QwpSpscQueue
+     * single-consumer invariants, stealing the I/O thread's shutdown sentinel, or clearing
+     * consumerThread while execute() is parked in takeEvent()). Also verifies close() still
+     * drains an unconsumed batch promptly after onBatch() throws and execute() unwinds.
+     */
+    @Test(timeout = 60_000)
+    public void testCloseWhileExecuteInOnBatchDoesNotHangOrStealSentinel() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Path dir = tmp.newFolder("close-while-execute").toPath();
+            CertAndKey ca = ManagedTestPki.createCa("ca");
+            CertAndKey r1Cert = ManagedTestPki.issueLeaf(ca, "r1", new String[]{"r1.internal", "localhost"}, null, new String[]{"127.0.0.1"});
+            Path caPath = ca.writeCert(dir, "ca.pem");
+
+            try (TestManagedQwpQueryServer r1 = new TestManagedQwpQueryServer(
+                    r1Cert, "prod", NODE_R1, QwpEgressMsgKind.ROLE_REPLICA, "eu-west-1a", 101L, "t")) {
+                r1.setBatchCountPerQuery(3);
+                String cfg = "wss::addr=127.0.0.1:" + r1.getPort() + ";tls_roots=" + caPath + ";target=replica;";
+
+                // Part A: 15 iterations of close() while execute() is parked inside onBatch().
+                for (int iter = 0; iter < 15; iter++) {
+                    final CountDownLatch firstBatchSeen = new CountDownLatch(1);
+                    final CountDownLatch executeReturned = new CountDownLatch(1);
+                    final AtomicReference<String> errorMsg = new AtomicReference<>();
+                    final AtomicBoolean endSeen = new AtomicBoolean();
+                    final QwpQueryClient qc = QwpQueryClient.fromConfig(cfg);
+                    qc.connect();
+                    Thread queryThread = new Thread(() -> {
+                        try {
+                            qc.execute("SELECT 1", new QwpColumnBatchHandler() {
+                                @Override
+                                public void onBatch(QwpColumnBatch batch) {
+                                    firstBatchSeen.countDown();
+                                    try {
+                                        Thread.sleep(60L);
+                                    } catch (InterruptedException ie) {
+                                        Thread.currentThread().interrupt();
+                                    }
+                                }
+
+                                @Override
+                                public void onEnd(long totalRows) {
+                                    endSeen.set(true);
+                                }
+
+                                @Override
+                                public void onError(byte status, String message) {
+                                    errorMsg.set(message);
+                                }
+                            });
+                        } finally {
+                            executeReturned.countDown();
+                        }
+                    }, "qwp-close-while-exec-" + iter);
+                    queryThread.setDaemon(true);
+                    queryThread.start();
+
+                    Assert.assertTrue("iter " + iter + ": first batch not received",
+                            firstBatchSeen.await(5, TimeUnit.SECONDS));
+                    qc.close();
+                    Assert.assertTrue("iter " + iter + ": execute() hung after close()",
+                            executeReturned.await(5, TimeUnit.SECONDS));
+                    Assert.assertNotNull("iter " + iter + ": expected shutdown error", errorMsg.get());
+                    Assert.assertFalse("iter " + iter + ": RESULT_END must not fire after close()", endSeen.get());
+                    Assert.assertFalse("iter " + iter + ": close() must not time out", qc.wasLastCloseTimedOut());
+                }
+
+                // Part B: handler throws on batch 0, execute() unwinds while batch 1 is parked on
+                // pendingRelease.take(); close() must still drain batch 1 promptly with zero leak.
+                try (QwpQueryClient qc = QwpQueryClient.fromConfig(cfg)) {
+                    qc.connect();
+                    try {
+                        qc.execute("SELECT 1", new QwpColumnBatchHandler() {
+                            @Override
+                            public void onBatch(QwpColumnBatch batch) {
+                                throw new RuntimeException("boom-on-batch-0");
+                            }
+
+                            @Override
+                            public void onEnd(long totalRows) {
+                            }
+
+                            @Override
+                            public void onError(byte status, String message) {
+                            }
+                        });
+                        Assert.fail("expected RuntimeException");
+                    } catch (RuntimeException expected) {
+                        Assert.assertEquals("boom-on-batch-0", expected.getMessage());
+                    }
+                    Thread.sleep(50L);
+                    long startNs = System.nanoTime();
+                    qc.close();
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+                    Assert.assertFalse("close() after handler throw must not time out", qc.wasLastCloseTimedOut());
+                    Assert.assertTrue("close() after handler throw stalled for " + elapsedMs + "ms", elapsedMs < 2_500L);
+                }
+            }
+        });
+    }
+
+    /**
      * R1-C09 & R1-C10 (L07a/L07b): Post-query reconnectNeeded updates healthTracker.connectionLost(),
      * stale watch projection does not clear discoveryDegraded, and useSharedManagedDiscovery() after
      * a failed connect() closes previously owned discovery client without leaking.

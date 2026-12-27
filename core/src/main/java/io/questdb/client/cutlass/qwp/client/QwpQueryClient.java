@@ -784,13 +784,31 @@ public class QwpQueryClient implements QuietCloseable {
             }
             if (claimedIo != null) {
                 claimedIo.shutdown();
-                // Wake the thread from any blocking poll / recv so it sees the shutdown flag promptly,
-                // and drain any unconsumed KIND_BATCH events so QwpEgressIoThread cannot remain parked
-                // in uninterruptible pendingRelease.take() after a user onBatch() exception.
+                // Wake the thread from any blocking poll / recv so it sees the shutdown flag promptly.
+                // When no execute() is in flight, also drain any unconsumed KIND_BATCH events so
+                // QwpEgressIoThread cannot remain parked in uninterruptible pendingRelease.take()
+                // after a user onBatch() exception. When execute() IS in flight, the executing thread
+                // is the sole SPSC consumer of claimedIo.events: calling takeEvent() here would violate
+                // QwpSpscQueue's single-consumer contract, steal the I/O thread's shutdown sentinel,
+                // and risk clearing consumerThread while execute() is parked in takeEvent().
                 if (claimedHandle != null) {
                     claimedHandle.interrupt();
                     final long stopDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(shutdownJoinMs);
                     while (claimedHandle.isAlive() && !isPast(stopDeadlineNanos)) {
+                        if (executing.get()) {
+                            long remainingNanos = stopDeadlineNanos - System.nanoTime();
+                            if (remainingNanos <= 0L) {
+                                break;
+                            }
+                            long waitMs = Math.min(10L, Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos)));
+                            try {
+                                claimedHandle.join(waitMs);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                return;
+                            }
+                            continue;
+                        }
                         long pollDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(10);
                         if (pollDeadlineNanos - stopDeadlineNanos > 0) {
                             pollDeadlineNanos = stopDeadlineNanos;
@@ -825,7 +843,10 @@ public class QwpQueryClient implements QuietCloseable {
                         return;
                     }
                 }
-                claimedIo.closePool();
+                // Once claimedHandle has exited, every KIND_BATCH it published has already been
+                // released (pendingRelease.take() is uninterruptible). Skip polling events if an
+                // executing thread is still consuming the shutdown sentinel from the SPSC queue.
+                claimedIo.closePool(!executing.get());
             }
             if (claimedWs != null) {
                 claimedWs.close();

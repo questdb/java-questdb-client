@@ -855,26 +855,47 @@ public class QwpEgressIoThread implements Runnable, WebSocketFrameHandler {
      * forever on an empty queue.
      */
     void closePool() {
+        closePool(true);
+    }
+
+    /**
+     * Frees native scratch owned by the pool. Call after the I/O thread has terminated.
+     *
+     * @param drainEvents {@code true} when no executing thread is consuming {@link #events};
+     *                    {@code false} when an executing thread may still be polling the SPSC
+     *                    event queue for the shutdown sentinel (in which case polling here would
+     *                    violate SPSC single-consumer semantics; no {@code KIND_BATCH} can remain
+     *                    unconsumed once the I/O thread has exited {@code pendingRelease.take()}).
+     */
+    void closePool(boolean drainEvents) {
         // Set closed BEFORE draining so a user thread that returns from
         // onBatch concurrently and calls releaseBuffer sees closed=true and
         // frees the buffer in place rather than offering it into a queue
-        // we're about to clear. Volatile write pairs with the volatile read
+        // we're about to drain. Volatile write pairs with the volatile read
         // in releaseBuffer.
         closed = true;
         Misc.free(sendScratch);
         Misc.free(decoder);
-        QueryEvent ev;
-        while ((ev = events.poll()) != null) {
-            if (ev.kind == QueryEvent.KIND_BATCH && ev.buffer != null) {
-                ev.buffer.close();
+        if (drainEvents) {
+            QueryEvent ev;
+            while ((ev = events.poll()) != null) {
+                if (ev.kind == QueryEvent.KIND_BATCH && ev.buffer != null) {
+                    ev.buffer.close();
+                }
             }
         }
-        for (QwpBatchBuffer b : freeBuffers) {
+        // Poll atomically rather than iterating then clearing: releaseBuffer()
+        // re-checks `closed` and calls freeBuffers.remove(buffer), so atomic
+        // poll guarantees each buffer is closed by at most one thread.
+        QwpBatchBuffer b;
+        while ((b = freeBuffers.poll()) != null) {
             b.close();
         }
-        freeBuffers.clear();
-        // The events queue capacity is bufferPoolSize + 2 with no consumer competing
-        // for slots after the I/O thread has joined, so offer is guaranteed to succeed.
+        // The I/O thread has joined, so this thread is the sole producer on
+        // events. Offering a final sentinel guarantees any executing thread
+        // still waiting on takeEvent() wakes up with an error; if the queue is
+        // already full (e.g. it already holds the I/O thread's shutdown
+        // sentinel), the consumer already has an event to wake on.
         events.offer(new QueryEvent().asError(WebSocketResponse.STATUS_INTERNAL_ERROR, "QwpQueryClient closed"));
     }
 
