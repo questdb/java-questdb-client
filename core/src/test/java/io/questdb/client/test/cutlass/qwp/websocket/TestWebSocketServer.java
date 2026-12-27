@@ -106,6 +106,7 @@ public class TestWebSocketServer implements Closeable {
     // liveConnections it never decrements, so a test can confirm how many clients
     // connected even after they have all disconnected.
     private final AtomicInteger totalHandshakes = new AtomicInteger();
+    private volatile Runnable acceptLoopExitHook;
     private volatile Thread acceptThread;
     // When non-null, decides every upgrade from its Authorization header value ("" when absent): a positive
     // return is the HTTP status to reject with (e.g. 401, 403), zero or less accepts. Lets a test model a
@@ -544,10 +545,9 @@ public class TestWebSocketServer implements Closeable {
     }
 
     /**
-     * How long each connection may take to deliver its complete HTTP upgrade request before the server
-     * closes it. For TLS servers, this budget starts after the TLS handshake completes (which uses its own
-     * 10-second timeout). Defaults to 10 seconds. Applies to connections entering handshake reading after
-     * the call.
+     * How long each connection may take to complete its TLS handshake (when TLS is enabled) and to deliver
+     * its complete HTTP upgrade request before the server closes it. Defaults to 10 seconds. Applies to
+     * connections entering TLS or HTTP handshake reading after the call.
      */
     public void setHandshakeTimeoutMillis(long handshakeTimeoutMillis) {
         if (handshakeTimeoutMillis <= 0) {
@@ -610,7 +610,8 @@ public class TestWebSocketServer implements Closeable {
         }
     }
 
-    private static void joinUninterruptibly(Thread thread, long timeoutMillis) {
+    // Package-private for TestWebSocketServerHandshakeTest.
+    static void joinUninterruptibly(Thread thread, long timeoutMillis) {
         if (thread == null || thread == Thread.currentThread()) {
             return;
         }
@@ -635,6 +636,11 @@ public class TestWebSocketServer implements Closeable {
                 Thread.currentThread().interrupt();
             }
         }
+    }
+
+    // Package-private for TestWebSocketServerHandshakeTest.
+    void setAcceptLoopExitHook(Runnable hook) {
+        this.acceptLoopExitHook = hook;
     }
 
     // Package-private for TestWebSocketServerHandshakeTest.
@@ -683,27 +689,34 @@ public class TestWebSocketServer implements Closeable {
         // accept loop on it.
         acceptThread = new Thread(() -> {
             startLatch.countDown();
-            while (running.get()) {
-                try {
-                    Socket clientSocket = serverSocket.accept();
-                    if (!running.get()) {
-                        try {
-                            clientSocket.close();
-                        } catch (IOException ignored) {
-                            // server is shutting down
+            try {
+                while (running.get()) {
+                    try {
+                        Socket clientSocket = serverSocket.accept();
+                        if (!running.get()) {
+                            try {
+                                clientSocket.close();
+                            } catch (IOException ignored) {
+                                // server is shutting down
+                            }
+                            break;
                         }
-                        break;
+                        clientSocket.setTcpNoDelay(true);
+                        ClientHandler clientHandler = new ClientHandler(clientSocket);
+                        clients.add(clientHandler);
+                        clientHandler.start();
+                    } catch (SocketTimeoutException e) {
+                        // expected, check running flag
+                    } catch (IOException e) {
+                        if (running.get()) {
+                            LOG.error("Accept error", e);
+                        }
                     }
-                    clientSocket.setTcpNoDelay(true);
-                    ClientHandler clientHandler = new ClientHandler(clientSocket);
-                    clients.add(clientHandler);
-                    clientHandler.start();
-                } catch (SocketTimeoutException e) {
-                    // expected, check running flag
-                } catch (IOException e) {
-                    if (running.get()) {
-                        LOG.error("Accept error", e);
-                    }
+                }
+            } finally {
+                Runnable hook = acceptLoopExitHook;
+                if (hook != null) {
+                    hook.run();
                 }
             }
         }, "WebSocket-Accept");
@@ -783,9 +796,6 @@ public class TestWebSocketServer implements Closeable {
                 // FIN after the frames already written, never an RST: closing with unread input
                 // resets the connection and purges anything still queued for the peer.
                 socket.shutdownOutput();
-                if (thread == Thread.currentThread()) {
-                    drainInput();
-                }
             } catch (IOException e) {
                 // ignore
             }
@@ -795,21 +805,6 @@ public class TestWebSocketServer implements Closeable {
                 // ignore
             }
             joinUninterruptibly(thread, 5000);
-        }
-
-        private void drainInput() throws IOException {
-            socket.setSoTimeout(20);
-            byte[] scratch = new byte[8192];
-            long deadlineNanos = System.nanoTime() + 200_000_000L;
-            while (System.nanoTime() < deadlineNanos) {
-                try {
-                    if (in.read(scratch) < 0) {
-                        return;
-                    }
-                } catch (SocketTimeoutException e) {
-                    return;
-                }
-            }
         }
 
         public synchronized void sendBinary(byte[] data) throws IOException {
@@ -1016,10 +1011,15 @@ public class TestWebSocketServer implements Closeable {
                         return false;
                     }
                     request.append((char) buf[0]);
-                    if (request.toString().endsWith("\r\n\r\n")) {
+                    int len = request.length();
+                    if (len >= 4
+                            && request.charAt(len - 4) == '\r'
+                            && request.charAt(len - 3) == '\n'
+                            && request.charAt(len - 2) == '\r'
+                            && request.charAt(len - 1) == '\n') {
                         break;
                     }
-                    if (request.length() > 8192) {
+                    if (len > 8192) {
                         return false;
                     }
                 }
@@ -1235,9 +1235,9 @@ public class TestWebSocketServer implements Closeable {
             readThread = new Thread(() -> {
                 try {
                     if (socket instanceof javax.net.ssl.SSLSocket) {
-                        // finish the TLS handshake under a generous timeout before the short polling
-                        // timeout below applies to every read
-                        socket.setSoTimeout((int) DEFAULT_HANDSHAKE_TIMEOUT_MILLIS);
+                        // finish the TLS handshake under the configured handshake timeout before the
+                        // short polling timeout below applies to every read
+                        socket.setSoTimeout((int) Math.min(handshakeTimeoutMillis, Integer.MAX_VALUE));
                         ((javax.net.ssl.SSLSocket) socket).startHandshake();
                     }
                     socket.setSoTimeout(100);

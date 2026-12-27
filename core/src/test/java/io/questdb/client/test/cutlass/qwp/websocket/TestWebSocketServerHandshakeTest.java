@@ -24,21 +24,33 @@
 
 package io.questdb.client.test.cutlass.qwp.websocket;
 
+import io.questdb.client.test.cutlass.qwp.client.TestPorts;
 import io.questdb.client.test.tools.TestUtils;
 import org.junit.Test;
 
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 import java.util.Arrays;
-import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
@@ -192,6 +204,10 @@ public class TestWebSocketServerHandshakeTest {
                     assertTrue("expected X-QuestDB-Role: REPLICA, got: " + response,
                             response.contains("X-QuestDB-Role: REPLICA\r\n"));
                     assertEquals(1, server.roleRejectCount());
+                    assertEquals("server must close socket after 421 reject",
+                            -1, socket.getInputStream().read());
+                    await(() -> server.openClientSocketCount() == 0,
+                            "server kept client socket open after 421 reject");
                 }
             }
         });
@@ -233,16 +249,20 @@ public class TestWebSocketServerHandshakeTest {
     public void testDropAllConnectionsOnInterruptedThreadJoinsClientThread() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final CountDownLatch openEntered = new CountDownLatch(1);
+            final CountDownLatch releaseOpen = new CountDownLatch(1);
+            final CountDownLatch dropStarting = new CountDownLatch(1);
+            final AtomicBoolean openCompleted = new AtomicBoolean(false);
             final AtomicReference<Thread> clientThread = new AtomicReference<Thread>();
-            TestWebSocketServer.WebSocketServerHandler slowOpenHandler = new TestWebSocketServer.WebSocketServerHandler() {
+            TestWebSocketServer.WebSocketServerHandler latchedOpenHandler = new TestWebSocketServer.WebSocketServerHandler() {
                 @Override
                 public void onOpen(TestWebSocketServer.ClientHandler client) {
                     clientThread.set(Thread.currentThread());
                     openEntered.countDown();
-                    parkUninterruptiblyMillis(250);
+                    awaitLatchUninterruptibly(releaseOpen, 10_000);
+                    openCompleted.set(true);
                 }
             };
-            try (TestWebSocketServer server = new TestWebSocketServer(slowOpenHandler)) {
+            try (TestWebSocketServer server = new TestWebSocketServer(latchedOpenHandler)) {
                 server.start();
                 assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
                 try (Socket socket = connect(server)) {
@@ -253,15 +273,28 @@ public class TestWebSocketServerHandshakeTest {
                     assertTrue(response.startsWith("HTTP/1.1 101 Switching Protocols\r\n"));
                     assertTrue("onOpen did not run", openEntered.await(5, TimeUnit.SECONDS));
 
+                    final Thread callerThread = Thread.currentThread();
+                    Thread coordinator = new Thread(() -> {
+                        if (awaitLatchUninterruptibly(dropStarting, 5_000)) {
+                            awaitThreadTimedWaiting(callerThread, 5_000);
+                            releaseOpen.countDown();
+                        }
+                    }, "drop-coordinator");
+                    coordinator.start();
+
                     Thread.currentThread().interrupt();
                     boolean wasInterrupted;
                     try {
+                        dropStarting.countDown();
                         server.dropAllConnections();
                         wasInterrupted = Thread.currentThread().isInterrupted();
                     } finally {
+                        releaseOpen.countDown();
+                        TestWebSocketServer.joinUninterruptibly(coordinator, 5_000);
                         Thread.interrupted();
                     }
                     assertTrue("caller interrupt flag must be preserved", wasInterrupted);
+                    assertTrue("dropAllConnections() returned before onOpen completed", openCompleted.get());
                     assertNotNull(clientThread.get());
                     assertFalse("dropAllConnections() returned while client readThread was still alive",
                             clientThread.get().isAlive());
@@ -300,6 +333,68 @@ public class TestWebSocketServerHandshakeTest {
     }
 
     @Test(timeout = 30_000)
+    public void testJoinUninterruptiblyBoundsTimeoutAndPreservesInterruptFlag() throws Exception {
+        // null and self-thread early returns must not alter interrupt status.
+        try {
+            TestWebSocketServer.joinUninterruptibly(null, 100);
+            assertFalse(Thread.currentThread().isInterrupted());
+            TestWebSocketServer.joinUninterruptibly(Thread.currentThread(), 100);
+            assertFalse(Thread.currentThread().isInterrupted());
+
+            Thread.currentThread().interrupt();
+            TestWebSocketServer.joinUninterruptibly(null, 100);
+            assertTrue("null join must preserve interrupt flag", Thread.currentThread().isInterrupted());
+            TestWebSocketServer.joinUninterruptibly(Thread.currentThread(), 100);
+            assertTrue("self join must preserve interrupt flag", Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+
+        // Bounded timeout on a live thread: must exit promptly (never join(0)) and preserve interrupt status.
+        final CountDownLatch started = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        Thread sleeper = new Thread(() -> {
+            started.countDown();
+            awaitLatchUninterruptibly(release, 10_000);
+        }, "join-timeout-target");
+        sleeper.start();
+        try {
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+
+            // 1. Un-interrupted caller times out cleanly without setting interrupt flag.
+            long start1 = System.nanoTime();
+            TestWebSocketServer.joinUninterruptibly(sleeper, 100);
+            long elapsed1 = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start1);
+            assertTrue("un-interrupted join timed out too fast: " + elapsed1 + "ms", elapsed1 >= 50);
+            assertTrue("un-interrupted join exceeded timeout bound: " + elapsed1 + "ms", elapsed1 < 2_000);
+            assertFalse("un-interrupted join must not set interrupt flag", Thread.currentThread().isInterrupted());
+            assertTrue("target thread should still be alive", sleeper.isAlive());
+
+            // 2. Pre-interrupted caller still waits for timeoutMillis and restores interrupt flag on timeout.
+            Thread.currentThread().interrupt();
+            boolean wasInterrupted;
+            long elapsed2;
+            try {
+                long start2 = System.nanoTime();
+                TestWebSocketServer.joinUninterruptibly(sleeper, 100);
+                elapsed2 = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start2);
+                wasInterrupted = Thread.currentThread().isInterrupted();
+            } finally {
+                Thread.interrupted();
+            }
+            assertTrue("interrupted join returned early instead of waiting for timeout: " + elapsed2 + "ms",
+                    elapsed2 >= 50);
+            assertTrue("interrupted join exceeded timeout bound: " + elapsed2 + "ms", elapsed2 < 2_000);
+            assertTrue("interrupted join must preserve interrupt flag on timeout", wasInterrupted);
+            assertTrue("target thread should still be alive", sleeper.isAlive());
+        } finally {
+            release.countDown();
+            TestWebSocketServer.joinUninterruptibly(sleeper, 5_000);
+            Thread.interrupted();
+        }
+    }
+
+    @Test(timeout = 30_000)
     public void testOversizedUpgradeRequestClosesSocket() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (TestWebSocketServer server = new TestWebSocketServer(NOOP_HANDLER)) {
@@ -327,30 +422,37 @@ public class TestWebSocketServerHandshakeTest {
         });
     }
 
-    @Test(timeout = 30_000)
+    @Test(timeout = 90_000)
     public void testServerBindsIpv4LoopbackForPlaintextAndTls() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            InetAddress ipv4Loopback = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
-            try (TestWebSocketServer plain = new TestWebSocketServer(NOOP_HANDLER);
-                 TestWebSocketServer tls = TestWebSocketServer.tls(NOOP_HANDLER)) {
-                assertEquals("plaintext server must bind IPv4 loopback 127.0.0.1",
-                        ipv4Loopback, plain.getBindAddress());
-                assertEquals("TLS server must bind IPv4 loopback 127.0.0.1",
-                        ipv4Loopback, tls.getBindAddress());
+            verifyIpv4LoopbackBindInCurrentJvm();
 
-                plain.start();
-                assertTrue(plain.awaitStart(5, TimeUnit.SECONDS));
-                try (Socket socket = new Socket()) {
-                    socket.setSoTimeout(5_000);
-                    socket.connect(new InetSocketAddress(ipv4Loopback, plain.getPort()), 5_000);
-                    OutputStream out = socket.getOutputStream();
-                    out.write(UPGRADE_REQUEST.getBytes(StandardCharsets.US_ASCII));
-                    out.flush();
-                    String response = readResponseHead(socket.getInputStream());
-                    assertTrue("upgrade over explicit 127.0.0.1 failed: " + response,
-                            response.startsWith("HTTP/1.1 101 Switching Protocols\r\n"));
-                    assertEquals(1, plain.handshakeCount());
+            // Also verify in a child JVM with -Djava.net.preferIPv6Addresses=true so this test
+            // catches any regression back to InetAddress.getLoopbackAddress() under default mvn test flags.
+            Path output = Files.createTempFile("qdb-ws-ipv4-bind-probe", ".log");
+            Process process = null;
+            try {
+                String java = System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
+                String classpath = buildChildClasspath();
+                process = new ProcessBuilder(
+                        java,
+                        "-Djava.net.preferIPv6Addresses=true",
+                        "-cp", classpath,
+                        Ipv4LoopbackBindProbe.class.getName()
+                )
+                        .redirectErrorStream(true)
+                        .redirectOutput(output.toFile())
+                        .start();
+                assertTrue("IPv4 loopback child probe timed out", process.waitFor(60, TimeUnit.SECONDS));
+                String childLog = new String(Files.readAllBytes(output), StandardCharsets.UTF_8);
+                assertEquals("IPv4 loopback child probe failed under -Djava.net.preferIPv6Addresses=true:\n" + childLog,
+                        0, process.exitValue());
+            } finally {
+                if (process != null) {
+                    process.destroyForcibly();
+                    process.waitFor(5, TimeUnit.SECONDS);
                 }
+                Files.deleteIfExists(output);
             }
         });
     }
@@ -359,17 +461,20 @@ public class TestWebSocketServerHandshakeTest {
     public void testServerCloseInterruptedMidJoinStillJoinsThreadsAndPreservesInterrupt() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final CountDownLatch openEntered = new CountDownLatch(1);
+            final CountDownLatch releaseOpen = new CountDownLatch(1);
             final CountDownLatch closeStarting = new CountDownLatch(1);
+            final AtomicBoolean openCompleted = new AtomicBoolean(false);
             final AtomicReference<Thread> clientThread = new AtomicReference<Thread>();
-            TestWebSocketServer.WebSocketServerHandler slowOpenHandler = new TestWebSocketServer.WebSocketServerHandler() {
+            TestWebSocketServer.WebSocketServerHandler latchedOpenHandler = new TestWebSocketServer.WebSocketServerHandler() {
                 @Override
                 public void onOpen(TestWebSocketServer.ClientHandler client) {
                     clientThread.set(Thread.currentThread());
                     openEntered.countDown();
-                    parkUninterruptiblyMillis(350);
+                    awaitLatchUninterruptibly(releaseOpen, 10_000);
+                    openCompleted.set(true);
                 }
             };
-            try (TestWebSocketServer server = new TestWebSocketServer(slowOpenHandler)) {
+            try (TestWebSocketServer server = new TestWebSocketServer(latchedOpenHandler)) {
                 server.start();
                 assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
                 try (Socket socket = connect(server)) {
@@ -382,15 +487,15 @@ public class TestWebSocketServerHandshakeTest {
 
                     final Thread closingThread = Thread.currentThread();
                     Thread interrupter = new Thread(() -> {
-                        try {
-                            if (closeStarting.await(5, TimeUnit.SECONDS)) {
-                                Thread.sleep(50);
-                                closingThread.interrupt();
-                                Thread.sleep(50);
-                                closingThread.interrupt();
-                            }
-                        } catch (InterruptedException ignored) {
-                            Thread.currentThread().interrupt();
+                        if (awaitLatchUninterruptibly(closeStarting, 5_000)) {
+                            // Wait until closingThread is actively blocked inside joinUninterruptibly,
+                            // deliver two mid-join interrupts, and only then release onOpen so interrupter
+                            // finishes before server.close() can return.
+                            awaitThreadTimedWaiting(closingThread, 5_000);
+                            closingThread.interrupt();
+                            awaitThreadTimedWaiting(closingThread, 5_000);
+                            closingThread.interrupt();
+                            releaseOpen.countDown();
                         }
                     }, "close-interrupter");
                     interrupter.start();
@@ -401,10 +506,15 @@ public class TestWebSocketServerHandshakeTest {
                         server.close();
                         wasInterrupted = Thread.currentThread().isInterrupted();
                     } finally {
+                        releaseOpen.countDown();
+                        // Join interrupter uninterruptibly BEFORE clearing the interrupt flag so no late
+                        // interrupt can fail join() or leak past finally.
+                        TestWebSocketServer.joinUninterruptibly(interrupter, 5_000);
                         Thread.interrupted();
-                        interrupter.join(5_000);
                     }
                     assertTrue("interrupt delivered during close() must be preserved", wasInterrupted);
+                    assertFalse("interrupt flag must be cleared before test exit", Thread.currentThread().isInterrupted());
+                    assertTrue("server.close() returned before onOpen completed", openCompleted.get());
                     assertFalse("acceptThread must have terminated before server.close() returned",
                             server.isAcceptThreadAlive());
                     assertNotNull(clientThread.get());
@@ -418,50 +528,88 @@ public class TestWebSocketServerHandshakeTest {
     @Test(timeout = 30_000)
     public void testServerCloseOnInterruptedThreadJoinsAcceptAndClientThreads() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            final CountDownLatch bothOpened = new CountDownLatch(2);
-            final List<Thread> clientThreads = new CopyOnWriteArrayList<Thread>();
-            TestWebSocketServer.WebSocketServerHandler slowOpenHandler = new TestWebSocketServer.WebSocketServerHandler() {
+            final CountDownLatch firstOpened = new CountDownLatch(1);
+            final CountDownLatch secondOpened = new CountDownLatch(1);
+            final CountDownLatch releaseFirst = new CountDownLatch(1);
+            final CountDownLatch releaseSecond = new CountDownLatch(1);
+            final CountDownLatch closeStarting = new CountDownLatch(1);
+            final AtomicInteger openIndex = new AtomicInteger(0);
+            final AtomicInteger completedHandlers = new AtomicInteger(0);
+            final AtomicReference<Thread> firstClientThread = new AtomicReference<Thread>();
+            final AtomicReference<Thread> secondClientThread = new AtomicReference<Thread>();
+            TestWebSocketServer.WebSocketServerHandler latchedOpenHandler = new TestWebSocketServer.WebSocketServerHandler() {
                 @Override
                 public void onOpen(TestWebSocketServer.ClientHandler client) {
-                    clientThreads.add(Thread.currentThread());
-                    bothOpened.countDown();
-                    parkUninterruptiblyMillis(250);
+                    int idx = openIndex.getAndIncrement();
+                    if (idx == 0) {
+                        firstClientThread.set(Thread.currentThread());
+                        firstOpened.countDown();
+                        awaitLatchUninterruptibly(releaseFirst, 10_000);
+                    } else {
+                        secondClientThread.set(Thread.currentThread());
+                        secondOpened.countDown();
+                        awaitLatchUninterruptibly(releaseSecond, 10_000);
+                    }
+                    completedHandlers.incrementAndGet();
                 }
             };
-            try (TestWebSocketServer server = new TestWebSocketServer(slowOpenHandler)) {
+            try (TestWebSocketServer server = new TestWebSocketServer(latchedOpenHandler)) {
                 server.start();
                 assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
-                try (Socket s1 = connect(server); Socket s2 = connect(server)) {
+                try (Socket s1 = connect(server)) {
                     byte[] req = UPGRADE_REQUEST.getBytes(StandardCharsets.US_ASCII);
                     s1.getOutputStream().write(req);
                     s1.getOutputStream().flush();
-                    s2.getOutputStream().write(req);
-                    s2.getOutputStream().flush();
                     assertTrue(readResponseHead(s1.getInputStream()).startsWith("HTTP/1.1 101 Switching Protocols\r\n"));
-                    assertTrue(readResponseHead(s2.getInputStream()).startsWith("HTTP/1.1 101 Switching Protocols\r\n"));
-                    assertTrue("both client handlers did not enter onOpen", bothOpened.await(5, TimeUnit.SECONDS));
+                    assertTrue("first client handler did not enter onOpen", firstOpened.await(5, TimeUnit.SECONDS));
 
-                    Thread.currentThread().interrupt();
-                    long closeStartNanos = System.nanoTime();
-                    boolean wasInterrupted;
-                    try {
-                        server.close();
-                        wasInterrupted = Thread.currentThread().isInterrupted();
-                    } finally {
-                        Thread.interrupted();
-                    }
-                    long closeElapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closeStartNanos);
-                    assertTrue("caller interrupt flag must be preserved", wasInterrupted);
-                    assertTrue("server.close() returned without waiting for client handlers: " + closeElapsedMillis + "ms",
-                            closeElapsedMillis >= 150);
-                    assertTrue("server.close() took too long: " + closeElapsedMillis + "ms",
-                            closeElapsedMillis < 4_000);
-                    assertFalse("acceptThread must have terminated before server.close() returned",
-                            server.isAcceptThreadAlive());
-                    assertEquals(2, clientThreads.size());
-                    for (Thread t : clientThreads) {
-                        assertFalse("client readThread must have terminated before server.close() returned",
-                                t.isAlive());
+                    try (Socket s2 = connect(server)) {
+                        s2.getOutputStream().write(req);
+                        s2.getOutputStream().flush();
+                        assertTrue(readResponseHead(s2.getInputStream()).startsWith("HTTP/1.1 101 Switching Protocols\r\n"));
+                        assertTrue("second client handler did not enter onOpen", secondOpened.await(5, TimeUnit.SECONDS));
+
+                        final Thread closingThread = Thread.currentThread();
+                        Thread coordinator = new Thread(() -> {
+                            if (awaitLatchUninterruptibly(closeStarting, 5_000)) {
+                                // Release client 1 once close() is joining it, then wait until client 1 exits
+                                // and close() is actively joining client 2 (after restoring interrupt status)
+                                // before releasing client 2.
+                                awaitThreadTimedWaiting(closingThread, 5_000);
+                                releaseFirst.countDown();
+                                Thread t1 = firstClientThread.get();
+                                if (t1 != null) {
+                                    TestWebSocketServer.joinUninterruptibly(t1, 5_000);
+                                }
+                                awaitThreadTimedWaiting(closingThread, 5_000);
+                                releaseSecond.countDown();
+                            }
+                        }, "multi-client-close-coordinator");
+                        coordinator.start();
+
+                        Thread.currentThread().interrupt();
+                        boolean wasInterrupted;
+                        try {
+                            closeStarting.countDown();
+                            server.close();
+                            wasInterrupted = Thread.currentThread().isInterrupted();
+                        } finally {
+                            releaseFirst.countDown();
+                            releaseSecond.countDown();
+                            TestWebSocketServer.joinUninterruptibly(coordinator, 5_000);
+                            Thread.interrupted();
+                        }
+                        assertTrue("caller interrupt flag must be preserved", wasInterrupted);
+                        assertEquals("server.close() returned before both client handlers completed",
+                                2, completedHandlers.get());
+                        assertFalse("acceptThread must have terminated before server.close() returned",
+                                server.isAcceptThreadAlive());
+                        assertNotNull(firstClientThread.get());
+                        assertNotNull(secondClientThread.get());
+                        assertFalse("first client readThread must have terminated before server.close() returned",
+                                firstClientThread.get().isAlive());
+                        assertFalse("second client readThread must have terminated before server.close() returned",
+                                secondClientThread.get().isAlive());
                     }
                 }
             }
@@ -469,34 +617,82 @@ public class TestWebSocketServerHandshakeTest {
     }
 
     @Test(timeout = 30_000)
-    public void testTlsStartHandshakeFailureClosesSocket() throws Exception {
+    public void testServerCloseOnInterruptedThreadJoinsAcceptThreadIndependently() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            try (TestWebSocketServer server = TestWebSocketServer.tls(NOOP_HANDLER)) {
+            final CountDownLatch acceptExitEntered = new CountDownLatch(1);
+            final CountDownLatch releaseAcceptExit = new CountDownLatch(1);
+            final AtomicBoolean acceptExitCompleted = new AtomicBoolean(false);
+            try (TestWebSocketServer server = new TestWebSocketServer(NOOP_HANDLER)) {
+                server.setAcceptLoopExitHook(() -> {
+                    acceptExitEntered.countDown();
+                    awaitLatchUninterruptibly(releaseAcceptExit, 10_000);
+                    acceptExitCompleted.set(true);
+                });
                 server.start();
                 assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
-                try (Socket socket = connect(server)) {
-                    OutputStream out = socket.getOutputStream();
-                    long startNanos = System.nanoTime();
-                    // Send a truncated TLS handshake record header and half-close so SSLSocket.startHandshake()
-                    // fails with an IOException (EOFException / SSLHandshakeException).
-                    out.write(new byte[]{0x16, 0x03, 0x01, 0x00, 0x20});
-                    out.flush();
-                    socket.shutdownOutput();
 
+                final Thread closingThread = Thread.currentThread();
+                Thread coordinator = new Thread(() -> {
+                    if (awaitLatchUninterruptibly(acceptExitEntered, 5_000)) {
+                        // Wait until server.close() is actively joining acceptThread, deliver a mid-join
+                        // interrupt, and only then allow acceptThread to exit.
+                        awaitThreadTimedWaiting(closingThread, 5_000);
+                        closingThread.interrupt();
+                        awaitThreadTimedWaiting(closingThread, 5_000);
+                        releaseAcceptExit.countDown();
+                    }
+                }, "accept-join-coordinator");
+                coordinator.start();
+
+                Thread.currentThread().interrupt();
+                boolean wasInterrupted;
+                try {
+                    server.close();
+                    wasInterrupted = Thread.currentThread().isInterrupted();
+                } finally {
+                    releaseAcceptExit.countDown();
+                    TestWebSocketServer.joinUninterruptibly(coordinator, 5_000);
+                    Thread.interrupted();
+                }
+                assertTrue("caller interrupt flag must be preserved", wasInterrupted);
+                assertTrue("server.close() returned before acceptThread finished exiting", acceptExitCompleted.get());
+                assertFalse("acceptThread must have terminated before server.close() returned",
+                        server.isAcceptThreadAlive());
+            }
+        });
+    }
+
+    @Test(timeout = 30_000)
+    public void testTlsStartHandshakeTimeoutClosesSocket() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestWebSocketServer server = TestWebSocketServer.tls(NOOP_HANDLER)) {
+                server.setHandshakeTimeoutMillis(300);
+                server.start();
+                assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
+                long startNanos = System.nanoTime();
+                try (Socket socket = connect(server)) {
+                    // Send nothing so SSLSocket.startHandshake() hits SocketTimeoutException at 300ms.
+                    // Without ClientHandler.start()'s finally socket.close(), JDK 11+/25 JSSE leaves the
+                    // server SSLSocket open after SocketTimeoutException and the client read below times out.
+                    socket.setSoTimeout(5_000);
                     InputStream in = socket.getInputStream();
                     byte[] buf = new byte[256];
                     try {
                         while (in.read(buf) >= 0) {
-                            // drain any TLS fatal alert bytes until EOF
+                            // drain any TLS alert bytes until EOF
                         }
+                    } catch (SocketTimeoutException e) {
+                        throw e;
                     } catch (IOException ignored) {
-                        // TCP RST or socket close after TLS alert also confirms peer closed
+                        // TCP RST after TLS close also confirms peer closed promptly
                     }
                     long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-                    assertTrue("closing after TLS startHandshake failure took too long: " + elapsedMillis + "ms",
+                    assertTrue("closed before TLS handshake timeout: " + elapsedMillis + "ms",
+                            elapsedMillis >= 200);
+                    assertTrue("closing after TLS startHandshake timeout took too long: " + elapsedMillis + "ms",
                             elapsedMillis < 3_000);
                     await(() -> server.openClientSocketCount() == 0,
-                            "server kept TLS client socket open after startHandshake failure");
+                            "server kept TLS client socket open after startHandshake timeout");
                     assertEquals(0, server.upgradeRequestCount());
                     assertEquals(0, server.handshakeCount());
                 }
@@ -556,14 +752,123 @@ public class TestWebSocketServerHandshakeTest {
         }
     }
 
-    private static void parkUninterruptiblyMillis(long durationMillis) {
-        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(durationMillis);
-        while (true) {
-            long remainingNanos = deadlineNanos - System.nanoTime();
-            if (remainingNanos <= 0L) {
+    private static boolean awaitLatchUninterruptibly(CountDownLatch latch, long timeoutMillis) {
+        boolean interrupted = Thread.interrupted();
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        try {
+            while (true) {
+                long remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0L) {
+                    return latch.getCount() == 0L;
+                }
+                try {
+                    return latch.await(remainingNanos, TimeUnit.NANOSECONDS);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private static void awaitThreadTimedWaiting(Thread target, long timeoutMillis) {
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (target.getState() != Thread.State.TIMED_WAITING) {
+            if (deadlineNanos - System.nanoTime() <= 0L) {
                 return;
             }
-            LockSupport.parkNanos(remainingNanos);
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+        }
+    }
+
+    private static String buildChildClasspath() {
+        String cp = System.getProperty("java.class.path", "");
+        String mp = System.getProperty("jdk.module.path", "");
+        if (mp == null || mp.isEmpty()) {
+            return cp;
+        }
+        if (cp == null || cp.isEmpty()) {
+            return mp;
+        }
+        return cp + File.pathSeparator + mp;
+    }
+
+    private static SSLContext createTrustAllSslContext() throws Exception {
+        SSLContext ctx = SSLContext.getInstance("TLS");
+        ctx.init(null, new TrustManager[]{new X509TrustManager() {
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType) {
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType) {
+            }
+
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return new X509Certificate[0];
+            }
+        }}, new SecureRandom());
+        return ctx;
+    }
+
+    private static void verifyIpv4LoopbackBindInCurrentJvm() throws Exception {
+        InetAddress ipv4Loopback = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
+        try (TestWebSocketServer plain = new TestWebSocketServer(NOOP_HANDLER);
+             TestWebSocketServer tls = TestWebSocketServer.tls(NOOP_HANDLER)) {
+            assertEquals("plaintext server must bind IPv4 loopback 127.0.0.1",
+                    ipv4Loopback, plain.getBindAddress());
+            assertEquals("TLS server must bind IPv4 loopback 127.0.0.1",
+                    ipv4Loopback, tls.getBindAddress());
+
+            plain.start();
+            assertTrue(plain.awaitStart(5, TimeUnit.SECONDS));
+            try (Socket socket = new Socket()) {
+                socket.setSoTimeout(5_000);
+                socket.connect(new InetSocketAddress(ipv4Loopback, plain.getPort()), 5_000);
+                OutputStream out = socket.getOutputStream();
+                out.write(UPGRADE_REQUEST.getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                String response = readResponseHead(socket.getInputStream());
+                assertTrue("plaintext upgrade over explicit 127.0.0.1 failed: " + response,
+                        response.startsWith("HTTP/1.1 101 Switching Protocols\r\n"));
+                assertEquals(1, plain.handshakeCount());
+            }
+
+            tls.start();
+            assertTrue(tls.awaitStart(5, TimeUnit.SECONDS));
+            SSLContext sslContext = createTrustAllSslContext();
+            try (SSLSocket tlsSocket = (SSLSocket) sslContext.getSocketFactory().createSocket()) {
+                tlsSocket.setSoTimeout(5_000);
+                tlsSocket.connect(new InetSocketAddress(ipv4Loopback, tls.getPort()), 5_000);
+                tlsSocket.startHandshake();
+                OutputStream out = tlsSocket.getOutputStream();
+                out.write(UPGRADE_REQUEST.getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                String response = readResponseHead(tlsSocket.getInputStream());
+                assertTrue("TLS upgrade over explicit 127.0.0.1 failed: " + response,
+                        response.startsWith("HTTP/1.1 101 Switching Protocols\r\n"));
+                assertEquals(1, tls.handshakeCount());
+            }
+        }
+
+        // Verify TestPorts allocates bindable IPv4 loopback ports in this JVM too.
+        int port = TestPorts.findUnusedPort();
+        assertTrue("findUnusedPort returned invalid port: " + port, port > 0 && port <= 65_535);
+        try (ServerSocket s = new ServerSocket(port, 1, ipv4Loopback)) {
+            assertEquals(ipv4Loopback, s.getInetAddress());
+        }
+        int[] ports = TestPorts.findUnusedPorts(2);
+        assertEquals(2, ports.length);
+        assertTrue("findUnusedPorts must return distinct ports", ports[0] != ports[1]);
+    }
+
+    public static class Ipv4LoopbackBindProbe {
+        public static void main(String[] args) throws Exception {
+            verifyIpv4LoopbackBindInCurrentJvm();
         }
     }
 

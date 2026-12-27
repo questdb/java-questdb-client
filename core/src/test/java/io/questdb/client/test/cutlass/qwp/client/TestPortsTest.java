@@ -68,4 +68,38 @@ public class TestPortsTest {
             Assert.assertTrue("close() must remain idempotent", closed.isClosed());
         }
     }
+
+    @Test
+    public void testFindUnusedPortReturnsBindableIpv4LoopbackPort() throws Exception {
+        int port = TestPorts.findUnusedPort();
+        Assert.assertTrue("port must be in [1, 65535], got " + port, port > 0 && port <= 65_535);
+        try (ServerSocket s = new ServerSocket(port, 1, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}))) {
+            Assert.assertEquals(port, s.getLocalPort());
+            Assert.assertEquals(InetAddress.getByAddress(new byte[]{127, 0, 0, 1}), s.getInetAddress());
+        }
+    }
+
+    @Test
+    public void testFindUnusedPortsReturnsDistinctPortsAndRejectsNonPositive() throws Exception {
+        int[] ports = TestPorts.findUnusedPorts(3);
+        Assert.assertEquals(3, ports.length);
+        for (int i = 0; i < ports.length; i++) {
+            Assert.assertTrue("port must be in [1, 65535], got " + ports[i], ports[i] > 0 && ports[i] <= 65_535);
+            for (int j = i + 1; j < ports.length; j++) {
+                Assert.assertNotEquals("allocated ports must be distinct", ports[i], ports[j]);
+            }
+        }
+        try {
+            TestPorts.findUnusedPorts(0);
+            Assert.fail("expected IllegalArgumentException for n=0");
+        } catch (IllegalArgumentException expected) {
+            // expected
+        }
+        try {
+            TestPorts.findUnusedPorts(-1);
+            Assert.fail("expected IllegalArgumentException for n=-1");
+        } catch (IllegalArgumentException expected) {
+            // expected
+        }
+    }
 }
