@@ -1539,22 +1539,34 @@ public class CoordinatorDiscoveryClientTest {
                 .addEndpoint("wss://" + targetHost + ":9012/v1/discovery")
                 .build();
 
+        final SocketTimeoutException dnsTimeout = new SocketTimeoutException("upstream DNS read timed out");
         final UnknownHostException exactHost = new UnknownHostException(targetHost);
+        // Custom JDK 18+ InetAddressResolver SPIs may attach a SocketTimeoutException cause to
+        // UnknownHostException; both exact-host and non-exact messages must classify uniformly as
+        // authority_unavailable (unknown host) without being unwrapped by the SSLException handshake-timeout path.
+        final UnknownHostException exactWithSteCause = new UnknownHostException(targetHost);
+        exactWithSteCause.initCause(dnsTimeout);
+        final UnknownHostException nonExactWithSteCause = new UnknownHostException("DNS lookup timed out (" + targetHost + ")");
+        nonExactWithSteCause.initCause(dnsTimeout);
         final UnknownHostException[] platformErrors = {
                 exactHost,
+                exactWithSteCause,
                 new UnknownHostException(targetHost + ": nodename nor servname provided"),
                 new UnknownHostException(targetHost + ": Name or service not known"),
                 new UnknownHostException("No such host is known (" + targetHost + ")"),
                 new UnknownHostException("The requested name is valid, but no data of the requested type was found (" + targetHost + ")"),
                 new UnknownHostException("Der angegebene Host ist unbekannt (" + targetHost + ")"),
                 new UnknownHostException("No such host is known (" + targetHost.toUpperCase(Locale.ROOT) + ")"),
+                new UnknownHostException(targetHost.toUpperCase(Locale.ROOT)),
                 new UnknownHostException("Temporary failure in name resolution"),
                 new UnknownHostException(),
-                new UnknownHostException("")
+                new UnknownHostException(""),
+                nonExactWithSteCause
         };
 
         for (int i = 0; i < platformErrors.length; i++) {
             final UnknownHostException original = platformErrors[i];
+            final Throwable expectedInnerCause = original.getCause();
             try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
                     cfg,
                     System::nanoTime,
@@ -1572,13 +1584,18 @@ public class CoordinatorDiscoveryClientTest {
                 Assert.assertTrue("case " + i + ": expected UnknownHostException, got " + dialCause,
                         dialCause instanceof UnknownHostException);
                 Assert.assertEquals("case " + i, targetHost, dialCause.getMessage());
-                if (original == exactHost) {
-                    Assert.assertSame("exact-host UnknownHostException must not be redundantly wrapped", original, dialCause);
-                    Assert.assertNull("exact-host UnknownHostException must keep null cause", dialCause.getCause());
+                if (original == exactHost || original == exactWithSteCause) {
+                    Assert.assertSame("case " + i + ": exact-host UnknownHostException must not be redundantly wrapped",
+                            original, dialCause);
+                    Assert.assertSame("case " + i + ": exact-host UnknownHostException must preserve its original cause",
+                            expectedInnerCause, dialCause.getCause());
                 } else {
-                    Assert.assertNotSame("case " + i + ": non-exact UnknownHostException must be normalized", original, dialCause);
+                    Assert.assertNotSame("case " + i + ": non-exact UnknownHostException must be normalized",
+                            original, dialCause);
                     Assert.assertSame("case " + i + ": original OS UnknownHostException must be preserved as cause",
                             original, dialCause.getCause());
+                    Assert.assertSame("case " + i + ": nested cause of original UnknownHostException must remain intact",
+                            expectedInnerCause, dialCause.getCause().getCause());
                 }
             }
         }

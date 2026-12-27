@@ -1486,6 +1486,8 @@ public class CoordinatorDiscoveryClientMtlsTest {
                         brokeOff + "Connection reset", "ConnectFailedException <- SocketException"},
                 {false, new SSLHandshakeException("No appropriate protocol"), "authority_unavailable",
                         " failed the TLS handshake: No appropriate protocol", "ConnectFailedException <- SSLHandshakeException"},
+                {false, new SSLException("handshake timed out", new SocketTimeoutException("Read timed out")), "request_timeout",
+                        " timed out: Read timed out", "SocketTimeoutException"},
         };
         for (Object[] row : socketErrors) {
             boolean isConnectError = (Boolean) row[0];

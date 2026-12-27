@@ -1215,7 +1215,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             if (e instanceof SocketTimeoutException || e instanceof UpgradeRefusedException) {
                 throw (IOException) e;
             }
-            if (e.getCause() instanceof SocketTimeoutException) {
+            if (e instanceof javax.net.ssl.SSLException && e.getCause() instanceof SocketTimeoutException) {
                 // Older JDKs report a handshake timeout as an SSLException.
                 throw (SocketTimeoutException) e.getCause();
             }
