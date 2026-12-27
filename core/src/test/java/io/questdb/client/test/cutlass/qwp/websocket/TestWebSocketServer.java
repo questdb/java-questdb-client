@@ -57,8 +57,7 @@ import java.util.function.ToIntFunction;
  * Uses plain Java heap buffers - no native memory.
  */
 public class TestWebSocketServer implements Closeable {
-    // Matches the TLS handshake timeout below, and stays under the client's own upgrade timeout, so a server
-    // that gives up does so before the client blames it for a hang.
+    // Default per-connection HTTP upgrade handshake deadline (also used as the TLS handshake SO_TIMEOUT).
     private static final long DEFAULT_HANDSHAKE_TIMEOUT_MILLIS = 10_000;
     // Upper bound on how long a connection a handler dropped keeps draining the client, waiting for it to hang
     // up, before its read thread closes the socket anyway. See ClientHandler.lingerThenClose().
@@ -87,6 +86,8 @@ public class TestWebSocketServer implements Closeable {
     // read thread exits (the client closed its socket). Lets a test assert that a
     // client-side pool actually closed the connections it opened.
     private final AtomicInteger liveConnections = new AtomicInteger();
+    // Number of connections currently inside ClientHandler.performHandshake().
+    private final AtomicInteger pendingHandshakes = new AtomicInteger();
     private final int port;
     private final AtomicInteger roleRejectCount = new AtomicInteger();
     private final CountDownLatch roleRejectLatch = new CountDownLatch(1);
@@ -265,20 +266,14 @@ public class TestWebSocketServer implements Closeable {
     public void close() {
         running.set(false);
 
-        // Close the listener first. Clients reach for reconnects the moment we
-        // close their sockets below — if the listener is still up, those
-        // reconnects succeed and the new connections are never tracked here,
-        // leaving them alive past close().
+        // Close the listener first and wait for acceptThread to exit before
+        // closing tracked clients: once acceptThread has stopped, no newly
+        // accepted socket can race into clients after cleanup starts.
         try {
             serverSocket.close();
         } catch (IOException e) {
             // ignore
         }
-
-        for (ClientHandler client : clients) {
-            client.close();
-        }
-        clients.clear();
 
         if (acceptThread != null) {
             try {
@@ -287,6 +282,11 @@ public class TestWebSocketServer implements Closeable {
                 Thread.currentThread().interrupt();
             }
         }
+
+        for (ClientHandler client : clients) {
+            client.close();
+        }
+        clients.clear();
     }
 
     /**
@@ -361,6 +361,14 @@ public class TestWebSocketServer implements Closeable {
      */
     public int liveConnectionCount() {
         return liveConnections.get();
+    }
+
+    /**
+     * Number of accepted connections currently reading their HTTP upgrade request
+     * inside {@code ClientHandler.performHandshake()}.
+     */
+    public int pendingHandshakeCount() {
+        return pendingHandshakes.get();
     }
 
     /**
@@ -530,11 +538,15 @@ public class TestWebSocketServer implements Closeable {
     }
 
     /**
-     * How long each new connection may take to deliver its complete HTTP upgrade request before the server
+     * How long each connection may take to deliver its complete HTTP upgrade request before the server
      * closes it. For TLS servers, this budget starts after the TLS handshake completes (which uses its own
-     * 10-second timeout). Defaults to 10 seconds. Applies to connections accepted after the call.
+     * 10-second timeout). Defaults to 10 seconds. Applies to connections entering handshake reading after
+     * the call.
      */
     public void setHandshakeTimeoutMillis(long handshakeTimeoutMillis) {
+        if (handshakeTimeoutMillis <= 0) {
+            throw new IllegalArgumentException("handshakeTimeoutMillis must be > 0: " + handshakeTimeoutMillis);
+        }
         this.handshakeTimeoutMillis = handshakeTimeoutMillis;
     }
 
@@ -616,6 +628,14 @@ public class TestWebSocketServer implements Closeable {
             while (running.get()) {
                 try {
                     Socket clientSocket = serverSocket.accept();
+                    if (!running.get()) {
+                        try {
+                            clientSocket.close();
+                        } catch (IOException ignored) {
+                            // server is shutting down
+                        }
+                        break;
+                    }
                     clientSocket.setTcpNoDelay(true);
                     ClientHandler clientHandler = new ClientHandler(clientSocket);
                     clients.add(clientHandler);
@@ -916,175 +936,189 @@ public class TestWebSocketServer implements Closeable {
         }
 
         private boolean performHandshake() throws IOException {
-            StringBuilder request = new StringBuilder();
-            byte[] buf = new byte[1];
-            final long startNanos = System.nanoTime();
-            final long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(handshakeTimeoutMillis);
-            while (running.get()) {
-                int read;
-                try {
-                    read = in.read(buf);
-                } catch (SocketTimeoutException e) {
-                    // The 100 ms SO_TIMEOUT is the polling tick of this thread, not a deadline for the client:
-                    // a cold client JVM or a busy CI host can take longer than that to send its request. Giving
-                    // up on the first tick left the socket open with no reply, so the client waited out its
-                    // whole upgrade timeout. Only the handshake deadline ends the wait, and it closes the
-                    // connection so the client sees end of stream instead of a hang.
-                    if (Math.max(0L, System.nanoTime() - startNanos) < timeoutNanos) {
-                        continue;
+            pendingHandshakes.incrementAndGet();
+            try {
+                StringBuilder request = new StringBuilder();
+                byte[] buf = new byte[1];
+                final long startNanos = System.nanoTime();
+                final long timeoutMillis = handshakeTimeoutMillis;
+                final long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+                while (TestWebSocketServer.this.running.get() && running.get()) {
+                    if (Math.max(0L, System.nanoTime() - startNanos) >= timeoutNanos) {
+                        return failHandshakeTimeout(timeoutMillis);
                     }
-                    LOG.error("Upgrade request not received within {}ms, closing the connection", handshakeTimeoutMillis);
-                    socket.close();
+                    int read;
+                    try {
+                        read = in.read(buf);
+                    } catch (SocketTimeoutException e) {
+                        // The 100 ms SO_TIMEOUT is the polling tick of this thread, not a deadline for
+                        // the client: keep waiting until handshakeTimeoutMillis expires, then close the
+                        // socket so the client observes end of stream instead of hanging.
+                        if (Math.max(0L, System.nanoTime() - startNanos) < timeoutNanos) {
+                            continue;
+                        }
+                        return failHandshakeTimeout(timeoutMillis);
+                    }
+                    if (read <= 0) {
+                        return false;
+                    }
+                    request.append((char) buf[0]);
+                    if (request.toString().endsWith("\r\n\r\n")) {
+                        break;
+                    }
+                    if (request.length() > 8192) {
+                        return false;
+                    }
+                }
+                if (!TestWebSocketServer.this.running.get() || !running.get()) {
                     return false;
                 }
-                if (read <= 0) {
+
+                String key = null;
+                String authorization = "";
+                String durableAckRequest = "";
+                String ownedByRequest = "";
+                String[] lines = request.toString().split("\r\n");
+                if (lines.length > 0) {
+                    // GET <path> HTTP/1.1
+                    String[] parts = lines[0].split(" ");
+                    if (parts.length >= 2) {
+                        requestPath = parts[1];
+                    }
+                }
+                for (String line : lines) {
+                    String lower = line.toLowerCase();
+                    if (lower.startsWith("sec-websocket-key:")) {
+                        key = line.substring(18).trim();
+                    } else if (lower.startsWith("authorization:")) {
+                        authorization = line.substring("authorization:".length()).trim();
+                    } else if (lower.startsWith("x-qwp-request-durable-ack:")) {
+                        durableAckRequest = line.substring("x-qwp-request-durable-ack:".length()).trim();
+                    } else if (lower.startsWith("x-qwp-owned-by:")) {
+                        ownedByRequest = line.substring("x-qwp-owned-by:".length()).trim();
+                    }
+                }
+
+                if (key == null) {
                     return false;
                 }
-                request.append((char) buf[0]);
-                if (request.toString().endsWith("\r\n\r\n")) {
-                    break;
+                upgradeRequestCount.incrementAndGet();
+                capturedAuthHeaders.add(authorization);
+                capturedDurableAckRequests.add(durableAckRequest);
+                if (request.toString().toLowerCase(java.util.Locale.ROOT)
+                        .contains("x-qwp-request-schema: true\r\n")) {
+                    schemaRequestCount.incrementAndGet();
                 }
-                if (request.length() > 8192) {
+                capturedOwnedByRequests.add(ownedByRequest);
+
+                // Read-path reject: drop the egress upgrade before the 101 so the
+                // query pool's connect fails fast, while ingest write-path upgrades
+                // still complete on this same server.
+                if (rejectReadUpgrade && isReadPath(requestPath)) {
+                    // Drop the connection before the 101, so the client fails its
+                    // upgrade at once instead of waiting out its auth timeout.
+                    close();
                     return false;
                 }
-            }
-            if (!running.get()) {
-                return false;
-            }
 
-            String key = null;
-            String authorization = "";
-            String durableAckRequest = "";
-            String ownedByRequest = "";
-            String[] lines = request.toString().split("\r\n");
-            if (lines.length > 0) {
-                // GET <path> HTTP/1.1
-                String[] parts = lines[0].split(" ");
-                if (parts.length >= 2) {
-                    requestPath = parts[1];
+                // Token-validating reject path: the validator inspects the presented credential.
+                ToIntFunction<String> validator = authorizationValidator;
+                if (validator != null) {
+                    int status = validator.applyAsInt(authorization);
+                    if (status > 0) {
+                        // Count before the client can observe the reject: a test reads authRejectCount() as soon as the
+                        // client has handled the response, and counting after the flush races that read.
+                        authRejectCount.incrementAndGet();
+                        writeStatusReject(status, status == 401 ? "Unauthorized" : status == 403 ? "Forbidden" : "Rejected");
+                        return false;
+                    }
                 }
-            }
-            for (String line : lines) {
-                String lower = line.toLowerCase();
-                if (lower.startsWith("sec-websocket-key:")) {
-                    key = line.substring(18).trim();
-                } else if (lower.startsWith("authorization:")) {
-                    authorization = line.substring("authorization:".length()).trim();
-                } else if (lower.startsWith("x-qwp-request-durable-ack:")) {
-                    durableAckRequest = line.substring("x-qwp-request-durable-ack:".length()).trim();
-                } else if (lower.startsWith("x-qwp-owned-by:")) {
-                    ownedByRequest = line.substring("x-qwp-owned-by:".length()).trim();
-                }
-            }
 
-            if (key == null) {
-                return false;
-            }
-            upgradeRequestCount.incrementAndGet();
-            capturedAuthHeaders.add(authorization);
-            capturedDurableAckRequests.add(durableAckRequest);
-            if (request.toString().toLowerCase(java.util.Locale.ROOT)
-                    .contains("x-qwp-request-schema: true\r\n")) {
-                schemaRequestCount.incrementAndGet();
-            }
-            capturedOwnedByRequests.add(ownedByRequest);
-
-            // Read-path reject: drop the egress upgrade before the 101 so the
-            // query pool's connect fails fast, while ingest write-path upgrades
-            // still complete on this same server.
-            if (rejectReadUpgrade && isReadPath(requestPath)) {
-                // Drop the connection before the 101, so the client fails its
-                // upgrade at once instead of waiting out its auth timeout.
-                close();
-                return false;
-            }
-
-            // Token-validating reject path: the validator inspects the presented credential.
-            ToIntFunction<String> validator = authorizationValidator;
-            if (validator != null) {
-                int status = validator.applyAsInt(authorization);
-                if (status > 0) {
-                    // Count before the client can observe the reject: a test reads authRejectCount() as soon as the
-                    // client has handled the response, and counting after the flush races that read.
-                    authRejectCount.incrementAndGet();
-                    writeStatusReject(status, status == 401 ? "Unauthorized" : status == 403 ? "Forbidden" : "Rejected");
+                // Arbitrary-status reject path: tests use setRejectWithStatus
+                // to drive the failover loop's terminal-vs-transient
+                // classification (failover.md §6).
+                int customStatus = rejectingStatusCode;
+                if (customStatus > 0) {
+                    statusRejectCount.incrementAndGet();
+                    writeStatusReject(customStatus, rejectingStatusReason != null ? rejectingStatusReason : "");
                     return false;
                 }
-            }
+                // Role-aware reject path: emit a 421 Misdirected Request +
+                // X-QuestDB-Role: <role> response so the client treats this
+                // node as REPLICA / PRIMARY_CATCHUP and rotates to the next
+                // configured address. Mirrors what QwpWebSocketUpgradeProcessor
+                // does on a server whose QwpServerInfoProvider reports a
+                // non-writable role.
+                String reject = rejectingRole;
+                if (reject != null) {
+                    String sb = "HTTP/1.1 421 Misdirected Request\r\n" +
+                            "Connection: close\r\n" +
+                            "Content-Length: 0\r\n" +
+                            "X-QuestDB-Role: " + reject + "\r\n" +
+                            "\r\n";
+                    roleRejectCount.incrementAndGet();
+                    out.write(sb.getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                    roleRejectLatch.countDown();
+                    return false;
+                }
 
-            // Arbitrary-status reject path: tests use setRejectWithStatus
-            // to drive the failover loop's terminal-vs-transient
-            // classification (failover.md §6).
-            int customStatus = rejectingStatusCode;
-            if (customStatus > 0) {
-                statusRejectCount.incrementAndGet();
-                writeStatusReject(customStatus, rejectingStatusReason != null ? rejectingStatusReason : "");
-                return false;
-            }
-            // Role-aware reject path: emit a 421 Misdirected Request +
-            // X-QuestDB-Role: <role> response so the client treats this
-            // node as REPLICA / PRIMARY_CATCHUP and rotates to the next
-            // configured address. Mirrors what QwpWebSocketUpgradeProcessor
-            // does on a server whose QwpServerInfoProvider reports a
-            // non-writable role.
-            String reject = rejectingRole;
-            if (reject != null) {
-                String sb = "HTTP/1.1 421 Misdirected Request\r\n" +
-                        "Connection: close\r\n" +
-                        "Content-Length: 0\r\n" +
-                        "X-QuestDB-Role: " + reject + "\r\n" +
-                        "\r\n";
-                roleRejectCount.incrementAndGet();
-                out.write(sb.getBytes(StandardCharsets.US_ASCII));
+                String acceptKey = computeAcceptKey(key);
+
+                StringBuilder sb = new StringBuilder()
+                        .append("HTTP/1.1 101 Switching Protocols\r\n")
+                        .append("Upgrade: websocket\r\n")
+                        .append("Connection: Upgrade\r\n")
+                        .append("Sec-WebSocket-Accept: ").append(acceptKey).append("\r\n");
+                if (emitDurableAckHeader && !suppressDurableAckHeader) {
+                    String granted = durableAckHeaderValue;
+                    if (granted == null) {
+                        // Grant exactly what the client asked for: the legacy "true"
+                        // request is confirmed with the "enabled" token, an explicit
+                        // tier list is echoed verbatim. A client that did not ask
+                        // still sees "enabled" -- it ignores the header without the
+                        // opt-in.
+                        granted = durableAckRequest.isEmpty() || "true".equalsIgnoreCase(durableAckRequest)
+                                ? "enabled"
+                                : durableAckRequest;
+                    }
+                    sb.append("X-QWP-Durable-Ack: ").append(granted).append("\r\n");
+                }
+                if (advertiseSchema && request.toString().toLowerCase(java.util.Locale.ROOT).contains("x-qwp-request-schema: true\r\n")) {
+                    sb.append("X-QWP-Schema: enabled\r\n");
+                }
+                String role = advertisedRole;
+                if (role != null) {
+                    sb.append("X-QuestDB-Role: ").append(role).append("\r\n");
+                }
+                int maxBatch = advertisedMaxBatchSize;
+                if (maxBatch > 0) {
+                    sb.append("X-QWP-Max-Batch-Size: ").append(maxBatch).append("\r\n");
+                }
+                if (!ownedByRequest.isEmpty() && !isOwnedByEchoSuppressed) {
+                    String echo = ownedByEchoValue;
+                    sb.append("X-QWP-Owned-By: ").append(echo != null ? echo : ownedByRequest).append("\r\n");
+                }
+                sb.append("\r\n");
+                // Count before the client can observe the upgrade, as for the rejects above: a test
+                // reads the counts as soon as its client has handled the response.
+                totalHandshakes.incrementAndGet();
+                out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
                 out.flush();
-                roleRejectLatch.countDown();
-                return false;
-            }
 
-            String acceptKey = computeAcceptKey(key);
+                return true;
+            } finally {
+                pendingHandshakes.decrementAndGet();
+            }
+        }
 
-            StringBuilder sb = new StringBuilder()
-                    .append("HTTP/1.1 101 Switching Protocols\r\n")
-                    .append("Upgrade: websocket\r\n")
-                    .append("Connection: Upgrade\r\n")
-                    .append("Sec-WebSocket-Accept: ").append(acceptKey).append("\r\n");
-            if (emitDurableAckHeader && !suppressDurableAckHeader) {
-                String granted = durableAckHeaderValue;
-                if (granted == null) {
-                    // Grant exactly what the client asked for: the legacy "true"
-                    // request is confirmed with the "enabled" token, an explicit
-                    // tier list is echoed verbatim. A client that did not ask
-                    // still sees "enabled" -- it ignores the header without the
-                    // opt-in.
-                    granted = durableAckRequest.isEmpty() || "true".equalsIgnoreCase(durableAckRequest)
-                            ? "enabled"
-                            : durableAckRequest;
-                }
-                sb.append("X-QWP-Durable-Ack: ").append(granted).append("\r\n");
+        private boolean failHandshakeTimeout(long timeoutMillis) throws IOException {
+            if (TestWebSocketServer.this.running.get() && running.get()) {
+                LOG.error("Upgrade request not received within {}ms, closing the connection", timeoutMillis);
             }
-            if (advertiseSchema && request.toString().toLowerCase(java.util.Locale.ROOT).contains("x-qwp-request-schema: true\r\n")) {
-                sb.append("X-QWP-Schema: enabled\r\n");
-            }
-            String role = advertisedRole;
-            if (role != null) {
-                sb.append("X-QuestDB-Role: ").append(role).append("\r\n");
-            }
-            int maxBatch = advertisedMaxBatchSize;
-            if (maxBatch > 0) {
-                sb.append("X-QWP-Max-Batch-Size: ").append(maxBatch).append("\r\n");
-            }
-            if (!ownedByRequest.isEmpty() && !isOwnedByEchoSuppressed) {
-                String echo = ownedByEchoValue;
-                sb.append("X-QWP-Owned-By: ").append(echo != null ? echo : ownedByRequest).append("\r\n");
-            }
-            sb.append("\r\n");
-            // Count before the client can observe the upgrade, as for the rejects above: a test
-            // reads the counts as soon as its client has handled the response.
-            totalHandshakes.incrementAndGet();
-            out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
-            out.flush();
-
-            return true;
+            running.set(false);
+            socket.close();
+            return false;
         }
 
         private void writeStatusReject(int status, String reason) throws IOException {
@@ -1150,7 +1184,7 @@ public class TestWebSocketServer implements Closeable {
                     if (socket instanceof javax.net.ssl.SSLSocket) {
                         // finish the TLS handshake under a generous timeout before the short polling
                         // timeout below applies to every read
-                        socket.setSoTimeout(10_000);
+                        socket.setSoTimeout((int) DEFAULT_HANDSHAKE_TIMEOUT_MILLIS);
                         ((javax.net.ssl.SSLSocket) socket).startHandshake();
                     }
                     socket.setSoTimeout(100);
@@ -1159,7 +1193,7 @@ public class TestWebSocketServer implements Closeable {
                     out = socket.getOutputStream();
 
                     if (!performHandshake()) {
-                        if (running.get()) {
+                        if (TestWebSocketServer.this.running.get() && running.get()) {
                             LOG.error("Handshake failed");
                         }
                         return;

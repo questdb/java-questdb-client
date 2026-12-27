@@ -35,22 +35,20 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 /**
- * Pins how {@link TestWebSocketServer} treats a client that is slow to send its upgrade request.
- * <p>
- * Each connection's read thread polls its socket with a 100 ms {@code SO_TIMEOUT}. That timeout is the
- * read loop's tick, not a deadline for the client: a client whose request arrives later than one tick after
- * the TCP accept -- a cold JVM loading the upgrade path, a GC pause, a busy CI runner -- must still be
- * upgraded (or rejected with the configured HTTP status). A client that never completes its request must
- * not pin the read thread forever: the server gives up after its handshake timeout and closes the socket.
+ * Pins how {@link TestWebSocketServer} handles slow, incomplete, or interrupted HTTP upgrade handshakes.
  */
 public class TestWebSocketServerHandshakeTest {
 
+    private static final TestWebSocketServer.WebSocketServerHandler NOOP_HANDLER =
+            new TestWebSocketServer.WebSocketServerHandler() {
+            };
     // Several of the server's 100 ms read ticks.
     private static final long SLOW_CLIENT_PAUSE_MILLIS = 500;
     private static final String UPGRADE_REQUEST = "GET /write/v4 HTTP/1.1\r\n"
@@ -61,11 +59,10 @@ public class TestWebSocketServerHandshakeTest {
             + "Sec-WebSocket-Version: 13\r\n"
             + "\r\n";
 
-    @Test
+    @Test(timeout = 30_000)
     public void testIncompleteUpgradeRequestTimesOutAndClosesConnection() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            try (TestWebSocketServer server = new TestWebSocketServer(new TestWebSocketServer.WebSocketServerHandler() {
-            })) {
+            try (TestWebSocketServer server = new TestWebSocketServer(NOOP_HANDLER)) {
                 server.setHandshakeTimeoutMillis(300);
                 server.start();
                 assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
@@ -80,6 +77,8 @@ public class TestWebSocketServerHandshakeTest {
                     long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
                     assertTrue("closed before the handshake timeout: " + elapsedMillis + "ms",
                             elapsedMillis >= 200);
+                    assertTrue("closed too late past the 300ms handshake timeout: " + elapsedMillis + "ms",
+                            elapsedMillis < 3_000);
                     assertEquals(0, server.upgradeRequestCount());
                     assertEquals(0, server.handshakeCount());
                 }
@@ -87,32 +86,88 @@ public class TestWebSocketServerHandshakeTest {
         });
     }
 
-    @Test
+    @Test(timeout = 30_000)
     public void testServerCloseInterruptsPendingHandshake() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            try (TestWebSocketServer server = new TestWebSocketServer(new TestWebSocketServer.WebSocketServerHandler() {
-            })) {
+            try (TestWebSocketServer server = new TestWebSocketServer(NOOP_HANDLER)) {
                 server.start();
                 assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
                 try (Socket socket = connect(server)) {
-                    // Keep the connection open with no bytes sent so the server thread sits in performHandshake().
+                    // Wait until the server thread is confirmed inside performHandshake().
+                    await(() -> server.pendingHandshakeCount() == 1,
+                            "server thread did not enter performHandshake()");
+                    // Ride past one 100 ms SO_TIMEOUT tick so we confirm the server stays in
+                    // performHandshake() rather than aborting before server.close().
                     Thread.sleep(200);
+                    assertEquals("server exited performHandshake() before server.close()",
+                            1, server.pendingHandshakeCount());
+
                     long closeStartNanos = System.nanoTime();
                     server.close();
                     long closeElapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closeStartNanos);
                     assertTrue("server.close() waited on the handshake timeout: " + closeElapsedMillis + "ms",
                             closeElapsedMillis < 4_000);
+                    assertEquals(0, server.pendingHandshakeCount());
                     assertEquals(-1, socket.getInputStream().read());
                 }
             }
         });
     }
 
-    @Test
+    @Test(timeout = 30_000)
+    public void testSlowDripUpgradeRequestTimesOutAndClosesConnection() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestWebSocketServer server = new TestWebSocketServer(NOOP_HANDLER)) {
+                server.setHandshakeTimeoutMillis(300);
+                server.start();
+                assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
+                long startNanos = System.nanoTime();
+                try (Socket socket = connect(server)) {
+                    socket.setTcpNoDelay(true);
+                    OutputStream out = socket.getOutputStream();
+                    byte[] fullRequest = UPGRADE_REQUEST.getBytes(StandardCharsets.US_ASCII);
+                    int dripBytes = 20;
+                    boolean peerClosed = false;
+                    // Drip 20 bytes at 1 byte every 40 ms (~800 ms, always < 100 ms SO_TIMEOUT so
+                    // SocketTimeoutException never fires), then send the remainder of the valid
+                    // request. Without a per-iteration deadline check, the server would accept the
+                    // full request with 101 at ~800 ms instead of closing at the 300 ms deadline.
+                    for (int i = 0; i < dripBytes; i++) {
+                        try {
+                            out.write(fullRequest[i]);
+                            out.flush();
+                        } catch (IOException closed) {
+                            peerClosed = true;
+                            break;
+                        }
+                        Thread.sleep(40);
+                    }
+                    if (!peerClosed) {
+                        try {
+                            out.write(fullRequest, dripBytes, fullRequest.length - dripBytes);
+                            out.flush();
+                            assertEquals("slow-drip handshake must be closed on deadline, not upgraded",
+                                    -1, socket.getInputStream().read());
+                        } catch (IOException resetAfterClose) {
+                            // Writing bytes after the server closed the socket can elicit TCP RST.
+                        }
+                    }
+                    long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                    assertTrue("slow-drip closed before handshake timeout: " + elapsedMillis + "ms",
+                            elapsedMillis >= 200);
+                    assertTrue("slow-drip bypassed 300ms handshake timeout: " + elapsedMillis + "ms",
+                            elapsedMillis < 3_000);
+                    assertEquals(0, server.upgradeRequestCount());
+                    assertEquals(0, server.handshakeCount());
+                }
+            }
+        });
+    }
+
+    @Test(timeout = 30_000)
     public void testSlowUpgradeRequestStillReceivesConfiguredRoleReject() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            try (TestWebSocketServer server = new TestWebSocketServer(new TestWebSocketServer.WebSocketServerHandler() {
-            })) {
+            try (TestWebSocketServer server = new TestWebSocketServer(NOOP_HANDLER)) {
                 server.setRejectWithRole("REPLICA");
                 server.start();
                 assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
@@ -134,11 +189,10 @@ public class TestWebSocketServerHandshakeTest {
         });
     }
 
-    @Test
+    @Test(timeout = 30_000)
     public void testUpgradeRequestArrivingAfterReadTicksIsAccepted() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            try (TestWebSocketServer server = new TestWebSocketServer(new TestWebSocketServer.WebSocketServerHandler() {
-            })) {
+            try (TestWebSocketServer server = new TestWebSocketServer(NOOP_HANDLER)) {
                 server.start();
                 assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
                 try (Socket socket = connect(server)) {
@@ -167,11 +221,30 @@ public class TestWebSocketServerHandshakeTest {
         });
     }
 
+    private static void await(BooleanSupplier condition, String failureMessage) throws InterruptedException {
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() - deadlineNanos >= 0) {
+                fail(failureMessage);
+            }
+            Thread.sleep(5);
+        }
+    }
+
     private static Socket connect(TestWebSocketServer server) throws IOException {
         Socket socket = new Socket();
-        socket.setSoTimeout(10_000);
-        socket.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), server.getPort()), 5_000);
-        return socket;
+        try {
+            socket.setSoTimeout(10_000);
+            socket.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), server.getPort()), 5_000);
+            return socket;
+        } catch (IOException e) {
+            try {
+                socket.close();
+            } catch (IOException suppressed) {
+                e.addSuppressed(suppressed);
+            }
+            throw e;
+        }
     }
 
     private static String readResponseHead(InputStream in) throws IOException {
@@ -182,6 +255,9 @@ public class TestWebSocketServerHandshakeTest {
                 fail("server closed the connection during the upgrade [response=" + response + ']');
             }
             response.append((char) b);
+            if (response.length() > 8192) {
+                fail("upgrade response exceeded 8192 bytes");
+            }
         }
         return response.toString();
     }
