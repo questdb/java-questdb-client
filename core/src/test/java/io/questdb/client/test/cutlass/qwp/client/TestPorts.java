@@ -32,15 +32,17 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketAddress;
 import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.util.concurrent.TimeUnit;
 
 public final class TestPorts {
+    private static final InetAddress IPV4_LOOPBACK = createIpv4Loopback();
 
     private TestPorts() {
     }
 
     public static int findUnusedPort() {
-        try (ServerSocket s = new ServerSocket(0, 50, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}))) {
+        try (ServerSocket s = openEphemeralLoopbackServerSocket()) {
             return s.getLocalPort();
         } catch (IOException e) {
             throw new RuntimeException("failed to allocate an ephemeral port", e);
@@ -67,9 +69,8 @@ public final class TestPorts {
         ServerSocket[] sockets = new ServerSocket[n];
         int[] ports = new int[n];
         try {
-            InetAddress ipv4Loopback = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
             for (int i = 0; i < n; i++) {
-                sockets[i] = new ServerSocket(0, 50, ipv4Loopback);
+                sockets[i] = openEphemeralLoopbackServerSocket();
                 ports[i] = sockets[i].getLocalPort();
             }
             return ports;
@@ -85,6 +86,31 @@ public final class TestPorts {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * Returns the explicit IPv4 loopback address ({@code 127.0.0.1}), independent of
+     * {@code -Djava.net.preferIPv6Addresses}.
+     */
+    public static InetAddress ipv4Loopback() {
+        return IPV4_LOOPBACK;
+    }
+
+    /**
+     * Opens an ephemeral {@link ServerSocket} bound explicitly to IPv4 loopback ({@code 127.0.0.1}).
+     * Shared by {@link #findUnusedPort()} and {@link #findUnusedPorts(int)} so ephemeral port probes
+     * always inspect the IPv4 loopback namespace that the native {@code Net} layer dials.
+     */
+    public static ServerSocket openEphemeralLoopbackServerSocket() throws IOException {
+        return new ServerSocket(0, 50, IPV4_LOOPBACK);
+    }
+
+    private static InetAddress createIpv4Loopback() {
+        try {
+            return InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
+        } catch (UnknownHostException e) {
+            throw new AssertionError("invalid IPv4 loopback literal", e);
         }
     }
 

@@ -251,6 +251,7 @@ public class TestWebSocketServerHandshakeTest {
             final CountDownLatch openEntered = new CountDownLatch(1);
             final CountDownLatch releaseOpen = new CountDownLatch(1);
             final CountDownLatch dropStarting = new CountDownLatch(1);
+            final AtomicBoolean stopCoordinator = new AtomicBoolean(false);
             final AtomicBoolean openCompleted = new AtomicBoolean(false);
             final AtomicReference<Thread> clientThread = new AtomicReference<Thread>();
             TestWebSocketServer.WebSocketServerHandler latchedOpenHandler = new TestWebSocketServer.WebSocketServerHandler() {
@@ -275,8 +276,8 @@ public class TestWebSocketServerHandshakeTest {
 
                     final Thread callerThread = Thread.currentThread();
                     Thread coordinator = new Thread(() -> {
-                        if (awaitLatchUninterruptibly(dropStarting, 5_000)) {
-                            awaitThreadTimedWaiting(callerThread, 5_000);
+                        if (awaitLatchUninterruptibly(dropStarting, 5_000)
+                                && awaitThreadTimedWaitingUninterrupted(callerThread, stopCoordinator, 5_000)) {
                             releaseOpen.countDown();
                         }
                     }, "drop-coordinator");
@@ -284,22 +285,30 @@ public class TestWebSocketServerHandshakeTest {
 
                     Thread.currentThread().interrupt();
                     boolean wasInterrupted;
+                    boolean completedAtReturn;
+                    boolean clientAliveAtReturn;
+                    boolean acceptAliveAtReturn;
                     try {
                         dropStarting.countDown();
                         server.dropAllConnections();
+                        // Snapshot all post-conditions immediately upon return, BEFORE finally releases latches.
                         wasInterrupted = Thread.currentThread().isInterrupted();
+                        completedAtReturn = openCompleted.get();
+                        clientAliveAtReturn = clientThread.get() != null && clientThread.get().isAlive();
+                        acceptAliveAtReturn = server.isAcceptThreadAlive();
                     } finally {
+                        stopCoordinator.set(true);
                         releaseOpen.countDown();
                         TestWebSocketServer.joinUninterruptibly(coordinator, 5_000);
                         Thread.interrupted();
                     }
                     assertTrue("caller interrupt flag must be preserved", wasInterrupted);
-                    assertTrue("dropAllConnections() returned before onOpen completed", openCompleted.get());
+                    assertTrue("dropAllConnections() returned before onOpen completed", completedAtReturn);
                     assertNotNull(clientThread.get());
                     assertFalse("dropAllConnections() returned while client readThread was still alive",
-                            clientThread.get().isAlive());
+                            clientAliveAtReturn);
                     assertTrue("server acceptThread should remain alive after dropAllConnections()",
-                            server.isAcceptThreadAlive());
+                            acceptAliveAtReturn);
                 }
             }
         });
@@ -461,8 +470,9 @@ public class TestWebSocketServerHandshakeTest {
     public void testServerCloseInterruptedMidJoinStillJoinsThreadsAndPreservesInterrupt() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final CountDownLatch openEntered = new CountDownLatch(1);
+            final CountDownLatch acceptExited = new CountDownLatch(1);
             final CountDownLatch releaseOpen = new CountDownLatch(1);
-            final CountDownLatch closeStarting = new CountDownLatch(1);
+            final AtomicBoolean stopInterrupter = new AtomicBoolean(false);
             final AtomicBoolean openCompleted = new AtomicBoolean(false);
             final AtomicReference<Thread> clientThread = new AtomicReference<Thread>();
             TestWebSocketServer.WebSocketServerHandler latchedOpenHandler = new TestWebSocketServer.WebSocketServerHandler() {
@@ -475,6 +485,7 @@ public class TestWebSocketServerHandshakeTest {
                 }
             };
             try (TestWebSocketServer server = new TestWebSocketServer(latchedOpenHandler)) {
+                server.setAcceptLoopExitHook(acceptExited::countDown);
                 server.start();
                 assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
                 try (Socket socket = connect(server)) {
@@ -487,25 +498,36 @@ public class TestWebSocketServerHandshakeTest {
 
                     final Thread closingThread = Thread.currentThread();
                     Thread interrupter = new Thread(() -> {
-                        if (awaitLatchUninterruptibly(closeStarting, 5_000)) {
-                            // Wait until closingThread is actively blocked inside joinUninterruptibly,
-                            // deliver two mid-join interrupts, and only then release onOpen so interrupter
-                            // finishes before server.close() can return.
-                            awaitThreadTimedWaiting(closingThread, 5_000);
+                        // Wait until acceptThread has exited and closingThread is actively blocked inside
+                        // ClientHandler.close()'s joinUninterruptibly (TIMED_WAITING with cleared flag),
+                        // deliver two distinct mid-join interrupts (waiting for closingThread to catch each
+                        // InterruptedException and re-enter TIMED_WAITING), and only then release onOpen.
+                        if (awaitLatchUninterruptibly(acceptExited, 5_000)
+                                && awaitThreadTimedWaitingUninterrupted(closingThread, stopInterrupter, 5_000)) {
                             closingThread.interrupt();
-                            awaitThreadTimedWaiting(closingThread, 5_000);
-                            closingThread.interrupt();
-                            releaseOpen.countDown();
+                            if (awaitThreadTimedWaitingUninterrupted(closingThread, stopInterrupter, 5_000)) {
+                                closingThread.interrupt();
+                                if (awaitThreadTimedWaitingUninterrupted(closingThread, stopInterrupter, 5_000)) {
+                                    releaseOpen.countDown();
+                                }
+                            }
                         }
                     }, "close-interrupter");
                     interrupter.start();
 
                     boolean wasInterrupted;
+                    boolean completedAtReturn;
+                    boolean acceptAliveAtReturn;
+                    boolean clientAliveAtReturn;
                     try {
-                        closeStarting.countDown();
                         server.close();
+                        // Snapshot all post-conditions immediately upon return, BEFORE finally releases latches.
                         wasInterrupted = Thread.currentThread().isInterrupted();
+                        completedAtReturn = openCompleted.get();
+                        acceptAliveAtReturn = server.isAcceptThreadAlive();
+                        clientAliveAtReturn = clientThread.get() != null && clientThread.get().isAlive();
                     } finally {
+                        stopInterrupter.set(true);
                         releaseOpen.countDown();
                         // Join interrupter uninterruptibly BEFORE clearing the interrupt flag so no late
                         // interrupt can fail join() or leak past finally.
@@ -514,12 +536,12 @@ public class TestWebSocketServerHandshakeTest {
                     }
                     assertTrue("interrupt delivered during close() must be preserved", wasInterrupted);
                     assertFalse("interrupt flag must be cleared before test exit", Thread.currentThread().isInterrupted());
-                    assertTrue("server.close() returned before onOpen completed", openCompleted.get());
+                    assertTrue("server.close() returned before onOpen completed", completedAtReturn);
                     assertFalse("acceptThread must have terminated before server.close() returned",
-                            server.isAcceptThreadAlive());
+                            acceptAliveAtReturn);
                     assertNotNull(clientThread.get());
                     assertFalse("client readThread must have terminated despite mid-join interrupts",
-                            clientThread.get().isAlive());
+                            clientAliveAtReturn);
                 }
             }
         });
@@ -530,9 +552,10 @@ public class TestWebSocketServerHandshakeTest {
         TestUtils.assertMemoryLeak(() -> {
             final CountDownLatch firstOpened = new CountDownLatch(1);
             final CountDownLatch secondOpened = new CountDownLatch(1);
+            final CountDownLatch acceptExited = new CountDownLatch(1);
             final CountDownLatch releaseFirst = new CountDownLatch(1);
             final CountDownLatch releaseSecond = new CountDownLatch(1);
-            final CountDownLatch closeStarting = new CountDownLatch(1);
+            final AtomicBoolean stopCoordinator = new AtomicBoolean(false);
             final AtomicInteger openIndex = new AtomicInteger(0);
             final AtomicInteger completedHandlers = new AtomicInteger(0);
             final AtomicReference<Thread> firstClientThread = new AtomicReference<Thread>();
@@ -554,6 +577,7 @@ public class TestWebSocketServerHandshakeTest {
                 }
             };
             try (TestWebSocketServer server = new TestWebSocketServer(latchedOpenHandler)) {
+                server.setAcceptLoopExitHook(acceptExited::countDown);
                 server.start();
                 assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
                 try (Socket s1 = connect(server)) {
@@ -571,29 +595,40 @@ public class TestWebSocketServerHandshakeTest {
 
                         final Thread closingThread = Thread.currentThread();
                         Thread coordinator = new Thread(() -> {
-                            if (awaitLatchUninterruptibly(closeStarting, 5_000)) {
-                                // Release client 1 once close() is joining it, then wait until client 1 exits
-                                // and close() is actively joining client 2 (after restoring interrupt status)
-                                // before releasing client 2.
-                                awaitThreadTimedWaiting(closingThread, 5_000);
+                            // Wait for acceptThread to exit and closingThread to enter client 1's join,
+                            // release client 1, wait for client 1 to terminate and closingThread to enter
+                            // client 2's join (after restoring interrupt status), then release client 2.
+                            if (awaitLatchUninterruptibly(acceptExited, 5_000)
+                                    && awaitThreadTimedWaitingUninterrupted(closingThread, stopCoordinator, 5_000)) {
                                 releaseFirst.countDown();
                                 Thread t1 = firstClientThread.get();
                                 if (t1 != null) {
                                     TestWebSocketServer.joinUninterruptibly(t1, 5_000);
                                 }
-                                awaitThreadTimedWaiting(closingThread, 5_000);
-                                releaseSecond.countDown();
+                                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+                                if (awaitThreadTimedWaitingUninterrupted(closingThread, stopCoordinator, 5_000)) {
+                                    releaseSecond.countDown();
+                                }
                             }
                         }, "multi-client-close-coordinator");
                         coordinator.start();
 
                         Thread.currentThread().interrupt();
                         boolean wasInterrupted;
+                        int completedAtReturn;
+                        boolean acceptAliveAtReturn;
+                        boolean firstAliveAtReturn;
+                        boolean secondAliveAtReturn;
                         try {
-                            closeStarting.countDown();
                             server.close();
+                            // Snapshot all post-conditions immediately upon return, BEFORE finally releases latches.
                             wasInterrupted = Thread.currentThread().isInterrupted();
+                            completedAtReturn = completedHandlers.get();
+                            acceptAliveAtReturn = server.isAcceptThreadAlive();
+                            firstAliveAtReturn = firstClientThread.get() != null && firstClientThread.get().isAlive();
+                            secondAliveAtReturn = secondClientThread.get() != null && secondClientThread.get().isAlive();
                         } finally {
+                            stopCoordinator.set(true);
                             releaseFirst.countDown();
                             releaseSecond.countDown();
                             TestWebSocketServer.joinUninterruptibly(coordinator, 5_000);
@@ -601,15 +636,15 @@ public class TestWebSocketServerHandshakeTest {
                         }
                         assertTrue("caller interrupt flag must be preserved", wasInterrupted);
                         assertEquals("server.close() returned before both client handlers completed",
-                                2, completedHandlers.get());
+                                2, completedAtReturn);
                         assertFalse("acceptThread must have terminated before server.close() returned",
-                                server.isAcceptThreadAlive());
+                                acceptAliveAtReturn);
                         assertNotNull(firstClientThread.get());
                         assertNotNull(secondClientThread.get());
                         assertFalse("first client readThread must have terminated before server.close() returned",
-                                firstClientThread.get().isAlive());
+                                firstAliveAtReturn);
                         assertFalse("second client readThread must have terminated before server.close() returned",
-                                secondClientThread.get().isAlive());
+                                secondAliveAtReturn);
                     }
                 }
             }
@@ -621,6 +656,7 @@ public class TestWebSocketServerHandshakeTest {
         TestUtils.assertMemoryLeak(() -> {
             final CountDownLatch acceptExitEntered = new CountDownLatch(1);
             final CountDownLatch releaseAcceptExit = new CountDownLatch(1);
+            final AtomicBoolean stopCoordinator = new AtomicBoolean(false);
             final AtomicBoolean acceptExitCompleted = new AtomicBoolean(false);
             try (TestWebSocketServer server = new TestWebSocketServer(NOOP_HANDLER)) {
                 server.setAcceptLoopExitHook(() -> {
@@ -633,31 +669,39 @@ public class TestWebSocketServerHandshakeTest {
 
                 final Thread closingThread = Thread.currentThread();
                 Thread coordinator = new Thread(() -> {
-                    if (awaitLatchUninterruptibly(acceptExitEntered, 5_000)) {
-                        // Wait until server.close() is actively joining acceptThread, deliver a mid-join
-                        // interrupt, and only then allow acceptThread to exit.
-                        awaitThreadTimedWaiting(closingThread, 5_000);
+                    if (awaitLatchUninterruptibly(acceptExitEntered, 5_000)
+                            && awaitThreadTimedWaitingUninterrupted(closingThread, stopCoordinator, 5_000)) {
+                        // Deliver a mid-join interrupt while server.close() is actively joining acceptThread,
+                        // wait for joinUninterruptibly to catch InterruptedException and re-enter join(),
+                        // then release acceptThread to exit.
                         closingThread.interrupt();
-                        awaitThreadTimedWaiting(closingThread, 5_000);
-                        releaseAcceptExit.countDown();
+                        if (awaitThreadTimedWaitingUninterrupted(closingThread, stopCoordinator, 5_000)) {
+                            releaseAcceptExit.countDown();
+                        }
                     }
                 }, "accept-join-coordinator");
                 coordinator.start();
 
                 Thread.currentThread().interrupt();
                 boolean wasInterrupted;
+                boolean acceptCompletedAtReturn;
+                boolean acceptAliveAtReturn;
                 try {
                     server.close();
+                    // Snapshot all post-conditions immediately upon return, BEFORE finally releases latches.
                     wasInterrupted = Thread.currentThread().isInterrupted();
+                    acceptCompletedAtReturn = acceptExitCompleted.get();
+                    acceptAliveAtReturn = server.isAcceptThreadAlive();
                 } finally {
+                    stopCoordinator.set(true);
                     releaseAcceptExit.countDown();
                     TestWebSocketServer.joinUninterruptibly(coordinator, 5_000);
                     Thread.interrupted();
                 }
                 assertTrue("caller interrupt flag must be preserved", wasInterrupted);
-                assertTrue("server.close() returned before acceptThread finished exiting", acceptExitCompleted.get());
+                assertTrue("server.close() returned before acceptThread finished exiting", acceptCompletedAtReturn);
                 assertFalse("acceptThread must have terminated before server.close() returned",
-                        server.isAcceptThreadAlive());
+                        acceptAliveAtReturn);
             }
         });
     }
@@ -774,14 +818,18 @@ public class TestWebSocketServerHandshakeTest {
         }
     }
 
-    private static void awaitThreadTimedWaiting(Thread target, long timeoutMillis) {
+    private static boolean awaitThreadTimedWaitingUninterrupted(Thread target, AtomicBoolean stop, long timeoutMillis) {
         long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
-        while (target.getState() != Thread.State.TIMED_WAITING) {
+        while (!stop.get()) {
+            if (target.getState() == Thread.State.TIMED_WAITING && !target.isInterrupted()) {
+                return true;
+            }
             if (deadlineNanos - System.nanoTime() <= 0L) {
-                return;
+                return false;
             }
             LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
         }
+        return false;
     }
 
     private static String buildChildClasspath() {
@@ -855,12 +903,14 @@ public class TestWebSocketServerHandshakeTest {
             }
         }
 
-        // Verify TestPorts allocates bindable IPv4 loopback ports in this JVM too.
+        // Verify TestPorts binds IPv4 loopback explicitly (even under -Djava.net.preferIPv6Addresses=true).
+        assertEquals("TestPorts.ipv4Loopback() must return 127.0.0.1", ipv4Loopback, TestPorts.ipv4Loopback());
+        try (ServerSocket s = TestPorts.openEphemeralLoopbackServerSocket()) {
+            assertEquals("TestPorts ephemeral probe socket must bind IPv4 loopback 127.0.0.1",
+                    ipv4Loopback, s.getInetAddress());
+        }
         int port = TestPorts.findUnusedPort();
         assertTrue("findUnusedPort returned invalid port: " + port, port > 0 && port <= 65_535);
-        try (ServerSocket s = new ServerSocket(port, 1, ipv4Loopback)) {
-            assertEquals(ipv4Loopback, s.getInetAddress());
-        }
         int[] ports = TestPorts.findUnusedPorts(2);
         assertEquals(2, ports.length);
         assertTrue("findUnusedPorts must return distinct ports", ports[0] != ports[1]);

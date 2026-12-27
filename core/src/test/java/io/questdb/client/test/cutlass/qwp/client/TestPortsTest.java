@@ -70,13 +70,17 @@ public class TestPortsTest {
     }
 
     @Test
-    public void testFindUnusedPortReturnsBindableIpv4LoopbackPort() throws Exception {
+    public void testFindUnusedPortAndEphemeralSocketBindIpv4Loopback() throws Exception {
+        InetAddress ipv4Loopback = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
+        Assert.assertEquals(ipv4Loopback, TestPorts.ipv4Loopback());
+        try (ServerSocket s = TestPorts.openEphemeralLoopbackServerSocket()) {
+            Assert.assertEquals(ipv4Loopback, s.getInetAddress());
+            int boundPort = s.getLocalPort();
+            Assert.assertTrue("bound port must be in [1, 65535], got " + boundPort,
+                    boundPort > 0 && boundPort <= 65_535);
+        }
         int port = TestPorts.findUnusedPort();
         Assert.assertTrue("port must be in [1, 65535], got " + port, port > 0 && port <= 65_535);
-        try (ServerSocket s = new ServerSocket(port, 1, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}))) {
-            Assert.assertEquals(port, s.getLocalPort());
-            Assert.assertEquals(InetAddress.getByAddress(new byte[]{127, 0, 0, 1}), s.getInetAddress());
-        }
     }
 
     @Test
