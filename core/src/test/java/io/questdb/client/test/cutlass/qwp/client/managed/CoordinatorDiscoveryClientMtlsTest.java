@@ -89,14 +89,10 @@ import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.NoRouteToHostException;
-import java.net.Proxy;
-import java.net.ProxySelector;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.net.SocketAddress;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -911,23 +907,35 @@ public class CoordinatorDiscoveryClientMtlsTest {
     public void testClosedWhileDialingConnectsNowhere() throws Exception {
         final QwpManagedDiscoveryUnavailableException.Reason failed = QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED;
         final AtomicInteger connections = new AtomicInteger();
-        final AtomicReference<DialScript> onDial = new AtomicReference<>();
+        final AtomicInteger dialAttempts = new AtomicInteger();
+        final AtomicReference<Runnable> onDial = new AtomicReference<>();
         try (MockDiscoveryServer server = new MockDiscoveryServer(serverMtlsContext, true, null) {
             @Override
             protected void beforeHandshake(SSLSocket sock) {
                 connections.incrementAndGet();
             }
-        }; ScriptedDial ignored = new ScriptedDial(server.port(), () -> onDial.get().run())) {
-            CoordinatorDiscoveryClient closing = new CoordinatorDiscoveryClient(configOf(server.address()));
-            onDial.set(closing::close);
-            assertUnavailable(closing.lookupFresh(60_000L), failed, "client_closed",
-                    "managed discovery unavailable (client_closed)" + NO_FALLBACK);
+        }) {
+            CoordinatorDiscoveryClient.SocketConnector scriptedDial = (socket, endpoint, timeoutMs) -> {
+                Assert.assertEquals(server.port(), endpoint.getPort());
+                dialAttempts.incrementAndGet();
+                onDial.get().run();
+                socket.connect(endpoint, timeoutMs);
+            };
+            try (CoordinatorDiscoveryClient closing = new CoordinatorDiscoveryClient(
+                    configOf(server.address()), System::nanoTime, InetAddress::getAllByName, scriptedDial)) {
+                onDial.set(closing::close);
+                assertUnavailable(closing.lookupFresh(60_000L), failed, "client_closed",
+                        "managed discovery unavailable (client_closed)" + NO_FALLBACK);
+                Assert.assertEquals(1, dialAttempts.get());
+            }
 
-            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(server.address()))) {
+            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                    configOf(server.address()), System::nanoTime, InetAddress::getAllByName, scriptedDial)) {
                 onDial.set(() -> client.abortInFlightLookup(Thread.currentThread()));
                 assertUnavailable(client.lookupFresh(60_000L), failed, "authority_unavailable",
                         FAILED + "coordinator " + server.address() + " could not be reached: <jdk>" + NO_FALLBACK,
                         "ConnectFailedException <- SocketException");
+                Assert.assertEquals(2, dialAttempts.get());
 
                 CountDownLatch dialing = new CountDownLatch(1);
                 onDial.set(() -> {
@@ -936,8 +944,12 @@ public class CoordinatorDiscoveryClientMtlsTest {
                     awaitQuietly(new CountDownLatch(1));
                 });
                 ManagedDiscoveryClient.WatchHandle watch = client.watch(null, new RecordingWatchListener());
-                Assert.assertTrue(dialing.await(10, TimeUnit.SECONDS));
-                watch.close();
+                try {
+                    Assert.assertTrue(dialing.await(10, TimeUnit.SECONDS));
+                } finally {
+                    watch.close();
+                }
+                Assert.assertEquals(3, dialAttempts.get());
                 Assert.assertEquals(0, connections.get());
 
                 // An interrupt does not end the dial, but the lookup.
@@ -945,6 +957,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 try {
                     assertUnavailable(client.lookupFresh(60_000L), failed, "request_cancelled",
                             "managed discovery unavailable (request_cancelled)" + NO_FALLBACK);
+                    Assert.assertEquals(4, dialAttempts.get());
                 } finally {
                     Assert.assertTrue(Thread.interrupted());
                 }
@@ -1455,12 +1468,21 @@ public class CoordinatorDiscoveryClientMtlsTest {
             boolean isConnectError = (Boolean) row[0];
             SSLContext context = isConnectError ? clientMtlsContext : new ScriptedSslContext(
                     (tcp, host, port, autoClose) -> new FailingSslSocket(tcp, (IOException) row[1]));
-            try (ListeningPort coordinator = new ListeningPort();
-                 ScriptedDial ignored = isConnectError ? new ScriptedDial(coordinator.port(), () -> {
-                     throw (IOException) row[1];
-                 }) : null) {
-                assertLookupFails(configOf(context, coordinator.address()), failed, (String) row[2],
+            try (ListeningPort coordinator = new ListeningPort()) {
+                final AtomicInteger dialAttempts = new AtomicInteger();
+                CoordinatorDiscoveryClient.SocketConnector connector = isConnectError
+                        ? (socket, endpoint, timeoutMs) -> {
+                    Assert.assertEquals(coordinator.port(), endpoint.getPort());
+                    dialAttempts.incrementAndGet();
+                    throw (IOException) row[1];
+                }
+                        : Socket::connect;
+                assertLookupFails(configOf(context, coordinator.address()), System::nanoTime, connector,
+                        failed, (String) row[2],
                         FAILED + "coordinator " + coordinator.address() + row[3] + NO_FALLBACK, (String) row[4]);
+                if (isConnectError) {
+                    Assert.assertEquals(1, dialAttempts.get());
+                }
             }
         }
 
@@ -2197,11 +2219,22 @@ public class CoordinatorDiscoveryClientMtlsTest {
                 }
             };
         });
+        final AtomicBoolean slowFirstConnect = new AtomicBoolean();
+        final AtomicInteger slowFirstDialHits = new AtomicInteger();
         try (ListeningPort broken = new ListeningPort();
              ScriptedCoordinator busy1 = new ScriptedCoordinator(serverMtlsContext, httpStatus(429));
              ScriptedCoordinator busy2 = new ScriptedCoordinator(serverMtlsContext, httpStatus(429));
              CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
-                     configOf(context, busy1.address(), broken.address(), busy2.address()), clock)) {
+                     configOf(context, busy1.address(), broken.address(), busy2.address()),
+                     clock,
+                     InetAddress::getAllByName,
+                     (socket, endpoint, timeoutMs) -> {
+                         if (slowFirstConnect.get() && endpoint.getPort() == busy1.port()) {
+                             slowFirstDialHits.incrementAndGet();
+                             clock.advance(6, TimeUnit.SECONDS);
+                         }
+                         socket.connect(endpoint, timeoutMs);
+                     })) {
             // Every coordinator fails for good.
             Assert.assertTrue(client.lookupFresh(60_000L).isUnavailable());
             Assert.assertEquals(Arrays.asList(20_000, 30_000, 60_000), timeouts);
@@ -2218,9 +2251,9 @@ public class CoordinatorDiscoveryClientMtlsTest {
             // A slow TCP connect uses up the share of the first one, because the kernel accepts it for a coordinator that
             // hangs. All fail for good again.
             timeouts.clear();
-            try (ScriptedDial ignored = new ScriptedDial(busy1.port(), () -> clock.advance(6, TimeUnit.SECONDS))) {
-                Assert.assertTrue(client.lookupFresh(60_000L).isUnavailable());
-            }
+            slowFirstConnect.set(true);
+            Assert.assertTrue(client.lookupFresh(60_000L).isUnavailable());
+            Assert.assertEquals(1, slowFirstDialHits.get());
             Assert.assertEquals(Arrays.asList(14_000, 27_000, 54_000), timeouts);
         }
     }
@@ -2242,15 +2275,27 @@ public class CoordinatorDiscoveryClientMtlsTest {
         }
 
         // The first coordinator uses all of it.
-        try (ScriptedDial ignored = new ScriptedDial(1, () -> {
-            clock.advance(1, TimeUnit.HOURS);
-            throw new ConnectException("Connection refused");
-        }); CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
-                configOf("127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3"), clock)) {
+        final List<InetSocketAddress> dialed = new ArrayList<>();
+        try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                configOf("127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3"),
+                clock,
+                InetAddress::getAllByName,
+                (socket, endpoint, timeoutMs) -> {
+                    dialed.add(endpoint);
+                    if (endpoint.getPort() == 1) {
+                        clock.advance(1, TimeUnit.HOURS);
+                        throw new ConnectException("Connection refused");
+                    }
+                    throw new AssertionError("unexpected dial to " + endpoint);
+                })) {
             assertUnavailable(client.lookupFresh(60_000L), failed, "authority_unavailable",
                     FAILED + "coordinator 127.0.0.1:1 could not be reached: Connection refused; coordinator 127.0.0.1:2" + notTried
                             + "; coordinator 127.0.0.1:3" + notTried + NO_FALLBACK,
                     "ConnectFailedException <- ConnectException");
+            Assert.assertEquals(
+                    Collections.singletonList(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 1)),
+                    dialed
+            );
         }
 
         // A follower replies in time, the second coordinator uses up the rest.
@@ -5006,7 +5051,20 @@ public class CoordinatorDiscoveryClientMtlsTest {
             String expectedMessage,
             String... errors
     ) {
-        try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(config, clock)) {
+        return assertLookupFails(config, clock, Socket::connect, reason, code, expectedMessage, errors);
+    }
+
+    private static QwpManagedDiscoveryUnavailableException assertLookupFails(
+            CoordinatorDiscoveryConfig config,
+            LongSupplier clock,
+            CoordinatorDiscoveryClient.SocketConnector socketConnector,
+            QwpManagedDiscoveryUnavailableException.Reason reason,
+            String code,
+            String expectedMessage,
+            String... errors
+    ) {
+        try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                config, clock, InetAddress::getAllByName, socketConnector)) {
             return assertUnavailable(client.lookupFresh(60_000L), reason, code, expectedMessage, errors);
         }
     }
@@ -5679,10 +5737,6 @@ public class CoordinatorDiscoveryClientMtlsTest {
         }
     }
 
-    private interface DialScript {
-        void run() throws IOException;
-    }
-
     /**
      * Throws the given error from {@link #startHandshake()}.
      */
@@ -6191,51 +6245,6 @@ public class CoordinatorDiscoveryClientMtlsTest {
             } else {
                 super.writeRawUpgradeResponse(out, accept);
             }
-        }
-    }
-
-    /**
-     * Runs {@code script} on the thread that connects a socket to {@code port}, before the connect, which then throws
-     * what the script throws. Every socket first asks the default proxy selector for a proxy.
-     */
-    private static final class ScriptedDial extends ProxySelector implements Closeable {
-        private final int port;
-        private final ProxySelector previous = ProxySelector.getDefault();
-        private final DialScript script;
-
-        private ScriptedDial(int port, DialScript script) {
-            this.port = port;
-            this.script = script;
-            ProxySelector.setDefault(this);
-        }
-
-        @Override
-        public void close() {
-            ProxySelector.setDefault(previous);
-        }
-
-        @Override
-        public void connectFailed(URI uri, SocketAddress address, IOException e) {
-        }
-
-        @Override
-        public List<Proxy> select(URI uri) {
-            if (uri.getPort() == port) {
-                try {
-                    script.run();
-                } catch (IOException e) {
-                    throw ScriptedDial.<RuntimeException>unchecked(e);
-                }
-            }
-            return Collections.singletonList(Proxy.NO_PROXY);
-        }
-
-        /**
-         * Lets {@link #select} throw what {@link Socket#connect} declares.
-         */
-        @SuppressWarnings("unchecked")
-        private static <E extends Throwable> E unchecked(IOException e) throws E {
-            throw (E) e;
         }
     }
 
