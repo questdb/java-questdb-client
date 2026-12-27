@@ -60,6 +60,65 @@ public class ManagedConnectFencerTest {
     private static final String NODE_R2 = "66666666-6666-4666-8666-666666666666";
 
     @Test
+    public void testDelayedLookupAttemptIsCancelledByLaterWithdrawal() {
+        ManagedBinding bindingA = bindingFor(NODE_A, 1L, 1L, "wss://qdb-a.internal:9000/write/v4");
+        ManagedBinding bindingB = bindingFor(NODE_B, 2L, 2L, "wss://qdb-b.internal:9000/write/v4");
+        DiscoverySnapshot[] withdrawals = {
+                snapshotNoActive("superseded"),
+                DiscoverySnapshot.bindingRefused("binding_unverified"),
+                snapshotActive(bindingB)
+        };
+        for (DiscoverySnapshot withdrawal : withdrawals) {
+            PrimaryProjection.Kind kind = withdrawal.primary().kind();
+            for (boolean isWatch : new boolean[]{false, true}) {
+                String label = kind + ", isWatch=" + isWatch;
+                ManagedConnectFencer fencer = new ManagedConnectFencer();
+                // The primary was withdrawn at 10 and published again at 11.
+                fencer.observeProjection(cursor(10L), snapshotNoActive("superseded"));
+                fencer.observeProjection(cursor(11L), snapshotActive(bindingA));
+                ManagedConnectFencer.ConnectAttempt first =
+                        fencer.beginConnect(lookupActive(bindingA, cursor(9L)));
+                ManagedConnectFencer.ConnectAttempt second =
+                        fencer.beginConnect(lookupActive(bindingA, cursor(8L)));
+                AtomicInteger firstCancels = new AtomicInteger();
+                AtomicInteger secondCancels = new AtomicInteger();
+                first.registerCancelCallback(firstCancels::incrementAndGet);
+                second.registerCancelCallback(secondCancels::incrementAndGet);
+
+                // Neither the past nor the same binding at a newer cursor cancels them.
+                Assert.assertFalse(label, fencer.observeProjection(cursor(10L), snapshotActive(bindingB)));
+                Assert.assertEquals(label, cursor(11L), fencer.highWaterCursor());
+                Assert.assertTrue(label, fencer.observeProjection(cursor(12L), snapshotActive(bindingA)));
+                Assert.assertFalse(label, first.isCancelled());
+                Assert.assertFalse(label, second.isCancelled());
+
+                if (isWatch) {
+                    Assert.assertTrue(label, fencer.observeProjection(cursor(13L), withdrawal));
+                } else if (kind == PrimaryProjection.Kind.ACTIVE) {
+                    Assert.assertFalse(label, fencer.beginConnect(
+                            ManagedDiscoveryClient.LookupResult.ok(withdrawal, cursor(13L))).isCancelled());
+                } else {
+                    try {
+                        fencer.beginConnect(ManagedDiscoveryClient.LookupResult.ok(withdrawal, cursor(13L)));
+                        Assert.fail(label);
+                    } catch (QwpManagedDiscoveryUnavailableException e) {
+                        QwpManagedDiscoveryUnavailableException.Reason expectedReason =
+                                kind == PrimaryProjection.Kind.BINDING_REFUSED
+                                        ? QwpManagedDiscoveryUnavailableException.Reason.REFUSED
+                                        : QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY;
+                        Assert.assertEquals(label, expectedReason, e.getReason());
+                    }
+                }
+                Assert.assertTrue(label, first.isCancelled());
+                Assert.assertTrue(label, second.isCancelled());
+                Assert.assertEquals(label, 1, firstCancels.get());
+                Assert.assertEquals(label, 1, secondCancels.get());
+                Assert.assertEquals(label, cursor(13L), fencer.highWaterCursor());
+            }
+        }
+    }
+
+    @Test
     public void testDelayedLookupDiscardedAndInFlightConnectCancelledOnWithdrawal() {
         ManagedConnectFencer fencer = new ManagedConnectFencer();
         ManagedBinding bindingA = bindingFor(NODE_A, 1L, 1L, "wss://qdb-a.internal:9000/write/v4");
@@ -107,6 +166,125 @@ public class ManagedConnectFencerTest {
         ManagedCursor c14 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 14L);
         Assert.assertTrue(fencer.observeProjection(c14, snapshotActive(bindingA)));
         Assert.assertTrue(attemptB.isCancelled());
+    }
+
+    @Test
+    public void testDelayedLookupOfTheActiveBindingIsAuthorized() {
+        ManagedBinding bindingA = bindingFor(NODE_A, 1L, 1L, "wss://qdb-a.internal:9000/write/v4");
+        DiscoveryServer replica1 = new DiscoveryServer(
+                NODE_R1, 1L, 1L, DiscoveryServerRole.REPLICA, "wss://qdb-r1.internal:9000", "qdb-r1.internal", "us-east-1a", true
+        );
+        DiscoverySnapshot activeWithReplica = new DiscoverySnapshot(
+                PrimaryProjection.active(bindingFor(NODE_A, 1L, 1L, "wss://qdb-a.internal:9000/write/v4")),
+                Arrays.asList(primaryServerFor(bindingA, "us-east-1a"), replica1)
+        );
+        Object[][] cases = {
+                // the newer observation, whether the older lookup of A is still current
+                {snapshotActive(bindingFor(NODE_A, 1L, 1L, "wss://qdb-a.internal:9000/write/v4")), true},
+                // Same active primary with a replica topology change in servers: primary binding is unchanged.
+                {activeWithReplica, true},
+                {snapshotActive(bindingFor(NODE_B, 2L, 2L, "wss://qdb-b.internal:9000/write/v4")), false},
+                // The same node and address after a takeover: a new grant.
+                {snapshotActive(bindingFor(NODE_A, 3L, 3L, "wss://qdb-a.internal:9000/write/v4")), false},
+                {snapshotNoActive("superseded"), false},
+                {DiscoverySnapshot.bindingRefused("binding_unverified"), false},
+        };
+        ManagedCursor newer = new ManagedCursor(AUTH_ID, DB_ID, 2L, 9L, 11L);
+        ManagedCursor[] olderCursors = {
+                new ManagedCursor(AUTH_ID, DB_ID, 2L, 9L, 10L),
+                new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 10L)
+        };
+        for (Object[] row : cases) {
+            DiscoverySnapshot snapshot = (DiscoverySnapshot) row[0];
+            PrimaryProjection.Kind kind = snapshot.primary().kind();
+            for (boolean isWatch : new boolean[]{false, true}) {
+                for (ManagedCursor older : olderCursors) {
+                    String label = snapshot.primary() + ", isWatch=" + isWatch + ", older=" + older;
+                    ManagedConnectFencer fencer = new ManagedConnectFencer();
+                    ManagedConnectFencer.ConnectAttempt inFlight = null;
+                    if (isWatch) {
+                        fencer.observeProjection(newer, snapshot);
+                    } else if (kind == PrimaryProjection.Kind.ACTIVE) {
+                        inFlight = fencer.beginConnect(ManagedDiscoveryClient.LookupResult.ok(snapshot, newer));
+                    } else {
+                        try {
+                            fencer.beginConnect(ManagedDiscoveryClient.LookupResult.ok(snapshot, newer));
+                            Assert.fail(label);
+                        } catch (QwpManagedDiscoveryUnavailableException e) {
+                            QwpManagedDiscoveryUnavailableException.Reason expectedReason =
+                                    kind == PrimaryProjection.Kind.BINDING_REFUSED
+                                            ? QwpManagedDiscoveryUnavailableException.Reason.REFUSED
+                                            : QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY;
+                            Assert.assertEquals(label, expectedReason, e.getReason());
+                        }
+                    }
+
+                    ManagedConnectFencer.ConnectAttempt attempt = null;
+                    try {
+                        attempt = fencer.beginConnect(lookupActive(bindingA, older));
+                        Assert.assertTrue(label, (Boolean) row[1]);
+                    } catch (QwpManagedDiscoveryUnavailableException e) {
+                        Assert.assertFalse(label, (Boolean) row[1]);
+                        Assert.assertEquals(label,
+                                QwpManagedDiscoveryUnavailableException.Reason.SUPERSEDED_BY_NEWER_OBSERVATION, e.getReason());
+                        Assert.assertEquals(label, "superseded", e.getCode());
+                        Assert.assertEquals(label,
+                                "delayed active lookup at index 10 superseded by high-water index 11", e.getMessage());
+                    }
+                    if (inFlight != null) {
+                        Assert.assertFalse(label, inFlight.isCancelled());
+                    }
+                    if (attempt != null) {
+                        Assert.assertFalse(label, attempt.isCancelled());
+                        Assert.assertEquals(label, bindingA, attempt.binding());
+                        Assert.assertEquals(label, older, attempt.cursor());
+                    }
+                    Assert.assertEquals(label, newer, fencer.highWaterCursor());
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testForkIsRejectedAlsoWhenItNamesTheActiveBinding() {
+        ManagedBinding bindingA = bindingFor(NODE_A, 1L, 1L, "wss://qdb-a.internal:9000/write/v4");
+        ManagedCursor highWater = new ManagedCursor(AUTH_ID, DB_ID, 2L, 9L, 18L);
+        Object[][] cases = {
+                // cursor of the lookup, expected error
+                {new ManagedCursor(AUTH_ID, DB_ID, 3L, 1L, 15L), ManagedProtocolException.Kind.TERM_REGRESSION},
+                {new ManagedCursor(AUTH_ID, DB_ID, 2L, 7L, 15L), ManagedProtocolException.Kind.CONFLICTING_LEADER_IN_TERM},
+                {new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 19L), ManagedProtocolException.Kind.TERM_REGRESSION},
+                {new ManagedCursor(AUTH_ID, DB_ID, 2L, 7L, 18L), ManagedProtocolException.Kind.CONFLICTING_HISTORY},
+                {new ManagedCursor(NODE_A, DB_ID, 1L, 1L, 15L), ManagedProtocolException.Kind.AUTHORITY_MISMATCH},
+                {new ManagedCursor(AUTH_ID, NODE_A, 1L, 1L, 15L), ManagedProtocolException.Kind.DATABASE_MISMATCH},
+                {new ManagedCursor(AUTH_ID, null, 1L, 1L, 15L), ManagedProtocolException.Kind.DATABASE_REGRESSION},
+        };
+        for (Object[] row : cases) {
+            String label = String.valueOf(row[0]);
+            ManagedConnectFencer fencer = new ManagedConnectFencer();
+            ManagedConnectFencer.ConnectAttempt inFlight =
+                    fencer.beginConnect(lookupActive(bindingA, highWater));
+            try {
+                fencer.beginConnect(lookupActive(bindingA, (ManagedCursor) row[0]));
+                Assert.fail(label);
+            } catch (ManagedProtocolException e) {
+                Assert.assertEquals(label, row[1], e.getKind());
+            }
+            Assert.assertTrue(label, inFlight.isCancelled());
+            Assert.assertEquals(label, highWater, fencer.highWaterCursor());
+        }
+
+        // An older cursor cannot have a database id that the newer one lacks.
+        ManagedCursor preInit = new ManagedCursor(AUTH_ID, null, 2L, 9L, 18L);
+        ManagedConnectFencer fencer = new ManagedConnectFencer();
+        fencer.observeProjection(preInit, snapshotNoActive("bootstrap"));
+        try {
+            fencer.beginConnect(lookupActive(bindingA, new ManagedCursor(AUTH_ID, DB_ID, 2L, 9L, 15L)));
+            Assert.fail("the database id cannot disappear");
+        } catch (ManagedProtocolException e) {
+            Assert.assertEquals(ManagedProtocolException.Kind.DATABASE_REGRESSION, e.getKind());
+        }
+        Assert.assertEquals(preInit, fencer.highWaterCursor());
     }
 
     @Test
@@ -861,6 +1039,10 @@ public class ManagedConnectFencerTest {
                 origin,
                 "qdb.internal"
         );
+    }
+
+    private static ManagedCursor cursor(long index) {
+        return new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, index);
     }
 
     private static ManagedDiscoveryClient.LookupResult lookupActive(ManagedBinding binding, ManagedCursor cursor) {

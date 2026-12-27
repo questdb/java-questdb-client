@@ -42,6 +42,8 @@ import java.util.concurrent.atomic.AtomicReference;
  *   <li>Only {@link #beginConnect(ManagedDiscoveryClient.LookupResult)} consuming a fresh
  *       {@link ManagedDiscoveryClient.LookupResult.Outcome#OK} result with an
  *       {@link PrimaryProjection.Kind#ACTIVE} primary can authorize write dialing.</li>
+ *   <li>Lookups of concurrent connects can arrive out of order. An older one still authorizes dialing
+ *       while its primary binding is the one active at the high-water cursor.</li>
  *   <li>Observing a watch snapshot NEVER authorizes write dialing — it only advances the
  *       high-water cursor and cancels any older in-flight connect whose binding was withdrawn or
  *       superseded.</li>
@@ -63,6 +65,7 @@ public final class ManagedConnectFencer {
      *
      * @throws QwpManagedDiscoveryUnavailableException if the lookup is unavailable, no-active,
      *                                                 refused, or superseded by a newer observation
+     *                                                 that does not name the same primary binding
      */
     public ConnectAttempt beginConnect(ManagedDiscoveryClient.LookupResult lookup) {
         if (lookup == null) {
@@ -112,14 +115,20 @@ public final class ManagedConnectFencer {
                                     break;
                                 }
                             } catch (ManagedProtocolException e) {
-                                if (e.getKind() == ManagedProtocolException.Kind.INDEX_REGRESSION) {
-                                    try {
-                                        verifyHistoricalPrefix(cursor, highWater);
-                                    } catch (ManagedProtocolException fork) {
-                                        toCancel = collectAllLocked();
-                                        toThrow = fork;
-                                        break;
-                                    }
+                                if (e.getKind() != ManagedProtocolException.Kind.INDEX_REGRESSION) {
+                                    toCancel = collectAllLocked();
+                                    toThrow = e;
+                                    break;
+                                }
+                                try {
+                                    verifyHistoricalPrefix(cursor, highWater);
+                                } catch (ManagedProtocolException fork) {
+                                    toCancel = collectAllLocked();
+                                    toThrow = fork;
+                                    break;
+                                }
+                                // The cursor advances with every commit, the primary binding only when another one is published.
+                                if (highWaterSnapshot == null || !primary.equals(highWaterSnapshot.primary())) {
                                     toThrow = new QwpManagedDiscoveryUnavailableException(
                                             QwpManagedDiscoveryUnavailableException.Reason.SUPERSEDED_BY_NEWER_OBSERVATION,
                                             "superseded",
@@ -128,9 +137,6 @@ public final class ManagedConnectFencer {
                                     );
                                     break;
                                 }
-                                toCancel = collectAllLocked();
-                                toThrow = e;
-                                break;
                             }
                         }
                         long id = nextAttemptId++;
