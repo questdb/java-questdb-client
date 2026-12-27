@@ -908,10 +908,13 @@ public class TestC5DiscoveryServerTest {
                 writer.setDaemon(true);
                 writer.start();
 
+                final Thread wt = writer;
                 awaitTrue(() -> {
                     long started = activeSetStateStartNanos.get();
-                    return started != 0L && (System.nanoTime() - started) >= TimeUnit.MILLISECONDS.toNanos(150);
-                }, 10_000L, () -> "setState() writer never blocked on full TCP send buffer");
+                    return started != 0L
+                            && (System.nanoTime() - started) >= TimeUnit.MILLISECONDS.toNanos(150)
+                            && hasStackFrame(wt, "sendServerFrame");
+                }, 10_000L, () -> "setState() writer never blocked inside sendServerFrame() on full TCP send buffer");
 
                 stopWriter.set(true);
                 long closeStartNanos = System.nanoTime();
@@ -934,6 +937,58 @@ public class TestC5DiscoveryServerTest {
                 c5BlockedWrite.close();
                 if (writer != null) {
                     writer.join(5_000L);
+                }
+            }
+
+            // Part 3: Unread watch whose server-side sendRawFrameToAllWatches() is blocked inside
+            // sendServerFrame(). Closing the server BEFORE closing the client socket must unblock
+            // both server.close() and the stalled writer thread promptly on JDK 8 and JDK 11+.
+            TestC5DiscoveryServer c5RawBlocked = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID);
+            RawWatchConn unreadRawWatch = null;
+            AtomicBoolean stopRawWriter = new AtomicBoolean(false);
+            AtomicLong rawWritesCompleted = new AtomicLong(0L);
+            Thread rawWriter = null;
+            try {
+                c5RawBlocked.setState(cursor(1L), DiscoverySnapshot.noActive("none", Collections.singletonList(replica(NODE_R1, 19443))));
+                unreadRawWatch = openRawWatch(clientSsl, c5RawBlocked.getPort(), null, 4096);
+                awaitTrue(() -> c5RawBlocked.activeWatchCount() == 1, 5_000L,
+                        () -> "unread raw watch did not become active");
+
+                final byte[] chunk = new byte[65536];
+                rawWriter = new Thread(() -> {
+                    while (!stopRawWriter.get()) {
+                        c5RawBlocked.sendRawFrameToAllWatches(0x2, chunk);
+                        rawWritesCompleted.incrementAndGet();
+                    }
+                }, "test-c5-blocked-raw-write-flood");
+                rawWriter.setDaemon(true);
+                rawWriter.start();
+
+                final Thread rw = rawWriter;
+                awaitTrue(() -> isBlockedInSendServerFrame(rw, rawWritesCompleted), 10_000L,
+                        () -> "sendRawFrameToAllWatches() writer never blocked inside sendServerFrame()");
+
+                stopRawWriter.set(true);
+                long closeStartNanos = System.nanoTime();
+                c5RawBlocked.close();
+                long closeElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closeStartNanos);
+                Assert.assertTrue("close() while sendRawFrameToAllWatches() is blocked took " + closeElapsedMs + "ms",
+                        closeElapsedMs < 2_000L);
+
+                rawWriter.join(2_000L);
+                Assert.assertFalse("blocked sendRawFrameToAllWatches() writer must exit promptly after c5.close()",
+                        rawWriter.isAlive());
+            } finally {
+                stopRawWriter.set(true);
+                if (unreadRawWatch != null) {
+                    try {
+                        unreadRawWatch.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+                c5RawBlocked.close();
+                if (rawWriter != null) {
+                    rawWriter.join(5_000L);
                 }
             }
         });
@@ -1085,6 +1140,383 @@ public class TestC5DiscoveryServerTest {
                 }
                 awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L,
                         () -> "activeWatchCount did not return to 0 after final check");
+            }
+        });
+    }
+
+    @Test
+    public void testSetStateNonOkOrNullResnapshotsWatchesAndPreservesContinuity() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Path dir = tmp.newFolder("c5-setstate-nonok").toPath();
+            CertAndKey ca = ManagedTestPki.createCa("c5-nonok-ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(
+                    ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            Path caPath = ca.writeCert(dir, "ca.pem");
+            SSLContext clientSsl = buildTrustOnlyClientSslContext(ca);
+            DiscoveryServer r1 = replica(NODE_R1, 19443);
+            DiscoverySnapshot snap = DiscoverySnapshot.noActive("none", Collections.singletonList(r1));
+
+            // Part 1: ok(1) -> setState(c2, unavailable("quorum_degraded")) -> ok(3) -> ok(4)
+            // using CoordinatorDiscoveryClient end-to-end watch + lookup + watch-slot check.
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID)) {
+                c5.setLimitsPerIdentity(100, 1);
+                c5.setState(cursor(1L), snap);
+
+                String cfg = "wss::discovery=127.0.0.1:" + c5.getPort() + ";discovery_tls_roots=" + caPath + ";";
+                try (CoordinatorDiscoveryClient client = ManagedDiscoveryClient.fromConfig(cfg)) {
+                    BlockingQueue<Long> cursors = new LinkedBlockingQueue<>();
+                    BlockingQueue<String> resnapshots = new LinkedBlockingQueue<>();
+                    ManagedDiscoveryClient.WatchHandle handle = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
+                        @Override
+                        public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                            cursors.add(Long.valueOf(cursor.index()));
+                        }
+
+                        @Override
+                        public void onResnapshotRequired(String reason) {
+                            resnapshots.add(reason);
+                        }
+                    });
+                    try {
+                        Assert.assertEquals(Long.valueOf(1L), cursors.poll(5, TimeUnit.SECONDS));
+                        awaitTrue(() -> c5.activeWatchCount() == 1, 5_000L);
+
+                        c5.setState(cursor(2L), LookupResult.unavailable("quorum_degraded"));
+
+                        Assert.assertEquals("non-OK setState must emit resnapshot_required with custom reason",
+                                "quorum_degraded", resnapshots.poll(5, TimeUnit.SECONDS));
+                        awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L);
+
+                        LookupResult unavailLookup = client.lookupFresh(5_000L);
+                        Assert.assertEquals(LookupResult.Outcome.UNAVAILABLE, unavailLookup.outcome());
+                        Assert.assertEquals("quorum_degraded", unavailLookup.reason());
+
+                        c5.setState(cursor(3L), snap);
+                        Assert.assertEquals("reconnected watch must receive snapshot(3) without continuity break",
+                                Long.valueOf(3L), cursors.poll(5, TimeUnit.SECONDS));
+                        awaitTrue(() -> c5.activeWatchCount() == 1, 5_000L);
+
+                        c5.setState(cursor(4L), snap);
+                        Assert.assertEquals("subsequent event(3 -> 4) must maintain continuity",
+                                Long.valueOf(4L), cursors.poll(5, TimeUnit.SECONDS));
+                        Assert.assertFalse("must never see stream_continuity_broken: " + resnapshots,
+                                resnapshots.contains("stream_continuity_broken"));
+                        Assert.assertEquals("non-OK resnapshot must release watch slot without capacity refusal",
+                                0, c5.refusedWatchCount());
+                    } finally {
+                        handle.close();
+                    }
+                }
+                awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L);
+            }
+
+            // Part 2: ok(1) -> setState(null, unavailable("custom_unavail")) -> ok(3) -> ok(4),
+            // plus refused with null cursor, null state, and null cursor with OK state.
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID)) {
+                c5.setLimitsPerIdentity(100, 1);
+                String cfg = "wss::discovery=127.0.0.1:" + c5.getPort() + ";discovery_tls_roots=" + caPath + ";";
+                try (CoordinatorDiscoveryClient client = ManagedDiscoveryClient.fromConfig(cfg)) {
+                    // 2a: null cursor + unavailable("custom_unavail")
+                    c5.setState(cursor(1L), snap);
+                    try (RawWatchConn w1 = openRawWatch(clientSsl, c5.getPort(), null, 0)) {
+                        RawFrame s1 = w1.readServerFrame();
+                        Assert.assertTrue(s1.text().contains("\"kind\":\"snapshot\""));
+                        awaitTrue(() -> c5.activeWatchCount() == 1, 5_000L);
+
+                        c5.setState(null, LookupResult.unavailable("custom_unavail"));
+                        RawFrame resnap = w1.readServerFrame();
+                        Assert.assertEquals(0x1, resnap.opcode);
+                        Assert.assertTrue("expected custom_unavail resnapshot, got: " + resnap.text(),
+                                resnap.text().contains("\"kind\":\"resnapshot_required\"")
+                                        && resnap.text().contains("\"reason\":\"custom_unavail\""));
+                        RawFrame closeFrame = w1.readServerFrame();
+                        Assert.assertEquals(0x8, closeFrame.opcode);
+                    }
+                    awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L);
+
+                    LookupResult nullCursorUnavail = client.lookupFresh(5_000L);
+                    Assert.assertEquals(LookupResult.Outcome.UNAVAILABLE, nullCursorUnavail.outcome());
+                    Assert.assertEquals("custom_unavail", nullCursorUnavail.reason());
+
+                    // Watch attaching while unavailable(custom_unavail) gets unavailable with custom reason
+                    // and releases watch slot.
+                    try (RawWatchConn wUnavail = openRawWatch(clientSsl, c5.getPort(), null, 0)) {
+                        RawFrame reply = wUnavail.readServerFrame();
+                        Assert.assertEquals(0x1, reply.opcode);
+                        Assert.assertTrue("expected unavailable(custom_unavail), got: " + reply.text(),
+                                reply.text().contains("\"outcome\":\"unavailable\"")
+                                        && reply.text().contains("\"reason\":\"custom_unavail\""));
+                    }
+
+                    // Transition back to ok(3) then ok(4) -> new watch sees snapshot(3) then event(3 -> 4).
+                    c5.setState(cursor(3L), snap);
+                    try (RawWatchConn w3 = openRawWatch(clientSsl, c5.getPort(), null, 0)) {
+                        RawFrame s3 = w3.readServerFrame();
+                        Assert.assertTrue("expected snapshot at index 3, got: " + s3.text(),
+                                s3.text().contains("\"kind\":\"snapshot\"") && s3.text().contains("\"index\":\"3\""));
+                        awaitTrue(() -> c5.activeWatchCount() == 1, 5_000L);
+
+                        c5.setState(cursor(4L), snap);
+                        RawFrame ev4 = w3.readServerFrame();
+                        Map<String, Object> ev4Obj = StrictMc1Json.parseObject(ev4.payload, StrictMc1Json.MAX_WIRE_JSON_BYTES);
+                        Assert.assertEquals("event", ev4Obj.get("kind"));
+                        Assert.assertEquals(
+                                cursor(3L),
+                                ManagedCursor.fromJsonMap(StrictMc1Json.requireObject(ev4Obj, "previous_cursor", "event"))
+                        );
+                        Assert.assertEquals(
+                                cursor(4L),
+                                ManagedCursor.fromJsonMap(StrictMc1Json.requireObject(ev4Obj, "cursor", "event"))
+                        );
+
+                        // 2b: null cursor + refused("authority_mismatch")
+                        c5.setState(null, LookupResult.refused("authority_mismatch"));
+                        RawFrame refResnap = w3.readServerFrame();
+                        Assert.assertTrue("expected refused resnapshot, got: " + refResnap.text(),
+                                refResnap.text().contains("\"kind\":\"resnapshot_required\"")
+                                        && refResnap.text().contains("\"reason\":\"authority_mismatch\""));
+                    }
+                    awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L);
+
+                    LookupResult refusedLookup = client.lookupFresh(5_000L);
+                    Assert.assertEquals(LookupResult.Outcome.REFUSED, refusedLookup.outcome());
+                    Assert.assertEquals("authority_mismatch", refusedLookup.reason());
+
+                    try (RawWatchConn wRefused = openRawWatch(clientSsl, c5.getPort(), null, 0)) {
+                        RawFrame reply = wRefused.readServerFrame();
+                        Assert.assertEquals(0x1, reply.opcode);
+                        Assert.assertTrue("expected refused(authority_mismatch), got: " + reply.text(),
+                                reply.text().contains("\"outcome\":\"refused\"")
+                                        && reply.text().contains("\"reason\":\"authority_mismatch\""));
+                    }
+
+                    // 2c: non-null cursor + null state
+                    c5.setState(cursor(5L), snap);
+                    try (RawWatchConn w5 = openRawWatch(clientSsl, c5.getPort(), null, 0)) {
+                        RawFrame s5 = w5.readServerFrame();
+                        Assert.assertTrue(s5.text().contains("\"kind\":\"snapshot\""));
+                        awaitTrue(() -> c5.activeWatchCount() == 1, 5_000L);
+
+                        c5.setState(cursor(6L), (LookupResult) null);
+                        RawFrame nullStateResnap = w5.readServerFrame();
+                        Assert.assertTrue("expected authority_unavailable resnapshot on null state, got: " + nullStateResnap.text(),
+                                nullStateResnap.text().contains("\"kind\":\"resnapshot_required\"")
+                                        && nullStateResnap.text().contains("\"reason\":\"authority_unavailable\""));
+                    }
+                    awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L);
+
+                    // 2d: null cursor + OK LookupResult (must not throw NPE, must resnapshot & close)
+                    c5.setState(cursor(7L), snap);
+                    try (RawWatchConn w7 = openRawWatch(clientSsl, c5.getPort(), null, 0)) {
+                        RawFrame s7 = w7.readServerFrame();
+                        Assert.assertTrue(s7.text().contains("\"kind\":\"snapshot\""));
+                        awaitTrue(() -> c5.activeWatchCount() == 1, 5_000L);
+
+                        c5.setState(null, LookupResult.ok(snap, cursor(8L)));
+                        RawFrame nullCursorOkResnap = w7.readServerFrame();
+                        Assert.assertTrue("expected authority_unavailable resnapshot on null cursor, got: " + nullCursorOkResnap.text(),
+                                nullCursorOkResnap.text().contains("\"kind\":\"resnapshot_required\"")
+                                        && nullCursorOkResnap.text().contains("\"reason\":\"authority_unavailable\""));
+                    }
+                    awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L);
+                    Assert.assertEquals("all non-OK transitions must release watch slots", 0, c5.refusedWatchCount());
+                }
+            }
+
+            // Part 3: Concurrent non-OK setState(2, unavailable) followed by setState(3, ok) while
+            // handleWatch() holds the session monitor in afterWatchSnapshotSendHook.
+            ExecutorService executor = Executors.newFixedThreadPool(2);
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID)) {
+                c5.setState(cursor(1L), snap);
+                CountDownLatch inAfterHook = new CountDownLatch(1);
+                CountDownLatch releaseAfterHook = new CountDownLatch(1);
+                c5.setAfterWatchSnapshotSendHook(session -> {
+                    inAfterHook.countDown();
+                    try {
+                        releaseAfterHook.await(15, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+
+                try (RawWatchConn w = openRawWatch(clientSsl, c5.getPort(), null, 0)) {
+                    RawFrame s1 = w.readServerFrame();
+                    Assert.assertTrue(s1.text().contains("\"kind\":\"snapshot\""));
+                    Assert.assertTrue(inAfterHook.await(5, TimeUnit.SECONDS));
+
+                    AtomicReference<Thread> tUnavailRef = new AtomicReference<>();
+                    Future<?> fUnavail = executor.submit(() -> {
+                        tUnavailRef.set(Thread.currentThread());
+                        c5.setState(cursor(2L), LookupResult.unavailable("quorum_degraded"));
+                    });
+                    awaitTrue(() -> {
+                        Thread t = tUnavailRef.get();
+                        return fUnavail.isDone() || (t != null && t.getState() == Thread.State.BLOCKED);
+                    }, 5_000L);
+                    Assert.assertFalse("setState(nonOk) must wait on session monitor", fUnavail.isDone());
+
+                    AtomicReference<Thread> tOkRef = new AtomicReference<>();
+                    Future<?> fOk = executor.submit(() -> {
+                        tOkRef.set(Thread.currentThread());
+                        c5.setState(cursor(3L), snap);
+                    });
+                    awaitTrue(() -> {
+                        Thread t = tOkRef.get();
+                        return fOk.isDone() || (t != null && t.getState() == Thread.State.BLOCKED);
+                    }, 5_000L);
+                    Assert.assertFalse("setState(3, ok) must wait behind setState(2, nonOk) on eventBroadcastLock",
+                            fOk.isDone());
+
+                    releaseAfterHook.countDown();
+                    fUnavail.get(5, TimeUnit.SECONDS);
+                    fOk.get(5, TimeUnit.SECONDS);
+
+                    RawFrame resnap = w.readServerFrame();
+                    Assert.assertEquals(0x1, resnap.opcode);
+                    Assert.assertTrue("watch must receive resnapshot_required, never stale event(2 -> 3): " + resnap.text(),
+                            resnap.text().contains("\"kind\":\"resnapshot_required\"")
+                                    && resnap.text().contains("\"reason\":\"quorum_degraded\""));
+                    RawFrame closeFrame = w.readServerFrame();
+                    Assert.assertEquals(0x8, closeFrame.opcode);
+                    Assert.assertEquals(0, c5.activeWatchCount());
+                } finally {
+                    releaseAfterHook.countDown();
+                    c5.setAfterWatchSnapshotSendHook(null);
+                }
+            } finally {
+                executor.shutdownNow();
+                Assert.assertTrue("test executor must terminate", executor.awaitTermination(5, TimeUnit.SECONDS));
+            }
+        });
+    }
+
+    @Test
+    public void testRevokeIdentityLinearizesWithAttachingWatch() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            CertAndKey ca = ManagedTestPki.createCa("c5-revoke-race-ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(
+                    ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            String sanPostUpgrade = "client-post-upgrade.internal";
+            String sanMidRegister = "client-mid-register.internal";
+            CertAndKey certPostUpgrade = ManagedTestPki.issueLeaf(
+                    ca, "client-post-upgrade", new String[]{sanPostUpgrade}, null, null);
+            CertAndKey certMidRegister = ManagedTestPki.issueLeaf(
+                    ca, "client-mid-register", new String[]{sanMidRegister}, null, null);
+            SSLContext sslPostUpgrade = buildMtlsClientSslContext(ca, certPostUpgrade);
+            SSLContext sslMidRegister = buildMtlsClientSslContext(ca, certMidRegister);
+            DiscoveryServer r1 = replica(NODE_R1, 19443);
+            DiscoverySnapshot snap = DiscoverySnapshot.noActive("none", Collections.singletonList(r1));
+
+            ExecutorService executor = Executors.newFixedThreadPool(2);
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(
+                    coordCert, ca, true, AUTH_ID, sanPostUpgrade, sanMidRegister)) {
+                c5.setLimitsPerIdentity(100, 1);
+                c5.setState(cursor(1L), snap);
+
+                // Null SAN fails fast with NullPointerException.
+                try {
+                    c5.revokeIdentity(null);
+                    Assert.fail("revokeIdentity(null) must throw NullPointerException");
+                } catch (NullPointerException expected) {
+                    // expected
+                }
+
+                // Case 1 (black-box): Connection upgrades to WebSocket while SAN is valid;
+                // revokeIdentity() returns BEFORE client sends watch subscribe.
+                // Attaching watch must NEVER receive an initial snapshot frame; it must receive Close(1008).
+                try (RawWatchConn preUpgraded = openUpgradedRawConn(sslPostUpgrade, c5.getPort(), sanPostUpgrade, 0)) {
+                    c5.revokeIdentity(sanPostUpgrade);
+                    preUpgraded.sendWatchSubscribe();
+
+                    RawFrame firstFrame = preUpgraded.readServerFrame();
+                    Assert.assertEquals("revoked watch must receive Close(1008), never an initial snapshot",
+                            0x8, firstFrame.opcode);
+                    Assert.assertTrue("Close frame must carry 2-byte status code", firstFrame.payload.length >= 2);
+                    int closeCode = ((firstFrame.payload[0] & 0xFF) << 8) | (firstFrame.payload[1] & 0xFF);
+                    Assert.assertEquals(1008, closeCode);
+                    Assert.assertEquals(0, c5.activeWatchCount());
+                    Assert.assertEquals(0, c5.refusedWatchCount());
+                }
+
+                // Case 2 (#217 exact race window): handleWatch() has passed revokedSans.contains(principal)
+                // inside synchronized (stateLock) and paused in beforeWatchRegisterHook right before
+                // activeWatches.add(session). revokeIdentity() MUST block on stateLock until handleWatch()
+                // finishes registration, and MUST NOT return until the session is closed with Close(1008).
+                // Simultaneously, a second pre-upgraded connection subscribing after revokeIdentity()
+                // returns must receive zero snapshot frames.
+                CountDownLatch inBeforeRegister = new CountDownLatch(1);
+                CountDownLatch releaseBeforeRegister = new CountDownLatch(1);
+                AtomicBoolean hookSawActive = new AtomicBoolean(true);
+                c5.setBeforeWatchRegisterHook(session -> {
+                    hookSawActive.set(session.isActive());
+                    inBeforeRegister.countDown();
+                    try {
+                        releaseBeforeRegister.await(15, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+
+                try (RawWatchConn preUpgradedAfter = openUpgradedRawConn(sslMidRegister, c5.getPort(), sanMidRegister, 0);
+                     RawWatchConn racingWatch = openRawWatch(sslMidRegister, c5.getPort(), sanMidRegister, 0)) {
+                    Assert.assertTrue("handleWatch must pause in beforeWatchRegisterHook",
+                            inBeforeRegister.await(5, TimeUnit.SECONDS));
+                    Assert.assertFalse("session must not be active inside beforeWatchRegisterHook",
+                            hookSawActive.get());
+
+                    AtomicReference<Thread> revokeThreadRef = new AtomicReference<>();
+                    Future<?> revokeFuture = executor.submit(() -> {
+                        revokeThreadRef.set(Thread.currentThread());
+                        c5.revokeIdentity(sanMidRegister);
+                    });
+                    awaitTrue(() -> {
+                        Thread t = revokeThreadRef.get();
+                        return revokeFuture.isDone() || (t != null && t.getState() == Thread.State.BLOCKED);
+                    }, 5_000L);
+                    Assert.assertFalse("revokeIdentity must block on stateLock while handleWatch registers",
+                            revokeFuture.isDone());
+
+                    releaseBeforeRegister.countDown();
+                    revokeFuture.get(5, TimeUnit.SECONDS);
+
+                    // Once revokeIdentity() has returned, the racing session is already closed
+                    // (not active) and its Close(1008) frame has already been flushed.
+                    Assert.assertEquals("activeWatchCount must be 0 when revokeIdentity() returns",
+                            0, c5.activeWatchCount());
+
+                    RawFrame f1 = racingWatch.readServerFrame();
+                    Assert.assertEquals("racing watch linearized before revoke receives initial snapshot",
+                            0x1, f1.opcode);
+                    Assert.assertTrue(f1.text().contains("\"kind\":\"snapshot\""));
+                    RawFrame f2 = racingWatch.readServerFrame();
+                    Assert.assertEquals("racing watch must immediately receive Close(1008)", 0x8, f2.opcode);
+                    int code2 = ((f2.payload[0] & 0xFF) << 8) | (f2.payload[1] & 0xFF);
+                    Assert.assertEquals(1008, code2);
+
+                    // Any watch attaching after revokeIdentity() returns must NEVER receive a snapshot.
+                    preUpgradedAfter.sendWatchSubscribe();
+                    RawFrame afterFirst = preUpgradedAfter.readServerFrame();
+                    Assert.assertEquals("post-revoke watch must receive Close(1008), never a snapshot",
+                            0x8, afterFirst.opcode);
+                    int afterCode = ((afterFirst.payload[0] & 0xFF) << 8) | (afterFirst.payload[1] & 0xFF);
+                    Assert.assertEquals(1008, afterCode);
+                    Assert.assertEquals(0, c5.activeWatchCount());
+                    Assert.assertEquals("watch slot must be released before Close(1008)", 0, c5.refusedWatchCount());
+                } finally {
+                    releaseBeforeRegister.countDown();
+                    c5.setBeforeWatchRegisterHook(null);
+                }
+
+                // Subsequent new connection with revoked SAN is rejected at HTTP upgrade (403).
+                try (RawWatchConn rejected = openUpgradedRawConn(sslMidRegister, c5.getPort(), sanMidRegister, 0)) {
+                    Assert.fail("revoked SAN must be rejected at HTTP upgrade, got: " + rejected);
+                } catch (IOException expected) {
+                    Assert.assertTrue("expected HTTP 403 rejection, got: " + expected.getMessage(),
+                            expected.getMessage() != null && expected.getMessage().contains("HTTP/1.1 403 "));
+                }
+            } finally {
+                executor.shutdownNow();
+                Assert.assertTrue("test executor must terminate", executor.awaitTermination(5, TimeUnit.SECONDS));
             }
         });
     }

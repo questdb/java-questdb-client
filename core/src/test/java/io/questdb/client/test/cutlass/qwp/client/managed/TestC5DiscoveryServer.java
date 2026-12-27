@@ -67,6 +67,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -112,6 +113,7 @@ public final class TestC5DiscoveryServer implements Closeable {
     private final Set<Socket> openSockets = new HashSet<>();
     private volatile Runnable acceptLoopExitHook;
     private volatile boolean skipAuthorityValidation;
+    private volatile WatchSessionHook beforeWatchRegisterHook;
     private volatile WatchSessionHook afterWatchRegisterHook;
     private volatile WatchSessionHook afterWatchSnapshotSendHook;
     private volatile Runnable onLookupHook;
@@ -278,6 +280,7 @@ public final class TestC5DiscoveryServer implements Closeable {
 
     public void revokeIdentity(String san) {
         assertNotInWatchHook("revokeIdentity");
+        Objects.requireNonNull(san, "san");
         synchronized (eventBroadcastLock) {
             Iterator<WatchSession> targets;
             synchronized (stateLock) {
@@ -349,22 +352,32 @@ public final class TestC5DiscoveryServer implements Closeable {
     public void setState(ManagedCursor cursor, LookupResult state) {
         assertNotInWatchHook("setState");
         synchronized (eventBroadcastLock) {
-            ManagedCursor prev;
-            boolean unavailable;
-            Iterator<WatchSession> targets = null;
+            ManagedCursor prev = null;
+            DiscoveryState next;
+            Iterator<WatchSession> eventTargets = null;
+            Iterator<WatchSession> resnapshotTargets = null;
             synchronized (stateLock) {
                 DiscoveryState cur = discoveryState;
-                prev = cur.cursor;
-                unavailable = cur.quorumUnavailable;
-                discoveryState = new DiscoveryState(unavailable, cursor, state);
-                if (prev != null && !unavailable && state != null && state.isOk()) {
-                    targets = activeWatches.iterator();
+                next = new DiscoveryState(cur.quorumUnavailable, cursor, state);
+                discoveryState = next;
+                if (next.isPublishable()) {
+                    if (cur.isPublishable()) {
+                        prev = cur.cursor;
+                        eventTargets = activeWatches.iterator();
+                    }
+                } else if (!activeWatches.isEmpty()) {
+                    resnapshotTargets = activeWatches.iterator();
                 }
             }
-            if (targets != null) {
+            if (eventTargets != null) {
                 DiscoverySnapshot snapshot = state.snapshot();
-                while (targets.hasNext()) {
-                    targets.next().sendEvent(streamId, prev, cursor, shuffleForEgress(snapshot));
+                while (eventTargets.hasNext()) {
+                    eventTargets.next().sendEvent(streamId, prev, cursor, shuffleForEgress(snapshot));
+                }
+            } else if (resnapshotTargets != null) {
+                String reason = next.unavailableReason();
+                while (resnapshotTargets.hasNext()) {
+                    resnapshotTargets.next().sendResnapshotAndClose(reason);
                 }
             }
         }
@@ -397,6 +410,20 @@ public final class TestC5DiscoveryServer implements Closeable {
      */
     void setAfterWatchSnapshotSendHook(WatchSessionHook hook) {
         this.afterWatchSnapshotSendHook = hook;
+    }
+
+    /**
+     * Installs a hook invoked inside {@code handleWatch()}'s {@code synchronized (session)} and
+     * {@code synchronized (stateLock)} blocks after confirming the session is neither revoked nor
+     * unavailable and immediately before registering the session in {@code activeWatches}.
+     *
+     * <p>Subject to the same monitor-held contract and {@link IllegalStateException} re-entrancy
+     * guard as {@link #setAfterWatchSnapshotSendHook(WatchSessionHook)}. Because this hook holds
+     * {@code stateLock}, any blocking wait inside it MUST remain interruptible so {@link #close()}
+     * can interrupt it before acquiring {@code stateLock}.
+     */
+    void setBeforeWatchRegisterHook(WatchSessionHook hook) {
+        this.beforeWatchRegisterHook = hook;
     }
 
     /**
@@ -636,6 +663,23 @@ public final class TestC5DiscoveryServer implements Closeable {
         out.flush();
     }
 
+    private static void closeTlsSocketPromptly(SSLSocket socket, Socket rawSocket) {
+        if (socket != null) {
+            try {
+                // Bound JSSE's post-close_notify inbound wait (JDK 11+ SSLSocketImpl.close()
+                // waits up to SO_TIMEOUT for peer close_notify, which would otherwise stall
+                // server-initiated closes for 5s during attach or 200ms during watch).
+                socket.setSoTimeout(1);
+            } catch (IOException ignored) {
+            }
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+            }
+        }
+        closeQuietly(rawSocket);
+    }
+
     private static void closeQuietly(Socket socket) {
         if (socket == null) {
             return;
@@ -686,24 +730,18 @@ public final class TestC5DiscoveryServer implements Closeable {
 
     private String encodeLookupReply(String reqId) {
         DiscoveryState snap = discoveryState;
-        if (snap.quorumUnavailable || snap.state == null || snap.cursor == null) {
-            return encodeUnavailableReply(reqId, "authority_unavailable");
+        if (!snap.isPublishable()) {
+            return snap.encodeNonPublishableReply(reqId);
         }
-        if (snap.state.isOk()) {
-            DiscoverySnapshot shuffled = shuffleForEgress(snap.state.snapshot());
-            Map<String, Object> m = new LinkedHashMap<>();
-            m.put("format", StrictMc1Json.FORMAT_MC1);
-            m.put("request_id", reqId);
-            m.put("outcome", "ok");
-            m.put("cursor", snap.cursor.toJsonMap());
-            m.put("projection", shuffled.toJsonMap());
-            m.put("reason", "none");
-            return StrictMc1Json.encodeCanonical(m);
-        }
-        if (snap.state.isRefused()) {
-            return encodeRefusedReply(reqId, snap.state.reason());
-        }
-        return encodeUnavailableReply(reqId, snap.state.reason());
+        DiscoverySnapshot shuffled = shuffleForEgress(snap.state.snapshot());
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("format", StrictMc1Json.FORMAT_MC1);
+        m.put("request_id", reqId);
+        m.put("outcome", "ok");
+        m.put("cursor", snap.cursor.toJsonMap());
+        m.put("projection", shuffled.toJsonMap());
+        m.put("reason", "none");
+        return StrictMc1Json.encodeCanonical(m);
     }
 
     private void handleClient(Socket rawSocket) {
@@ -930,40 +968,46 @@ public final class TestC5DiscoveryServer implements Closeable {
                 boolean established = false;
                 try {
                     DiscoveryState snap = null;
-                    boolean unavailable = false;
+                    DiscoveryState nonPublishable = null;
+                    boolean revoked = false;
                     synchronized (stateLock) {
-                        if (!running.get() || (requireMtls && revokedSans.contains(principal))) {
+                        if (!running.get()) {
                             return;
                         }
-                        DiscoveryState initial = discoveryState;
-                        if (initial.quorumUnavailable || initial.state == null || initial.cursor == null || !initial.state.isOk()) {
-                            unavailable = true;
+                        if (requireMtls && revokedSans.contains(principal)) {
+                            revoked = true;
                         } else {
-                            activeWatches.add(session);
-                            runWatchHook(this.afterWatchRegisterHook, session);
-                            if (!running.get() || (requireMtls && revokedSans.contains(principal))) {
-                                activeWatches.remove(session);
-                                return;
-                            }
-                            snap = discoveryState;
-                            if (snap.quorumUnavailable || snap.state == null || snap.cursor == null || !snap.state.isOk()) {
-                                activeWatches.remove(session);
-                                unavailable = true;
+                            DiscoveryState initial = discoveryState;
+                            if (!initial.isPublishable()) {
+                                nonPublishable = initial;
+                            } else {
+                                runWatchHook(this.beforeWatchRegisterHook, session);
+                                if (!running.get()) {
+                                    return;
+                                }
+                                activeWatches.add(session);
+                                runWatchHook(this.afterWatchRegisterHook, session);
+                                if (!running.get()) {
+                                    activeWatches.remove(session);
+                                    return;
+                                }
+                                snap = discoveryState;
                             }
                         }
                     }
                     if (!running.get()) {
                         return;
                     }
-                    if (unavailable) {
+                    if (revoked) {
+                        session.closeWithCode(1008);
+                        return;
+                    }
+                    if (nonPublishable != null) {
                         session.releaseWatchSlot();
-                        String unavail = encodeUnavailableReply(reqId, "authority_unavailable");
-                        sendServerFrame(out, 0x1, unavail.getBytes(StandardCharsets.UTF_8));
+                        String reply = nonPublishable.encodeNonPublishableReply(reqId);
+                        sendServerFrame(out, 0x1, reply.getBytes(StandardCharsets.UTF_8));
                         sendClose(out, 1000);
-                        try {
-                            socket.close();
-                        } catch (IOException ignored) {
-                        }
+                        closeTlsSocketPromptly(socket, rawSocket);
                         return;
                     }
                     String snapJson = encodeSnapshotFrame(reqId, snap.cursor, shuffleForEgress(snap.state.snapshot()));
@@ -976,8 +1020,9 @@ public final class TestC5DiscoveryServer implements Closeable {
                         session.closeWithCode(1008);
                         return;
                     }
-                    if (discoveryState.quorumUnavailable) {
-                        session.sendResnapshotAndClose("authority_unavailable");
+                    DiscoveryState current = discoveryState;
+                    if (!current.isPublishable()) {
+                        session.sendResnapshotAndClose(current.unavailableReason());
                         return;
                     }
                     session.snapshotSent = true;
@@ -1066,6 +1111,36 @@ public final class TestC5DiscoveryServer implements Closeable {
             this.cursor = cursor;
             this.state = state;
         }
+
+        String encodeNonPublishableReply(String reqId) {
+            if (quorumUnavailable || state == null || state.isOk()) {
+                return encodeUnavailableReply(reqId, "authority_unavailable");
+            }
+            String reason = unavailableReason();
+            if (state.isRefused()) {
+                return encodeRefusedReply(reqId, reason);
+            }
+            return encodeUnavailableReply(reqId, reason);
+        }
+
+        boolean isPublishable() {
+            return !quorumUnavailable && cursor != null && state != null && state.isOk();
+        }
+
+        String unavailableReason() {
+            if (quorumUnavailable || state == null || state.isOk()) {
+                return "authority_unavailable";
+            }
+            String reason = state.reason();
+            if (reason != null && !reason.isEmpty()) {
+                return reason;
+            }
+            String errorCode = state.errorCode();
+            if (errorCode != null && !errorCode.isEmpty()) {
+                return errorCode;
+            }
+            return "authority_unavailable";
+        }
     }
 
     /**
@@ -1122,14 +1197,9 @@ public final class TestC5DiscoveryServer implements Closeable {
             releaseWatchSlot();
             boolean firstClose = closed.compareAndSet(false, true);
             if (firstClose) {
-                try {
-                    socket.close();
-                } catch (IOException ignored) {
-                }
-            }
-            try {
-                rawSocket.close();
-            } catch (IOException ignored) {
+                closeTlsSocketPromptly(socket, rawSocket);
+            } else {
+                closeQuietly(rawSocket);
             }
         }
 
@@ -1143,14 +1213,7 @@ public final class TestC5DiscoveryServer implements Closeable {
                     sendClose(out, code);
                 } catch (IOException ignored) {
                 }
-                try {
-                    socket.close();
-                } catch (IOException ignored) {
-                }
-                try {
-                    rawSocket.close();
-                } catch (IOException ignored) {
-                }
+                closeTlsSocketPromptly(socket, rawSocket);
             }
         }
 
@@ -1211,14 +1274,7 @@ public final class TestC5DiscoveryServer implements Closeable {
                     sendClose(out, 1000);
                 } catch (IOException ignored) {
                 }
-                try {
-                    socket.close();
-                } catch (IOException ignored) {
-                }
-                try {
-                    rawSocket.close();
-                } catch (IOException ignored) {
-                }
+                closeTlsSocketPromptly(socket, rawSocket);
             }
         }
     }
