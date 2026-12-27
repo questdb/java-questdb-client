@@ -102,8 +102,8 @@ public final class TestC5DiscoveryServer implements Closeable {
     private final Object eventBroadcastLock = new Object();
     private final AtomicInteger lookupCount = new AtomicInteger();
     private volatile boolean skipAuthorityValidation;
+    private volatile WatchSessionHook afterWatchRegisterHook;
     private volatile WatchSessionHook afterWatchSnapshotSendHook;
-    private volatile WatchSessionHook beforeWatchSnapshotHook;
     private volatile Runnable onLookupHook;
     private final AtomicInteger refusedSessionCount = new AtomicInteger();
     private final AtomicInteger refusedWatchCount = new AtomicInteger();
@@ -184,18 +184,18 @@ public final class TestC5DiscoveryServer implements Closeable {
     @Override
     public void close() {
         assertNotInWatchHook("close");
-        Iterator<WatchSession> toClose;
-        synchronized (stateLock) {
-            running.set(false);
-            toClose = activeWatches.iterator();
-            activeWatches.clear();
-        }
+        running.set(false);
         try {
             serverSocket.close();
         } catch (IOException ignored) {
         }
         for (Thread t : activeHookThreads) {
             t.interrupt();
+        }
+        Iterator<WatchSession> toClose;
+        synchronized (stateLock) {
+            toClose = activeWatches.iterator();
+            activeWatches.clear();
         }
         while (toClose.hasNext()) {
             toClose.next().closeQuietly();
@@ -245,6 +245,13 @@ public final class TestC5DiscoveryServer implements Closeable {
         assertNotInWatchHook("sendPingToAllWatches");
         for (WatchSession w : activeWatches) {
             w.sendPing(payload);
+        }
+    }
+
+    void sendRawFrameToAllWatches(int opcode, byte[] payload) {
+        assertNotInWatchHook("sendRawFrameToAllWatches");
+        for (WatchSession w : activeWatches) {
+            w.sendRawFrame(opcode, payload);
         }
     }
 
@@ -328,29 +335,30 @@ public final class TestC5DiscoveryServer implements Closeable {
      * {@code WatchSession}'s monitor. Do NOT call server methods that iterate {@code activeWatches}
      * or acquire {@code eventBroadcastLock} ({@link #activeWatchCount()}, {@link #setState},
      * {@link #setQuorumUnavailable(boolean)}, {@link #revokeIdentity(String)},
-     * {@link #sendPingToAllWatches(byte[])}, {@link #sendResnapshotToAllWatches(String)}, or
-     * {@link #close()}) from inside the hook; doing so fails fast with
-     * {@link IllegalStateException} to prevent multi-watch AB-BA deadlocks. Query the passed
-     * {@link WatchSessionProbe} for single-session state and dispatch server-wide calls from
-     * another thread. Any blocking wait inside the hook should remain interruptible and be released
-     * before {@link #close()}; {@link #close()} interrupts active hook threads and closes sessions
-     * without waiting on session monitors.
+     * {@link #sendPingToAllWatches(byte[])}, {@link #sendRawFrameToAllWatches(int, byte[])},
+     * {@link #sendResnapshotToAllWatches(String)}, or {@link #close()}) from inside the hook;
+     * doing so fails fast with {@link IllegalStateException} to prevent multi-watch AB-BA
+     * deadlocks. Query the passed {@link WatchSessionProbe} for single-session state and dispatch
+     * server-wide calls from another thread. Any blocking wait inside the hook should remain
+     * interruptible and be released before {@link #close()}; {@link #close()} interrupts active
+     * hook threads and closes sessions without waiting on session monitors.
      */
     void setAfterWatchSnapshotSendHook(WatchSessionHook hook) {
         this.afterWatchSnapshotSendHook = hook;
     }
 
     /**
-     * Installs a hook invoked inside {@code handleWatch()}'s {@code synchronized (session)} block
-     * immediately before the server atomically reads {@code discoveryState} and registers the
-     * session in {@code activeWatches} under {@code stateLock}.
+     * Installs a hook invoked inside {@code handleWatch()}'s {@code synchronized (session)} and
+     * {@code synchronized (stateLock)} blocks immediately after registering the session in
+     * {@code activeWatches} and before reading {@code discoveryState} for the initial snapshot.
      *
-     * <p>Subject to the same monitor-held contract, {@link IllegalStateException} re-entrancy
-     * guard, and {@link #close()} interruption semantics as
-     * {@link #setAfterWatchSnapshotSendHook(WatchSessionHook)}.
+     * <p>Subject to the same monitor-held contract and {@link IllegalStateException} re-entrancy
+     * guard as {@link #setAfterWatchSnapshotSendHook(WatchSessionHook)}. Because this hook holds
+     * {@code stateLock}, any blocking wait inside it MUST remain interruptible so {@link #close()}
+     * can interrupt it before acquiring {@code stateLock}.
      */
-    void setBeforeWatchSnapshotHook(WatchSessionHook hook) {
-        this.beforeWatchSnapshotHook = hook;
+    void setAfterWatchRegisterHook(WatchSessionHook hook) {
+        this.afterWatchRegisterHook = hook;
     }
 
     public void setState(ManagedCursor cursor, DiscoverySnapshot snapshot) {
@@ -544,7 +552,7 @@ public final class TestC5DiscoveryServer implements Closeable {
 
     // Callers sharing an OutputStream across threads must serialize writes externally
     // (WatchSession synchronizes on its own monitor; lookup/pre-watch writes are single-threaded).
-    private static void sendServerFrame(OutputStream out, int opcode, byte[] payload) throws IOException {
+    static void sendServerFrame(OutputStream out, int opcode, byte[] payload) throws IOException {
         int len = payload.length;
         int headerLen = len <= 125 ? 2 : (len <= 65535 ? 4 : 10);
         byte[] frame = new byte[headerLen + len];
@@ -805,20 +813,35 @@ public final class TestC5DiscoveryServer implements Closeable {
             synchronized (session) {
                 boolean established = false;
                 try {
-                    runWatchHook(this.beforeWatchSnapshotHook, session);
-                    DiscoveryState snap;
+                    DiscoveryState snap = null;
+                    boolean unavailable = false;
                     synchronized (stateLock) {
                         if (!running.get() || (requireMtls && revokedSans.contains(principal))) {
                             return;
                         }
-                        snap = discoveryState;
-                        if (snap.quorumUnavailable || snap.state == null || snap.cursor == null || !snap.state.isOk()) {
+                        DiscoveryState initial = discoveryState;
+                        if (initial.quorumUnavailable || initial.state == null || initial.cursor == null || !initial.state.isOk()) {
+                            unavailable = true;
                             session.closed.set(true);
                         } else {
                             activeWatches.add(session);
+                            runWatchHook(this.afterWatchRegisterHook, session);
+                            if (!running.get() || (requireMtls && revokedSans.contains(principal))) {
+                                activeWatches.remove(session);
+                                return;
+                            }
+                            snap = discoveryState;
+                            if (snap.quorumUnavailable || snap.state == null || snap.cursor == null || !snap.state.isOk()) {
+                                activeWatches.remove(session);
+                                unavailable = true;
+                                session.closed.set(true);
+                            }
                         }
                     }
-                    if (session.closed.get()) {
+                    if (!running.get()) {
+                        return;
+                    }
+                    if (unavailable) {
                         String unavail = encodeUnavailableReply(reqId, "authority_unavailable");
                         sendServerFrame(out, 0x1, unavail.getBytes(StandardCharsets.UTF_8));
                         sendClose(out, 1000);

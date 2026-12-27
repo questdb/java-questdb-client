@@ -42,6 +42,7 @@ import org.junit.rules.TemporaryFolder;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManagerFactory;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -81,6 +82,48 @@ public class TestC5DiscoveryServerTest {
     public final TemporaryFolder tmp = new TemporaryFolder();
 
     @Test
+    public void testSendServerFrameEncodesAllRfc6455LengthTiers() throws Exception {
+        int[] lengths = new int[]{0, 125, 126, 65535, 65536, 65537};
+        for (int len : lengths) {
+            byte[] payload = new byte[len];
+            for (int i = 0; i < len; i++) {
+                payload[i] = (byte) ((i * 31 + 7) & 0xFF);
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream(len + 16);
+            int opcode = len <= 125 ? 0x9 : 0x2;
+            TestC5DiscoveryServer.sendServerFrame(out, opcode, payload);
+            byte[] wire = out.toByteArray();
+
+            int expectedHeaderLen;
+            if (len <= 125) {
+                expectedHeaderLen = 2;
+                Assert.assertEquals((byte) (0x80 | opcode), wire[0]);
+                Assert.assertEquals((byte) len, wire[1]);
+            } else if (len <= 65535) {
+                expectedHeaderLen = 4;
+                Assert.assertEquals((byte) (0x80 | opcode), wire[0]);
+                Assert.assertEquals((byte) 126, wire[1]);
+                Assert.assertEquals((byte) ((len >>> 8) & 0xFF), wire[2]);
+                Assert.assertEquals((byte) (len & 0xFF), wire[3]);
+            } else {
+                expectedHeaderLen = 10;
+                Assert.assertEquals((byte) (0x80 | opcode), wire[0]);
+                Assert.assertEquals((byte) 127, wire[1]);
+                long decodedLen = 0L;
+                for (int i = 0; i < 8; i++) {
+                    decodedLen = (decodedLen << 8) | (wire[2 + i] & 0xFFL);
+                }
+                Assert.assertEquals((long) len, decodedLen);
+            }
+            Assert.assertEquals(expectedHeaderLen + len, wire.length);
+            for (int i = 0; i < len; i++) {
+                Assert.assertEquals("payload mismatch at len=" + len + ", index=" + i,
+                        payload[i], wire[expectedHeaderLen + i]);
+            }
+        }
+    }
+
+    @Test
     public void testStalledWatchSendDoesNotBlockOtherSessionsOrServers() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             Path dir = tmp.newFolder("c5-stalled-send").toPath();
@@ -112,13 +155,13 @@ public class TestC5DiscoveryServerTest {
                     awaitTrue(() -> serverA.activeWatchCount() == 1, 5_000L);
 
                     // Intentionally stop reading from stalledClient so serverA's TCP send buffer fills
-                    // and blocks inside sendServerFrame(). Use >65535 bytes to also exercise the
-                    // 64-bit extended RFC 6455 length header path.
-                    final byte[] bigPing = new byte[65536 + 1];
+                    // and blocks inside sendServerFrame(). Send valid RFC 6455 binary data frames
+                    // (opcode 0x2) to fill the send buffer rapidly without violating RFC 6455 §5.5.
+                    final byte[] dataChunk = new byte[65536];
                     writerThread = new Thread(() -> {
                         try {
                             while (!stopWriting.get()) {
-                                serverA.sendPingToAllWatches(bigPing);
+                                serverA.sendRawFrameToAllWatches(0x2, dataChunk);
                                 writesCompleted.incrementAndGet();
                             }
                         } finally {
@@ -204,20 +247,21 @@ public class TestC5DiscoveryServerTest {
 
             ExecutorService executor = Executors.newFixedThreadPool(3);
             try {
-                // Case 1: setState(cursor 2) runs while handleWatch() is paused before registering
-                // and reading discoveryState. Because registration + state read are atomic under
-                // stateLock, setState(2) must not block on the attaching session and the watch must
-                // start at snapshot(2) -> event(2 -> 3) with zero stale event(1 -> 2) or resnapshot.
+                // Case 1: setState(cursor 2) runs while handleWatch() is paused right after
+                // activeWatches.add(session) and before reading discoveryState. Because both
+                // operations share stateLock, setState(2) must block before mutating discoveryState
+                // (leaving lookup at cursor 1), and once released the watch must observe
+                // snapshot(1) -> event(1 -> 2) -> event(2 -> 3) with zero resnapshots.
                 try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID)) {
                     c5.setState(cursor(1L), DiscoverySnapshot.noActive("none", Collections.singletonList(r1)));
-                    CountDownLatch inBeforeHook = new CountDownLatch(1);
-                    CountDownLatch releaseBeforeHook = new CountDownLatch(1);
-                    AtomicBoolean beforeHookReleased = new AtomicBoolean(false);
-                    c5.setBeforeWatchSnapshotHook(session -> {
+                    CountDownLatch inRegisterHook = new CountDownLatch(1);
+                    CountDownLatch releaseRegisterHook = new CountDownLatch(1);
+                    AtomicBoolean registerHookReleased = new AtomicBoolean(false);
+                    c5.setAfterWatchRegisterHook(session -> {
                         Assert.assertFalse(session.isActive());
-                        inBeforeHook.countDown();
+                        inRegisterHook.countDown();
                         try {
-                            beforeHookReleased.set(releaseBeforeHook.await(15, TimeUnit.SECONDS));
+                            registerHookReleased.set(releaseRegisterHook.await(15, TimeUnit.SECONDS));
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
                         }
@@ -239,19 +283,34 @@ public class TestC5DiscoveryServerTest {
                             }
                         });
                         try {
-                            Assert.assertTrue("handleWatch must enter beforeWatchSnapshotHook",
-                                    inBeforeHook.await(5, TimeUnit.SECONDS));
+                            Assert.assertTrue("handleWatch must enter afterWatchRegisterHook",
+                                    inRegisterHook.await(5, TimeUnit.SECONDS));
 
-                            // Advance state while handleWatch is paused before atomic register+read.
-                            Future<?> setState2 = executor.submit(() ->
-                                    c5.setState(cursor(2L), DiscoverySnapshot.noActive("none", Collections.singletonList(r1))));
+                            AtomicReference<Thread> setState2Thread = new AtomicReference<>();
+                            Future<?> setState2 = executor.submit(() -> {
+                                setState2Thread.set(Thread.currentThread());
+                                c5.setState(cursor(2L), DiscoverySnapshot.noActive("none", Collections.singletonList(r1)));
+                            });
+                            awaitTrue(() -> {
+                                Thread t = setState2Thread.get();
+                                return setState2.isDone() || (t != null && t.getState() == Thread.State.BLOCKED);
+                            }, 5_000L);
+                            Assert.assertFalse("setState(2) must wait for stateLock held across register + snapshot read",
+                                    setState2.isDone());
+                            LookupResult preRelease = client.lookupFresh(5_000L);
+                            Assert.assertTrue(preRelease.isOk());
+                            Assert.assertEquals("setState(2) must not mutate discoveryState between activeWatches.add and snapshot read",
+                                    1L, preRelease.cursor().index());
+
+                            releaseRegisterHook.countDown();
                             setState2.get(5, TimeUnit.SECONDS);
 
-                            releaseBeforeHook.countDown();
-                            Assert.assertEquals("watch must observe snapshot(2), never stale snapshot(1)",
+                            Assert.assertEquals("watch must observe snapshot(1)",
+                                    Long.valueOf(1L), cursors.poll(5, TimeUnit.SECONDS));
+                            Assert.assertEquals("watch must observe continuous event(1 -> 2)",
                                     Long.valueOf(2L), cursors.poll(5, TimeUnit.SECONDS));
-                            Assert.assertTrue("beforeWatchSnapshotHook must be released cleanly",
-                                    beforeHookReleased.get());
+                            Assert.assertTrue("afterWatchRegisterHook must be released cleanly",
+                                    registerHookReleased.get());
 
                             awaitTrue(() -> c5.activeWatchCount() == 1, 5_000L);
                             c5.setState(cursor(3L), DiscoverySnapshot.noActive("none", Collections.singletonList(r1)));
@@ -260,8 +319,8 @@ public class TestC5DiscoveryServerTest {
                             Assert.assertTrue("must not trigger resnapshot/continuity break: " + resnapshots,
                                     resnapshots.isEmpty());
                         } finally {
-                            releaseBeforeHook.countDown();
-                            c5.setBeforeWatchSnapshotHook(null);
+                            releaseRegisterHook.countDown();
+                            c5.setAfterWatchRegisterHook(null);
                             handle.close();
                         }
                     }
@@ -270,7 +329,8 @@ public class TestC5DiscoveryServerTest {
 
                 // Case 2: Two concurrent setState calls (2 then 3) arrive while handleWatch() is
                 // holding the session monitor after sending snapshot(1). eventBroadcastLock must
-                // preserve exact wire order snapshot(1) -> event(1 -> 2) -> event(2 -> 3).
+                // block setState(3) before it mutates discoveryState and preserve exact wire order
+                // snapshot(1) -> event(1 -> 2) -> event(2 -> 3).
                 try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID)) {
                     c5.setState(cursor(1L), DiscoverySnapshot.noActive("none", Collections.singletonList(r1)));
                     CountDownLatch inAfterHook = new CountDownLatch(1);
@@ -326,6 +386,10 @@ public class TestC5DiscoveryServerTest {
                             }, 5_000L);
                             Assert.assertFalse("setState(3) must wait behind setState(2) on eventBroadcastLock",
                                     f3.isDone());
+                            LookupResult preRelease = client.lookupFresh(5_000L);
+                            Assert.assertTrue(preRelease.isOk());
+                            Assert.assertEquals("setState(3) must wait on eventBroadcastLock before mutating discoveryState",
+                                    2L, preRelease.cursor().index());
 
                             releaseAfterHook.countDown();
                             f2.get(5, TimeUnit.SECONDS);
@@ -344,9 +408,8 @@ public class TestC5DiscoveryServerTest {
                     awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L);
                 }
 
-                // Case 3: Concurrent watch attaches during rapid continuous setState() updates.
+                // Case 3: Concurrent watch attaches while a background writer continuously advances state.
                 try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID)) {
-                    final long finalIndex = 40L;
                     c5.setState(cursor(1L), DiscoverySnapshot.noActive("none", Collections.singletonList(r1)));
                     String cfg = "wss::discovery=127.0.0.1:" + c5.getPort() + ";discovery_tls_roots=" + caPath + ";";
 
@@ -356,16 +419,15 @@ public class TestC5DiscoveryServerTest {
                     List<AtomicLong> latestCursors = new ArrayList<>(watchCount);
                     List<String> allResnapshots = new CopyOnWriteArrayList<>();
 
-                    CountDownLatch startWriters = new CountDownLatch(1);
+                    AtomicBoolean stopWriter = new AtomicBoolean(false);
+                    AtomicLong lastPublished = new AtomicLong(1L);
                     Future<?> writer = executor.submit(() -> {
-                        try {
-                            startWriters.await(5, TimeUnit.SECONDS);
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                            return;
-                        }
-                        for (long idx = 2L; idx <= finalIndex; idx++) {
+                        long idx = 1L;
+                        while (!stopWriter.get()) {
+                            idx++;
                             c5.setState(cursor(idx), DiscoverySnapshot.noActive("none", Collections.singletonList(r1)));
+                            lastPublished.set(idx);
+                            Thread.yield();
                         }
                     });
                     try {
@@ -374,9 +436,6 @@ public class TestC5DiscoveryServerTest {
                             clients.add(client);
                             final AtomicLong latest = new AtomicLong(0L);
                             latestCursors.add(latest);
-                            if (i == 1) {
-                                startWriters.countDown();
-                            }
                             handles.add(client.watch(null, new ManagedDiscoveryClient.WatchListener() {
                                 @Override
                                 public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
@@ -389,9 +448,11 @@ public class TestC5DiscoveryServerTest {
                                 }
                             }));
                         }
-                        startWriters.countDown();
+                        awaitTrue(() -> c5.activeWatchCount() == watchCount && lastPublished.get() >= 20L, 10_000L);
+                        stopWriter.set(true);
                         writer.get(10, TimeUnit.SECONDS);
 
+                        final long finalIndex = lastPublished.get();
                         for (int i = 0; i < watchCount; i++) {
                             final AtomicLong latest = latestCursors.get(i);
                             awaitTrue(() -> latest.get() == finalIndex, 5_000L);
@@ -399,7 +460,7 @@ public class TestC5DiscoveryServerTest {
                         Assert.assertTrue("concurrent attach + rapid setState must never break continuity: " + allResnapshots,
                                 allResnapshots.isEmpty());
                     } finally {
-                        startWriters.countDown();
+                        stopWriter.set(true);
                         for (ManagedDiscoveryClient.WatchHandle h : handles) {
                             h.close();
                         }
@@ -508,6 +569,7 @@ public class TestC5DiscoveryServerTest {
                         assertThrowsIse(failures, "setQuorumUnavailable", () -> c5.setQuorumUnavailable(true));
                         assertThrowsIse(failures, "revokeIdentity", () -> c5.revokeIdentity("client.internal"));
                         assertThrowsIse(failures, "sendPingToAllWatches", () -> c5.sendPingToAllWatches(new byte[]{1}));
+                        assertThrowsIse(failures, "sendRawFrameToAllWatches", () -> c5.sendRawFrameToAllWatches(0x2, new byte[]{1}));
                         assertThrowsIse(failures, "sendResnapshotToAllWatches", () -> c5.sendResnapshotToAllWatches("test"));
                         assertThrowsIse(failures, "close", c5::close);
                         checked.countDown();
@@ -540,8 +602,8 @@ public class TestC5DiscoveryServerTest {
                     awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L);
                 }
 
-                // Case 3: close() while a watch thread is blocked inside a hook interrupts the hook
-                // and completes promptly without waiting for the hook's 30s timeout.
+                // Case 3a: close() while a watch thread is blocked inside an interruptible hook
+                // interrupts the hook and completes promptly without emitting authority_unavailable.
                 TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID);
                 CoordinatorDiscoveryClient client = null;
                 ManagedDiscoveryClient.WatchHandle handle = null;
@@ -551,8 +613,9 @@ public class TestC5DiscoveryServerTest {
                     CountDownLatch neverReleased = new CountDownLatch(1);
                     AtomicBoolean hookInterrupted = new AtomicBoolean(false);
                     CountDownLatch hookExited = new CountDownLatch(1);
+                    List<String> resnapshots = new CopyOnWriteArrayList<>();
 
-                    c5.setAfterWatchSnapshotSendHook(session -> {
+                    c5.setAfterWatchRegisterHook(session -> {
                         inHook.countDown();
                         try {
                             neverReleased.await(30, TimeUnit.SECONDS);
@@ -573,6 +636,7 @@ public class TestC5DiscoveryServerTest {
 
                         @Override
                         public void onResnapshotRequired(String reason) {
+                            resnapshots.add(reason);
                         }
                     });
 
@@ -585,6 +649,8 @@ public class TestC5DiscoveryServerTest {
                     Assert.assertTrue("hook thread must exit promptly when interrupted by close()",
                             hookExited.await(5, TimeUnit.SECONDS));
                     Assert.assertTrue("close() must interrupt blocked hook thread", hookInterrupted.get());
+                    Assert.assertFalse("shutdown on healthy server must never emit authority_unavailable: " + resnapshots,
+                            resnapshots.contains("authority_unavailable"));
                 } finally {
                     if (handle != null) {
                         handle.close();
@@ -593,6 +659,75 @@ public class TestC5DiscoveryServerTest {
                         client.close();
                     }
                     c5.close();
+                }
+
+                // Case 3b: close() while a watch thread holds WatchSession's monitor in a
+                // non-interruptible afterWatchSnapshotSendHook must still return immediately
+                // (proving WatchSession.closeQuietly() does not acquire the session monitor).
+                TestC5DiscoveryServer c5b = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID);
+                CoordinatorDiscoveryClient clientB = null;
+                ManagedDiscoveryClient.WatchHandle handleB = null;
+                CountDownLatch releaseUninterruptible = new CountDownLatch(1);
+                CountDownLatch hookBExited = new CountDownLatch(1);
+                try {
+                    c5b.setState(cursor(1L), DiscoverySnapshot.noActive("none", Collections.singletonList(r1)));
+                    CountDownLatch inHookB = new CountDownLatch(1);
+
+                    c5b.setAfterWatchSnapshotSendHook(session -> {
+                        inHookB.countDown();
+                        try {
+                            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+                            while (true) {
+                                long remaining = deadline - System.nanoTime();
+                                if (remaining <= 0L) {
+                                    break;
+                                }
+                                try {
+                                    if (releaseUninterruptible.await(remaining, TimeUnit.NANOSECONDS)) {
+                                        break;
+                                    }
+                                } catch (InterruptedException ignored) {
+                                    // Deliberately ignore interrupt to prove closeQuietly() does not
+                                    // block on WatchSession's monitor.
+                                }
+                            }
+                        } finally {
+                            hookBExited.countDown();
+                        }
+                    });
+
+                    String cfgB = "wss::discovery=127.0.0.1:" + c5b.getPort() + ";discovery_tls_roots=" + caPath + ";";
+                    clientB = ManagedDiscoveryClient.fromConfig(cfgB);
+                    handleB = clientB.watch(null, new ManagedDiscoveryClient.WatchListener() {
+                        @Override
+                        public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                        }
+
+                        @Override
+                        public void onResnapshotRequired(String reason) {
+                        }
+                    });
+
+                    Assert.assertTrue(inHookB.await(5, TimeUnit.SECONDS));
+                    long closeStartNanos = System.nanoTime();
+                    c5b.close();
+                    long closeElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closeStartNanos);
+                    Assert.assertTrue("close() must return without waiting on WatchSession monitor, took " + closeElapsedMs + "ms",
+                            closeElapsedMs < 5_000L);
+                    Assert.assertEquals("hook must still hold WatchSession monitor when close() returns",
+                            1L, hookBExited.getCount());
+                    releaseUninterruptible.countDown();
+                    Assert.assertTrue("non-interruptible hook must exit once released",
+                            hookBExited.await(5, TimeUnit.SECONDS));
+                } finally {
+                    releaseUninterruptible.countDown();
+                    if (handleB != null) {
+                        handleB.close();
+                    }
+                    if (clientB != null) {
+                        clientB.close();
+                    }
+                    c5b.close();
                 }
             } finally {
                 executor.shutdownNow();
