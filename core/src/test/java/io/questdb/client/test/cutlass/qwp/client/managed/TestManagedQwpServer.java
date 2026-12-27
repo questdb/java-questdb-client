@@ -108,14 +108,23 @@ final class TestManagedQwpServer implements Closeable {
 
         // Pin explicitly to IPv4 loopback (127.0.0.1) so managed bindings advertising 127.0.0.1 and
         // the AF_INET native Net transport always reach this listener under -Djava.net.preferIPv6Addresses=true.
-        this.serverSocket = (SSLServerSocket) ctx.getServerSocketFactory()
+        SSLServerSocket ss = (SSLServerSocket) ctx.getServerSocketFactory()
                 .createServerSocket(0, 50, TestPorts.ipv4Loopback());
-        this.serverSocket.setEnabledProtocols(new String[]{"TLSv1.3"});
-        this.serverSocket.setSoTimeout(100);
-
-        this.acceptThread = new Thread(this::acceptLoop, "test-managed-qwp-accept");
-        this.acceptThread.setDaemon(true);
-        this.acceptThread.start();
+        try {
+            ss.setEnabledProtocols(new String[]{"TLSv1.3"});
+            ss.setSoTimeout(100);
+            this.serverSocket = ss;
+            this.acceptThread = new Thread(this::acceptLoop, "test-managed-qwp-accept");
+            this.acceptThread.setDaemon(true);
+            this.acceptThread.start();
+        } catch (Throwable t) {
+            try {
+                ss.close();
+            } catch (IOException suppressed) {
+                t.addSuppressed(suppressed);
+            }
+            throw t;
+        }
     }
 
     InetAddress getBindAddress() {
@@ -225,13 +234,15 @@ final class TestManagedQwpServer implements Closeable {
         }
         // Join acceptThread first so no new sockets or worker threads can be registered after this point.
         TestWebSocketServer.joinUninterruptibly(acceptThread, 5_000L);
-        disconnectAllClients();
+        // Snapshot sockets and workers BEFORE closing any socket so woken workers cannot remove themselves
+        // from connThreads in finally and slip past joinUninterruptibly().
         List<SSLSocket> socketsToClose;
         List<Thread> workersToJoin;
         synchronized (lifecycleLock) {
             socketsToClose = new ArrayList<>(openSockets);
             workersToJoin = new ArrayList<>(connThreads);
         }
+        disconnectAllClients();
         for (SSLSocket sock : socketsToClose) {
             closeQuietly(sock);
         }
@@ -289,11 +300,12 @@ final class TestManagedQwpServer implements Closeable {
             if (delay > 0L) {
                 long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delay);
                 while (running.get()) {
-                    long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
-                    if (remainingMs <= 0L) {
+                    long remainingNanos = deadlineNanos - System.nanoTime();
+                    if (remainingNanos <= 0L) {
                         break;
                     }
-                    Thread.sleep(Math.min(50L, remainingMs));
+                    long sleepMs = Math.min(50L, Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos)));
+                    Thread.sleep(sleepMs);
                 }
                 if (!running.get()) {
                     return;

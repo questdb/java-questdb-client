@@ -41,6 +41,8 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Base64;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class QwpWebSocketSenderMultiEndpointTest {
@@ -114,7 +116,9 @@ public class QwpWebSocketSenderMultiEndpointTest {
 
     private static final class FakeUpgradeServer implements AutoCloseable {
         final AtomicInteger upgradeCount = new AtomicInteger();
+        private final List<Thread> handlerThreads = new CopyOnWriteArrayList<>();
         private final Mode mode;
+        private final List<Socket> openSockets = new CopyOnWriteArrayList<>();
         private final ServerSocket socket;
         private volatile Thread acceptThread;
         private volatile boolean running = true;
@@ -142,6 +146,18 @@ public class QwpWebSocketSenderMultiEndpointTest {
                 socket.close();
             } finally {
                 TestWebSocketServer.joinUninterruptibly(acceptThread, 5_000L);
+                for (Socket s : openSockets) {
+                    try {
+                        s.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+                for (Thread t : handlerThreads) {
+                    t.interrupt();
+                }
+                for (Thread t : handlerThreads) {
+                    TestWebSocketServer.joinUninterruptibly(t, 5_000L);
+                }
             }
         }
 
@@ -149,8 +165,17 @@ public class QwpWebSocketSenderMultiEndpointTest {
             while (running) {
                 try {
                     Socket s = socket.accept();
+                    if (!running) {
+                        try {
+                            s.close();
+                        } catch (IOException ignored) {
+                        }
+                        return;
+                    }
+                    openSockets.add(s);
                     Thread h = new Thread(() -> handle(s), "fake-upgrade-handler-" + mode);
                     h.setDaemon(true);
+                    handlerThreads.add(h);
                     h.start();
                 } catch (IOException e) {
                     if (!running) return;

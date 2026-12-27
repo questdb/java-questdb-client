@@ -679,9 +679,10 @@ public class InitialConnectAsyncTest {
      * the producer.
      */
     private static class Always401Fixture implements AutoCloseable {
+        private final java.util.List<Thread> handlerThreads = new java.util.concurrent.CopyOnWriteArrayList<>();
         private final java.util.List<Socket> openSockets = new java.util.concurrent.CopyOnWriteArrayList<>();
         private final ServerSocket serverSocket;
-        private Thread acceptThread;
+        private volatile Thread acceptThread;
         private volatile boolean running;
 
         Always401Fixture() throws IOException {
@@ -712,6 +713,12 @@ public class InitialConnectAsyncTest {
                     // best-effort
                 }
             }
+            for (Thread t : handlerThreads) {
+                t.interrupt();
+            }
+            for (Thread t : handlerThreads) {
+                TestWebSocketServer.joinUninterruptibly(t, 5_000L);
+            }
         }
 
         private void acceptLoop() {
@@ -724,10 +731,18 @@ public class InitialConnectAsyncTest {
                         if (!running) return;
                         throw e;
                     }
+                    if (!running) {
+                        try {
+                            s.close();
+                        } catch (IOException ignored) {
+                        }
+                        return;
+                    }
                     openSockets.add(s);
                     Thread t = new Thread(() -> handleClient(s),
                             "always401-fixture-client");
                     t.setDaemon(true);
+                    handlerThreads.add(t);
                     t.start();
                 }
             } catch (Throwable ignored) {

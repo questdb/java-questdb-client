@@ -25,7 +25,9 @@
 package io.questdb.client.test.cutlass.qwp.client;
 
 import java.io.Closeable;
+import java.io.File;
 import java.io.IOException;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -33,12 +35,38 @@ import java.net.Socket;
 import java.net.SocketAddress;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
 
 public final class TestPorts {
     private static final InetAddress IPV4_LOOPBACK = createIpv4Loopback();
 
     private TestPorts() {
+    }
+
+    /**
+     * When running with {@code -Djava.net.preferIPv6Addresses=true}, verifies that
+     * {@link InetAddress#getLoopbackAddress()} actually resolved to an IPv6 address whenever the
+     * host supports IPv6 loopback ({@code ::1}), so forked probes cannot silently become no-ops on
+     * dual-stack hosts.
+     */
+    public static void assertPreferIpv6LoopbackActiveIfHostSupportsIpv6() {
+        if (!Boolean.parseBoolean(System.getProperty("java.net.preferIPv6Addresses"))) {
+            return;
+        }
+        boolean ipv6Bindable = false;
+        try (ServerSocket probe = new ServerSocket(0, 1, InetAddress.getByName("::1"))) {
+            ipv6Bindable = probe.getLocalPort() > 0;
+        } catch (IOException ignored) {
+            // Host does not support IPv6 loopback; JVM falls back to 127.0.0.1.
+        }
+        if (ipv6Bindable && !(InetAddress.getLoopbackAddress() instanceof Inet6Address)) {
+            throw new AssertionError("expected InetAddress.getLoopbackAddress() to return IPv6 ::1 under "
+                    + "-Djava.net.preferIPv6Addresses=true on IPv6-capable host, got: "
+                    + InetAddress.getLoopbackAddress());
+        }
     }
 
     public static int findUnusedPort() {
@@ -106,11 +134,96 @@ public final class TestPorts {
         return new ServerSocket(0, 50, IPV4_LOOPBACK);
     }
 
+    /**
+     * Runs {@code probeMainClass} in a fresh child JVM with {@code -ea} and
+     * {@code -Djava.net.preferIPv6Addresses=true}, capturing combined stdout/stderr and failing
+     * with the full child output on timeout or non-zero exit. Safely awaits forced child termination
+     * before deleting the temporary log file so cleanup never leaks handles or masks a primary failure.
+     */
+    public static void runForkedIpv6PreferredProbe(Class<?> probeMainClass, long timeoutSeconds) throws Exception {
+        Path output = Files.createTempFile("qdb-ipv4-bind-probe-", ".log");
+        Process process = null;
+        try {
+            String java = System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
+            String classpath = buildChildClasspath();
+            ProcessBuilder pb = new ProcessBuilder(
+                    java,
+                    "-ea",
+                    "-Djava.net.preferIPv6Addresses=true",
+                    "-cp",
+                    classpath,
+                    probeMainClass.getName()
+            );
+            pb.redirectErrorStream(true);
+            pb.redirectOutput(output.toFile());
+            process = pb.start();
+            boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+            if (!finished) {
+                destroyAndAwaitExit(process);
+                String logs = new String(Files.readAllBytes(output), StandardCharsets.UTF_8);
+                throw new AssertionError("child JVM probe " + probeMainClass.getSimpleName()
+                        + " timed out after " + timeoutSeconds + "s under -Djava.net.preferIPv6Addresses=true:\n" + logs);
+            }
+            int exitCode = process.exitValue();
+            if (exitCode != 0) {
+                String logs = new String(Files.readAllBytes(output), StandardCharsets.UTF_8);
+                throw new AssertionError("child JVM probe " + probeMainClass.getSimpleName()
+                        + " failed (exit=" + exitCode + ") under -Djava.net.preferIPv6Addresses=true:\n" + logs);
+            }
+        } finally {
+            if (process != null && process.isAlive()) {
+                destroyAndAwaitExit(process);
+            }
+            try {
+                Files.deleteIfExists(output);
+            } catch (IOException ignored) {
+                // Best-effort temp log cleanup; never mask a primary failure.
+            }
+        }
+    }
+
+    private static String buildChildClasspath() {
+        String cp = System.getProperty("java.class.path", "");
+        String mp = System.getProperty("jdk.module.path", "");
+        if (mp == null || mp.isEmpty()) {
+            return cp;
+        }
+        if (cp == null || cp.isEmpty()) {
+            return mp;
+        }
+        return cp + File.pathSeparator + mp;
+    }
+
     private static InetAddress createIpv4Loopback() {
         try {
             return InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
         } catch (UnknownHostException e) {
             throw new AssertionError("invalid IPv4 loopback literal", e);
+        }
+    }
+
+    private static void destroyAndAwaitExit(Process process) {
+        process.destroyForcibly();
+        boolean interrupted = Thread.interrupted();
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+        try {
+            while (process.isAlive()) {
+                long remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0L) {
+                    break;
+                }
+                try {
+                    if (process.waitFor(Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos)), TimeUnit.MILLISECONDS)) {
+                        break;
+                    }
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 

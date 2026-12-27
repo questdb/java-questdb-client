@@ -34,6 +34,8 @@ import java.io.OutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class QwpRoleRejectCloseRaceTest {
@@ -83,6 +85,8 @@ public class QwpRoleRejectCloseRaceTest {
 
     private static final class RoleRejectServer implements AutoCloseable {
         final AtomicInteger upgrades = new AtomicInteger();
+        private final List<Thread> handlerThreads = new CopyOnWriteArrayList<>();
+        private final List<Socket> openSockets = new CopyOnWriteArrayList<>();
         private final ServerSocket socket;
         private volatile Thread acceptThread;
         private volatile boolean running = true;
@@ -109,6 +113,18 @@ public class QwpRoleRejectCloseRaceTest {
                 socket.close();
             } finally {
                 TestWebSocketServer.joinUninterruptibly(acceptThread, 5_000L);
+                for (Socket s : openSockets) {
+                    try {
+                        s.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+                for (Thread t : handlerThreads) {
+                    t.interrupt();
+                }
+                for (Thread t : handlerThreads) {
+                    TestWebSocketServer.joinUninterruptibly(t, 5_000L);
+                }
             }
         }
 
@@ -116,8 +132,17 @@ public class QwpRoleRejectCloseRaceTest {
             while (running) {
                 try {
                     Socket s = socket.accept();
+                    if (!running) {
+                        try {
+                            s.close();
+                        } catch (IOException ignored) {
+                        }
+                        return;
+                    }
+                    openSockets.add(s);
                     Thread h = new Thread(() -> handle(s), "role-reject-handler");
                     h.setDaemon(true);
+                    handlerThreads.add(h);
                     h.start();
                 } catch (IOException e) {
                     if (!running) return;

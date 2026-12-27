@@ -396,8 +396,9 @@ public class ReconnectTest {
     private static class Auth401AfterFirstConnectionFixture implements AutoCloseable {
         private static final String WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
         final AtomicInteger acceptedConnections = new AtomicInteger();
+        private final java.util.List<Thread> handlerThreads = new java.util.concurrent.CopyOnWriteArrayList<>();
         private final ServerSocket serverSocket;
-        private Thread acceptThread;
+        private volatile Thread acceptThread;
         private volatile boolean running;
         private final java.util.List<Socket> openSockets = new java.util.concurrent.CopyOnWriteArrayList<>();
 
@@ -430,12 +431,20 @@ public class ReconnectTest {
                         if (!running) return;
                         throw e;
                     }
+                    if (!running) {
+                        try {
+                            s.close();
+                        } catch (IOException ignored) {
+                        }
+                        return;
+                    }
                     openSockets.add(s);
                     int n = acceptedConnections.incrementAndGet();
                     final boolean isFirst = n == 1;
                     Thread t = new Thread(() -> handleClient(s, isFirst),
                             "auth401-fixture-client-" + n);
                     t.setDaemon(true);
+                    handlerThreads.add(t);
                     t.start();
                 }
             } catch (Throwable ignored) {
@@ -546,6 +555,12 @@ public class ReconnectTest {
                     s.close();
                 } catch (IOException ignored) {
                 }
+            }
+            for (Thread t : handlerThreads) {
+                t.interrupt();
+            }
+            for (Thread t : handlerThreads) {
+                TestWebSocketServer.joinUninterruptibly(t, 5_000L);
             }
         }
     }

@@ -102,7 +102,10 @@ public final class TestC5DiscoveryServer implements Closeable {
     private final String authorityId;
     // Lock ordering: eventBroadcastLock -> WatchSession (at most one) -> stateLock -> revokedSans/allowedSans.
     private final Object eventBroadcastLock = new Object();
+    private final Object lifecycleLock = new Object();
     private final AtomicInteger lookupCount = new AtomicInteger();
+    private final Set<SSLSocket> openSockets = new HashSet<>();
+    private volatile Runnable acceptLoopExitHook;
     private volatile boolean skipAuthorityValidation;
     private volatile WatchSessionHook afterWatchRegisterHook;
     private volatile WatchSessionHook afterWatchSnapshotSendHook;
@@ -159,19 +162,28 @@ public final class TestC5DiscoveryServer implements Closeable {
         SSLContext ctx = buildServerSslContext(serverCert, clientCa);
         // Pin explicitly to IPv4 loopback (127.0.0.1) so discovery connect strings targeting 127.0.0.1
         // always reach this listener even under -Djava.net.preferIPv6Addresses=true.
-        this.serverSocket = (SSLServerSocket) ctx.getServerSocketFactory()
+        SSLServerSocket ss = (SSLServerSocket) ctx.getServerSocketFactory()
                 .createServerSocket(0, 50, TestPorts.ipv4Loopback());
-        this.serverSocket.setEnabledProtocols(new String[]{"TLSv1.3"});
-        if (requireMtls) {
-            this.serverSocket.setNeedClientAuth(true);
-        } else if (clientCa != null) {
-            this.serverSocket.setWantClientAuth(true);
+        try {
+            ss.setEnabledProtocols(new String[]{"TLSv1.3"});
+            if (requireMtls) {
+                ss.setNeedClientAuth(true);
+            } else if (clientCa != null) {
+                ss.setWantClientAuth(true);
+            }
+            ss.setSoTimeout(100);
+            this.serverSocket = ss;
+            this.acceptThread = new Thread(this::acceptLoop, "test-c5-discovery-accept");
+            this.acceptThread.setDaemon(true);
+            this.acceptThread.start();
+        } catch (Throwable t) {
+            try {
+                ss.close();
+            } catch (IOException suppressed) {
+                t.addSuppressed(suppressed);
+            }
+            throw t;
         }
-        this.serverSocket.setSoTimeout(100);
-
-        this.acceptThread = new Thread(this::acceptLoop, "test-c5-discovery-accept");
-        this.acceptThread.setDaemon(true);
-        this.acceptThread.start();
     }
 
     public int activeWatchCount() {
@@ -188,7 +200,9 @@ public final class TestC5DiscoveryServer implements Closeable {
     @Override
     public void close() {
         assertNotInWatchHook("close");
-        running.set(false);
+        synchronized (lifecycleLock) {
+            running.set(false);
+        }
         try {
             serverSocket.close();
         } catch (IOException ignored) {
@@ -196,6 +210,8 @@ public final class TestC5DiscoveryServer implements Closeable {
         for (Thread t : activeHookThreads) {
             t.interrupt();
         }
+        // Join acceptThread first so no new sockets or workers can be started after this point.
+        TestWebSocketServer.joinUninterruptibly(acceptThread, 5_000L);
         Iterator<WatchSession> toClose;
         synchronized (stateLock) {
             toClose = activeWatches.iterator();
@@ -204,7 +220,15 @@ public final class TestC5DiscoveryServer implements Closeable {
         while (toClose.hasNext()) {
             toClose.next().closeQuietly();
         }
-        TestWebSocketServer.joinUninterruptibly(acceptThread, 2_000L);
+        // Also close any pre-watch (mid-handshake / HTTP upgrade / lookup) sockets without
+        // acquiring WatchSession monitors so Case 3b non-blocking watch teardown stays intact.
+        List<SSLSocket> socketsToClose;
+        synchronized (lifecycleLock) {
+            socketsToClose = new ArrayList<>(openSockets);
+        }
+        for (SSLSocket sock : socketsToClose) {
+            closeQuietly(sock);
+        }
     }
 
     public InetAddress getBindAddress() {
@@ -213,6 +237,20 @@ public final class TestC5DiscoveryServer implements Closeable {
 
     public int getPort() {
         return serverSocket.getLocalPort();
+    }
+
+    boolean isAcceptThreadAlive() {
+        return acceptThread.isAlive();
+    }
+
+    int openSocketCount() {
+        synchronized (lifecycleLock) {
+            return openSockets.size();
+        }
+    }
+
+    void setAcceptLoopExitHook(Runnable hook) {
+        this.acceptLoopExitHook = hook;
     }
 
     public String lastObservedIdentity() {
@@ -588,23 +626,41 @@ public final class TestC5DiscoveryServer implements Closeable {
         out.flush();
     }
 
+    private static void closeQuietly(SSLSocket socket) {
+        try {
+            socket.close();
+        } catch (IOException ignored) {
+        }
+    }
+
     private void acceptLoop() {
-        while (running.get()) {
-            try {
-                SSLSocket client = (SSLSocket) serverSocket.accept();
-                if (!running.get()) {
-                    try {
-                        client.close();
-                    } catch (IOException ignored) {
+        try {
+            while (running.get()) {
+                try {
+                    SSLSocket client = (SSLSocket) serverSocket.accept();
+                    Thread worker = new Thread(() -> handleClient(client), "test-c5-discovery-conn");
+                    worker.setDaemon(true);
+                    boolean started;
+                    synchronized (lifecycleLock) {
+                        started = running.get();
+                        if (started) {
+                            openSockets.add(client);
+                            worker.start();
+                        }
                     }
-                    break;
+                    if (!started) {
+                        closeQuietly(client);
+                        break;
+                    }
+                } catch (SocketTimeoutException ignored) {
+                    // check running
+                } catch (IOException ignored) {
                 }
-                Thread worker = new Thread(() -> handleClient(client), "test-c5-discovery-conn");
-                worker.setDaemon(true);
-                worker.start();
-            } catch (SocketTimeoutException ignored) {
-                // check running
-            } catch (IOException ignored) {
+            }
+        } finally {
+            Runnable hook = acceptLoopExitHook;
+            if (hook != null) {
+                hook.run();
             }
         }
     }
@@ -783,11 +839,12 @@ public final class TestC5DiscoveryServer implements Closeable {
                 socket.close();
             }
         } catch (Exception ignored) {
-            try {
-                socket.close();
-            } catch (IOException ignored2) {
-            }
+            closeQuietly(socket);
         } finally {
+            closeQuietly(socket);
+            synchronized (lifecycleLock) {
+                openSockets.remove(socket);
+            }
             if (sessionPrincipal != null) {
                 sessionsByPrincipal.get(sessionPrincipal).decrementAndGet();
             }

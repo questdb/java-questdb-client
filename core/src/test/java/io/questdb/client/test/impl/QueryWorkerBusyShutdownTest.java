@@ -45,18 +45,15 @@ import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
-import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -65,6 +62,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 /**
  * A pool shutdown whose bounded join expires while the worker's dispatch thread is still inside
@@ -206,67 +204,63 @@ public class QueryWorkerBusyShutdownTest {
         assertShutdownAfterConsumedInterrupt(false, true);
     }
 
-    @Test(timeout = 30_000)
+    @Test(timeout = 60_000)
     public void testStallingEndpointBindsIpv4LoopbackUnderPreferIpv6Addresses() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             verifyStallingEndpointInCurrentJvm();
 
             // Also run inside a child JVM with -Djava.net.preferIPv6Addresses=true so this test
             // catches any regression back to InetAddress.getLoopbackAddress() under default mvn test flags.
-            Path output = Files.createTempFile("qdb-stalling-ipv4-bind-probe", ".log");
-            Process process = null;
-            try {
-                String java = System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
-                String classpath = buildChildClasspath();
-                ProcessBuilder pb = new ProcessBuilder(
-                        java,
-                        "-ea",
-                        "-Djava.net.preferIPv6Addresses=true",
-                        "-cp",
-                        classpath,
-                        StallingEndpointIpv4BindProbe.class.getName()
-                );
-                pb.redirectErrorStream(true);
-                pb.redirectOutput(output.toFile());
-                process = pb.start();
-                boolean finished = process.waitFor(20, TimeUnit.SECONDS);
-                if (!finished) {
-                    process.destroyForcibly();
-                    process.waitFor(5, TimeUnit.SECONDS);
-                    String logs = new String(Files.readAllBytes(output), StandardCharsets.UTF_8);
-                    Assert.fail("child JVM probe timed out under -Djava.net.preferIPv6Addresses=true:\n" + logs);
-                }
-                int exitCode = process.exitValue();
-                if (exitCode != 0) {
-                    String logs = new String(Files.readAllBytes(output), StandardCharsets.UTF_8);
-                    Assert.fail("child JVM probe failed (exit=" + exitCode + ") under -Djava.net.preferIPv6Addresses=true:\n" + logs);
-                }
-            } finally {
-                if (process != null && process.isAlive()) {
-                    process.destroyForcibly();
-                }
-                Files.deleteIfExists(output);
-            }
+            TestPorts.runForkedIpv6PreferredProbe(StallingEndpointIpv4BindProbe.class, 30L);
         });
     }
 
-    private static String buildChildClasspath() {
-        String cp = System.getProperty("java.class.path", "");
-        String mp = System.getProperty("jdk.module.path", "");
-        if (mp == null || mp.isEmpty()) {
-            return cp;
+    private static boolean awaitThreadTimedWaitingUninterrupted(Thread target, AtomicBoolean stop, long timeoutMillis) {
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (!stop.get()) {
+            if (target.getState() == Thread.State.TIMED_WAITING && !target.isInterrupted()) {
+                return true;
+            }
+            if (deadlineNanos - System.nanoTime() <= 0L) {
+                return false;
+            }
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1L));
         }
-        if (cp == null || cp.isEmpty()) {
-            return mp;
-        }
-        return cp + File.pathSeparator + mp;
+        return false;
     }
 
     private static void verifyStallingEndpointInCurrentJvm() throws Exception {
+        TestPorts.assertPreferIpv6LoopbackActiveIfHostSupportsIpv6();
         InetAddress ipv4Loopback = TestPorts.ipv4Loopback();
-        StallingEndpoint stalling = new StallingEndpoint();
+        CountDownLatch acceptExitEntered = new CountDownLatch(1);
+        CountDownLatch releaseAcceptExit = new CountDownLatch(1);
+        AtomicBoolean stopCoordinator = new AtomicBoolean(false);
+        AtomicBoolean acceptExitCompleted = new AtomicBoolean(false);
+        StallingEndpoint stalling = new StallingEndpoint(() -> {
+            acceptExitEntered.countDown();
+            awaitUninterruptibly(releaseAcceptExit);
+            acceptExitCompleted.set(true);
+        });
         Socket client = new Socket();
+        final Thread closingThread = Thread.currentThread();
+        Thread coordinator = new Thread(() -> {
+            try {
+                if (acceptExitEntered.await(5, TimeUnit.SECONDS)
+                        && awaitThreadTimedWaitingUninterrupted(closingThread, stopCoordinator, 5_000L)) {
+                    // Deliver a mid-join interrupt while close() is joining acceptor, then release acceptor.
+                    closingThread.interrupt();
+                    if (awaitThreadTimedWaitingUninterrupted(closingThread, stopCoordinator, 5_000L)) {
+                        releaseAcceptExit.countDown();
+                    }
+                }
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }, "stalling-close-coordinator");
+        coordinator.setDaemon(true);
         boolean closedInterrupted = false;
+        boolean acceptCompletedAtReturn;
+        boolean acceptorAliveAtReturn;
         try {
             Assert.assertEquals("StallingEndpoint must bind explicit IPv4 loopback 127.0.0.1",
                     ipv4Loopback, stalling.bindAddress());
@@ -275,30 +269,43 @@ public class QueryWorkerBusyShutdownTest {
             Assert.assertTrue("StallingEndpoint must accept connections dialed on 127.0.0.1",
                     stalling.awaitAccept(5, TimeUnit.SECONDS));
 
-            // Close on an interrupted thread to verify close() preserves the interrupt flag,
-            // stops the acceptor thread, and closes accepted sockets without leaking.
+            // Close on a pre-interrupted thread with a deterministic exit gate on acceptor so this
+            // test fails if close() skips or short-circuits joinUninterruptibly(acceptor, ...).
+            coordinator.start();
             Thread.currentThread().interrupt();
             try {
                 stalling.close();
                 closedInterrupted = Thread.currentThread().isInterrupted();
+                acceptCompletedAtReturn = acceptExitCompleted.get();
+                acceptorAliveAtReturn = stalling.isAcceptorAlive();
             } finally {
+                stopCoordinator.set(true);
+                releaseAcceptExit.countDown();
+                TestWebSocketServer.joinUninterruptibly(coordinator, 5_000L);
                 Thread.interrupted();
             }
             Assert.assertTrue("StallingEndpoint.close() must preserve caller interrupt flag", closedInterrupted);
+            Assert.assertTrue("StallingEndpoint.close() returned before acceptor finished exiting",
+                    acceptCompletedAtReturn);
             Assert.assertFalse("StallingEndpoint acceptor thread must stop before close() returns",
-                    stalling.isAcceptorAlive());
+                    acceptorAliveAtReturn);
             try {
                 int r = client.getInputStream().read();
                 Assert.assertEquals("StallingEndpoint.close() must close accepted sockets", -1, r);
+            } catch (SocketTimeoutException e) {
+                Assert.fail("StallingEndpoint.close() left accepted socket open (timed out waiting for EOF)");
             } catch (IOException expected) {
                 // TCP RST also confirms the server closed the accepted socket promptly.
             }
         } finally {
+            stopCoordinator.set(true);
+            releaseAcceptExit.countDown();
             try {
                 client.close();
             } catch (IOException ignored) {
             }
             stalling.close();
+            TestWebSocketServer.joinUninterruptibly(coordinator, 5_000L);
         }
     }
 
@@ -602,6 +609,10 @@ public class QueryWorkerBusyShutdownTest {
         private boolean closed;
 
         StallingEndpoint() throws IOException {
+            this(null);
+        }
+
+        StallingEndpoint(Runnable acceptExitHook) throws IOException {
             // Pin explicitly to IPv4 loopback (127.0.0.1) to match the AF_INET native Net transport
             // even under -Djava.net.preferIPv6Addresses=true.
             serverSocket = TestPorts.openEphemeralLoopbackServerSocket();
@@ -627,6 +638,10 @@ public class QueryWorkerBusyShutdownTest {
                     }
                 } catch (IOException ignored) {
                     // closed
+                } finally {
+                    if (acceptExitHook != null) {
+                        acceptExitHook.run();
+                    }
                 }
             }, "stalling-endpoint");
             acceptor.setDaemon(true);

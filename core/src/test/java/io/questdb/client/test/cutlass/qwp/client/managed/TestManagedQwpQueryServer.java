@@ -128,14 +128,23 @@ final class TestManagedQwpQueryServer implements Closeable {
 
         // Pin explicitly to IPv4 loopback (127.0.0.1) so snapshots advertising 127.0.0.1 and the
         // AF_INET native Net transport always reach this listener under -Djava.net.preferIPv6Addresses=true.
-        this.serverSocket = (SSLServerSocket) ctx.getServerSocketFactory()
+        SSLServerSocket ss = (SSLServerSocket) ctx.getServerSocketFactory()
                 .createServerSocket(0, 50, TestPorts.ipv4Loopback());
-        this.serverSocket.setEnabledProtocols(new String[]{"TLSv1.3"});
-        this.serverSocket.setSoTimeout(100);
-
-        this.acceptThread = new Thread(this::acceptLoop, "test-qwp-node-" + nodeMarkerValue);
-        this.acceptThread.setDaemon(true);
-        this.acceptThread.start();
+        try {
+            ss.setEnabledProtocols(new String[]{"TLSv1.3"});
+            ss.setSoTimeout(100);
+            this.serverSocket = ss;
+            this.acceptThread = new Thread(this::acceptLoop, "test-qwp-node-" + nodeMarkerValue);
+            this.acceptThread.setDaemon(true);
+            this.acceptThread.start();
+        } catch (Throwable t) {
+            try {
+                ss.close();
+            } catch (IOException suppressed) {
+                t.addSuppressed(suppressed);
+            }
+            throw t;
+        }
     }
 
     @Override
@@ -149,13 +158,15 @@ final class TestManagedQwpQueryServer implements Closeable {
         }
         // Join acceptThread first so no new sockets or worker threads can be registered after this point.
         TestWebSocketServer.joinUninterruptibly(acceptThread, 5_000L);
-        disconnectAll();
+        // Snapshot sockets and workers BEFORE closing any socket so woken workers cannot remove themselves
+        // from connThreads in finally and slip past joinUninterruptibly().
         List<SSLSocket> socketsToClose;
         List<Thread> workersToJoin;
         synchronized (lifecycleLock) {
             socketsToClose = new ArrayList<>(openSockets);
             workersToJoin = new ArrayList<>(connThreads);
         }
+        disconnectAll();
         for (SSLSocket sock : socketsToClose) {
             closeQuietly(sock);
         }
@@ -235,9 +246,18 @@ final class TestManagedQwpQueryServer implements Closeable {
     }
 
     void setRejectConnections(boolean reject) {
-        this.rejectConnections = reject;
+        List<SSLSocket> socketsToClose = null;
+        synchronized (lifecycleLock) {
+            this.rejectConnections = reject;
+            if (reject) {
+                socketsToClose = new ArrayList<>(openSockets);
+            }
+        }
         if (reject) {
             disconnectAll();
+            for (SSLSocket sock : socketsToClose) {
+                closeQuietly(sock);
+            }
         }
     }
 
@@ -459,12 +479,12 @@ final class TestManagedQwpQueryServer implements Closeable {
                 out.write(resp.getBytes(StandardCharsets.US_ASCII));
                 out.flush();
 
-                if (!running.get()) {
+                if (!running.get() || rejectConnections) {
                     return;
                 }
                 conn = new ClientConn(sock, out);
                 activeConns.add(conn);
-                if (!running.get()) {
+                if (!running.get() || rejectConnections) {
                     return;
                 }
                 conn.sendBinary(buildServerInfoFrame(role, clusterId, nodeId, zoneId));
@@ -497,12 +517,12 @@ final class TestManagedQwpQueryServer implements Closeable {
                 out.write(resp.toString().getBytes(StandardCharsets.US_ASCII));
                 out.flush();
 
-                if (!running.get()) {
+                if (!running.get() || rejectConnections) {
                     return;
                 }
                 conn = new ClientConn(sock, out);
                 activeConns.add(conn);
-                if (!running.get()) {
+                if (!running.get() || rejectConnections) {
                     return;
                 }
                 serveWriteLoop(sock, in, conn);
@@ -638,7 +658,7 @@ final class TestManagedQwpQueryServer implements Closeable {
             this.out = out;
         }
 
-        synchronized void closeQuietly() {
+        void closeQuietly() {
             closed.set(true);
             try {
                 sock.close();

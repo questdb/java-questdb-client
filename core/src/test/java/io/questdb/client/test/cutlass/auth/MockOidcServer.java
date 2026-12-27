@@ -59,8 +59,10 @@ public class MockOidcServer implements Closeable {
     // handler). handleConnection captures it here rather than letting it die on that thread as a mere
     // transport drop the client may swallow; close() resurfaces it on the test thread.
     private final AtomicReference<Throwable> handlerError = new AtomicReference<>();
+    private final Object lifecycleLock = new Object();
     private final List<String> requestAuthHeaders = Collections.synchronizedList(new ArrayList<>());
     private final ServerSocket serverSocket;
+    private volatile boolean closed;
 
     public MockOidcServer(Handler handler) throws IOException {
         this.handler = handler;
@@ -143,24 +145,40 @@ public class MockOidcServer implements Closeable {
     public void close() throws IOException {
         // tear the server down deterministically so a test's threads are gone before its assertions (and
         // assertMemoryLeak's native-memory check) run, instead of lingering as daemon threads that can
-        // perturb a later test: stop accepting and join acceptThread FIRST so no new sockets or handler
-        // threads can be registered after shutdown begins, then drop every connection (which unblocks a
-        // handler reading a socket), then interrupt and join all connection threads (interrupt wakes a
-        // stalled handler that is sleeping on the response body)
-        serverSocket.close();
-        interruptAndJoin(acceptThread);
-        synchronized (connSockets) {
-            for (Socket s : connSockets) {
+        // perturb a later test: mark closed under lifecycleLock, stop accepting and join acceptThread FIRST
+        // so no new sockets or handler threads can be started after shutdown begins, then drop every
+        // connection (which unblocks a handler reading a socket), then interrupt all connection threads
+        // before joining them (interrupt wakes a stalled handler that is sleeping on the response body)
+        synchronized (lifecycleLock) {
+            closed = true;
+        }
+        IOException closeError = null;
+        try {
+            serverSocket.close();
+        } catch (IOException e) {
+            closeError = e;
+        } finally {
+            interruptAndJoin(acceptThread);
+            List<Socket> socketsSnapshot;
+            synchronized (connSockets) {
+                socketsSnapshot = new ArrayList<>(connSockets);
+            }
+            for (Socket s : socketsSnapshot) {
                 try {
                     s.close();
                 } catch (IOException ignore) {
                     // already closed
                 }
             }
-        }
-        synchronized (connThreads) {
-            for (Thread t : connThreads) {
-                interruptAndJoin(t);
+            List<Thread> threadsSnapshot;
+            synchronized (connThreads) {
+                threadsSnapshot = new ArrayList<>(connThreads);
+            }
+            for (Thread t : threadsSnapshot) {
+                t.interrupt();
+            }
+            for (Thread t : threadsSnapshot) {
+                TestWebSocketServer.joinUninterruptibly(t, 5_000L);
             }
         }
         // Resurface a failure a Handler raised on its daemon connection thread (see handleConnection): it is
@@ -170,6 +188,9 @@ public class MockOidcServer implements Closeable {
         // exception on the primary failure).
         Throwable handlerFailure = handlerError.get();
         if (handlerFailure != null) {
+            if (closeError != null) {
+                handlerFailure.addSuppressed(closeError);
+            }
             if (handlerFailure instanceof Error) {
                 throw (Error) handlerFailure;
             }
@@ -177,6 +198,9 @@ public class MockOidcServer implements Closeable {
                 throw (RuntimeException) handlerFailure;
             }
             throw new RuntimeException(handlerFailure);
+        }
+        if (closeError != null) {
+            throw closeError;
         }
     }
 
@@ -197,6 +221,20 @@ public class MockOidcServer implements Closeable {
 
     public InetAddress getBindAddress() {
         return serverSocket.getInetAddress();
+    }
+
+    public boolean hasLiveThreads() {
+        if (acceptThread.isAlive()) {
+            return true;
+        }
+        synchronized (connThreads) {
+            for (Thread t : connThreads) {
+                if (t.isAlive()) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     public String httpUrl(String path) {
@@ -418,14 +456,28 @@ public class MockOidcServer implements Closeable {
     }
 
     private void acceptLoop() {
-        while (!serverSocket.isClosed()) {
+        while (!closed && !serverSocket.isClosed()) {
             try {
                 Socket socket = serverSocket.accept();
-                connSockets.add(socket);
                 Thread connThread = new Thread(() -> handleConnection(socket), "mock-oidc-conn");
                 connThread.setDaemon(true);
-                connThreads.add(connThread);
-                connThread.start();
+                boolean started;
+                synchronized (lifecycleLock) {
+                    started = !closed && !serverSocket.isClosed();
+                    if (started) {
+                        connSockets.add(socket);
+                        connThreads.add(connThread);
+                        connThread.start();
+                    }
+                }
+                if (!started) {
+                    try {
+                        socket.close();
+                    } catch (IOException ignore) {
+                        // closing post-shutdown accepted socket
+                    }
+                    return;
+                }
             } catch (IOException e) {
                 // server socket closed, stop accepting
                 return;
