@@ -47,6 +47,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.KeyStore;
@@ -602,18 +603,17 @@ public class TestC5DiscoveryServerTest {
                     awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L);
                 }
 
-                // Case 3a: close() while a watch thread is blocked inside an interruptible hook
-                // interrupts the hook and completes promptly without emitting authority_unavailable.
+                // Case 3a: close() while a watch thread is blocked inside an interruptible
+                // afterWatchRegisterHook (holding stateLock) interrupts the hook, completes
+                // promptly, and closes the wire stream with zero frames emitted.
                 TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID);
-                CoordinatorDiscoveryClient client = null;
-                ManagedDiscoveryClient.WatchHandle handle = null;
+                SSLSocket rawWatch = null;
                 try {
                     c5.setState(cursor(1L), DiscoverySnapshot.noActive("none", Collections.singletonList(r1)));
                     CountDownLatch inHook = new CountDownLatch(1);
                     CountDownLatch neverReleased = new CountDownLatch(1);
                     AtomicBoolean hookInterrupted = new AtomicBoolean(false);
                     CountDownLatch hookExited = new CountDownLatch(1);
-                    List<String> resnapshots = new CopyOnWriteArrayList<>();
 
                     c5.setAfterWatchRegisterHook(session -> {
                         inHook.countDown();
@@ -627,18 +627,13 @@ public class TestC5DiscoveryServerTest {
                         }
                     });
 
-                    String cfg = "wss::discovery=127.0.0.1:" + c5.getPort() + ";discovery_tls_roots=" + caPath + ";";
-                    client = ManagedDiscoveryClient.fromConfig(cfg);
-                    handle = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
-                        @Override
-                        public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
-                        }
-
-                        @Override
-                        public void onResnapshotRequired(String reason) {
-                            resnapshots.add(reason);
-                        }
-                    });
+                    SSLContext clientSsl = buildTrustOnlyClientSslContext(ca);
+                    rawWatch = (SSLSocket) clientSsl.getSocketFactory().createSocket();
+                    rawWatch.connect(new InetSocketAddress("127.0.0.1", c5.getPort()), 5_000);
+                    rawWatch.setEnabledProtocols(new String[]{"TLSv1.3"});
+                    rawWatch.setSoTimeout(5_000);
+                    rawWatch.startHandshake();
+                    performWatchUpgradeAndSubscribe(rawWatch);
 
                     Assert.assertTrue(inHook.await(5, TimeUnit.SECONDS));
                     long closeStartNanos = System.nanoTime();
@@ -649,14 +644,23 @@ public class TestC5DiscoveryServerTest {
                     Assert.assertTrue("hook thread must exit promptly when interrupted by close()",
                             hookExited.await(5, TimeUnit.SECONDS));
                     Assert.assertTrue("close() must interrupt blocked hook thread", hookInterrupted.get());
-                    Assert.assertFalse("shutdown on healthy server must never emit authority_unavailable: " + resnapshots,
-                            resnapshots.contains("authority_unavailable"));
-                } finally {
-                    if (handle != null) {
-                        handle.close();
+
+                    int firstByte = -1;
+                    try {
+                        firstByte = rawWatch.getInputStream().read();
+                    } catch (SocketTimeoutException e) {
+                        Assert.fail("server must close watch socket promptly after close()");
+                    } catch (IOException expectedOnAbruptClose) {
+                        // Connection reset / SSL close before any frame bytes is valid shutdown EOF.
                     }
-                    if (client != null) {
-                        client.close();
+                    Assert.assertEquals("shutdown during attach must emit zero wire frames before EOF",
+                            -1, firstByte);
+                } finally {
+                    if (rawWatch != null) {
+                        try {
+                            rawWatch.close();
+                        } catch (IOException ignored) {
+                        }
                     }
                     c5.close();
                 }
