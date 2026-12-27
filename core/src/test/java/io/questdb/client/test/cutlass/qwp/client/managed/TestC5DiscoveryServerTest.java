@@ -607,6 +607,76 @@ public class TestC5DiscoveryServerTest {
                     awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L);
                 }
 
+                // Case 3a-pre: beforeWatchRegisterHook enforces the same re-entrancy guard and
+                // interruptible close() contract as afterWatchRegisterHook (exiting before
+                // activeWatches.add with zero frames emitted).
+                TestC5DiscoveryServer c5Before = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID);
+                SSLSocket rawWatchBefore = null;
+                try {
+                    DiscoverySnapshot snapBefore = DiscoverySnapshot.noActive("none", Collections.singletonList(r1));
+                    c5Before.setState(cursor(1L), snapBefore);
+                    CountDownLatch inBeforeHook = new CountDownLatch(1);
+                    CountDownLatch neverReleasedBefore = new CountDownLatch(1);
+                    AtomicBoolean beforeHookInterrupted = new AtomicBoolean(false);
+                    CountDownLatch beforeHookExited = new CountDownLatch(1);
+                    List<String> beforeHookFailures = new CopyOnWriteArrayList<>();
+
+                    c5Before.setBeforeWatchRegisterHook(session -> {
+                        assertThrowsIse(beforeHookFailures, "revokeIdentity", () -> c5Before.revokeIdentity("client.internal"));
+                        assertThrowsIse(beforeHookFailures, "setState", () -> c5Before.setState(cursor(2L), snapBefore));
+                        inBeforeHook.countDown();
+                        try {
+                            neverReleasedBefore.await(30, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            beforeHookInterrupted.set(true);
+                            Thread.currentThread().interrupt();
+                        } finally {
+                            beforeHookExited.countDown();
+                        }
+                    });
+
+                    SSLContext clientSslBefore = buildTrustOnlyClientSslContext(ca);
+                    rawWatchBefore = (SSLSocket) clientSslBefore.getSocketFactory().createSocket();
+                    rawWatchBefore.connect(new InetSocketAddress("127.0.0.1", c5Before.getPort()), 5_000);
+                    rawWatchBefore.setEnabledProtocols(new String[]{"TLSv1.3"});
+                    rawWatchBefore.setSoTimeout(5_000);
+                    rawWatchBefore.startHandshake();
+                    performWatchUpgradeAndSubscribe(rawWatchBefore);
+
+                    Assert.assertTrue(inBeforeHook.await(5, TimeUnit.SECONDS));
+                    Assert.assertTrue("beforeWatchRegisterHook re-entrancy failures: " + beforeHookFailures,
+                            beforeHookFailures.isEmpty());
+                    long closeStartNanos = System.nanoTime();
+                    c5Before.close();
+                    long closeElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closeStartNanos);
+                    Assert.assertTrue("close() must not hang on blocked beforeWatchRegisterHook, took " + closeElapsedMs + "ms",
+                            closeElapsedMs < 2_000L);
+                    Assert.assertTrue("beforeWatchRegisterHook thread must exit when interrupted by close()",
+                            beforeHookExited.await(5, TimeUnit.SECONDS));
+                    Assert.assertTrue("close() must interrupt blocked beforeWatchRegisterHook thread",
+                            beforeHookInterrupted.get());
+
+                    int firstByte = -1;
+                    try {
+                        firstByte = rawWatchBefore.getInputStream().read();
+                    } catch (SocketTimeoutException e) {
+                        Assert.fail("server must close watch socket promptly after close()");
+                    } catch (IOException expectedOnAbruptClose) {
+                        // Connection reset / SSL close before any frame bytes is valid shutdown EOF.
+                    }
+                    Assert.assertEquals("shutdown during beforeWatchRegisterHook must emit zero wire frames before EOF",
+                            -1, firstByte);
+                    Assert.assertEquals(0, c5Before.activeWatchCount());
+                } finally {
+                    if (rawWatchBefore != null) {
+                        try {
+                            rawWatchBefore.close();
+                        } catch (IOException ignored) {
+                        }
+                    }
+                    c5Before.close();
+                }
+
                 // Case 3a: close() while a watch thread is blocked inside an interruptible
                 // afterWatchRegisterHook (holding stateLock) interrupts the hook, completes
                 // promptly, and closes the wire stream with zero frames emitted.
@@ -1187,7 +1257,7 @@ public class TestC5DiscoveryServerTest {
                                 "quorum_degraded", resnapshots.poll(5, TimeUnit.SECONDS));
                         awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L);
 
-                        LookupResult unavailLookup = client.lookupFresh(5_000L);
+                        LookupResult unavailLookup = client.lookupFresh(400L);
                         Assert.assertEquals(LookupResult.Outcome.UNAVAILABLE, unavailLookup.outcome());
                         Assert.assertEquals("quorum_degraded", unavailLookup.reason());
 
@@ -1199,8 +1269,8 @@ public class TestC5DiscoveryServerTest {
                         c5.setState(cursor(4L), snap);
                         Assert.assertEquals("subsequent event(3 -> 4) must maintain continuity",
                                 Long.valueOf(4L), cursors.poll(5, TimeUnit.SECONDS));
-                        Assert.assertFalse("must never see stream_continuity_broken: " + resnapshots,
-                                resnapshots.contains("stream_continuity_broken"));
+                        Assert.assertTrue("expected no extra resnapshots after quorum_degraded, got: " + resnapshots,
+                                resnapshots.isEmpty());
                         Assert.assertEquals("non-OK resnapshot must release watch slot without capacity refusal",
                                 0, c5.refusedWatchCount());
                     } finally {
@@ -1234,18 +1304,24 @@ public class TestC5DiscoveryServerTest {
                     }
                     awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L);
 
-                    LookupResult nullCursorUnavail = client.lookupFresh(5_000L);
+                    LookupResult nullCursorUnavail = client.lookupFresh(400L);
                     Assert.assertEquals(LookupResult.Outcome.UNAVAILABLE, nullCursorUnavail.outcome());
                     Assert.assertEquals("custom_unavail", nullCursorUnavail.reason());
 
-                    // Watch attaching while unavailable(custom_unavail) gets unavailable with custom reason
-                    // and releases watch slot.
+                    // Watch attaching while unavailable(custom_unavail) gets unavailable with custom reason,
+                    // releases watch slot, and closes server-side TLS promptly even while peer stays open.
                     try (RawWatchConn wUnavail = openRawWatch(clientSsl, c5.getPort(), null, 0)) {
                         RawFrame reply = wUnavail.readServerFrame();
                         Assert.assertEquals(0x1, reply.opcode);
                         Assert.assertTrue("expected unavailable(custom_unavail), got: " + reply.text(),
                                 reply.text().contains("\"outcome\":\"unavailable\"")
                                         && reply.text().contains("\"reason\":\"custom_unavail\""));
+                        RawFrame closeFrame = wUnavail.readServerFrame();
+                        Assert.assertEquals(0x8, closeFrame.opcode);
+                        // Keep wUnavail open without sending TLS close_notify; server must finish
+                        // closeTlsSocketPromptly() and remove openSocket well under 2s (not 5s SO_TIMEOUT).
+                        awaitTrue(() -> c5.openSocketCount() == 0, 2_000L,
+                                () -> "non-publishable watch attach stalled in server socket.close()");
                     }
 
                     // Transition back to ok(3) then ok(4) -> new watch sees snapshot(3) then event(3 -> 4).
@@ -1269,8 +1345,8 @@ public class TestC5DiscoveryServerTest {
                                 ManagedCursor.fromJsonMap(StrictMc1Json.requireObject(ev4Obj, "cursor", "event"))
                         );
 
-                        // 2b: null cursor + refused("authority_mismatch")
-                        c5.setState(null, LookupResult.refused("authority_mismatch"));
+                        // 2b: null cursor + refused("authority_mismatch", "") (empty reason falls back to errorCode)
+                        c5.setState(null, LookupResult.refused("authority_mismatch", ""));
                         RawFrame refResnap = w3.readServerFrame();
                         Assert.assertTrue("expected refused resnapshot, got: " + refResnap.text(),
                                 refResnap.text().contains("\"kind\":\"resnapshot_required\"")
@@ -1290,7 +1366,7 @@ public class TestC5DiscoveryServerTest {
                                         && reply.text().contains("\"reason\":\"authority_mismatch\""));
                     }
 
-                    // 2c: non-null cursor + null state
+                    // 2c: non-null cursor + null state (resnapshot + lookup + watch attach)
                     c5.setState(cursor(5L), snap);
                     try (RawWatchConn w5 = openRawWatch(clientSsl, c5.getPort(), null, 0)) {
                         RawFrame s5 = w5.readServerFrame();
@@ -1304,8 +1380,19 @@ public class TestC5DiscoveryServerTest {
                                         && nullStateResnap.text().contains("\"reason\":\"authority_unavailable\""));
                     }
                     awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L);
+                    LookupResult nullStateLookup = client.lookupFresh(400L);
+                    Assert.assertEquals(LookupResult.Outcome.UNAVAILABLE, nullStateLookup.outcome());
+                    Assert.assertEquals("authority_unavailable", nullStateLookup.reason());
+                    try (RawWatchConn wNullState = openRawWatch(clientSsl, c5.getPort(), null, 0)) {
+                        RawFrame reply = wNullState.readServerFrame();
+                        Assert.assertEquals(0x1, reply.opcode);
+                        Assert.assertTrue("expected unavailable(authority_unavailable) for null state, got: " + reply.text(),
+                                reply.text().contains("\"outcome\":\"unavailable\"")
+                                        && reply.text().contains("\"reason\":\"authority_unavailable\""));
+                    }
 
-                    // 2d: null cursor + OK LookupResult (must not throw NPE, must resnapshot & close)
+                    // 2d: null cursor + OK LookupResult (must not throw NPE, must resnapshot & close,
+                    // and lookup/attach must report authority_unavailable)
                     c5.setState(cursor(7L), snap);
                     try (RawWatchConn w7 = openRawWatch(clientSsl, c5.getPort(), null, 0)) {
                         RawFrame s7 = w7.readServerFrame();
@@ -1319,6 +1406,34 @@ public class TestC5DiscoveryServerTest {
                                         && nullCursorOkResnap.text().contains("\"reason\":\"authority_unavailable\""));
                     }
                     awaitTrue(() -> c5.activeWatchCount() == 0, 5_000L);
+                    LookupResult nullCursorOkLookup = client.lookupFresh(400L);
+                    Assert.assertEquals(LookupResult.Outcome.UNAVAILABLE, nullCursorOkLookup.outcome());
+                    Assert.assertEquals("authority_unavailable", nullCursorOkLookup.reason());
+                    try (RawWatchConn wNullCursorOk = openRawWatch(clientSsl, c5.getPort(), null, 0)) {
+                        RawFrame reply = wNullCursorOk.readServerFrame();
+                        Assert.assertEquals(0x1, reply.opcode);
+                        Assert.assertTrue("expected unavailable(authority_unavailable) for null cursor, got: " + reply.text(),
+                                reply.text().contains("\"outcome\":\"unavailable\"")
+                                        && reply.text().contains("\"reason\":\"authority_unavailable\""));
+                    }
+
+                    // 2e: setState(...) while quorumUnavailable == true preserves quorumUnavailable precedence.
+                    c5.setState(cursor(9L), snap);
+                    c5.setQuorumUnavailable(true);
+                    c5.setState(null, LookupResult.refused("should_not_override"));
+                    LookupResult quorumOverridesRefused = client.lookupFresh(400L);
+                    Assert.assertEquals(LookupResult.Outcome.UNAVAILABLE, quorumOverridesRefused.outcome());
+                    Assert.assertEquals("authority_unavailable", quorumOverridesRefused.reason());
+
+                    c5.setState(cursor(10L), snap);
+                    LookupResult quorumOverridesOk = client.lookupFresh(400L);
+                    Assert.assertEquals(LookupResult.Outcome.UNAVAILABLE, quorumOverridesOk.outcome());
+                    Assert.assertEquals("authority_unavailable", quorumOverridesOk.reason());
+
+                    c5.setQuorumUnavailable(false);
+                    LookupResult restoredLookup = client.lookupFresh(5_000L);
+                    Assert.assertTrue(restoredLookup.isOk());
+                    Assert.assertEquals(10L, restoredLookup.cursor().index());
                     Assert.assertEquals("all non-OK transitions must release watch slots", 0, c5.refusedWatchCount());
                 }
             }
@@ -1330,7 +1445,9 @@ public class TestC5DiscoveryServerTest {
                 c5.setState(cursor(1L), snap);
                 CountDownLatch inAfterHook = new CountDownLatch(1);
                 CountDownLatch releaseAfterHook = new CountDownLatch(1);
+                AtomicReference<TestC5DiscoveryServer.WatchSessionProbe> sessionProbeRef = new AtomicReference<>();
                 c5.setAfterWatchSnapshotSendHook(session -> {
+                    sessionProbeRef.set(session);
                     inAfterHook.countDown();
                     try {
                         releaseAfterHook.await(15, TimeUnit.SECONDS);
@@ -1367,9 +1484,15 @@ public class TestC5DiscoveryServerTest {
                     Assert.assertFalse("setState(3, ok) must wait behind setState(2, nonOk) on eventBroadcastLock",
                             fOk.isDone());
 
+                    long releaseNanos = System.nanoTime();
                     releaseAfterHook.countDown();
-                    fUnavail.get(5, TimeUnit.SECONDS);
-                    fOk.get(5, TimeUnit.SECONDS);
+                    fUnavail.get(2, TimeUnit.SECONDS);
+                    fOk.get(2, TimeUnit.SECONDS);
+                    long closeElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - releaseNanos);
+                    Assert.assertTrue("post-snapshot non-OK close must not stall for 5s SO_TIMEOUT, took " + closeElapsedMs + "ms",
+                            closeElapsedMs < 2_000L);
+                    Assert.assertFalse("handleWatch post-snapshot check must close session without ever marking snapshotSent=true",
+                            sessionProbeRef.get().wasEstablished());
 
                     RawFrame resnap = w.readServerFrame();
                     Assert.assertEquals(0x1, resnap.opcode);
@@ -1398,18 +1521,22 @@ public class TestC5DiscoveryServerTest {
                     ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
             String sanPostUpgrade = "client-post-upgrade.internal";
             String sanMidRegister = "client-mid-register.internal";
+            String sanAfterSnap = "client-after-snap.internal";
             CertAndKey certPostUpgrade = ManagedTestPki.issueLeaf(
                     ca, "client-post-upgrade", new String[]{sanPostUpgrade}, null, null);
             CertAndKey certMidRegister = ManagedTestPki.issueLeaf(
                     ca, "client-mid-register", new String[]{sanMidRegister}, null, null);
+            CertAndKey certAfterSnap = ManagedTestPki.issueLeaf(
+                    ca, "client-after-snap", new String[]{sanAfterSnap}, null, null);
             SSLContext sslPostUpgrade = buildMtlsClientSslContext(ca, certPostUpgrade);
             SSLContext sslMidRegister = buildMtlsClientSslContext(ca, certMidRegister);
+            SSLContext sslAfterSnap = buildMtlsClientSslContext(ca, certAfterSnap);
             DiscoveryServer r1 = replica(NODE_R1, 19443);
             DiscoverySnapshot snap = DiscoverySnapshot.noActive("none", Collections.singletonList(r1));
 
             ExecutorService executor = Executors.newFixedThreadPool(2);
             try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(
-                    coordCert, ca, true, AUTH_ID, sanPostUpgrade, sanMidRegister)) {
+                    coordCert, ca, true, AUTH_ID, sanPostUpgrade, sanMidRegister, sanAfterSnap)) {
                 c5.setLimitsPerIdentity(100, 1);
                 c5.setState(cursor(1L), snap);
 
@@ -1421,21 +1548,35 @@ public class TestC5DiscoveryServerTest {
                     // expected
                 }
 
-                // Case 1 (black-box): Connection upgrades to WebSocket while SAN is valid;
-                // revokeIdentity() returns BEFORE client sends watch subscribe.
-                // Attaching watch must NEVER receive an initial snapshot frame; it must receive Close(1008).
-                try (RawWatchConn preUpgraded = openUpgradedRawConn(sslPostUpgrade, c5.getPort(), sanPostUpgrade, 0)) {
+                // Case 1 (black-box): Two connections upgrade to WebSocket while SAN is valid;
+                // revokeIdentity() returns BEFORE either sends watch subscribe.
+                // Both attaching watches must receive Close(1008) with ZERO snapshot frames, and
+                // keeping the first open while subscribing the second (with maxWatches = 1) proves
+                // the pre-snapshot revocation path releases its watch slot before sending Close(1008).
+                try (RawWatchConn preUpgraded1 = openUpgradedRawConn(sslPostUpgrade, c5.getPort(), sanPostUpgrade, 0);
+                     RawWatchConn preUpgraded2 = openUpgradedRawConn(sslPostUpgrade, c5.getPort(), sanPostUpgrade, 0)) {
                     c5.revokeIdentity(sanPostUpgrade);
-                    preUpgraded.sendWatchSubscribe();
 
-                    RawFrame firstFrame = preUpgraded.readServerFrame();
-                    Assert.assertEquals("revoked watch must receive Close(1008), never an initial snapshot",
-                            0x8, firstFrame.opcode);
-                    Assert.assertTrue("Close frame must carry 2-byte status code", firstFrame.payload.length >= 2);
-                    int closeCode = ((firstFrame.payload[0] & 0xFF) << 8) | (firstFrame.payload[1] & 0xFF);
-                    Assert.assertEquals(1008, closeCode);
+                    preUpgraded1.sendWatchSubscribe();
+                    RawFrame firstFrame1 = preUpgraded1.readServerFrame();
+                    Assert.assertEquals("revoked watch 1 must receive Close(1008), never an initial snapshot",
+                            0x8, firstFrame1.opcode);
+                    Assert.assertTrue("Close frame must carry 2-byte status code", firstFrame1.payload.length >= 2);
+                    int closeCode1 = ((firstFrame1.payload[0] & 0xFF) << 8) | (firstFrame1.payload[1] & 0xFF);
+                    Assert.assertEquals(1008, closeCode1);
+
+                    // Keep preUpgraded1 open and immediately subscribe preUpgraded2 under maxWatches=1.
+                    preUpgraded2.sendWatchSubscribe();
+                    RawFrame firstFrame2 = preUpgraded2.readServerFrame();
+                    Assert.assertEquals("revoked watch 2 must receive Close(1008), not capacity_exhausted",
+                            0x8, firstFrame2.opcode);
+                    Assert.assertTrue("Close frame must carry 2-byte status code", firstFrame2.payload.length >= 2);
+                    int closeCode2 = ((firstFrame2.payload[0] & 0xFF) << 8) | (firstFrame2.payload[1] & 0xFF);
+                    Assert.assertEquals(1008, closeCode2);
+
                     Assert.assertEquals(0, c5.activeWatchCount());
-                    Assert.assertEquals(0, c5.refusedWatchCount());
+                    Assert.assertEquals("pre-snapshot revocation must release watch slot before Close(1008)",
+                            0, c5.refusedWatchCount());
                 }
 
                 // Case 2 (#217 exact race window): handleWatch() has passed revokedSans.contains(principal)
@@ -1476,8 +1617,12 @@ public class TestC5DiscoveryServerTest {
                     Assert.assertFalse("revokeIdentity must block on stateLock while handleWatch registers",
                             revokeFuture.isDone());
 
+                    long releaseNanos = System.nanoTime();
                     releaseBeforeRegister.countDown();
-                    revokeFuture.get(5, TimeUnit.SECONDS);
+                    revokeFuture.get(2, TimeUnit.SECONDS);
+                    long revokeElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - releaseNanos);
+                    Assert.assertTrue("revokeIdentity() during attach must close promptly, took " + revokeElapsedMs + "ms",
+                            revokeElapsedMs < 2_000L);
 
                     // Once revokeIdentity() has returned, the racing session is already closed
                     // (not active) and its Close(1008) frame has already been flushed.
@@ -1505,6 +1650,62 @@ public class TestC5DiscoveryServerTest {
                 } finally {
                     releaseBeforeRegister.countDown();
                     c5.setBeforeWatchRegisterHook(null);
+                }
+
+                // Case 3: handleWatch() has sent the initial snapshot and is paused inside
+                // afterWatchSnapshotSendHook (still holding WatchSession's monitor, snapshotSent=false).
+                // revokeIdentity() MUST block on WatchSession's monitor rather than returning early,
+                // and handleWatch()'s post-snapshot check must emit Close(1008) promptly without ever
+                // marking snapshotSent=true.
+                CountDownLatch inAfterSnap = new CountDownLatch(1);
+                CountDownLatch releaseAfterSnap = new CountDownLatch(1);
+                AtomicReference<TestC5DiscoveryServer.WatchSessionProbe> afterSnapProbeRef = new AtomicReference<>();
+                c5.setAfterWatchSnapshotSendHook(session -> {
+                    afterSnapProbeRef.set(session);
+                    inAfterSnap.countDown();
+                    try {
+                        releaseAfterSnap.await(15, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+
+                try (RawWatchConn snapWatch = openRawWatch(sslAfterSnap, c5.getPort(), sanAfterSnap, 0)) {
+                    RawFrame s1 = snapWatch.readServerFrame();
+                    Assert.assertEquals(0x1, s1.opcode);
+                    Assert.assertTrue(s1.text().contains("\"kind\":\"snapshot\""));
+                    Assert.assertTrue(inAfterSnap.await(5, TimeUnit.SECONDS));
+
+                    AtomicReference<Thread> revokeSnapThreadRef = new AtomicReference<>();
+                    Future<?> revokeSnapFuture = executor.submit(() -> {
+                        revokeSnapThreadRef.set(Thread.currentThread());
+                        c5.revokeIdentity(sanAfterSnap);
+                    });
+                    awaitTrue(() -> {
+                        Thread t = revokeSnapThreadRef.get();
+                        return revokeSnapFuture.isDone() || (t != null && t.getState() == Thread.State.BLOCKED);
+                    }, 5_000L);
+                    Assert.assertFalse("revokeIdentity must wait on attaching WatchSession monitor before returning",
+                            revokeSnapFuture.isDone());
+
+                    long releaseSnapNanos = System.nanoTime();
+                    releaseAfterSnap.countDown();
+                    revokeSnapFuture.get(2, TimeUnit.SECONDS);
+                    long revokeSnapElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - releaseSnapNanos);
+                    Assert.assertTrue("post-snapshot revoke close must not stall for 5s SO_TIMEOUT, took " + revokeSnapElapsedMs + "ms",
+                            revokeSnapElapsedMs < 2_000L);
+                    Assert.assertFalse("revoked attaching session must never be marked established",
+                            afterSnapProbeRef.get().wasEstablished());
+                    Assert.assertEquals(0, c5.activeWatchCount());
+
+                    RawFrame closeAfterSnap = snapWatch.readServerFrame();
+                    Assert.assertEquals("revoked attaching watch must immediately receive Close(1008)",
+                            0x8, closeAfterSnap.opcode);
+                    int closeAfterSnapCode = ((closeAfterSnap.payload[0] & 0xFF) << 8) | (closeAfterSnap.payload[1] & 0xFF);
+                    Assert.assertEquals(1008, closeAfterSnapCode);
+                } finally {
+                    releaseAfterSnap.countDown();
+                    c5.setAfterWatchSnapshotSendHook(null);
                 }
 
                 // Subsequent new connection with revoked SAN is rejected at HTTP upgrade (403).

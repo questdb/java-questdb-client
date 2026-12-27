@@ -1025,6 +1025,9 @@ public final class TestC5DiscoveryServer implements Closeable {
                         session.sendResnapshotAndClose(current.unavailableReason());
                         return;
                     }
+                    // Lower SO_TIMEOUT before releasing session's monitor so a concurrent
+                    // closeTlsSocketPromptly() cannot have its 1ms bound overwritten to 200ms.
+                    socket.setSoTimeout(200);
                     session.snapshotSent = true;
                     established = true;
                 } finally {
@@ -1034,7 +1037,6 @@ public final class TestC5DiscoveryServer implements Closeable {
                     }
                 }
             }
-            socket.setSoTimeout(200);
             while (running.get() && !session.closed.get()) {
                 try {
                     int b0 = in.read();
@@ -1132,14 +1134,7 @@ public final class TestC5DiscoveryServer implements Closeable {
                 return "authority_unavailable";
             }
             String reason = state.reason();
-            if (reason != null && !reason.isEmpty()) {
-                return reason;
-            }
-            String errorCode = state.errorCode();
-            if (errorCode != null && !errorCode.isEmpty()) {
-                return errorCode;
-            }
-            return "authority_unavailable";
+            return (reason != null && !reason.isEmpty()) ? reason : state.errorCode();
         }
     }
 
@@ -1150,6 +1145,8 @@ public final class TestC5DiscoveryServer implements Closeable {
      */
     interface WatchSessionProbe {
         boolean isActive();
+
+        boolean wasEstablished();
     }
 
     /**
@@ -1182,6 +1179,11 @@ public final class TestC5DiscoveryServer implements Closeable {
         @Override
         public synchronized boolean isActive() {
             return !closed.get() && snapshotSent;
+        }
+
+        @Override
+        public synchronized boolean wasEstablished() {
+            return snapshotSent;
         }
 
         void abortQuietly() {
