@@ -399,7 +399,7 @@ public class LiveRustC5DiscoveryInteropTest {
                 List<String> lines = Files.readAllLines(logs[i], StandardCharsets.UTF_8);
                 int start = Math.max(0, lines.size() - 25);
                 String status = procs[i] == null ? "null" : (procs[i].isAlive() ? "alive" : "exit=" + procs[i].exitValue());
-                diag.append("\n--- voter-").append(i + 1).append(".log (").append(status).append(") ---\n");
+                diag.append("\n--- ").append(logs[i].getFileName()).append(" (").append(status).append(") ---\n");
                 for (int j = start; j < lines.size(); j++) {
                     diag.append(lines.get(j)).append('\n');
                 }

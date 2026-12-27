@@ -40,7 +40,7 @@ public class TestPortsTest {
     public void testClosedPortReservesPortRefusesConnectionsAndClosesBothSockets() throws Exception {
         TestPorts.ClosedPort closed = new TestPorts.ClosedPort();
         try {
-            Assert.assertFalse("ClosedPort sockets must stay open while held", closed.isClosed());
+            Assert.assertTrue("both ClosedPort sockets must stay open while held", closed.isOpen());
             int port = closed.port();
             Assert.assertTrue("port must be in [1, 65535], got " + port, port > 0 && port <= 65_535);
             Assert.assertEquals("127.0.0.1:" + port, closed.address());
@@ -63,6 +63,7 @@ public class TestPortsTest {
         } finally {
             closed.close();
             Assert.assertTrue("close() must close both underlying sockets", closed.isClosed());
+            Assert.assertFalse("close() must leave neither socket open", closed.isOpen());
             closed.close();
             Assert.assertTrue("close() must remain idempotent", closed.isClosed());
         }

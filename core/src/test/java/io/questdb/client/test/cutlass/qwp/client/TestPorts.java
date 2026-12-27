@@ -195,5 +195,9 @@ public final class TestPorts {
         boolean isClosed() {
             return socket.isClosed() && peer.isClosed();
         }
+
+        boolean isOpen() {
+            return !socket.isClosed() && !peer.isClosed();
+        }
     }
 }
