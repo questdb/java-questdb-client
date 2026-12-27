@@ -911,8 +911,11 @@ public class CoordinatorDiscoveryClientTest {
                     Assert.assertEquals(1, refusedV6Sockets.size());
                     Assert.assertTrue("watch refused ::1 candidate socket must be closed", refusedV6Sockets.get(0).isClosed());
                 } finally {
-                    watchServerRelease.countDown();
-                    handle.close();
+                    try {
+                        handle.close();
+                    } finally {
+                        watchServerRelease.countDown();
+                    }
                 }
             }
         }
@@ -1468,8 +1471,11 @@ public class CoordinatorDiscoveryClientTest {
                     Assert.assertTrue("watch must attach on live final IP", watchAttached.await(5, TimeUnit.SECONDS));
                     recorder.assertRecorded(expectedLiveOrder, Arrays.asList(3_333, 5_000, 10_000), 2, "live watch");
                 } finally {
-                    watchServerRelease.countDown();
-                    handle.close();
+                    try {
+                        handle.close();
+                    } finally {
+                        watchServerRelease.countDown();
+                    }
                 }
             }
 
@@ -2537,6 +2543,7 @@ public class CoordinatorDiscoveryClientTest {
 
         final int port = cfg.endpoints().get(0).port();
         final AtomicLong manualClockNanos = new AtomicLong(1_000_000_000L);
+        final AtomicReference<SocketTimeoutException> firstDialTimeoutRef = new AtomicReference<SocketTimeoutException>();
         final DialRecorder recorder = new DialRecorder();
 
         CoordinatorDiscoveryClient.HostResolver resolver = host -> {
@@ -2551,7 +2558,9 @@ public class CoordinatorDiscoveryClientTest {
                 manualClockNanos.addAndGet(stepAdvanceNanos[idx]);
             }
             if (stepTimeout[idx]) {
-                throw new SocketTimeoutException("connect timed out");
+                SocketTimeoutException err = new SocketTimeoutException("connect timed out");
+                firstDialTimeoutRef.compareAndSet(null, err);
+                throw err;
             }
             throw new ConnectException("Connection refused");
         };
@@ -2564,6 +2573,12 @@ public class CoordinatorDiscoveryClientTest {
             if ("request_timeout".equals(expectedReason)) {
                 Assert.assertTrue("expected SocketTimeoutException cause, got " + res.failureCause(),
                         res.failureCause() instanceof SocketTimeoutException);
+                if (firstDialTimeoutRef.get() != null) {
+                    Assert.assertSame("must preserve original dial SocketTimeoutException",
+                            firstDialTimeoutRef.get(), res.failureCause());
+                } else {
+                    Assert.assertEquals("discovery connect timed out before dial", res.failureCause().getMessage());
+                }
                 Throwable[] suppressed = res.failureCause().getSuppressed();
                 if (expectedTimeoutSuppressedCause == null) {
                     Assert.assertEquals("expected no suppressed error on timeout cause", 0, suppressed.length);
