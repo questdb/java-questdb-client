@@ -169,6 +169,8 @@ public class QwpManagedSenderTest {
             final ManagedCursor c13 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 13L);
             final ManagedCursor c14 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 14L);
             final ManagedCursor c15 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 15L);
+            final ManagedCursor c16 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 16L);
+            final ManagedCursor c17 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 17L);
 
             final AtomicReference<ManagedDiscoveryClient.LookupResult> nextLookup =
                     new AtomicReference<ManagedDiscoveryClient.LookupResult>(
@@ -189,7 +191,7 @@ public class QwpManagedSenderTest {
                         client = new RecordingManagedClient(inUpgrade, true, null);
                     } else if (call == 2) {
                         // Case 2: withdrawal fires inside upgrade() right before upgrade() returns.
-                        // Post-upgrade Dekker check (clearCancelCallback() -> isCancelled()) must abort & close.
+                        // The post-upgrade isCancelled() check must abort & close.
                         client = new RecordingManagedClient(null, false, new Runnable() {
                             @Override
                             public void run() {
@@ -198,6 +200,7 @@ public class QwpManagedSenderTest {
                         });
                     } else {
                         // Case 3: clean connect returns live client; subsequent withdrawal must NOT closeTraffic().
+                        // Case 4: upgrade() returns cleanly too, the withdrawal comes right after it.
                         client = new RecordingManagedClient(null, false, null);
                     }
                     created.add(client);
@@ -263,13 +266,29 @@ public class QwpManagedSenderTest {
                 } finally {
                     established.close();
                 }
+
+                // 4. A withdrawal between the two post-upgrade steps, clearCancelCallback() and isCancelled(), finds
+                //    no callback and is seen by the check. In the opposite order the check misses it, the callback
+                //    closes the socket, and the round returns a dead client as connected.
+                nextLookup.set(lookupActive(bindingA, c16));
+                sender.setManagedUpgradeWitnessForTesting(
+                        () -> discovery.emitProjection(c17, snapshotNoActive("demoted")));
+                try {
+                    factory.reconnect();
+                    Assert.fail("expected CANCELLED after withdrawal between the post-upgrade steps");
+                } catch (QwpManagedDiscoveryUnavailableException expected) {
+                    Assert.assertEquals(QwpManagedDiscoveryUnavailableException.Reason.CANCELLED, expected.getReason());
+                }
+                Assert.assertEquals("clearCancelCallback() must run before the withdrawal can reach the callback",
+                        0, created.get(3).closeTrafficCalls.get());
+                Assert.assertTrue("client cancelled after its upgrade must be closed", created.get(3).closed.get());
             } finally {
                 for (int i = 0; i < created.size(); i++) {
                     created.get(i).close();
                 }
             }
-            Assert.assertEquals("every round must start its own watch", 3, discovery.watchCalls.get());
-            Assert.assertEquals("every round must close its watch", 3, discovery.watchCloseCalls.get());
+            Assert.assertEquals("every round must start its own watch", 4, discovery.watchCalls.get());
+            Assert.assertEquals("every round must close its watch", 4, discovery.watchCloseCalls.get());
         });
     }
 

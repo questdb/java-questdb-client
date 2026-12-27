@@ -678,6 +678,11 @@ public class QwpWebSocketSender implements Sender {
     // is reachable deterministically.
     @TestOnly
     private volatile Runnable chunkPublishFaultForTesting;
+    // Test seam: runs in every managed connect once upgrade() has returned, between
+    // clearing the attempt's cancel callback and checking whether it was cancelled,
+    // so a cancellation in that window is reachable deterministically.
+    @TestOnly
+    private volatile Runnable managedUpgradeWitnessForTesting;
     // Incremented once per completed symbol-dictionary recycle. 0 until the
     // first recycle commits. volatile: this is public API (see
     // getSymbolDictEpoch()), and a monitoring thread is its obvious reader.
@@ -3053,6 +3058,11 @@ public class QwpWebSocketSender implements Sender {
     }
 
     @TestOnly
+    public void setManagedUpgradeWitnessForTesting(Runnable witness) {
+        this.managedUpgradeWitnessForTesting = witness;
+    }
+
+    @TestOnly
     public void setBacklogNanoClockForTesting(LongSupplier backlogNanoClock) {
         this.backlogNanoClock = backlogNanoClock == null ? System::nanoTime : backlogNanoClock;
     }
@@ -4878,6 +4888,10 @@ public class QwpWebSocketSender implements Sender {
                     // with ManagedConnectFencer.ConnectAttempt.cancel() (cancelled.CAS -> cancelCallback.getAndSet(null)),
                     // so a racing cancellation cannot closeTraffic() on a socket that this thread returns as connected.
                     attempt.clearCancelCallback();
+                    Runnable upgradeWitness = managedUpgradeWitnessForTesting;
+                    if (upgradeWitness != null) {
+                        upgradeWitness.run();
+                    }
                     if (attempt.isCancelled()) {
                         throw new QwpManagedDiscoveryUnavailableException(
                                 QwpManagedDiscoveryUnavailableException.Reason.CANCELLED,

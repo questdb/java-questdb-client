@@ -508,6 +508,38 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
     }
 
     @Test
+    public void testSyncConnectWithRetryStopsAtARefusalAndRetriesTransientManagedFailures() {
+        QwpManagedDiscoveryUnavailableException refusedLookup = new QwpManagedDiscoveryUnavailableException(
+                QwpManagedDiscoveryUnavailableException.Reason.REFUSED,
+                "not_authorized",
+                "coordinator refused client"
+        );
+        QwpManagedHandshakeRefusedException refusedHandshake = new QwpManagedHandshakeRefusedException(
+                503,
+                "unsupported_configuration",
+                null,
+                false,
+                "header buffer < 16 KiB"
+        );
+        QwpManagedDiscoveryUnavailableException transientLookup = new QwpManagedDiscoveryUnavailableException(
+                QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
+                "authority_unavailable",
+                "quorum temporarily unavailable"
+        );
+        QwpManagedHandshakeRefusedException transientHandshake = new QwpManagedHandshakeRefusedException(
+                409,
+                "superseded",
+                "grant",
+                true,
+                "primary superseded"
+        );
+        for (RuntimeException refusal : Arrays.asList(refusedLookup, refusedHandshake)) {
+            assertSyncConnectStopsAt(refusal);
+            assertSyncConnectStopsAt(refusal, transientLookup, transientHandshake);
+        }
+    }
+
+    @Test
     public void testSyncConnectWithRetryStopsImmediatelyOnInterruptClosedClientOrProtocolViolation() throws Exception {
         // 1. Interrupted thread on QUORUM_UNAVAILABLE must NOT busy-spin on LockSupport.parkNanos.
         AtomicInteger interruptAttempts = new AtomicInteger();
@@ -878,6 +910,33 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
             worker.interrupt();
             worker.join(2_000L);
         }
+    }
+
+    private static void assertSyncConnectStopsAt(RuntimeException refusal, RuntimeException... transientFailures) {
+        AtomicInteger attempts = new AtomicInteger();
+        try {
+            CursorWebSocketSendLoop.connectWithRetry(
+                    () -> {
+                        int attempt = attempts.getAndIncrement();
+                        if (attempt < transientFailures.length) {
+                            throw transientFailures[attempt];
+                        }
+                        if (attempt == transientFailures.length) {
+                            throw refusal;
+                        }
+                        // connectWithRetry() rethrows an Error at once, so a retry fails here and not after the budget.
+                        throw new AssertionError("must not connect again after: " + refusal.getMessage());
+                    },
+                    CursorWebSocketSendLoop.DEFAULT_RECONNECT_MAX_DURATION_MILLIS,
+                    1L,
+                    1L,
+                    "sync-refusal-test"
+            );
+            Assert.fail("expected: " + refusal);
+        } catch (RuntimeException e) {
+            Assert.assertSame(refusal, e);
+        }
+        Assert.assertEquals(transientFailures.length + 1, attempts.get());
     }
 
     private static void await(Condition condition, String failureMessage) throws Exception {
