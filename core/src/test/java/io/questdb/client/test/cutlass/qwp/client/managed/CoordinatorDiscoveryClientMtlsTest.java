@@ -73,7 +73,9 @@ import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSession;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
@@ -1157,6 +1159,43 @@ public class CoordinatorDiscoveryClientMtlsTest {
         });
     }
 
+    /**
+     * The TLS socket reads the TCP socket below it. Here it does so once, when all or nearly all of the time is over.
+     */
+    @Test
+    public void testEveryReadBelowTlsEndsAtTheDeadline() throws Exception {
+        final ExecutorService pool = Executors.newCachedThreadPool();
+        try {
+            for (boolean isSingleByte : new boolean[]{true, false}) {
+                for (long passedMillis : new long[]{60_000L, 59_900L}) {
+                    final ManualClock clock = new ManualClock();
+                    final SSLContext context = new ScriptedSslContext((tcpSocket, host, port, autoClose) -> new FailingSslSocket(tcpSocket, null) {
+                        @Override
+                        public void setSoTimeout(int timeout) throws SocketException {
+                            tcpSocket.setSoTimeout(timeout);
+                        }
+
+                        @Override
+                        public void startHandshake() throws IOException {
+                            clock.advance(passedMillis, TimeUnit.MILLISECONDS);
+                            InputStream in = tcpSocket.getInputStream();
+                            throw new IOException("read " + (isSingleByte ? in.read() : in.read(new byte[1], 0, 1)));
+                        }
+                    });
+                    try (ListeningPort silent = new ListeningPort();
+                         CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(context, silent.address()), clock)) {
+                        // The socket timeout alone is 60 s.
+                        assertUnavailable(pool.submit(() -> client.lookupFresh(60_000L)).get(20, TimeUnit.SECONDS),
+                                QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED, "request_timeout",
+                                FAILED + "coordinator " + silent.address() + " timed out: <jdk>" + NO_FALLBACK, "SocketTimeoutException");
+                    }
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     @Test
     public void testFinishedLookupsHoldNoSockets() throws Exception {
         final List<Socket> sockets = new ArrayList<>();
@@ -1361,6 +1400,32 @@ public class CoordinatorDiscoveryClientMtlsTest {
                     Assert.assertEquals("SAN " + rejectedSans[i] + " must be rejected",
                             ManagedDiscoveryClient.LookupResult.Outcome.UNAVAILABLE, res.outcome());
                 }
+            }
+        }
+    }
+
+    @Test
+    public void testInterruptEndsALookupWhileACoordinatorTrickles() throws Exception {
+        for (String step : TricklingCoordinator.STEPS) {
+            final AtomicBoolean isInterrupted = new AtomicBoolean();
+            final AtomicReference<ManagedDiscoveryClient.LookupResult> result = new AtomicReference<>();
+            try (TricklingCoordinator trickling = new TricklingCoordinator(step);
+                 ListeningPort next = new ListeningPort();
+                 CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(trickling.address(), next.address()))) {
+                Thread lookup = new Thread(() -> {
+                    result.set(client.lookupFresh(60_000L));
+                    isInterrupted.set(Thread.currentThread().isInterrupted());
+                }, "trickled-lookup");
+                lookup.setDaemon(true);
+                lookup.start();
+                trickling.awaitTrickle();
+                lookup.interrupt();
+                // The share of the trickling coordinator is 30 s.
+                lookup.join(10_000L);
+                Assert.assertFalse(step, lookup.isAlive());
+                assertUnavailable(result.get(), QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED, "request_cancelled",
+                        "managed discovery unavailable (request_cancelled)" + NO_FALLBACK);
+                Assert.assertTrue("the caller must see the interrupt", isInterrupted.get());
             }
         }
     }
@@ -3097,6 +3162,58 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     /**
+     * All coordinators answer at once, but the client is busy for longer than the share of the first one while it checks the
+     * certificate of that one.
+     */
+    @Test
+    public void testSlowClientReadsWhatHadArrivedByTheDeadline() throws Exception {
+        final ManagedBinding binding = bindingFor(NODE_A, 1L, 1L, 9443);
+        final ManualClock clock = new ManualClock();
+        final AtomicReference<Socket> tcpSocket = new AtomicReference<>();
+        final SSLContext slowContext = buildSslContext(new File(pkiDir, "client.p12"), new X509TrustManager() {
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType) {
+                try {
+                    // The signature and the end of the handshake are still to be read, each in a record of its own. For a
+                    // key of 2048 bits they take 302 and 90 bytes on JDK 25, or 286 and 74 without the padding of 16 bytes.
+                    // With 330 bytes both have started to arrive, and each is sent in one write.
+                    awaitAvailable(tcpSocket.get().getInputStream(), 330);
+                } catch (IOException e) {
+                    throw new AssertionError(e);
+                }
+                clock.advance(30_001, TimeUnit.MILLISECONDS);
+            }
+
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return new X509Certificate[0];
+            }
+        });
+        final SSLContext context = new ScriptedSslContext((tcp, host, port, autoClose) -> {
+            boolean isFirst = tcpSocket.compareAndSet(null, tcp);
+            return (isFirst ? slowContext : clientMtlsContext).getSocketFactory().createSocket(tcp, host, port, autoClose);
+        });
+        final ExecutorService pool = Executors.newCachedThreadPool();
+        try (ScriptedCoordinator active = new ScriptedCoordinator(
+                serverMtlsContext, lookupReplyJson("$ID", "active", cursor(1L, 5L), binding, "none"));
+             ScriptedCoordinator follower = new ScriptedCoordinator(serverMtlsContext, unavailableReply("authority_unavailable"));
+             CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                     configOf(context, active.address(), follower.address()), clock)) {
+            ManagedDiscoveryClient.LookupResult res = pool.submit(() -> client.lookupFresh(60_000L)).get(20, TimeUnit.SECONDS);
+            Assert.assertTrue("got " + res, res.isActive());
+            Assert.assertEquals(binding, res.binding());
+            Assert.assertEquals(0, follower.asks.get());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /**
      * The coordinator can echo a configured value where a code belongs.
      */
     @Test
@@ -3206,6 +3323,56 @@ public class CoordinatorDiscoveryClientMtlsTest {
             } finally {
                 coordinator.close();
             }
+        }
+    }
+
+    @Test
+    public void testTricklingCoordinatorGetsNoMoreTimeThanASilentOne() throws Exception {
+        final QwpManagedDiscoveryUnavailableException.Reason failed = QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED;
+        final ManagedBinding binding = bindingFor(NODE_A, 1L, 1L, 9443);
+        final String[][] rows = {
+                // the step in which it trickles, and what a lookup reports that asks only this coordinator: code, text, error
+                {"handshake", "request_timeout", " timed out: <jdk>", "SocketTimeoutException"},
+                {"upgrade", "request_timeout", " timed out: <jdk>", "SocketTimeoutException"},
+                {"error body", "authority_unavailable", " answered: HTTP upgrade refused with status 503", "UpgradeRefusedException"},
+                {"reply", "request_timeout", " did not answer the lookup in time"},
+        };
+        final ExecutorService pool = Executors.newCachedThreadPool();
+        final List<Closeable> open = new ArrayList<>();
+        try {
+            ScriptedCoordinator active = new ScriptedCoordinator(
+                    serverMtlsContext, lookupReplyJson("$ID", "active", cursor(1L, 5L), binding, "none"));
+            open.add(active);
+            final List<TricklingCoordinator> coordinators = new ArrayList<>();
+            final List<Future<ManagedDiscoveryClient.LookupResult>> results = new ArrayList<>();
+            for (String[] row : rows) {
+                for (boolean isAlone : new boolean[]{true, false}) {
+                    TricklingCoordinator trickling = new TricklingCoordinator(row[0]);
+                    open.add(trickling);
+                    coordinators.add(trickling);
+                    CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                            isAlone ? configOf(trickling.address()) : configOf(trickling.address(), active.address()));
+                    open.add(client::close);
+                    results.add(pool.submit(() -> client.lookupFresh(5_000L)));
+                }
+            }
+            for (int i = 0; i < rows.length; i++) {
+                // The coordinators would trickle for more than ten minutes.
+                String[] row = rows[i];
+                assertUnavailable(results.get(2 * i).get(30, TimeUnit.SECONDS), failed, row[1],
+                        FAILED + "coordinator " + coordinators.get(2 * i).address() + row[2] + NO_FALLBACK, Arrays.copyOfRange(row, 3, row.length));
+                ManagedDiscoveryClient.LookupResult res = results.get(2 * i + 1).get(30, TimeUnit.SECONDS);
+                Assert.assertTrue(row[0] + ", got " + res, res.isActive());
+                Assert.assertEquals(binding, res.binding());
+                coordinators.get(2 * i).awaitTrickle();
+                coordinators.get(2 * i + 1).awaitTrickle();
+            }
+            Assert.assertEquals(rows.length, active.asks.get());
+        } finally {
+            for (Closeable closeable : open) {
+                closeable.close();
+            }
+            pool.shutdownNow();
         }
     }
 
@@ -3681,6 +3848,21 @@ public class CoordinatorDiscoveryClientMtlsTest {
         }
     }
 
+    @Test
+    public void testWatchLeavesATricklingCoordinator() throws Exception {
+        for (String step : new String[]{"handshake", "reply"}) {
+            RecordingWatchListener listener = new RecordingWatchListener();
+            try (TricklingCoordinator trickling = new TricklingCoordinator(step);
+                 MockDiscoveryServer healthy = new MockDiscoveryServer(serverMtlsContext, true, new RecordingHandler());
+                 CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(trickling.address(), healthy.address()));
+                 ManagedDiscoveryClient.WatchHandle ignored = client.watch(null, listener, 1L)) {
+                // It has 2 s, and would trickle for more than ten minutes.
+                Assert.assertEquals(step, "5 ACTIVE wss://127.0.0.1:9443", listener.events.poll(30, TimeUnit.SECONDS));
+                trickling.awaitTrickle();
+            }
+        }
+    }
+
     /**
      * Its time does not start anew at a sign of life, unlike the share of a lookup.
      */
@@ -3759,6 +3941,71 @@ public class CoordinatorDiscoveryClientMtlsTest {
                     Assert.assertEquals("delay " + row[0], row[1], timeout.longValue());
                 }
             }
+        }
+    }
+
+    /**
+     * The snapshot arrives in the last millisecond of the attach, the next event an hour later.
+     */
+    @Test
+    public void testWatchOnceAttachedHasNoDeadline() throws Exception {
+        final ManualClock clock = new ManualClock();
+        final CountDownLatch isAttached = new CountDownLatch(1);
+        final AtomicReference<Socket> tcpSocket = new AtomicReference<>();
+        final BlockingQueue<Long> indexes = new LinkedBlockingQueue<>();
+        final BlockingQueue<Integer> socketTimeouts = new LinkedBlockingQueue<>();
+        final Map<String, Object> projection = activeProjectionMap(bindingFor(NODE_A, 1L, 1L, 9443));
+        final SSLContext context = new ScriptedSslContext((tcp, host, port, autoClose) -> {
+            tcpSocket.set(tcp);
+            return clientMtlsContext.getSocketFactory().createSocket(tcp, host, port, autoClose);
+        });
+        final ManagedDiscoveryClient.WatchListener listener = new ManagedDiscoveryClient.WatchListener() {
+            @Override
+            public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                try {
+                    socketTimeouts.add(tcpSocket.get().getSoTimeout());
+                } catch (SocketException e) {
+                    throw new AssertionError(e);
+                }
+                indexes.add(cursor.index());
+                if (cursor.index() == 5L) {
+                    clock.advance(1, TimeUnit.HOURS);
+                    isAttached.countDown();
+                }
+            }
+
+            @Override
+            public void onResnapshotRequired(String reason) {
+                indexes.add(-1L);
+            }
+
+            @Override
+            public void onViewStale(long silenceMillis) {
+            }
+        };
+        try (MockDiscoveryServer coordinator = new MockDiscoveryServer(serverMtlsContext, true, session -> {
+            String requestId = requestIdOf(session.readClientTextFrame());
+            clock.advance(499, TimeUnit.MILLISECONDS);
+            session.sendText(snapshotFrameJson(requestId, cursor(1L, 5L), projection));
+            awaitQuietly(isAttached);
+            session.sendText(eventFrameJson("stream", cursor(1L, 5L), cursor(1L, 6L), projection));
+            // Until the client leaves.
+            session.readClientTextFrame();
+        }) {
+            @Override
+            protected void writeRawUpgradeResponse(OutputStream out, String accept) throws IOException {
+                // The client then waits for the snapshot with the socket timeout that it also uses for the events.
+                clock.advance(9_500, TimeUnit.MILLISECONDS);
+                super.writeRawUpgradeResponse(out, accept);
+            }
+        };
+             CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(context, coordinator.address()), clock);
+             ManagedDiscoveryClient.WatchHandle ignored = client.watch(null, listener)) {
+            Assert.assertEquals(Long.valueOf(5L), indexes.poll(10, TimeUnit.SECONDS));
+            Assert.assertEquals(Long.valueOf(6L), indexes.poll(10, TimeUnit.SECONDS));
+            Assert.assertEquals("the snapshot had 1 ms left", Integer.valueOf(1), socketTimeouts.poll());
+            int eventTimeout = socketTimeouts.poll();
+            Assert.assertTrue("the watch polls every " + eventTimeout + " ms", eventTimeout > 1);
         }
     }
 
@@ -4676,6 +4923,50 @@ public class CoordinatorDiscoveryClientMtlsTest {
         }
     }
 
+    /**
+     * A peer that never stops sending would otherwise hold the lookup.
+     */
+    @Test
+    public void testWhatArrivesAfterTheDeadlineIsNotRead() throws Exception {
+        final ManualClock clock = new ManualClock();
+        final List<Integer> reads = new ArrayList<>();
+        final ExecutorService pool = Executors.newCachedThreadPool();
+        try (ListeningPort peer = new ListeningPort()) {
+            final SSLContext context = new ScriptedSslContext((tcpSocket, host, port, autoClose) -> new FailingSslSocket(tcpSocket, null) {
+                @Override
+                public void setSoTimeout(int timeout) throws SocketException {
+                    tcpSocket.setSoTimeout(timeout);
+                }
+
+                @Override
+                public void startHandshake() throws IOException {
+                    try (Socket accepted = peer.socket.accept()) {
+                        InputStream in = tcpSocket.getInputStream();
+                        accepted.getOutputStream().write(new byte[4]);
+                        awaitAvailable(in, 4);
+                        clock.advance(60_000, TimeUnit.MILLISECONDS);
+                        reads.add(in.read(new byte[2]));
+                        accepted.getOutputStream().write(new byte[10]);
+                        awaitAvailable(in, 12);
+                        reads.add(in.read());
+                        reads.add(in.read(new byte[10]));
+                        reads.add(in.read(new byte[10]));
+                        throw new IOException("read " + reads);
+                    }
+                }
+            });
+            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(configOf(context, peer.address()), clock)) {
+                assertUnavailable(pool.submit(() -> client.lookupFresh(60_000L)).get(20, TimeUnit.SECONDS),
+                        QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED, "request_timeout",
+                        FAILED + "coordinator " + peer.address() + " timed out: <jdk>" + NO_FALLBACK, "SocketTimeoutException");
+            }
+            // Two bytes, the value of the third and one more: the four that had arrived in time.
+            Assert.assertEquals(Arrays.asList(2, 0, 1), reads);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     private static Map<String, Object> activeProjectionMap(ManagedBinding binding) {
         return snapshotActive(binding).toJsonMap();
     }
@@ -5230,6 +5521,16 @@ public class CoordinatorDiscoveryClientMtlsTest {
         Assert.assertEquals(expected, TestUtils.captureWarnings(CoordinatorDiscoveryClient.class, code));
     }
 
+    private static void awaitAvailable(InputStream in, int bytes) throws IOException {
+        try {
+            while (in.available() < bytes) {
+                Thread.sleep(1L);
+            }
+        } catch (InterruptedException e) {
+            throw new IOException(e);
+        }
+    }
+
     private static void awaitQuietly(CountDownLatch latch) {
         try {
             latch.await(10, TimeUnit.SECONDS);
@@ -5503,6 +5804,16 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     private static SSLContext buildSslContext(File keyStoreFile, File trustStoreFile) throws Exception {
+        KeyStore ts = KeyStore.getInstance("PKCS12");
+        try (FileInputStream fis = new FileInputStream(trustStoreFile)) {
+            ts.load(fis, PASS);
+        }
+        TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        tmf.init(ts);
+        return buildSslContext(keyStoreFile, tmf.getTrustManagers());
+    }
+
+    private static SSLContext buildSslContext(File keyStoreFile, TrustManager... trustManagers) throws Exception {
         KeyManagerFactory kmf = null;
         if (keyStoreFile != null) {
             KeyStore ks = KeyStore.getInstance("PKCS12");
@@ -5512,15 +5823,8 @@ public class CoordinatorDiscoveryClientMtlsTest {
             kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
             kmf.init(ks, PASS);
         }
-        KeyStore ts = KeyStore.getInstance("PKCS12");
-        try (FileInputStream fis = new FileInputStream(trustStoreFile)) {
-            ts.load(fis, PASS);
-        }
-        TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-        tmf.init(ts);
-
         SSLContext ctx = SSLContext.getInstance("TLS");
-        ctx.init(kmf == null ? null : kmf.getKeyManagers(), tmf.getTrustManagers(), new SecureRandom());
+        ctx.init(kmf == null ? null : kmf.getKeyManagers(), trustManagers, new SecureRandom());
         return ctx;
     }
 
@@ -6441,6 +6745,84 @@ public class CoordinatorDiscoveryClientMtlsTest {
 
     private interface SocketSource {
         Socket createSocket(Socket tcp, String host, int port, boolean autoClose) throws IOException;
+    }
+
+    /**
+     * A coordinator that goes through a lookup or an attach up to {@code step} and answers that one with a single byte every
+     * 50 ms. They belong to a TLS record of 16 KiB, so the answer takes longer than any test.
+     */
+    private static final class TricklingCoordinator implements Closeable {
+        private static final String[] STEPS = {"handshake", "upgrade", "error body", "reply"};
+        private final Thread acceptThread;
+        private final ServerSocket serverSocket = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"));
+        private final String step;
+        // After some bytes the client waits for the next one in the socket, and not on its way there.
+        private final CountDownLatch trickles = new CountDownLatch(5);
+
+        private TricklingCoordinator(String step) throws IOException {
+            this.step = step;
+            acceptThread = new Thread(() -> {
+                while (!serverSocket.isClosed()) {
+                    try (Socket tcp = serverSocket.accept()) {
+                        serve(tcp);
+                    } catch (InterruptedException e) {
+                        return;
+                    } catch (IOException ignored) {
+                        // the client went away, or the test is over
+                    }
+                }
+            }, "trickling-coordinator");
+            acceptThread.setDaemon(true);
+            acceptThread.start();
+        }
+
+        @Override
+        public void close() throws IOException {
+            serverSocket.close();
+            acceptThread.interrupt();
+            try {
+                acceptThread.join(2_000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        private String address() {
+            return "127.0.0.1:" + serverSocket.getLocalPort();
+        }
+
+        private void awaitTrickle() throws InterruptedException {
+            Assert.assertTrue(step + ": the coordinator does not trickle", trickles.await(10, TimeUnit.SECONDS));
+        }
+
+        private void serve(Socket tcp) throws IOException, InterruptedException {
+            tcp.setTcpNoDelay(true);
+            tcp.setSoTimeout(10_000);
+            final boolean isHandshake = "handshake".equals(step);
+            if (!isHandshake) {
+                SSLSocket tls = (SSLSocket) serverMtlsContext.getSocketFactory().createSocket(tcp, "127.0.0.1", tcp.getPort(), false);
+                tls.setUseClientMode(false);
+                tls.setNeedClientAuth(true);
+                tls.startHandshake();
+                String key = MockDiscoveryServer.readUpgradeHeaders(tls.getInputStream()).get("sec-websocket-key");
+                if ("error body".equals(step)) {
+                    tls.getOutputStream().write("HTTP/1.1 503 X\r\nContent-Length: 100\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                } else if ("reply".equals(step)) {
+                    String response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                            + "Sec-WebSocket-Accept: " + MockDiscoveryServer.computeAccept(key) + "\r\n\r\n";
+                    tls.getOutputStream().write(response.getBytes(StandardCharsets.US_ASCII));
+                }
+            }
+            // The client can tell that the record is forged only once it is complete. The TLS socket above has written
+            // everything, session tickets included, on this thread.
+            OutputStream out = tcp.getOutputStream();
+            out.write(new byte[]{(byte) (isHandshake ? 0x16 : 0x17), 0x03, 0x03, 0x40, 0x00});
+            for (int i = 0; i < 16_384; i++) {
+                out.write(0);
+                trickles.countDown();
+                Thread.sleep(50L);
+            }
+        }
     }
 
     private static final class WatchClientConn {

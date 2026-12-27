@@ -35,6 +35,7 @@ import javax.net.ssl.SSLSocket;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -888,6 +889,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 int dialStartOffset = state.attempts++;
                 conn = connectAndUpgrade(endpoint, shareDeadline, null, null, activeLookupSockets, dialStartOffset);
                 long replyDeadlineNanos = shareDeadline.getAsLong();
+                conn.tcpSocket.setReadDeadlineNanos(replyDeadlineNanos);
                 String requestId = UUID.randomUUID().toString().toLowerCase(Locale.ROOT);
                 String requestJson = encodeLookupRequest(requestId);
                 conn.sendText(requestJson);
@@ -1117,7 +1119,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         if (remainingMs <= 0L) {
             throw new SocketTimeoutException("discovery connect timed out before dial");
         }
-        Socket tcpSocket = null;
+        CoordinatorSocket tcpSocket = null;
         Socket openSocket = null;
         ConnectStep step = ConnectStep.DIAL;
         final Thread currentThread = Thread.currentThread();
@@ -1172,6 +1174,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
 
             step = ConnectStep.UPGRADE;
             deadlineNanos = stepDeadline.getAsLong();
+            tcpSocket.setReadDeadlineNanos(deadlineNanos);
             byte[] keyRaw = new byte[16];
             rng.nextBytes(keyRaw);
             String secKey = Base64.getEncoder().encodeToString(keyRaw);
@@ -1254,7 +1257,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         }
     }
 
-    private Socket dialResolvedAddresses(
+    private CoordinatorSocket dialResolvedAddresses(
             InetAddress[] resolvedAddrs,
             String host,
             int port,
@@ -1304,7 +1307,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             long perIpTimeoutMs = remainingIps > 1
                     ? Math.min(Math.max(1L, addrRemainingMs / remainingIps), MAX_PER_IP_CONNECT_TIMEOUT_MILLIS)
                     : addrRemainingMs;
-            Socket candidate = new Socket();
+            CoordinatorSocket candidate = new CoordinatorSocket();
+            candidate.setReadDeadlineNanos(deadlineNanos);
             try {
                 if (inFlightSocketRef != null) {
                     inFlightSocketRef.set(candidate);
@@ -2174,6 +2178,75 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         }
     }
 
+    /**
+     * The TCP socket below TLS. One read of the TLS socket reads from here until a whole record is there, and a handshake
+     * until the coordinator's whole answer is. The socket timeout starts anew with every one of these reads, so only a
+     * check before each of them keeps a peer that sends single bytes within the deadline.
+     * <p>
+     * The deadline ends the wait for bytes. What had arrived by then can still be read: a client that was too busy to read
+     * it in time must not blame the coordinator. What arrives later cannot, or a peer that never stops sending would hold
+     * the lookup.
+     */
+    private final class CoordinatorSocket extends Socket {
+        // How many bytes can still be read after the deadline, -1 before the first read after it.
+        private int lateBytes = -1;
+        // Null when a read may take as long as the socket timeout allows.
+        private volatile Long readDeadlineNanos;
+
+        @Override
+        public InputStream getInputStream() throws IOException {
+            // skip() and available() stay without the check: the JDK calls them while it closes a TLS socket, and an error
+            // there would leave the TCP socket open.
+            return new FilterInputStream(super.getInputStream()) {
+                @Override
+                public int read() throws IOException {
+                    limitRead(1);
+                    return in.read();
+                }
+
+                @Override
+                public int read(byte[] dst, int off, int len) throws IOException {
+                    return in.read(dst, off, limitRead(len));
+                }
+            };
+        }
+
+        /**
+         * @return how many of {@code len} bytes the next read may ask for
+         */
+        private int limitRead(int len) throws IOException {
+            Long deadlineNanos = readDeadlineNanos;
+            if (deadlineNanos == null) {
+                return len;
+            }
+            if (Thread.currentThread().isInterrupted()) {
+                throw new IOException("interrupted while reading from the coordinator");
+            }
+            long leftMs = remainingMillis(deadlineNanos);
+            if (leftMs > 0L) {
+                lateBytes = -1;
+                if (leftMs < getSoTimeout()) {
+                    setSoTimeout((int) leftMs);
+                }
+                return len;
+            }
+            if (lateBytes < 0) {
+                lateBytes = super.getInputStream().available();
+            }
+            if (lateBytes == 0) {
+                throw new SocketTimeoutException("Read timed out");
+            }
+            int allowed = Math.min(len, lateBytes);
+            lateBytes -= allowed;
+            return allowed;
+        }
+
+        private void setReadDeadlineNanos(Long deadlineNanos) {
+            this.readDeadlineNanos = deadlineNanos;
+            this.lateBytes = -1;
+        }
+    }
+
     private static final class DiscoveryWsConnection {
         private final byte[] hdrBuf = new byte[10];
         private final InputStream in;
@@ -2181,7 +2254,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         private final OutputStream out;
         private final SecureRandom rng;
         private final SSLSocket socket;
-        private final Socket tcpSocket;
+        private final CoordinatorSocket tcpSocket;
         private final String upgradeAuthorityHeader;
         private ByteArrayOutputStream fragmentBuf;
         private int fragmentCount;
@@ -2192,10 +2265,9 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         private int hdrCount;
         private boolean headerParsed;
         private boolean inFragment;
-        private int lastSoTimeoutMs = -1;
 
         private DiscoveryWsConnection(
-                Socket tcpSocket,
+                CoordinatorSocket tcpSocket,
                 SSLSocket socket,
                 InputStream in,
                 OutputStream out,
@@ -2220,11 +2292,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             if (in.available() > 0) {
                 return;
             }
-            int remMs = (int) Math.min(Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remNanos)), Integer.MAX_VALUE);
-            if (remMs != lastSoTimeoutMs) {
-                socket.setSoTimeout(remMs);
-                lastSoTimeoutMs = remMs;
-            }
+            // Set it every time: a read close to the deadline of its step lowers it.
+            socket.setSoTimeout((int) Math.min(Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remNanos)), Integer.MAX_VALUE));
         }
 
         private void closeQuietly() {
@@ -2682,6 +2751,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                         resumeCursor = stateMachine.currentCursor();
                     }
                     if (attached) {
+                        // From here on the watch may wait for the next event for as long as it takes.
+                        conn.tcpSocket.setReadDeadlineNanos(null);
                         if (consecutiveGracefulCloses == 0) {
                             backoffMs = 50L;
                         }
