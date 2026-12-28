@@ -304,6 +304,7 @@ public class TestPortsTest {
                 Thread.interrupted();
             }
         } finally {
+            Thread.interrupted();
             deleteDirectoryQuietly(tempDir);
         }
     }
@@ -422,6 +423,19 @@ public class TestPortsTest {
                 // expected
             }
             assertDirectoryEmpty(logDir, "null processStarter must be rejected before creating a temp log file");
+            // Passing a non-existent logTempDir guarantees validation precedes Files.createTempFile even inside try/finally.
+            try {
+                TestPorts.runForkedProbe(
+                        PassingIpv6Probe.class,
+                        5L,
+                        true,
+                        logDir.resolve("does-not-exist"),
+                        (TestPorts.ProcessStarter) null
+                );
+                Assert.fail("expected IllegalArgumentException for null processStarter before temp file creation");
+            } catch (IllegalArgumentException expected) {
+                // expected
+            }
         } finally {
             deleteDirectoryQuietly(logDir);
         }
@@ -472,8 +486,10 @@ public class TestPortsTest {
             StubInterruptibleProcess stub = StubInterruptibleProcess.alreadyExitedInterruptingCaller(7);
             try {
                 TestPorts.runForkedProbe(FailingProbe.class, 5L, true, logDir, pb -> {
+                    Path outputFile = pb.redirectOutput().file().toPath();
+                    Assert.assertEquals("temp log file must be created inside logDir", logDir, outputFile.getParent());
                     Files.write(
-                            pb.redirectOutput().file().toPath(),
+                            outputFile,
                             "PROBE_MARKER_NONZERO_LOG\n".getBytes(StandardCharsets.UTF_8)
                     );
                     return stub;
@@ -506,6 +522,7 @@ public class TestPortsTest {
             try {
                 TestPorts.runForkedProbe(SleepingProbe.class, 1L, true, logDir, pb -> {
                     Path outputFile = pb.redirectOutput().file().toPath();
+                    Assert.assertEquals("temp log file must be created inside logDir", logDir, outputFile.getParent());
                     Files.write(
                             outputFile,
                             "PROBE_MARKER_TIMEOUT_STDOUT\n".getBytes(StandardCharsets.UTF_8)
@@ -705,23 +722,6 @@ public class TestPortsTest {
             };
         }
 
-        static StubInterruptibleProcess alreadyExitedInterruptingCaller(int exitCode) {
-            return new StubInterruptibleProcess(InitialWaitMode.EXIT_AND_INTERRUPT, exitCode, 0, null, null);
-        }
-
-        static StubInterruptibleProcess timeoutThenInterruptDuringTeardown(
-                Path teardownLogFile,
-                String teardownLogMarker
-        ) {
-            return new StubInterruptibleProcess(
-                    InitialWaitMode.TIMEOUT,
-                    137,
-                    1,
-                    teardownLogFile,
-                    teardownLogMarker
-            );
-        }
-
         @Override
         public void destroy() {
             alive.set(false);
@@ -796,6 +796,23 @@ public class TestPortsTest {
             }
             alive.set(false);
             return true;
+        }
+
+        static StubInterruptibleProcess alreadyExitedInterruptingCaller(int exitCode) {
+            return new StubInterruptibleProcess(InitialWaitMode.EXIT_AND_INTERRUPT, exitCode, 0, null, null);
+        }
+
+        static StubInterruptibleProcess timeoutThenInterruptDuringTeardown(
+                Path teardownLogFile,
+                String teardownLogMarker
+        ) {
+            return new StubInterruptibleProcess(
+                    InitialWaitMode.TIMEOUT,
+                    137,
+                    1,
+                    teardownLogFile,
+                    teardownLogMarker
+            );
         }
 
         private enum InitialWaitMode {

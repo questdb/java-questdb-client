@@ -174,6 +174,51 @@ public final class TestPorts {
         runForkedProbe(probeMainClass, timeoutSeconds, true, null, probeArgs);
     }
 
+    private static String buildChildClasspath() {
+        String cp = System.getProperty("java.class.path", "");
+        String mp = System.getProperty("jdk.module.path", "");
+        if (mp == null || mp.isEmpty()) {
+            return cp;
+        }
+        if (cp == null || cp.isEmpty()) {
+            return mp;
+        }
+        return cp + File.pathSeparator + mp;
+    }
+
+    private static InetAddress createIpv4Loopback() {
+        try {
+            return InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
+        } catch (UnknownHostException e) {
+            throw new AssertionError("invalid IPv4 loopback literal", e);
+        }
+    }
+
+    static void destroyAndAwaitExit(Process process) {
+        process.destroyForcibly();
+        boolean interrupted = Thread.interrupted();
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+        try {
+            while (process.isAlive()) {
+                long remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0L) {
+                    break;
+                }
+                try {
+                    if (process.waitFor(Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos)), TimeUnit.MILLISECONDS)) {
+                        break;
+                    }
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
     static String readUtf8Uninterruptibly(Path path) throws IOException {
         if (path == null) {
             throw new IllegalArgumentException("path must not be null");
@@ -285,49 +330,9 @@ public final class TestPorts {
         }
     }
 
-    private static String buildChildClasspath() {
-        String cp = System.getProperty("java.class.path", "");
-        String mp = System.getProperty("jdk.module.path", "");
-        if (mp == null || mp.isEmpty()) {
-            return cp;
-        }
-        if (cp == null || cp.isEmpty()) {
-            return mp;
-        }
-        return cp + File.pathSeparator + mp;
-    }
-
-    private static InetAddress createIpv4Loopback() {
-        try {
-            return InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
-        } catch (UnknownHostException e) {
-            throw new AssertionError("invalid IPv4 loopback literal", e);
-        }
-    }
-
-    static void destroyAndAwaitExit(Process process) {
-        process.destroyForcibly();
-        boolean interrupted = Thread.interrupted();
-        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
-        try {
-            while (process.isAlive()) {
-                long remainingNanos = deadlineNanos - System.nanoTime();
-                if (remainingNanos <= 0L) {
-                    break;
-                }
-                try {
-                    if (process.waitFor(Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos)), TimeUnit.MILLISECONDS)) {
-                        break;
-                    }
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                }
-            }
-        } finally {
-            if (interrupted) {
-                Thread.currentThread().interrupt();
-            }
-        }
+    @FunctionalInterface
+    interface ProcessStarter {
+        Process start(ProcessBuilder pb) throws IOException;
     }
 
     /**
@@ -441,10 +446,5 @@ public final class TestPorts {
         boolean isOpen() {
             return !socket.isClosed() && !peer.isClosed();
         }
-    }
-
-    @FunctionalInterface
-    interface ProcessStarter {
-        Process start(ProcessBuilder pb) throws IOException;
     }
 }
