@@ -30,9 +30,11 @@ import org.junit.Test;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.net.BindException;
 import java.net.ConnectException;
 import java.net.Inet6Address;
@@ -228,6 +230,17 @@ public class TestPortsTest {
             Assert.assertFalse("null-path validation must not set interrupt flag",
                     Thread.currentThread().isInterrupted());
 
+            Thread.currentThread().interrupt();
+            try {
+                TestPorts.readUtf8Uninterruptibly(null);
+                Assert.fail("expected IllegalArgumentException for null path while interrupted");
+            } catch (IllegalArgumentException expected) {
+                Assert.assertTrue("null-path validation must preserve pre-existing interrupt flag",
+                        Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+
             // 1. Empty (0-byte) file while caller is interrupted.
             Path emptyFile = Files.createTempFile(tempDir, "empty-", ".log");
             Thread.currentThread().interrupt();
@@ -239,14 +252,26 @@ public class TestPortsTest {
                 Thread.interrupted();
             }
 
-            // 2. Multi-chunk UTF-8 file (> 8 KiB with multi-byte characters across chunk boundaries) while interrupted.
+            // 2. Multi-chunk UTF-8 file (> 16 KiB) with multi-byte characters split across both 8 KiB chunk boundaries.
             StringBuilder sb = new StringBuilder(17_000);
-            for (int i = 0; i < 600; i++) {
-                sb.append("line-").append(i).append("-utf8-\u20ac-\u65e5\u672c\u8a9e\n");
+            // Place a 3-byte UTF-8 char (U+20AC = 0xE2 0x82 0xAC) at byte offsets 8_191..8_193 (splitting at 8_192).
+            for (int i = 0; i < 8_191; i++) {
+                sb.append((char) ('a' + (i % 26)));
             }
+            sb.append('\u20ac');
+            // Advance from byte offset 8_194 to 16_382, then place a 4-byte UTF-8 surrogate pair
+            // (U+1F680 = 0xF0 0x9F 0x9A 0x80) at byte offsets 16_382..16_385 (splitting at 16_384).
+            for (int i = 8_194; i < 16_382; i++) {
+                sb.append((char) ('A' + (i % 26)));
+            }
+            sb.append("\uD83D\uDE80-\u65e5\u672c\u8a9e\n");
             String expectedContent = sb.toString();
             byte[] expectedBytes = expectedContent.getBytes(StandardCharsets.UTF_8);
-            Assert.assertTrue("test payload must span multiple 8 KiB read chunks", expectedBytes.length > 16_384);
+            Assert.assertTrue("test payload must span at least three 8 KiB read chunks", expectedBytes.length > 16_384);
+            Assert.assertEquals("byte 8_192 must be a UTF-8 continuation byte splitting U+20AC across chunk 1/2",
+                    0x80, expectedBytes[8_192] & 0xC0);
+            Assert.assertEquals("byte 16_384 must be a UTF-8 continuation byte splitting U+1F680 across chunk 2/3",
+                    0x80, expectedBytes[16_384] & 0xC0);
             Path multiChunkFile = Files.createTempFile(tempDir, "multi-chunk-", ".log");
             Files.write(multiChunkFile, expectedBytes);
 
@@ -388,11 +413,55 @@ public class TestPortsTest {
         } catch (IllegalArgumentException expected) {
             // expected
         }
+        Path logDir = Files.createTempDirectory("qdb-probe-invalid-args-");
         try {
-            TestPorts.runForkedProbe(PassingIpv6Probe.class, 5L, true, null, (TestPorts.ProcessStarter) null);
-            Assert.fail("expected IllegalArgumentException for null processStarter");
-        } catch (IllegalArgumentException expected) {
-            // expected
+            try {
+                TestPorts.runForkedProbe(PassingIpv6Probe.class, 5L, true, logDir, (TestPorts.ProcessStarter) null);
+                Assert.fail("expected IllegalArgumentException for null processStarter");
+            } catch (IllegalArgumentException expected) {
+                // expected
+            }
+            assertDirectoryEmpty(logDir, "null processStarter must be rejected before creating a temp log file");
+        } finally {
+            deleteDirectoryQuietly(logDir);
+        }
+    }
+
+    @Test(timeout = 60_000)
+    public void testRunForkedIpv6PreferredProbeRunsWithEaPreferIpv6AndArgs() throws Exception {
+        Path logDir = Files.createTempDirectory("qdb-probe-pass-logs-");
+        try {
+            TestPorts.runForkedProbe(PassingIpv6Probe.class, 20L, true, logDir, "arg-zero", "arg-one");
+            assertDirectoryEmpty(logDir, "temp probe log must be deleted after successful probe");
+        } finally {
+            deleteDirectoryQuietly(logDir);
+        }
+        // Also exercise the public runForkedIpv6PreferredProbe entry point directly (logTempDir == null).
+        TestPorts.runForkedIpv6PreferredProbe(PassingIpv6Probe.class, 20L, "arg-zero", "arg-one");
+    }
+
+    @Test(timeout = 60_000)
+    public void testRunForkedIpv6PreferredProbeTimeoutKillsChildAndCapturesLogs() throws Exception {
+        Path logDir = Files.createTempDirectory("qdb-probe-timeout-logs-");
+        Path lockFile = Files.createTempFile("qdb-probe-timeout-lock-", ".lock");
+        try {
+            long startNanos = System.nanoTime();
+            try {
+                TestPorts.runForkedProbe(SleepingProbe.class, 5L, true, logDir, lockFile.toString());
+                Assert.fail("expected AssertionError for timed-out child probe");
+            } catch (AssertionError expected) {
+                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                Assert.assertTrue("must report timeout and captured child marker, got: " + expected.getMessage(),
+                        expected.getMessage().contains("timed out")
+                                && expected.getMessage().contains("PROBE_MARKER_SLEEP_LOCKED"));
+                Assert.assertTrue("timed-out child must be forcibly terminated promptly, took " + elapsedMs + "ms",
+                        elapsedMs < 20_000L);
+            }
+            assertFileLockReleased(lockFile, "timed-out child process must exit and release its OS file lock");
+            assertDirectoryEmpty(logDir, "temp probe log must be deleted after timeout");
+        } finally {
+            deleteQuietly(lockFile);
+            deleteDirectoryQuietly(logDir);
         }
     }
 
@@ -433,27 +502,36 @@ public class TestPortsTest {
     public void testRunForkedProbeTimeoutInterruptedDuringTeardownPreservesLogsAndInterruptFlag() throws Exception {
         Path logDir = Files.createTempDirectory("qdb-probe-timeout-interrupt-logs-");
         try {
-            StubInterruptibleProcess stub = StubInterruptibleProcess.timeoutThenInterruptDuringTeardown();
+            StubInterruptibleProcess[] stubHolder = new StubInterruptibleProcess[1];
             try {
                 TestPorts.runForkedProbe(SleepingProbe.class, 1L, true, logDir, pb -> {
+                    Path outputFile = pb.redirectOutput().file().toPath();
                     Files.write(
-                            pb.redirectOutput().file().toPath(),
-                            "PROBE_MARKER_TIMEOUT_STDOUT\nPROBE_MARKER_TIMEOUT_STDERR\n".getBytes(StandardCharsets.UTF_8)
+                            outputFile,
+                            "PROBE_MARKER_TIMEOUT_STDOUT\n".getBytes(StandardCharsets.UTF_8)
                     );
-                    return stub;
+                    stubHolder[0] = StubInterruptibleProcess.timeoutThenInterruptDuringTeardown(
+                            outputFile,
+                            "PROBE_MARKER_TEARDOWN_FLUSHED\n"
+                    );
+                    return stubHolder[0];
                 });
                 Assert.fail("expected AssertionError for timed-out child probe");
             } catch (AssertionError expected) {
-                Assert.assertTrue("must preserve timeout message and captured child logs, got: " + expected.getMessage(),
+                // PROBE_MARKER_TEARDOWN_FLUSHED is appended only when teardown exits after destroyForcibly,
+                // proving destroyAndAwaitExit completed before logs were read while the caller was interrupted.
+                Assert.assertTrue("must preserve timeout message and pre/post-teardown logs, got: " + expected.getMessage(),
                         expected.getMessage().contains("SleepingProbe")
                                 && expected.getMessage().contains("timed out after 1s")
                                 && expected.getMessage().contains("PROBE_MARKER_TIMEOUT_STDOUT")
-                                && expected.getMessage().contains("PROBE_MARKER_TIMEOUT_STDERR"));
+                                && expected.getMessage().contains("PROBE_MARKER_TEARDOWN_FLUSHED"));
                 Assert.assertTrue("interrupt status restored by destroyAndAwaitExit must be preserved",
                         Thread.currentThread().isInterrupted());
             } finally {
                 Thread.interrupted();
             }
+            StubInterruptibleProcess stub = stubHolder[0];
+            Assert.assertNotNull("processStarter must have created stub process", stub);
             Assert.assertTrue("destroyForcibly must be invoked on timeout", stub.destroyForciblyCalled.get());
             Assert.assertFalse("timed-out process must be awaited until exit", stub.isAlive());
             Assert.assertEquals("expected 1 timeout wait + 1 interrupted teardown wait + 1 completed teardown wait",
@@ -461,44 +539,6 @@ public class TestPortsTest {
             Assert.assertTrue("process stdin must be closed in finally", stub.stdinClosed.get());
             assertDirectoryEmpty(logDir, "temp probe log must be deleted after interrupted timeout");
         } finally {
-            deleteDirectoryQuietly(logDir);
-        }
-    }
-
-    @Test(timeout = 60_000)
-    public void testRunForkedIpv6PreferredProbeRunsWithEaPreferIpv6AndArgs() throws Exception {
-        Path logDir = Files.createTempDirectory("qdb-probe-pass-logs-");
-        try {
-            TestPorts.runForkedProbe(PassingIpv6Probe.class, 20L, true, logDir, "arg-zero", "arg-one");
-            assertDirectoryEmpty(logDir, "temp probe log must be deleted after successful probe");
-        } finally {
-            deleteDirectoryQuietly(logDir);
-        }
-        // Also exercise the public runForkedIpv6PreferredProbe entry point directly (logTempDir == null).
-        TestPorts.runForkedIpv6PreferredProbe(PassingIpv6Probe.class, 20L, "arg-zero", "arg-one");
-    }
-
-    @Test(timeout = 60_000)
-    public void testRunForkedIpv6PreferredProbeTimeoutKillsChildAndCapturesLogs() throws Exception {
-        Path logDir = Files.createTempDirectory("qdb-probe-timeout-logs-");
-        Path lockFile = Files.createTempFile("qdb-probe-timeout-lock-", ".lock");
-        try {
-            long startNanos = System.nanoTime();
-            try {
-                TestPorts.runForkedProbe(SleepingProbe.class, 5L, true, logDir, lockFile.toString());
-                Assert.fail("expected AssertionError for timed-out child probe");
-            } catch (AssertionError expected) {
-                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-                Assert.assertTrue("must report timeout and captured child marker, got: " + expected.getMessage(),
-                        expected.getMessage().contains("timed out")
-                                && expected.getMessage().contains("PROBE_MARKER_SLEEP_LOCKED"));
-                Assert.assertTrue("timed-out child must be forcibly terminated promptly, took " + elapsedMs + "ms",
-                        elapsedMs < 20_000L);
-            }
-            assertFileLockReleased(lockFile, "timed-out child process must exit and release its OS file lock");
-            assertDirectoryEmpty(logDir, "temp probe log must be deleted after timeout");
-        } finally {
-            deleteQuietly(lockFile);
             deleteDirectoryQuietly(logDir);
         }
     }
@@ -630,30 +670,32 @@ public class TestPortsTest {
         private final AtomicBoolean alive;
         private final AtomicBoolean destroyForciblyCalled = new AtomicBoolean(false);
         private final int exitCode;
-        private final boolean interruptOnInitialWaitReturn;
+        private final InitialWaitMode initialWaitMode;
         private final int interruptsBeforeExit;
         private final AtomicBoolean sawInterruptedDuringWait = new AtomicBoolean(false);
         private final OutputStream stdin;
         private final AtomicBoolean stdinClosed = new AtomicBoolean(false);
-        private final boolean timeoutInitialWait;
+        private final Path teardownLogFile;
+        private final String teardownLogMarker;
         private final AtomicInteger waitCalls = new AtomicInteger(0);
 
         private StubInterruptibleProcess(int interruptsBeforeExit) {
-            this(true, 137, false, interruptsBeforeExit, false);
+            this(InitialWaitMode.TEARDOWN_ONLY, 137, interruptsBeforeExit, null, null);
         }
 
         private StubInterruptibleProcess(
-                boolean initiallyAlive,
+                InitialWaitMode initialWaitMode,
                 int exitCode,
-                boolean timeoutInitialWait,
                 int interruptsBeforeExit,
-                boolean interruptOnInitialWaitReturn
+                Path teardownLogFile,
+                String teardownLogMarker
         ) {
-            this.alive = new AtomicBoolean(initiallyAlive);
+            this.initialWaitMode = initialWaitMode;
+            this.alive = new AtomicBoolean(initialWaitMode != InitialWaitMode.EXIT_AND_INTERRUPT);
             this.exitCode = exitCode;
-            this.timeoutInitialWait = timeoutInitialWait;
             this.interruptsBeforeExit = interruptsBeforeExit;
-            this.interruptOnInitialWaitReturn = interruptOnInitialWaitReturn;
+            this.teardownLogFile = teardownLogFile;
+            this.teardownLogMarker = teardownLogMarker;
             this.stdin = new ByteArrayOutputStream() {
                 @Override
                 public void close() throws IOException {
@@ -664,11 +706,20 @@ public class TestPortsTest {
         }
 
         static StubInterruptibleProcess alreadyExitedInterruptingCaller(int exitCode) {
-            return new StubInterruptibleProcess(false, exitCode, false, 0, true);
+            return new StubInterruptibleProcess(InitialWaitMode.EXIT_AND_INTERRUPT, exitCode, 0, null, null);
         }
 
-        static StubInterruptibleProcess timeoutThenInterruptDuringTeardown() {
-            return new StubInterruptibleProcess(true, 137, true, 1, false);
+        static StubInterruptibleProcess timeoutThenInterruptDuringTeardown(
+                Path teardownLogFile,
+                String teardownLogMarker
+        ) {
+            return new StubInterruptibleProcess(
+                    InitialWaitMode.TIMEOUT,
+                    137,
+                    1,
+                    teardownLogFile,
+                    teardownLogMarker
+            );
         }
 
         @Override
@@ -719,22 +770,38 @@ public class TestPortsTest {
         @Override
         public boolean waitFor(long timeout, TimeUnit unit) throws InterruptedException {
             int call = waitCalls.incrementAndGet();
-            if (call == 1 && timeoutInitialWait) {
+            if (call == 1 && initialWaitMode == InitialWaitMode.TIMEOUT) {
                 return false;
             }
-            if (call == 1 && interruptOnInitialWaitReturn) {
+            if (call == 1 && initialWaitMode == InitialWaitMode.EXIT_AND_INTERRUPT) {
                 Thread.currentThread().interrupt();
                 return true;
             }
             if (Thread.currentThread().isInterrupted()) {
                 sawInterruptedDuringWait.set(true);
             }
-            int teardownCall = timeoutInitialWait ? call - 1 : call;
+            int teardownCall = initialWaitMode == InitialWaitMode.TIMEOUT ? call - 1 : call;
             if (teardownCall <= interruptsBeforeExit) {
                 throw new InterruptedException("simulated mid-wait interrupt #" + teardownCall);
             }
+            if (teardownLogFile != null && teardownLogMarker != null) {
+                if (!destroyForciblyCalled.get()) {
+                    throw new IllegalStateException("expected destroyForcibly before teardown exit");
+                }
+                try (FileOutputStream out = new FileOutputStream(teardownLogFile.toFile(), true)) {
+                    out.write(teardownLogMarker.getBytes(StandardCharsets.UTF_8));
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }
             alive.set(false);
             return true;
+        }
+
+        private enum InitialWaitMode {
+            EXIT_AND_INTERRUPT,
+            TEARDOWN_ONLY,
+            TIMEOUT
         }
     }
 }

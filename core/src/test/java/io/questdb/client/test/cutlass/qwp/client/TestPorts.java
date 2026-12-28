@@ -174,6 +174,26 @@ public final class TestPorts {
         runForkedProbe(probeMainClass, timeoutSeconds, true, null, probeArgs);
     }
 
+    static String readUtf8Uninterruptibly(Path path) throws IOException {
+        if (path == null) {
+            throw new IllegalArgumentException("path must not be null");
+        }
+        File file = path.toFile();
+        long fileSize = file.length();
+        int initialCapacity = fileSize > 0L ? (int) Math.min(fileSize, 1_048_576L) : 32;
+        ByteArrayOutputStream out = new ByteArrayOutputStream(initialCapacity);
+        byte[] buf = new byte[8_192];
+        // Stream via FileInputStream rather than Files.readAllBytes/newInputStream, which back onto
+        // InterruptibleChannel (FileChannel) and throw ClosedByInterruptException when the caller is interrupted.
+        try (FileInputStream in = new FileInputStream(file)) {
+            int read;
+            while ((read = in.read(buf)) != -1) {
+                out.write(buf, 0, read);
+            }
+        }
+        return out.toString(StandardCharsets.UTF_8.name());
+    }
+
     static void runForkedProbe(
             Class<?> probeMainClass,
             long timeoutSeconds,
@@ -308,26 +328,6 @@ public final class TestPorts {
                 Thread.currentThread().interrupt();
             }
         }
-    }
-
-    static String readUtf8Uninterruptibly(Path path) throws IOException {
-        if (path == null) {
-            throw new IllegalArgumentException("path must not be null");
-        }
-        File file = path.toFile();
-        long fileSize = file.length();
-        int initialCapacity = fileSize > 0L ? (int) Math.min(fileSize, 1_048_576L) : 32;
-        ByteArrayOutputStream out = new ByteArrayOutputStream(initialCapacity);
-        byte[] buf = new byte[8_192];
-        // Stream via FileInputStream rather than Files.readAllBytes/newInputStream, which back onto
-        // InterruptibleChannel (FileChannel) and throw ClosedByInterruptException when the caller is interrupted.
-        try (FileInputStream in = new FileInputStream(file)) {
-            int read;
-            while ((read = in.read(buf)) != -1) {
-                out.write(buf, 0, read);
-            }
-        }
-        return out.toString(StandardCharsets.UTF_8.name());
     }
 
     /**
