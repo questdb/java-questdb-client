@@ -24,8 +24,10 @@
 
 package io.questdb.client.test.cutlass.qwp.client;
 
+import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.net.Inet6Address;
 import java.net.InetAddress;
@@ -179,11 +181,25 @@ public final class TestPorts {
             Path logTempDir,
             String... probeArgs
     ) throws Exception {
+        runForkedProbe(probeMainClass, timeoutSeconds, preferIpv6Addresses, logTempDir, ProcessBuilder::start, probeArgs);
+    }
+
+    static void runForkedProbe(
+            Class<?> probeMainClass,
+            long timeoutSeconds,
+            boolean preferIpv6Addresses,
+            Path logTempDir,
+            ProcessStarter processStarter,
+            String... probeArgs
+    ) throws Exception {
         if (probeMainClass == null) {
             throw new IllegalArgumentException("probeMainClass must not be null");
         }
         if (timeoutSeconds <= 0L) {
             throw new IllegalArgumentException("timeoutSeconds must be > 0: " + timeoutSeconds);
+        }
+        if (processStarter == null) {
+            throw new IllegalArgumentException("processStarter must not be null");
         }
         if (probeArgs != null) {
             for (int i = 0; i < probeArgs.length; i++) {
@@ -215,18 +231,18 @@ public final class TestPorts {
             ProcessBuilder pb = new ProcessBuilder(command);
             pb.redirectErrorStream(true);
             pb.redirectOutput(output.toFile());
-            process = pb.start();
+            process = processStarter.start(pb);
             boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
             if (!finished) {
-                // Terminate before reading logs so a chatty timed-out child cannot grow the file while readAllBytes drains it.
+                // Terminate before reading logs so a chatty timed-out child cannot grow the file while draining it.
                 destroyAndAwaitExit(process);
-                String logs = new String(Files.readAllBytes(output), StandardCharsets.UTF_8);
+                String logs = readUtf8Uninterruptibly(output);
                 throw new AssertionError("child JVM probe " + probeMainClass.getSimpleName()
                         + " timed out after " + timeoutSeconds + "s" + modeDesc + ":\n" + logs);
             }
             int exitCode = process.exitValue();
             if (exitCode != 0) {
-                String logs = new String(Files.readAllBytes(output), StandardCharsets.UTF_8);
+                String logs = readUtf8Uninterruptibly(output);
                 throw new AssertionError("child JVM probe " + probeMainClass.getSimpleName()
                         + " failed (exit=" + exitCode + ")" + modeDesc + ":\n" + logs);
             }
@@ -292,6 +308,26 @@ public final class TestPorts {
                 Thread.currentThread().interrupt();
             }
         }
+    }
+
+    static String readUtf8Uninterruptibly(Path path) throws IOException {
+        if (path == null) {
+            throw new IllegalArgumentException("path must not be null");
+        }
+        File file = path.toFile();
+        long fileSize = file.length();
+        int initialCapacity = fileSize > 0L ? (int) Math.min(fileSize, 1_048_576L) : 32;
+        ByteArrayOutputStream out = new ByteArrayOutputStream(initialCapacity);
+        byte[] buf = new byte[8_192];
+        // Stream via FileInputStream rather than Files.readAllBytes/newInputStream, which back onto
+        // InterruptibleChannel (FileChannel) and throw ClosedByInterruptException when the caller is interrupted.
+        try (FileInputStream in = new FileInputStream(file)) {
+            int read;
+            while ((read = in.read(buf)) != -1) {
+                out.write(buf, 0, read);
+            }
+        }
+        return out.toString(StandardCharsets.UTF_8.name());
     }
 
     /**
@@ -405,5 +441,10 @@ public final class TestPorts {
         boolean isOpen() {
             return !socket.isClosed() && !peer.isClosed();
         }
+    }
+
+    @FunctionalInterface
+    interface ProcessStarter {
+        Process start(ProcessBuilder pb) throws IOException;
     }
 }

@@ -40,8 +40,10 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -213,6 +215,74 @@ public class TestPortsTest {
         }
     }
 
+    @Test
+    public void testReadUtf8UninterruptiblyReadsFilesWhileInterruptedAndPreservesFlag() throws Exception {
+        Path tempDir = Files.createTempDirectory("qdb-read-uninterruptible-");
+        try {
+            try {
+                TestPorts.readUtf8Uninterruptibly(null);
+                Assert.fail("expected IllegalArgumentException for null path");
+            } catch (IllegalArgumentException expected) {
+                // expected
+            }
+            Assert.assertFalse("null-path validation must not set interrupt flag",
+                    Thread.currentThread().isInterrupted());
+
+            // 1. Empty (0-byte) file while caller is interrupted.
+            Path emptyFile = Files.createTempFile(tempDir, "empty-", ".log");
+            Thread.currentThread().interrupt();
+            try {
+                Assert.assertEquals("", TestPorts.readUtf8Uninterruptibly(emptyFile));
+                Assert.assertTrue("interrupt status must be preserved after reading empty file",
+                        Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+
+            // 2. Multi-chunk UTF-8 file (> 8 KiB with multi-byte characters across chunk boundaries) while interrupted.
+            StringBuilder sb = new StringBuilder(17_000);
+            for (int i = 0; i < 600; i++) {
+                sb.append("line-").append(i).append("-utf8-\u20ac-\u65e5\u672c\u8a9e\n");
+            }
+            String expectedContent = sb.toString();
+            byte[] expectedBytes = expectedContent.getBytes(StandardCharsets.UTF_8);
+            Assert.assertTrue("test payload must span multiple 8 KiB read chunks", expectedBytes.length > 16_384);
+            Path multiChunkFile = Files.createTempFile(tempDir, "multi-chunk-", ".log");
+            Files.write(multiChunkFile, expectedBytes);
+
+            Thread.currentThread().interrupt();
+            try {
+                Assert.assertEquals(expectedContent, TestPorts.readUtf8Uninterruptibly(multiChunkFile));
+                Assert.assertTrue("interrupt status must be preserved after reading non-empty file",
+                        Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+
+            // 3. Un-interrupted caller reads the same file without setting interrupt flag.
+            Assert.assertEquals(expectedContent, TestPorts.readUtf8Uninterruptibly(multiChunkFile));
+            Assert.assertFalse("interrupt status must remain clear for un-interrupted caller",
+                    Thread.currentThread().isInterrupted());
+
+            // 4. Missing file while interrupted surfaces IOException (not ClosedByInterruptException) and preserves flag.
+            Path missingFile = tempDir.resolve("does-not-exist.log");
+            Thread.currentThread().interrupt();
+            try {
+                TestPorts.readUtf8Uninterruptibly(missingFile);
+                Assert.fail("expected IOException for missing file");
+            } catch (ClosedByInterruptException unexpected) {
+                throw new AssertionError("missing file must not fail with ClosedByInterruptException", unexpected);
+            } catch (IOException expected) {
+                Assert.assertTrue("interrupt status must be preserved on IOException",
+                        Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+        } finally {
+            deleteDirectoryQuietly(tempDir);
+        }
+    }
+
     @Test(timeout = 60_000)
     public void testRunForkedIpv6PreferredProbeCapturesStdoutAndStderrOnFailure() throws Exception {
         Path logDir = Files.createTempDirectory("qdb-probe-fail-logs-");
@@ -317,6 +387,81 @@ public class TestPortsTest {
             Assert.fail("expected IllegalArgumentException for null probeArgs[1]");
         } catch (IllegalArgumentException expected) {
             // expected
+        }
+        try {
+            TestPorts.runForkedProbe(PassingIpv6Probe.class, 5L, true, null, (TestPorts.ProcessStarter) null);
+            Assert.fail("expected IllegalArgumentException for null processStarter");
+        } catch (IllegalArgumentException expected) {
+            // expected
+        }
+    }
+
+    @Test
+    public void testRunForkedProbeNonZeroExitWhileInterruptedPreservesLogsAndInterruptFlag() throws Exception {
+        Path logDir = Files.createTempDirectory("qdb-probe-nonzero-interrupt-logs-");
+        try {
+            StubInterruptibleProcess stub = StubInterruptibleProcess.alreadyExitedInterruptingCaller(7);
+            try {
+                TestPorts.runForkedProbe(FailingProbe.class, 5L, true, logDir, pb -> {
+                    Files.write(
+                            pb.redirectOutput().file().toPath(),
+                            "PROBE_MARKER_NONZERO_LOG\n".getBytes(StandardCharsets.UTF_8)
+                    );
+                    return stub;
+                });
+                Assert.fail("expected AssertionError for non-zero exit child probe");
+            } catch (AssertionError expected) {
+                Assert.assertTrue("must preserve exit code and captured child logs, got: " + expected.getMessage(),
+                        expected.getMessage().contains("FailingProbe")
+                                && expected.getMessage().contains("exit=7")
+                                && expected.getMessage().contains("PROBE_MARKER_NONZERO_LOG"));
+                Assert.assertTrue("interrupt status must be preserved after non-zero exit log read",
+                        Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+            Assert.assertFalse("already-exited process must not be forcibly destroyed",
+                    stub.destroyForciblyCalled.get());
+            Assert.assertTrue("process stdin must be closed in finally", stub.stdinClosed.get());
+            assertDirectoryEmpty(logDir, "temp probe log must be deleted after interrupted non-zero exit");
+        } finally {
+            deleteDirectoryQuietly(logDir);
+        }
+    }
+
+    @Test
+    public void testRunForkedProbeTimeoutInterruptedDuringTeardownPreservesLogsAndInterruptFlag() throws Exception {
+        Path logDir = Files.createTempDirectory("qdb-probe-timeout-interrupt-logs-");
+        try {
+            StubInterruptibleProcess stub = StubInterruptibleProcess.timeoutThenInterruptDuringTeardown();
+            try {
+                TestPorts.runForkedProbe(SleepingProbe.class, 1L, true, logDir, pb -> {
+                    Files.write(
+                            pb.redirectOutput().file().toPath(),
+                            "PROBE_MARKER_TIMEOUT_STDOUT\nPROBE_MARKER_TIMEOUT_STDERR\n".getBytes(StandardCharsets.UTF_8)
+                    );
+                    return stub;
+                });
+                Assert.fail("expected AssertionError for timed-out child probe");
+            } catch (AssertionError expected) {
+                Assert.assertTrue("must preserve timeout message and captured child logs, got: " + expected.getMessage(),
+                        expected.getMessage().contains("SleepingProbe")
+                                && expected.getMessage().contains("timed out after 1s")
+                                && expected.getMessage().contains("PROBE_MARKER_TIMEOUT_STDOUT")
+                                && expected.getMessage().contains("PROBE_MARKER_TIMEOUT_STDERR"));
+                Assert.assertTrue("interrupt status restored by destroyAndAwaitExit must be preserved",
+                        Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+            Assert.assertTrue("destroyForcibly must be invoked on timeout", stub.destroyForciblyCalled.get());
+            Assert.assertFalse("timed-out process must be awaited until exit", stub.isAlive());
+            Assert.assertEquals("expected 1 timeout wait + 1 interrupted teardown wait + 1 completed teardown wait",
+                    3, stub.waitCalls.get());
+            Assert.assertTrue("process stdin must be closed in finally", stub.stdinClosed.get());
+            assertDirectoryEmpty(logDir, "temp probe log must be deleted after interrupted timeout");
+        } finally {
+            deleteDirectoryQuietly(logDir);
         }
     }
 
@@ -482,14 +627,48 @@ public class TestPortsTest {
     }
 
     private static final class StubInterruptibleProcess extends Process {
-        private final AtomicBoolean alive = new AtomicBoolean(true);
+        private final AtomicBoolean alive;
         private final AtomicBoolean destroyForciblyCalled = new AtomicBoolean(false);
+        private final int exitCode;
+        private final boolean interruptOnInitialWaitReturn;
         private final int interruptsBeforeExit;
         private final AtomicBoolean sawInterruptedDuringWait = new AtomicBoolean(false);
+        private final OutputStream stdin;
+        private final AtomicBoolean stdinClosed = new AtomicBoolean(false);
+        private final boolean timeoutInitialWait;
         private final AtomicInteger waitCalls = new AtomicInteger(0);
 
         private StubInterruptibleProcess(int interruptsBeforeExit) {
+            this(true, 137, false, interruptsBeforeExit, false);
+        }
+
+        private StubInterruptibleProcess(
+                boolean initiallyAlive,
+                int exitCode,
+                boolean timeoutInitialWait,
+                int interruptsBeforeExit,
+                boolean interruptOnInitialWaitReturn
+        ) {
+            this.alive = new AtomicBoolean(initiallyAlive);
+            this.exitCode = exitCode;
+            this.timeoutInitialWait = timeoutInitialWait;
             this.interruptsBeforeExit = interruptsBeforeExit;
+            this.interruptOnInitialWaitReturn = interruptOnInitialWaitReturn;
+            this.stdin = new ByteArrayOutputStream() {
+                @Override
+                public void close() throws IOException {
+                    stdinClosed.set(true);
+                    super.close();
+                }
+            };
+        }
+
+        static StubInterruptibleProcess alreadyExitedInterruptingCaller(int exitCode) {
+            return new StubInterruptibleProcess(false, exitCode, false, 0, true);
+        }
+
+        static StubInterruptibleProcess timeoutThenInterruptDuringTeardown() {
+            return new StubInterruptibleProcess(true, 137, true, 1, false);
         }
 
         @Override
@@ -508,7 +687,7 @@ public class TestPortsTest {
             if (alive.get()) {
                 throw new IllegalThreadStateException("still alive");
             }
-            return 137;
+            return exitCode;
         }
 
         @Override
@@ -523,7 +702,7 @@ public class TestPortsTest {
 
         @Override
         public OutputStream getOutputStream() {
-            return new ByteArrayOutputStream();
+            return stdin;
         }
 
         @Override
@@ -539,12 +718,20 @@ public class TestPortsTest {
 
         @Override
         public boolean waitFor(long timeout, TimeUnit unit) throws InterruptedException {
+            int call = waitCalls.incrementAndGet();
+            if (call == 1 && timeoutInitialWait) {
+                return false;
+            }
+            if (call == 1 && interruptOnInitialWaitReturn) {
+                Thread.currentThread().interrupt();
+                return true;
+            }
             if (Thread.currentThread().isInterrupted()) {
                 sawInterruptedDuringWait.set(true);
             }
-            int call = waitCalls.incrementAndGet();
-            if (call <= interruptsBeforeExit) {
-                throw new InterruptedException("simulated mid-wait interrupt #" + call);
+            int teardownCall = timeoutInitialWait ? call - 1 : call;
+            if (teardownCall <= interruptsBeforeExit) {
+                throw new InterruptedException("simulated mid-wait interrupt #" + teardownCall);
             }
             alive.set(false);
             return true;
