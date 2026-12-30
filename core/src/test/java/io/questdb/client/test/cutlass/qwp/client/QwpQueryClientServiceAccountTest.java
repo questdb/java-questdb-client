@@ -58,6 +58,7 @@ import java.util.List;
  */
 public class QwpQueryClientServiceAccountTest {
     private static final String ASSUME = "ASSUME SERVICE ACCOUNT sa";
+    private static final String ASSUME_OTHER = "ASSUME SERVICE ACCOUNT other";
     private static final int CAPABILITIES = QwpEgressMsgKind.CAP_QUERY_FLAGS | QwpEgressMsgKind.CAP_QUERY_DETAILS;
     private static final String EXIT = "EXIT SERVICE ACCOUNT sa";
     // fails with the error the server reports when the user may no longer assume the account
@@ -233,9 +234,10 @@ public class QwpQueryClientServiceAccountTest {
 
     @Test
     public void testReportedAccountReplacesTheClients() throws Exception {
-        // ASSUME and EXIT change the account, and so does the server when the
-        // user can no longer assume it: each query names the account the one
-        // before it left, and the handler sees the account the next one runs as
+        // ASSUME and EXIT change the account, ASSUME also from one account to
+        // another, and so does the server when the user can no longer assume it:
+        // each query names the account the one before it left, and the handler
+        // sees the account the next one runs as
         TestUtils.assertMemoryLeak(() -> {
             try (QwpEgressMockServer server = newServer(CAPABILITIES, r -> r.sql.equals(REVOKED)
                     ? new byte[][]{QwpEgressFrames.queryError(r.requestId, WebSocketResponse.STATUS_SECURITY_ERROR,
@@ -246,13 +248,13 @@ public class QwpQueryClientServiceAccountTest {
                 client.connect();
                 Assert.assertNull(client.getServiceAccount());
                 AccountRecorder handler = new AccountRecorder(client);
-                for (String sql : new String[]{SELECT, ASSUME, SELECT, EXIT, SELECT, ASSUME, REVOKED, SELECT}) {
+                for (String sql : new String[]{SELECT, ASSUME_OTHER, SELECT, ASSUME, SELECT, EXIT, SELECT, ASSUME, REVOKED, SELECT}) {
                     client.execute(sql, handler);
                 }
-                Assert.assertEquals(7, handler.execDoneCount);
+                Assert.assertEquals(9, handler.execDoneCount);
                 Assert.assertEquals(1, handler.errorCount);
                 Assert.assertEquals(WebSocketResponse.STATUS_SECURITY_ERROR, handler.errorStatus);
-                Assert.assertEquals(Arrays.asList(null, "sa", "sa", null, null, "sa", null, null), handler.accounts);
+                Assert.assertEquals(Arrays.asList(null, "other", "other", "sa", "sa", null, null, "sa", null, null), handler.accounts);
                 Assert.assertNull(client.getServiceAccount());
 
                 List<String> named = new ArrayList<>();
@@ -261,7 +263,7 @@ public class QwpQueryClientServiceAccountTest {
                     Assert.assertEquals(r.toString(), 0, r.trailingBytes);
                     named.add(r.serviceAccount);
                 }
-                Assert.assertEquals(Arrays.asList("", "", "sa", "sa", "", "", "sa", ""), named);
+                Assert.assertEquals(Arrays.asList("", "", "other", "other", "sa", "sa", "", "", "sa", ""), named);
                 server.assertNoFailure();
             }
         });
@@ -380,6 +382,8 @@ public class QwpQueryClientServiceAccountTest {
         switch (r.sql) {
             case ASSUME:
                 return "sa";
+            case ASSUME_OTHER:
+                return "other";
             case EXIT:
             case REVOKED:
                 return "";
