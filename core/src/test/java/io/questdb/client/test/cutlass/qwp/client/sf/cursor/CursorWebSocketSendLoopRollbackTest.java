@@ -821,6 +821,49 @@ public class CursorWebSocketSendLoopRollbackTest {
     }
 
     @Test
+    public void testNonOrderlyCloseOnRefusedTransactionDoesNotStrikeOrHalt() throws Exception {
+        // A non-orderly close arriving while the loop holds a refused strict transaction
+        // open awaiting rollback must not charge a head-rejection poison strike or halt
+        // the sender with PROTOCOL_VIOLATION, even with maxHeadFrameRejections=1 and zero
+        // escalation dwell.
+        TestUtils.assertMemoryLeak(() -> {
+            for (int code : new int[]{WebSocketCloseCode.INTERNAL_ERROR, 0}) {
+                try (CursorSendEngine engine = newEngine()) {
+                    appendStrict(engine, false, 1, 1);
+                    appendStrict(engine, true, 2, 6);
+                    appendStrict(engine, true, 3, 6);
+                    ServerModel server = new ServerModel();
+                    server.setCap(10);
+                    List<ModelClient> clients = new ArrayList<>();
+                    CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(
+                            null, engine, 0L,
+                            () -> newClient(server, clients, true, false),
+                            1L, 5L, DurableAckTiers.NONE, 0L, 1, 0L);
+                    try {
+                        loop.start();
+                        awaitTrue("the server refuses frame 3", () -> loop.getRefusedTransactionFsn() == 1L);
+                        client(clients, 0).closeFromServer(code);
+                        awaitTrue("the loop reconnects without halting", () -> clientCount(clients) == 2);
+                        Assert.assertNull("non-orderly close on refused txn must not halt loop",
+                                loop.getTerminalError());
+                        Assert.assertEquals(1L, loop.getRefusedTransactionFsn());
+
+                        appendRollback(engine);
+                        appendStrict(engine, true, 4, 2);
+                        appendStrict(engine, false, 5, 1);
+                        awaitAckedFsn(engine, 5L);
+                    } finally {
+                        loop.close();
+                    }
+                    Assert.assertEquals(Arrays.asList("0:C1", "0:D2", "0:D3", "2:D4", "2:C5"), server.received());
+                    Assert.assertEquals(Arrays.asList("C1", "D4", "C5"), server.committed());
+                    Assert.assertEquals(3, clientCount(clients));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testRefusedTransactionStaysUnsentAcrossReconnects() throws Exception {
         // The connection drops while the loop waits for the refused transaction to end.
         // The next connection replays from the transaction's first frame, which the loop
@@ -1470,6 +1513,7 @@ public class CursorWebSocketSendLoopRollbackTest {
         private final boolean isDurable;
         private final boolean isRollbackConfirmed;
         private final ServerModel server;
+        volatile int closeCode = WebSocketCloseCode.GOING_AWAY;
         volatile int flushedFrames;
         volatile int flushes;
         volatile boolean isHoldingAcks;
@@ -1517,6 +1561,11 @@ public class CursorWebSocketSendLoopRollbackTest {
 
         // The server goes away, as on a restart: the next poll delivers its close.
         void closeFromServer() {
+            closeFromServer(WebSocketCloseCode.GOING_AWAY);
+        }
+
+        void closeFromServer(int code) {
+            this.closeCode = code;
             isServerClosing = true;
         }
 
@@ -1533,7 +1582,7 @@ public class CursorWebSocketSendLoopRollbackTest {
             polls++;
             if (isServerClosing) {
                 isServerClosing = false;
-                handler.onClose(WebSocketCloseCode.GOING_AWAY, "server restarts");
+                handler.onClose(closeCode, "server closed");
                 return true;
             }
             // Durable mode: the server processes and OKs at once and holds back the

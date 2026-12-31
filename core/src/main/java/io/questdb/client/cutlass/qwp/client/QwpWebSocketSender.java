@@ -869,9 +869,6 @@ public class QwpWebSocketSender implements Sender {
     // (snapshotted at the refusal so a sibling closing later cannot change the
     // error's sharer count); 0 when nothing was refused. Reset with the transaction.
     private int txnRefusedSharers;
-    // Scratch for hasTransactionRoom: the frame sizes a flush will publish.
-    // Producer thread only.
-    private final IntList transactionFrameSizes = new IntList();
 
     private QwpWebSocketSender(
             List<Endpoint> endpoints,
@@ -6414,13 +6411,31 @@ public class QwpWebSocketSender implements Sender {
             return pinned;
         }
         ensureConnected();
+        if (strictTransactional) {
+            // An already-refused or buffer-full strict transaction cannot accept another
+            // row or publish buffered rows on a schema refresh. Fail here rather than
+            // returning a stale pinned binding that would throw SCHEMA_CHANGED on a retry.
+            checkTransactionNotRefused();
+            if (txnBufferFull) {
+                throw transactionTooLargeForClientBuffer("so the row was not added");
+            }
+        }
         QwpSchemaFreshness freshness = currentTableBuffer.getSchemaFreshness();
         if (pinned != null && (freshness.hasPendingSchemaRefresh() || recheckRejectingSchema(pinned))) {
             if (currentTableBuffer.getRowCount() > 0) {
+                if (strictTransactional) {
+                    // Before flushing old-schema rows onto the ring, ensure a lower server
+                    // row limit learned since they were buffered does not already forbid
+                    // committing the transaction.
+                    checkTransactionFitsServerLimit();
+                }
                 // Flush the pending rows encoded under the previous schema so the
-                // buffer is empty and can bind to the refreshed schema below. A row
-                // triggered this flush, as it does an auto-flush.
-                flushPendingRows(transactional || deferCommit, true);
+                // buffer is empty and can bind to the refreshed schema below. Pass
+                // isAutoFlush=false: unlike sendRow()'s post-row auto-flush, this flush
+                // runs before the new row starts and must empty currentTableBuffer (or
+                // throw TransactionTooLargeException when strict mode has no room),
+                // rather than silently returning with stale pinned rows intact.
+                flushPendingRows(transactional || deferCommit, false);
             }
             freshness.clearPendingSchemaRefresh();
         }
@@ -6907,6 +6922,7 @@ public class QwpWebSocketSender implements Sender {
                 if (!hasTransactionRoom(cap, deltaBaseline, messageSize, deferCommit)) {
                     if (deferCommit) {
                         txnBufferFull = true;
+                        invalidateRowContract();
                         if (isAutoFlush) {
                             // The rows stay pending, the one that triggered this flush
                             // included, and the room kept for the commit holds them. The
@@ -9165,6 +9181,7 @@ public class QwpWebSocketSender implements Sender {
         }
         txnRefusal = message.append(" Call rollback() to discard it, and raise qwp.max.uncommitted.rows on the server")
                 .toString();
+        invalidateRowContract();
         return new TransactionTooLargeException(txnRefusal);
     }
 
@@ -9186,6 +9203,7 @@ public class QwpWebSocketSender implements Sender {
                         + " The sender accepted the transaction's rows before it learned the server's "
                         + "qwp.max.uncommitted.rows, and the transaction cannot commit as one. Call rollback() to "
                         + "discard it";
+                invalidateRowContract();
             }
         }
         if (txnRefusal != null) {
@@ -9270,27 +9288,72 @@ public class QwpWebSocketSender implements Sender {
     private boolean hasTransactionRoom(int cap, int deltaBaseline, int messageSize, boolean deferCommit) {
         CursorSendEngine engine = cursorEngine;
         long segmentPayload = segmentPayloadCapacity();
-        transactionFrameSizes.clear();
+        int segments = txnSimSegments;
+        long remaining = segments == 0 ? engine.activeSegment().capacityRemaining() : txnSimRemaining;
+        long bytes = txnBytes;
         if (cap <= 0 || messageSize <= cap) {
-            transactionFrameSizes.add(messageSize);
+            bytes += messageSize;
+            if (segments == 0 || messageSize > remaining) {
+                if (segments > 0 || messageSize > remaining) {
+                    remaining = segmentPayload;
+                }
+                segments++;
+            }
+            remaining = Math.max(0, remaining - messageSize - MmapSegment.FRAME_HEADER_SIZE);
         } else {
             int baseline = deltaBaseline;
             if (!deltaDictEnabled && currentBatchMaxSymbolId > deltaBaseline
                     && !splitFramesFit(cap, deltaBaseline)
                     && splitFramesFit(cap, currentBatchMaxSymbolId)) {
                 // The full-dictionary fallback ships the section as chunks of at
-                // most cap bytes ahead of the table frames.
+                // most cap bytes ahead of the table frames. Simulate all identical
+                // cap-sized chunks in O(1) without allocating per chunk.
                 long dictBytes = encoder.getSplitMessageSize(0, deltaBaseline, currentBatchMaxSymbolId)
                         - QwpConstants.HEADER_SIZE;
                 long chunkPayload = Math.max(1, cap - QwpConstants.HEADER_SIZE - 16);
-                for (long chunks = dictBytes / chunkPayload + 1; chunks > 0; chunks--) {
-                    transactionFrameSizes.add(cap);
+                long chunks = dictBytes / chunkPayload + 1;
+                long chunkSize = cap;
+                bytes += chunks * chunkSize;
+                long slot = chunkSize + MmapSegment.FRAME_HEADER_SIZE;
+                if (segments == 0) {
+                    if (chunkSize <= remaining) {
+                        segments = 1;
+                        long fit = Math.min(chunks, (remaining - chunkSize) / slot + 1);
+                        remaining = Math.max(0, remaining - fit * slot);
+                        chunks -= fit;
+                    } else {
+                        remaining = 0;
+                    }
+                } else if (chunkSize <= remaining) {
+                    long fit = Math.min(chunks, (remaining - chunkSize) / slot + 1);
+                    remaining = Math.max(0, remaining - fit * slot);
+                    chunks -= fit;
+                }
+                if (chunks > 0) {
+                    long perSeg = chunkSize <= segmentPayload
+                            ? (segmentPayload - chunkSize) / slot + 1
+                            : 1L;
+                    long fullSegs = (chunks - 1) / perSeg;
+                    long lastSegFrames = chunks - fullSegs * perSeg;
+                    long totalSegs = (long) segments + fullSegs + 1L;
+                    segments = totalSegs > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) totalSegs;
+                    remaining = Math.max(0, segmentPayload - lastSegFrames * slot);
                 }
                 baseline = currentBatchMaxSymbolId;
             }
             for (int i = 0, n = splitFrameBodyBytes.size(); i < n; i++) {
-                transactionFrameSizes.add(encoder.getSplitMessageSize(
-                        splitFrameBodyBytes.getQuick(i), baseline, currentBatchMaxSymbolId));
+                long size = encoder.getSplitMessageSize(
+                        splitFrameBodyBytes.getQuick(i), baseline, currentBatchMaxSymbolId);
+                bytes += size;
+                if (segments == 0 || size > remaining) {
+                    if (segments > 0 || size > remaining) {
+                        remaining = segmentPayload;
+                    }
+                    if (segments < Integer.MAX_VALUE) {
+                        segments++;
+                    }
+                }
+                remaining = Math.max(0, remaining - size - MmapSegment.FRAME_HEADER_SIZE);
                 if (deltaDictEnabled && currentBatchMaxSymbolId > baseline) {
                     baseline = currentBatchMaxSymbolId;
                 }
@@ -9299,21 +9362,16 @@ public class QwpWebSocketSender implements Sender {
         if (deferCommit && !strictTransactional) {
             // Keep room for the bare commit or rollback frame that ends the
             // transaction: the next flush that does not fit commits it with one.
-            transactionFrameSizes.add(COMMIT_FRAME_MAX_BYTES);
-        }
-        int segments = txnSimSegments;
-        long remaining = segments == 0 ? engine.activeSegment().capacityRemaining() : txnSimRemaining;
-        long bytes = txnBytes;
-        for (int i = 0, n = transactionFrameSizes.size(); i < n; i++) {
-            long size = transactionFrameSizes.getQuick(i);
-            bytes += size;
-            if (segments == 0 || size > remaining) {
-                if (segments > 0 || size > remaining) {
+            bytes += COMMIT_FRAME_MAX_BYTES;
+            if (segments == 0 || COMMIT_FRAME_MAX_BYTES > remaining) {
+                if (segments > 0 || COMMIT_FRAME_MAX_BYTES > remaining) {
                     remaining = segmentPayload;
                 }
-                segments++;
+                if (segments < Integer.MAX_VALUE) {
+                    segments++;
+                }
             }
-            remaining = Math.max(0, remaining - size - MmapSegment.FRAME_HEADER_SIZE);
+            remaining = Math.max(0, remaining - COMMIT_FRAME_MAX_BYTES - MmapSegment.FRAME_HEADER_SIZE);
         }
         // The segments the transaction's frames span with this flush, without the
         // room kept for the commit.
@@ -9326,10 +9384,18 @@ public class QwpWebSocketSender implements Sender {
             for (int i = 0; i < STRICT_COMMIT_RESERVE_FRAMES; i++) {
                 if (reserve > remaining) {
                     remaining = segmentPayload;
-                    segments++;
+                    if (segments < Integer.MAX_VALUE) {
+                        segments++;
+                    }
                 }
                 remaining = Math.max(0, remaining - reserve - MmapSegment.FRAME_HEADER_SIZE);
             }
+        }
+        // Both bufferSegments and shareSegments below are floored at 2 (the two-segment
+        // liveness working set every sender always gets), so any transaction fitting in
+        // at most two segments always passes without consulting the shared budget.
+        if (segments <= 2) {
+            return true;
         }
         long capacity = engine.ringCapacityBytes();
         long bufferSegments = Math.max(2, capacity / engine.segmentSizeBytes());

@@ -416,6 +416,8 @@ public abstract class WebSocketClient implements QuietCloseable {
         Misc.free(socket);
         upgraded = false;
         isServerQwpSchemaEnabled = false;
+        serverMaxUncommittedRows = 0;
+        serverRollbackEnabled = false;
         host = null;
         port = 0;
         recvPos = 0;
@@ -1091,7 +1093,8 @@ public abstract class WebSocketClient implements QuietCloseable {
         int headerLen = headerName.length();
         int responseLen = response.length();
         for (int i = 0; i <= responseLen - headerLen; i++) {
-            if (response.regionMatches(true, i, headerName, 0, headerLen)) {
+            if ((i == 0 || response.charAt(i - 1) == '\n')
+                    && response.regionMatches(true, i, headerName, 0, headerLen)) {
                 int valueStart = i + headerLen;
                 int lineEnd = response.indexOf('\r', valueStart);
                 if (lineEnd < 0) {

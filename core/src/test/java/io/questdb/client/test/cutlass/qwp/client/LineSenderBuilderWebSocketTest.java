@@ -1006,6 +1006,42 @@ public class LineSenderBuilderWebSocketTest extends AbstractTest {
     }
 
     @Test
+    public void testStrictTransactionalBuilderAndConfigValidation() {
+        for (Sender.Transport transport : new Sender.Transport[]{Sender.Transport.HTTP, Sender.Transport.TCP, Sender.Transport.UDP}) {
+            assertThrows("transactional is only supported for WebSocket transport",
+                    () -> Sender.builder(transport).strictTransactional(true));
+            assertThrows("transactional is only supported for WebSocket transport",
+                    () -> Sender.builder(transport).strictTransactional(false));
+        }
+        assertBadConfig("ws::addr=localhost:9000;transaction=invalid;",
+                "invalid transaction [value=invalid, allowed-values=[on, off, strict]]");
+        // Documented opt-out of implicit strict mode when auto-flush triggers are off:
+        // strictTransactional(false) paired with transactional(true) selects transaction=on
+        // in either order.
+        Assert.assertEquals("on", Sender.builder(Sender.Transport.WEBSOCKET)
+                .address(LOCALHOST)
+                .disableAutoFlush()
+                .strictTransactional(false)
+                .transactional(true)
+                .wsConfigSnapshotForTest()
+                .get("transaction"));
+        Assert.assertEquals("on", Sender.builder(Sender.Transport.WEBSOCKET)
+                .address(LOCALHOST)
+                .strictTransactional(false)
+                .transactional(true)
+                .disableAutoFlush()
+                .wsConfigSnapshotForTest()
+                .get("transaction"));
+        Assert.assertEquals("on", Sender.builder(Sender.Transport.WEBSOCKET)
+                .address(LOCALHOST)
+                .disableAutoFlush()
+                .transactional(true)
+                .strictTransactional(false)
+                .wsConfigSnapshotForTest()
+                .get("transaction"));
+    }
+
+    @Test
     public void testOwnedByBuilder() {
         Assert.assertEquals("team_a", Sender.builder(Sender.Transport.WEBSOCKET)
                 .address(LOCALHOST)

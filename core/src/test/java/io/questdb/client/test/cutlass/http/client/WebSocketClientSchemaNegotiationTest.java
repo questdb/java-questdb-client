@@ -107,14 +107,14 @@ public class WebSocketClientSchemaNegotiationTest {
         }
     }
 
-    private static final class ScriptedSocket implements Socket {
+    static final class ScriptedSocket implements Socket {
         private final String[] extraHeaders;
         private int responseIndex;
         private byte[] response;
         private int responsePosition;
         private String request;
 
-        private ScriptedSocket(String... extraHeaders) {
+        ScriptedSocket(String... extraHeaders) {
             this.extraHeaders = extraHeaders;
         }
 
@@ -212,8 +212,8 @@ public class WebSocketClientSchemaNegotiationTest {
         }
     }
 
-    private static final class TestClient extends WebSocketClient {
-        private TestClient(ScriptedSocket socket) {
+    static final class TestClient extends WebSocketClient {
+        TestClient(ScriptedSocket socket) {
             super(DefaultHttpClientConfiguration.INSTANCE, (nf, log) -> socket);
         }
 

@@ -95,6 +95,11 @@ public final class MmapSegment implements QuietCloseable {
     private final long fileGeneration;
     private volatile String path;
     private final long sizeBytes;
+    // Serializes msync+fsync barriers on this live segment's fd between
+    // SegmentManager.syncPublished() and producer-thread markRollbackVersion()
+    // so a concurrent header sync cannot consume a Linux single-shot errseq_t
+    // writeback error out from under syncPublished().
+    private final Object syncLock = new Object();
     // memoryBacked: true when the segment buffer lives in malloc'd native
     // memory rather than an mmap'd file. The "non-SF async" path uses
     // memory-backed segments — same cursor architecture, no disk involvement.
@@ -571,13 +576,32 @@ public final class MmapSegment implements QuietCloseable {
      * {@link #VERSION_ROLLBACK} into header byte 4 and durably syncing the
      * header before the frame is written. Keyed on both the version byte and
      * {@link #headerDurable}: after a failed barrier, a retry re-stamps byte 4
-     * (re-dirtying page 0) and re-runs {@link #syncHeader()}. Producer thread
-     * only.
+     * (re-dirtying page 0) and re-runs the barrier. Producer thread only.
+     * <p>
+     * On a live active segment that already holds not-yet-durable published
+     * frames ({@code publishedCursor > durableCursor}), the barrier runs under
+     * {@link #syncLock} and covers {@code [0, published)} with {@code mlock}
+     * and failure-arm {@link #redirtyRange}: {@code fsync(fd)} flushes the
+     * entire file and consumes Linux's single-shot {@code errseq_t} error, so
+     * a writeback failure must re-dirty every affected data page or a
+     * concurrent/subsequent {@link #syncPublished()} would receive a vacuous 0
+     * and advance {@code durableCursor} past unpersisted frames.
      */
     void markRollbackVersion() {
-        setRollbackVersion();
-        if (!memoryBacked && !headerDurable) {
-            syncHeader();
+        if (memoryBacked) {
+            Unsafe.getUnsafe().putByte(mmapAddress + 4, VERSION_ROLLBACK);
+            return;
+        }
+        if (Unsafe.getUnsafe().getByte(mmapAddress + 4) == VERSION_ROLLBACK && headerDurable) {
+            return;
+        }
+        synchronized (syncLock) {
+            setRollbackVersion();
+            if (!headerDurable) {
+                long published = publishedCursor;
+                long syncEnd = published > durableCursor ? published : HEADER_SIZE;
+                syncRangeLocked(0L, syncEnd, true);
+            }
         }
     }
 
@@ -647,17 +671,24 @@ public final class MmapSegment implements QuietCloseable {
      * @return the captured byte offset covered by the successful barrier
      */
     public long syncPublished() {
-        long published = publishedCursor;
         if (memoryBacked) {
+            long published = publishedCursor;
             durableCursor = published;
             return published;
         }
-        if (published <= durableCursor) {
-            return durableCursor;
+        synchronized (syncLock) {
+            long published = publishedCursor;
+            if (published <= durableCursor) {
+                return durableCursor;
+            }
+            return syncRangeLocked(durableCursor, published, false);
         }
-        long lockOffset = durableCursor & -Files.PAGE_SIZE;
+    }
+
+    private long syncRangeLocked(long lockStartOffset, long endOffset, boolean isHeaderSync) {
+        long lockOffset = lockStartOffset & -Files.PAGE_SIZE;
         long lockAddr = mmapAddress + lockOffset;
-        long lockLen = published - lockOffset;
+        long lockLen = endOffset - lockOffset;
         boolean locked = filesFacade.mlock(lockAddr, lockLen) == 0;
         if (!locked && MLOCK_REFUSAL_WARNED.compareAndSet(false, true)) {
             LOG.warn("mlock refused for SF barrier range in {} (degrading to re-dirty-only retry protection); "
@@ -665,20 +696,29 @@ public final class MmapSegment implements QuietCloseable {
         }
         boolean durable = false;
         try {
-            if (filesFacade.msync(mmapAddress, published, false) != 0) {
-                throw new MmapSegmentException("could not sync segment data " + path());
+            if (filesFacade.msync(mmapAddress, endOffset, false) != 0) {
+                throw new MmapSegmentException(isHeaderSync
+                        ? "could not sync segment header " + path()
+                        : "could not sync segment data " + path());
             }
             // FlushViewOfFile alone is not power-loss durable on Windows. Keep the
             // fd barrier on every platform so this method has one portable contract.
             if (filesFacade.fsync(fd) != 0) {
-                throw new MmapSegmentException("could not sync segment file " + path());
+                throw new MmapSegmentException(isHeaderSync
+                        ? "could not sync segment header " + path()
+                        : "could not sync segment file " + path());
             }
             durable = true;
-            durableCursor = published;
-            return published;
+            if (isHeaderSync) {
+                headerDurable = true;
+            }
+            if (endOffset > durableCursor) {
+                durableCursor = endOffset;
+            }
+            return endOffset;
         } finally {
             if (!durable) {
-                redirtyRange(lockAddr, mmapAddress + published);
+                redirtyRange(lockAddr, mmapAddress + endOffset);
             }
             if (locked) {
                 filesFacade.munlock(lockAddr, lockLen);

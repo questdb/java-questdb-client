@@ -53,6 +53,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -958,6 +959,171 @@ public class SegmentManagerPeriodicSyncTest {
     }
 
     @Test
+    public void testMarkRollbackVersionRedirtiesAndSerializesWithPeriodicSync() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final long intervalNanos = 100L;
+            final long segmentSize = 16 * 1024L;
+            final int dataLen = 5000; // spans page 0 and page 1
+            long data = Unsafe.malloc(dataLen, MemoryTag.NATIVE_DEFAULT);
+            long rollback = Unsafe.malloc(QwpConstants.HEADER_SIZE, MemoryTag.NATIVE_DEFAULT);
+            try {
+                Unsafe.getUnsafe().setMemory(data, dataLen, (byte) 0x5A);
+                Unsafe.getUnsafe().putInt(data, QwpConstants.MAGIC_MESSAGE);
+                Unsafe.getUnsafe().putByte(data + QwpConstants.HEADER_OFFSET_FLAGS, QwpConstants.FLAG_DEFER_COMMIT);
+                Unsafe.getUnsafe().setMemory(rollback, QwpConstants.HEADER_SIZE, (byte) 0);
+                Unsafe.getUnsafe().putInt(rollback, QwpConstants.MAGIC_MESSAGE);
+                Unsafe.getUnsafe().putByte(rollback + QwpConstants.HEADER_OFFSET_FLAGS, QwpConstants.ROLLBACK_FRAME_FLAGS);
+
+                // 1) Sequential fsyncgate: markRollbackVersion() failure must re-dirty [0, published)
+                //    so periodic syncPublished() does not lose unpersisted data frames, and transient
+                //    recovery lets both syncPublished() and the retried rollback succeed.
+                String dir1 = TestUtils.createTmpDir("qdb-rollback-fsyncgate-seq-");
+                try {
+                    AtomicLong ticks = new AtomicLong();
+                    CountingFilesFacade ff = new CountingFilesFacade();
+                    SegmentManager mgr = new SegmentManager(segmentSize, segmentSize * 4L, ff, ticks::get);
+                    try (CursorSendEngine engine = new CursorSendEngine(dir1, segmentSize, mgr, intervalNanos)) {
+                        assertEquals(0L, engine.appendBlocking(data, dataLen));
+                        MmapSegment active = engine.activeSegment();
+                        assertFalse(active.isPublishedDurable());
+
+                        ff.isFsyncFailureEnabled = true;
+                        try {
+                            engine.appendBlocking(rollback, QwpConstants.HEADER_SIZE);
+                            fail("markRollbackVersion must fail when fsync fails");
+                        } catch (MmapSegmentException expected) {
+                            assertTrue(expected.getMessage(), expected.getMessage().contains("could not sync segment header"));
+                        }
+                        assertEquals("markRollbackVersion failure must re-dirty [0, published)",
+                                1L, active.redirtyPassesForTest());
+                        assertTrue("mlock range must cover published data, not only header",
+                                ff.lastMlockLen >= dataLen);
+                        assertFalse("durableCursor must not advance on failed rollback header sync",
+                                active.isPublishedDurable());
+                        assertEquals("rollback frame must not be written on failed header sync",
+                                0L, engine.publishedFsn());
+
+                        // Periodic sync under persistent disk fault must still fail and latch durabilityFailure.
+                        ticks.set(intervalNanos);
+                        mgr.serviceRingForTesting(engine.getRingForTesting());
+                        assertEquals(2L, active.redirtyPassesForTest());
+                        assertFalse(active.isPublishedDurable());
+                        try {
+                            engine.checkDurability();
+                            fail("durability failure must be latched");
+                        } catch (MmapSegmentException expected) {
+                            // expected
+                        }
+
+                        // Once disk recovers, periodic sync clears durabilityFailure and retry succeeds.
+                        ff.isFsyncFailureEnabled = false;
+                        ticks.addAndGet(intervalNanos);
+                        mgr.serviceRingForTesting(engine.getRingForTesting());
+                        assertTrue(active.isPublishedDurable());
+                        engine.checkDurability();
+                        assertEquals(1L, engine.appendBlocking(rollback, QwpConstants.HEADER_SIZE));
+                        assertEquals(MmapSegment.VERSION_ROLLBACK, active.version());
+                    } finally {
+                        mgr.close();
+                    }
+                } finally {
+                    TestUtils.removeTmpDirRec(dir1);
+                }
+
+                // 2) Concurrent serialization: while syncPublished() holds syncLock inside msync,
+                //    producer markRollbackVersion() must block until syncPublished() completes rather
+                //    than racing a second fsync(fd) on the same live fd.
+                String dir2 = TestUtils.createTmpDir("qdb-rollback-fsyncgate-conc-");
+                try {
+                    AtomicLong ticks = new AtomicLong();
+                    CountingFilesFacade ff = new CountingFilesFacade();
+                    SegmentManager mgr = new SegmentManager(segmentSize, segmentSize * 4L, ff, ticks::get);
+                    try (CursorSendEngine engine = new CursorSendEngine(dir2, segmentSize, mgr, intervalNanos)) {
+                        assertEquals(0L, engine.appendBlocking(data, dataLen));
+                        MmapSegment active = engine.activeSegment();
+
+                        CountDownLatch enteredMsync = new CountDownLatch(1);
+                        CountDownLatch releaseMsync = new CountDownLatch(1);
+                        AtomicBoolean isConcurrentMsync = new AtomicBoolean(false);
+                        AtomicBoolean isInsideSync = new AtomicBoolean(false);
+                        ff.onMsync = () -> {
+                            if (!isInsideSync.compareAndSet(false, true)) {
+                                isConcurrentMsync.set(true);
+                                return;
+                            }
+                            try {
+                                if (enteredMsync.getCount() > 0) {
+                                    enteredMsync.countDown();
+                                    try {
+                                        releaseMsync.await(5, TimeUnit.SECONDS);
+                                    } catch (InterruptedException e) {
+                                        Thread.currentThread().interrupt();
+                                    }
+                                }
+                            } finally {
+                                isInsideSync.set(false);
+                            }
+                        };
+
+                        AtomicReference<Throwable> syncErr = new AtomicReference<>();
+                        Thread worker = new Thread(() -> {
+                            try {
+                                active.syncPublished();
+                            } catch (Throwable t) {
+                                syncErr.set(t);
+                            }
+                        });
+                        AtomicReference<Throwable> producerErr = new AtomicReference<>();
+                        AtomicLong rollbackFsn = new AtomicLong(-1L);
+                        CountDownLatch producerDone = new CountDownLatch(1);
+                        Thread producer = new Thread(() -> {
+                            try {
+                                rollbackFsn.set(engine.appendBlocking(rollback, QwpConstants.HEADER_SIZE));
+                            } catch (Throwable t) {
+                                producerErr.set(t);
+                            } finally {
+                                producerDone.countDown();
+                            }
+                        });
+                        try {
+                            worker.start();
+                            assertTrue("syncPublished did not reach msync", enteredMsync.await(5, TimeUnit.SECONDS));
+
+                            producer.start();
+                            // Producer must wait behind syncLock while syncPublished is in flight.
+                            assertFalse("markRollbackVersion must wait for in-flight syncPublished",
+                                    producerDone.await(50, TimeUnit.MILLISECONDS));
+                        } finally {
+                            releaseMsync.countDown();
+                            ff.onMsync = null;
+                            worker.join(5_000);
+                            producer.join(5_000);
+                        }
+
+                        assertNull(syncErr.get());
+                        assertNull(producerErr.get());
+                        assertFalse("syncPublished and markRollbackVersion must never overlap on fd",
+                                isConcurrentMsync.get());
+                        assertEquals(1L, rollbackFsn.get());
+                        // Data frame 0 is durable; newly appended rollback frame 1 awaits the next periodic sync.
+                        assertFalse(active.isPublishedDurable());
+                        assertEquals(active.publishedOffset(), active.syncPublished());
+                        assertTrue(active.isPublishedDurable());
+                        assertEquals(MmapSegment.VERSION_ROLLBACK, active.version());
+                    } finally {
+                        mgr.close();
+                    }
+                } finally {
+                    TestUtils.removeTmpDirRec(dir2);
+                }
+            } finally {
+                Unsafe.free(data, dataLen, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(rollback, QwpConstants.HEADER_SIZE, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
     public void testPeriodicCloseAndOrphanTailRetirementSyncAckWatermark() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final long intervalNanos = 100L;
@@ -1116,8 +1282,8 @@ public class SegmentManagerPeriodicSyncTest {
         // fsync returns 0 WITHOUT delegating to the real syscall -- the
         // kernel-accurate shape of a vacuous retry after a consumed EIO
         // (clean pages, seen errseq cursor).
-        private boolean isFsyncGateModeEnabled;
-        private boolean fsyncGateErrorConsumed;
+        private volatile boolean isFsyncGateModeEnabled;
+        private volatile boolean fsyncGateErrorConsumed;
         private boolean isMlockRefusalEnabled;
         private volatile int fsyncCalls;
         private volatile int fsyncDirCalls;
@@ -1125,6 +1291,7 @@ public class SegmentManagerPeriodicSyncTest {
         private int mlockCalls;
         private int munlockCalls;
         private long lastMlockLen;
+        private volatile Runnable onMsync;
         private Runnable onMunlock;
 
         @Override
@@ -1231,6 +1398,10 @@ public class SegmentManagerPeriodicSyncTest {
         @Override
         public int msync(long addr, long len, boolean async) {
             msyncCalls++;
+            Runnable hook = onMsync;
+            if (hook != null) {
+                hook.run();
+            }
             if (isFsyncGateModeEnabled && fsyncGateErrorConsumed) {
                 // consumed-error semantics: no dirty pages, seen errseq -> 0
                 return 0;

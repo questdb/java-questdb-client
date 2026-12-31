@@ -28,6 +28,7 @@ import io.questdb.client.cutlass.qwp.client.DurableAckTiers;
 import io.questdb.client.Sender;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
+import io.questdb.client.cutlass.qwp.client.TransactionTooLargeException;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.std.ObjList;
@@ -1338,6 +1339,106 @@ public class SelfSufficientFramesTest {
                         // The retained batch can rethrow here; the assertions above are
                         // what this test is about.
                     }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFullDictChunkFallbackRespectsStrictAndTransactionalBufferBudget() throws Exception {
+        // Exercises the full-dictionary over-cap fallback (!deltaDictEnabled) inside
+        // hasTransactionRoom(): strict mode refuses before publishing any dictionary
+        // chunks when chunks + table frame + commit reserve exceed sf_max_total_bytes,
+        // transaction=on commits prior deferred frames in parts before chunking, and a
+        // tiny server batch cap (chunkPayload == 1) computes chunk segments in O(1).
+        assertMemoryLeak(() -> {
+            // 1) Strict mode: tight 2-segment buffer refuses before publishing any chunks.
+            Path strictDir = temporaryFolder.newFolder("qwp-sf-chunk-strict-budget").toPath();
+            CapturingHandler strictHandler = new CapturingHandler();
+            try (TestWebSocketServer server = new TestWebSocketServer(strictHandler)) {
+                server.setAdvertisedMaxBatchSize(150);
+                server.setAdvertisedMaxUncommittedRows(QwpConstants.DEFAULT_SERVER_MAX_UNCOMMITTED_ROWS);
+                server.start();
+                Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
+
+                UnopenableDictFacade dictFf = new UnopenableDictFacade();
+                CursorSendEngine engine = new CursorSendEngine(
+                        strictDir.resolve("default").toString(), 256L, 512L,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFf);
+                try (QwpWebSocketSender sender = (QwpWebSocketSender) QwpWebSocketSender.connect(
+                        "localhost", server.getPort(), null, 1_000_000, 0, 0L, null, DurableAckTiers.NONE, engine)) {
+                    sender.setStrictTransactional(true);
+                    // Build a full dictionary that requires several 150-byte chunks (> 2 x 256B segments).
+                    for (int i = 0; i < 12; i++) {
+                        sender.table("t").symbol("s", "sym_" + i + "_" + TestUtils.repeat("a", 30)).atNow();
+                    }
+                    try {
+                        sender.flush();
+                        Assert.fail("strict flush exceeding buffer via full-dict chunks must fail");
+                    } catch (TransactionTooLargeException expected) {
+                        TestUtils.assertContains(expected.getMessage(), "transaction too large for the client buffer");
+                    }
+                    Assert.assertEquals("no dictionary chunks may be published before refusal",
+                            -1L, engine.publishedFsn());
+                    Assert.assertEquals(0, strictHandler.batches.size());
+
+                    // Small server cap (cap=40 -> chunkPayload=12, ~40 chunks for the 12-symbol
+                    // dictionary): O(1) chunk simulation must refuse immediately with
+                    // TransactionTooLargeException before publishDictionaryChunks() runs.
+                    sender.applyServerBatchSizeLimit(40);
+                    sender.reset();
+                    sender.table("a").symbol("s", "sym_11_" + TestUtils.repeat("a", 30)).atNow();
+                    try {
+                        sender.flush();
+                        Assert.fail("small cap full-dict flush exceeding buffer must throw TransactionTooLargeException");
+                    } catch (TransactionTooLargeException expected) {
+                        TestUtils.assertContains(expected.getMessage(), "transaction too large for the client buffer");
+                    }
+                    Assert.assertEquals(-1L, engine.publishedFsn());
+                }
+            }
+
+            // 2) transaction=on: commits prior deferred frame in parts before publishing
+            //    a chunked full-dictionary batch that does not fit alongside it.
+            Path txnOnDir = temporaryFolder.newFolder("qwp-sf-chunk-txnon-budget").toPath();
+            CapturingHandler txnOnHandler = new CapturingHandler();
+            try (TestWebSocketServer server = new TestWebSocketServer(txnOnHandler)) {
+                server.setAdvertisedMaxBatchSize(150);
+                server.setAdvertisedMaxUncommittedRows(QwpConstants.DEFAULT_SERVER_MAX_UNCOMMITTED_ROWS);
+                server.start();
+                Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
+
+                UnopenableDictFacade dictFf = new UnopenableDictFacade();
+                CursorSendEngine engine = new CursorSendEngine(
+                        txnOnDir.resolve("default").toString(), 512L, 1024L,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFf);
+                try (QwpWebSocketSender sender = (QwpWebSocketSender) QwpWebSocketSender.connect(
+                        "localhost", server.getPort(), null, 1_000_000, 0, 0L, null, DurableAckTiers.NONE, engine)) {
+                    sender.setTransactional(true);
+                    // Open deferred transaction with 1 frame (txnSimSegments == 1).
+                    sender.setDeferCommit(true);
+                    sender.table("u").longColumn("v", 1L).atNow();
+                    sender.flush();
+                    sender.setDeferCommit(false);
+                    Assert.assertEquals(0L, engine.publishedFsn());
+
+                    // Next batch needs > 2 x 512B segments of full-dict chunks + table frame,
+                    // exceeding the 1024B buffer: transaction=on must commit the prior part first.
+                    for (int i = 0; i < 16; i++) {
+                        sender.table("t").symbol("s", "sym_" + i + "_" + TestUtils.repeat("b", 40)).atNow();
+                    }
+                    sender.flush();
+                    Assert.assertTrue(sender.drain(5_000));
+                    // Frame 0: deferred "u"; Frame 1: bare commit from commitTransactionPart().
+                    Assert.assertTrue("at least deferred + part-commit + chunks + data",
+                            txnOnHandler.batches.size() >= 4);
+                    Assert.assertEquals(QwpConstants.FLAG_DEFER_COMMIT,
+                            txnOnHandler.batches.get(0)[QwpConstants.HEADER_OFFSET_FLAGS]
+                                    & QwpConstants.FLAG_DEFER_COMMIT);
+                    Assert.assertEquals("frame 1 must be the bare part-commit frame",
+                            0, txnOnHandler.batches.get(1)[QwpConstants.HEADER_OFFSET_FLAGS]
+                                    & QwpConstants.FLAG_DEFER_COMMIT);
+                    Assert.assertEquals(0, QwpWireTestUtils.tableCount(txnOnHandler.batches.get(1)));
                 }
             }
         });

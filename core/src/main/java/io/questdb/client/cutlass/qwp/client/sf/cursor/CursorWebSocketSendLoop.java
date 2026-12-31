@@ -5260,7 +5260,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                     || code == WebSocketCloseCode.GOING_AWAY;
             LineSenderException cause = new LineSenderException(
                     "WebSocket closed by server: code=" + code + " reason=" + reason);
-            if (!orderly && dataFrameSentThisConnection) {
+            boolean isAwaitingRefusedTxnEnd = refusedTxnStartFsn >= 0
+                    && Math.max(engine.ackedFsn(), connectionHighestOkFsn) >= refusedTxnStartFsn - 1L;
+            if (!orderly && dataFrameSentThisConnection && !isAwaitingRefusedTxnEnd) {
                 if (recordHeadRejectionStrike(Math.max(engine.ackedFsn(), highestOkFsn) + 1L)) {
                     haltOnPoisonedFrame("ws-close[" + code + ' '
                                     + WebSocketCloseCode.describe(code) + "]: " + reason,

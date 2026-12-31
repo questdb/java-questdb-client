@@ -24,9 +24,9 @@
 
 package io.questdb.client.cutlass.qwp.client.sf.cursor;
 
-import io.questdb.client.std.ObjList;
 import org.jetbrains.annotations.TestOnly;
 
+import java.util.Arrays;
 import java.util.function.LongSupplier;
 
 /**
@@ -59,23 +59,24 @@ import java.util.function.LongSupplier;
  */
 public final class SegmentBudget {
 
+    private static final LongSupplier[] EMPTY_GAUGES = new LongSupplier[0];
     private final long capacityBytes;
     // The declared upper bound on senders that charge this budget at once: 1 for
     // a private budget, the maximum size of a pool for the pool's budget.
     private final int maxSharers;
-    // Live gauges of each charged slot's .symbol-dict side-file bytes. Read on
-    // every cap check rather than folded into segmentBytes: a dictionary
-    // grows out-of-band on producer threads, so an incremental mirror would
-    // drift, while a live read cannot. Each gauge is a pair of volatile reads
-    // (PersistedSymbolDict.occupiedDiskBytes()) and must stay wait-free: a
-    // producer can hold its dictionary's monitor across ff.allocate and mmap,
-    // and a gauge that took that monitor would stall every manager charging
-    // this budget behind one producer's append I/O.
-    private final ObjList<LongSupplier> sideFileGauges = new ObjList<>();
     // Published for wait-free reads on hasTransactionRoom(): max(maxSharers, registeredRings).
     private volatile int effectiveSharers;
     private int registeredRings;
     private long segmentBytes;
+    // Live gauges of each charged slot's .symbol-dict side-file bytes. Read on
+    // every cap check rather than folded into segmentBytes: a dictionary
+    // grows out-of-band on producer threads, so an incremental mirror would
+    // drift, while a live read cannot. Copy-on-write snapshot array so
+    // getSideFileBytes() stays wait-free on hasTransactionRoom() (O(1) when
+    // empty in memory mode) while add/remove run only on cold ring register/
+    // deregister under this monitor. Each gauge is a pair of volatile reads
+    // (PersistedSymbolDict.occupiedDiskBytes()) and must stay wait-free.
+    private volatile LongSupplier[] sideFileGauges = EMPTY_GAUGES;
 
     /**
      * A budget declared for one sender ({@link #getMaxSharers()} is {@code 1}).
@@ -140,12 +141,15 @@ public final class SegmentBudget {
         return segmentBytes;
     }
 
-    public synchronized long getSideFileBytes() {
+    public long getSideFileBytes() {
         return sideFileBytes();
     }
 
     synchronized void addSideFileGauge(LongSupplier gauge) {
-        sideFileGauges.add(gauge);
+        LongSupplier[] current = sideFileGauges;
+        LongSupplier[] next = Arrays.copyOf(current, current.length + 1);
+        next[current.length] = gauge;
+        sideFileGauges = next;
     }
 
     /**
@@ -198,9 +202,18 @@ public final class SegmentBudget {
 
     // Identity, not equals(): each registration hands in its own gauge instance.
     synchronized void removeSideFileGauge(LongSupplier gauge) {
-        for (int i = 0, n = sideFileGauges.size(); i < n; i++) {
-            if (sideFileGauges.getQuick(i) == gauge) {
-                sideFileGauges.remove(i);
+        LongSupplier[] current = sideFileGauges;
+        int n = current.length;
+        for (int i = 0; i < n; i++) {
+            if (current[i] == gauge) {
+                if (n == 1) {
+                    sideFileGauges = EMPTY_GAUGES;
+                } else {
+                    LongSupplier[] next = new LongSupplier[n - 1];
+                    System.arraycopy(current, 0, next, 0, i);
+                    System.arraycopy(current, i + 1, next, i, n - i - 1);
+                    sideFileGauges = next;
+                }
                 return;
             }
         }
@@ -221,9 +234,14 @@ public final class SegmentBudget {
     }
 
     private long sideFileBytes() {
+        LongSupplier[] gauges = sideFileGauges;
+        int n = gauges.length;
+        if (n == 0) {
+            return 0L;
+        }
         long total = 0L;
-        for (int i = 0, n = sideFileGauges.size(); i < n; i++) {
-            total += sideFileGauges.getQuick(i).getAsLong();
+        for (int i = 0; i < n; i++) {
+            total += gauges[i].getAsLong();
         }
         return total;
     }
