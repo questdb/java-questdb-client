@@ -26,6 +26,7 @@ package io.questdb.client.cutlass.auth;
 
 import io.questdb.client.impl.ConfigErrorText;
 import io.questdb.client.impl.ConfigView;
+import io.questdb.client.std.Chars;
 
 import java.util.Collections;
 import java.util.List;
@@ -121,6 +122,40 @@ public final class TokenProviderSpec {
      */
     public static TokenProviderSpec parse(ConfigView view, boolean tls) {
         final String name = view.getStr(KEY_TOKEN_PROVIDER);
+        final Map<String, String> params = validateAndExtractParams(view, tls, true);
+        if (name == null) {
+            return null;
+        }
+        final TokenProviderFactory factory = TokenProviderRegistry.findFactory(name);
+        if (factory == null) {
+            if (AZURE.equals(name)) {
+                throw new IllegalArgumentException(KEY_TOKEN_PROVIDER + '=' + AZURE + " requires the " + AZURE_MODULE
+                        + " module on the class path or module path; " + supportedValues());
+            }
+            throw new IllegalArgumentException("unsupported " + KEY_TOKEN_PROVIDER + ": " + safe(ConfigErrorText.name(name)) + "; "
+                    + supportedValues());
+        }
+        factory.validate(Collections.unmodifiableMap(params));
+        return new TokenProviderSpec(factory, name, params);
+    }
+
+    /**
+     * Validates the {@code token_provider} keys and Azure parameter syntax offline without
+     * requiring optional provider SPI jars (such as {@code questdb-client-azure}) on the
+     * classpath. Shares every syntax, pairing, TLS, and GUID rule with {@link #parse(ConfigView, boolean)}.
+     *
+     * @throws IllegalArgumentException on any syntax, conflict, TLS, or provider-parameter violation
+     */
+    public static void validateSyntax(ConfigView view, boolean tls) {
+        validateAndExtractParams(view, tls, false);
+    }
+
+    private static Map<String, String> validateAndExtractParams(
+            ConfigView view,
+            boolean tls,
+            boolean requireFactoryBeforeParams
+    ) {
+        final String name = view.getStr(KEY_TOKEN_PROVIDER);
         final String resource = view.getStr(KEY_AZURE_RESOURCE);
         final String clientId = view.getStr(KEY_AZURE_CLIENT_ID);
         final String credential = view.getStr(KEY_AZURE_CREDENTIAL);
@@ -134,14 +169,14 @@ public final class TokenProviderSpec {
             if (credential != null) {
                 throw new IllegalArgumentException(KEY_AZURE_CREDENTIAL + " requires " + KEY_TOKEN_PROVIDER + '=' + AZURE);
             }
-            return null;
+            return Collections.emptyMap();
         }
         for (String key : STATIC_CREDENTIAL_KEYS) {
             if (view.has(key)) {
                 throw new IllegalArgumentException(KEY_TOKEN_PROVIDER + " cannot be combined with " + key);
             }
         }
-        if (name.trim().isEmpty()) {
+        if (Chars.isBlank(name)) {
             throw new IllegalArgumentException(KEY_TOKEN_PROVIDER + " must not be empty; " + supportedValues());
         }
         if (!tls) {
@@ -152,14 +187,23 @@ public final class TokenProviderSpec {
             throw new IllegalArgumentException(KEY_TOKEN_PROVIDER + '=' + AZURE_IMDS
                     + " is reserved and not implemented by this client; " + supportedValues());
         }
-        final TokenProviderFactory factory = TokenProviderRegistry.findFactory(name);
-        if (factory == null) {
-            if (AZURE.equals(name)) {
-                throw new IllegalArgumentException(KEY_TOKEN_PROVIDER + '=' + AZURE + " requires the " + AZURE_MODULE
-                        + " module on the class path or module path; " + supportedValues());
+        if (requireFactoryBeforeParams) {
+            final TokenProviderFactory factory = TokenProviderRegistry.findFactory(name);
+            if (factory == null) {
+                if (AZURE.equals(name)) {
+                    throw new IllegalArgumentException(KEY_TOKEN_PROVIDER + '=' + AZURE + " requires the " + AZURE_MODULE
+                            + " module on the class path or module path; " + supportedValues());
+                }
+                throw new IllegalArgumentException("unsupported " + KEY_TOKEN_PROVIDER + ": " + safe(ConfigErrorText.name(name)) + "; "
+                        + supportedValues());
             }
-            throw new IllegalArgumentException("unsupported " + KEY_TOKEN_PROVIDER + ": " + safe(ConfigErrorText.name(name)) + "; "
-                    + supportedValues());
+        } else {
+            ConfigErrorText.checkSeparated(KEY_TOKEN_PROVIDER, name);
+            if (!isValidProviderName(name)) {
+                throw new IllegalArgumentException("invalid " + KEY_TOKEN_PROVIDER + ": "
+                        + safe(ConfigErrorText.name(name))
+                        + "; expected a lowercase provider name matching [a-z][a-z0-9_-]*");
+            }
         }
         if (!AZURE.equals(name)) {
             if (resource != null) {
@@ -171,29 +215,27 @@ public final class TokenProviderSpec {
             if (credential != null) {
                 throw new IllegalArgumentException(KEY_AZURE_CREDENTIAL + " is only valid with " + KEY_TOKEN_PROVIDER + '=' + AZURE);
             }
+            return Collections.emptyMap();
         }
         final Map<String, String> params = new TreeMap<>();
-        if (AZURE.equals(name)) {
-            if (resource == null) {
-                throw new IllegalArgumentException(KEY_TOKEN_PROVIDER + '=' + AZURE + " requires " + KEY_AZURE_RESOURCE);
-            }
-            params.put(KEY_AZURE_RESOURCE, normalizeAzureResource(resource));
-            // checked against the values of section 7.1, and the error lists them; "default" adds no parameter
-            final String mode = view.getEnum(KEY_AZURE_CREDENTIAL);
-            if (mode != null && !AZURE_CREDENTIAL_DEFAULT.equals(mode)) {
-                params.put(KEY_AZURE_CREDENTIAL, mode);
-            }
-            if (clientId != null) {
-                if (AZURE_CREDENTIAL_ENVIRONMENT.equals(mode)) {
-                    throw new IllegalArgumentException(KEY_AZURE_CLIENT_ID + " cannot be combined with "
-                            + KEY_AZURE_CREDENTIAL + '=' + AZURE_CREDENTIAL_ENVIRONMENT
-                            + ": that credential takes its client ID from the platform's configuration (AZURE_CLIENT_ID)");
-                }
-                params.put(KEY_AZURE_CLIENT_ID, normalizeGuid(clientId));
-            }
+        if (resource == null) {
+            throw new IllegalArgumentException(KEY_TOKEN_PROVIDER + '=' + AZURE + " requires " + KEY_AZURE_RESOURCE);
         }
-        factory.validate(Collections.unmodifiableMap(params));
-        return new TokenProviderSpec(factory, name, params);
+        params.put(KEY_AZURE_RESOURCE, normalizeAzureResource(resource));
+        // checked against the values of section 7.1, and the error lists them; "default" adds no parameter
+        final String mode = view.getEnum(KEY_AZURE_CREDENTIAL);
+        if (mode != null && !AZURE_CREDENTIAL_DEFAULT.equals(mode)) {
+            params.put(KEY_AZURE_CREDENTIAL, mode);
+        }
+        if (clientId != null) {
+            if (AZURE_CREDENTIAL_ENVIRONMENT.equals(mode)) {
+                throw new IllegalArgumentException(KEY_AZURE_CLIENT_ID + " cannot be combined with "
+                        + KEY_AZURE_CREDENTIAL + '=' + AZURE_CREDENTIAL_ENVIRONMENT
+                        + ": that credential takes its client ID from the platform's configuration (AZURE_CLIENT_ID)");
+            }
+            params.put(KEY_AZURE_CLIENT_ID, normalizeGuid(clientId));
+        }
+        return params;
     }
 
     /**
@@ -219,6 +261,23 @@ public final class TokenProviderSpec {
                 + ": expected a GUID such as 00000000-0000-0000-0000-000000000000, got " + safe(ConfigErrorText.name(value)));
     }
 
+    private static boolean isValidProviderName(String name) {
+        if (name.isEmpty() || name.length() > 45) {
+            return false;
+        }
+        char first = name.charAt(0);
+        if (first < 'a' || first > 'z') {
+            return false;
+        }
+        for (int i = 1, n = name.length(); i < n; i++) {
+            char c = name.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // The application ID URI (api://<app-id>) or the client ID of the QuestDB app registration. A trailing
     // "/.default" is stripped: the client always requests <azure_resource>/.default.
     private static String normalizeAzureResource(String value) {
@@ -237,6 +296,7 @@ public final class TokenProviderSpec {
                         + "non-ASCII characters, got " + safe(ConfigErrorText.value(resource)));
             }
         }
+        ConfigErrorText.checkSeparated(KEY_AZURE_RESOURCE, resource);
         return resource;
     }
 

@@ -24,7 +24,12 @@
 
 package io.questdb.client.cutlass.qwp.client.managed;
 
+import io.questdb.client.QuestDBBuilder;
+import io.questdb.client.Sender;
+import io.questdb.client.cutlass.line.LineSenderException;
+import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryConfigException.ErrorKind;
+import io.questdb.client.impl.ConfigSchema;
 import io.questdb.client.impl.ConfigString;
 import io.questdb.client.impl.ConfigView;
 
@@ -32,6 +37,7 @@ import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -60,10 +66,14 @@ public final class DiscoveryConnectConfig {
     public static final String DEFAULT_TARGET = "any";
     public static final String DEFAULT_ZONE_POLICY = "prefer";
     public static final int MAX_CLUSTER_BYTES = 256;
+    /** Maximum UTF-8 byte length for standalone discovery-only connect strings (4 KiB). */
     public static final int MAX_CONNECT_STRING_BYTES = 4_096;
+    /** Maximum UTF-8 byte length for unified QWP connect strings combining discovery and data-plane keys (16 KiB). */
+    public static final int MAX_UNIFIED_CONNECT_STRING_BYTES = 16_384;
     public static final int MAX_COORDINATOR_ADDRS = 16;
     public static final int MAX_FILE_PATH_BYTES = 1_024;
-    public static final int MAX_IDENTITY_BYTES = 256;
+    /** Maximum X.509 SAN / discovery_identity byte length (matches LeafCertificateIdentity.MAX_SAN_LENGTH and Rust MAX_SAN_LEN). */
+    public static final int MAX_IDENTITY_BYTES = 1_028;
     public static final long MAX_STALE_AFTER_MS = 3_600_000L;
     public static final int MAX_ZONE_BYTES = 64;
 
@@ -76,6 +86,22 @@ public final class DiscoveryConnectConfig {
             "discovery_identity",
             "discovery_stale_after_ms"
     };
+
+    private static final Set<String> DISCOVERY_ALL_KEYS = Collections.unmodifiableSet(new HashSet<String>(Arrays.asList(
+            CONNECT_KEY,
+            "discovery_cluster",
+            "discovery_authority",
+            "discovery_tls_roots",
+            "discovery_tls_cert",
+            "discovery_tls_key",
+            "discovery_identity",
+            "discovery_stale_after_ms",
+            "tls_roots",
+            "tls_verify",
+            "target",
+            "zone",
+            "zone_policy"
+    )));
 
     /**
      * The longest option name of this client. A key in hex has 64 characters or more and can pass for a name.
@@ -126,8 +152,9 @@ public final class DiscoveryConnectConfig {
     /**
      * Extracts and strictly validates {@link DiscoveryConnectConfig} from a unified QWP
      * {@link ConfigString}/{@link ConfigView} (which may also carry QuestDB auth, SF, egress, and
-     * pool keys). Returns {@code null} when {@code discovery=} is absent (direct {@code addr=}
-     * mode), after verifying that no orphaned {@code discovery_*} key is present.
+     * pool keys, bounded at {@link #MAX_UNIFIED_CONNECT_STRING_BYTES} UTF-8 bytes). Returns
+     * {@code null} when {@code discovery=} is absent (direct {@code addr=} mode), after verifying
+     * that no orphaned {@code discovery_*} key is present.
      */
     public static DiscoveryConnectConfig fromConfigView(ConfigString cs, ConfigView view, boolean tls) {
         if (view == null) {
@@ -149,9 +176,16 @@ public final class DiscoveryConnectConfig {
             return null;
         }
 
+        if (effectiveCs != null && effectiveCs.rawUtf8Bytes() > MAX_UNIFIED_CONNECT_STRING_BYTES) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.TOO_LONG,
+                    "unified discovery connect string exceeds " + MAX_UNIFIED_CONNECT_STRING_BYTES + " bytes"
+            );
+        }
+
         if (!tls) {
             String scheme = effectiveCs != null ? effectiveCs.schema() : "";
-            boolean isShown = scheme != null && !scheme.isEmpty() && scheme.length() <= MAX_SHOWN_NAME_LENGTH;
+            boolean isShown = scheme != null && isValidScheme(scheme) && scheme.length() <= MAX_SHOWN_NAME_LENGTH;
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.UNSUPPORTED_SCHEME,
                     isShown ? scheme : null,
@@ -168,13 +202,13 @@ public final class DiscoveryConnectConfig {
         }
 
         // Enforce strict no-duplicate, no-empty, no-edge-whitespace, no-control-char, no-inline-PEM
-        // rules on all discovery* keys (and tls_roots when discovery is active).
+        // rules on all 13 discovery keys, plus no-control-char and no-inline-PEM on every data-plane key.
         Set<String> seenDiscoveryKeys = new HashSet<String>(16);
         if (effectiveCs != null) {
             for (int i = 0, n = effectiveCs.size(); i < n; i++) {
                 String key = effectiveCs.key(i);
                 String val = effectiveCs.value(i);
-                if (isDiscoveryKey(key)) {
+                if (isDiscoveryOwnedKey(key)) {
                     if (!seenDiscoveryKeys.add(key)) {
                         throw new ManagedDiscoveryConfigException(
                                 ErrorKind.DUPLICATE_KEY,
@@ -210,7 +244,14 @@ public final class DiscoveryConnectConfig {
                                 "inline secret or PEM material is forbidden in key '" + key + "'; pass a file path"
                         );
                     }
-                } else if ("tls_roots".equals(key)) {
+                } else {
+                    if (indexOfControlCharacter(val) >= 0) {
+                        throw new ManagedDiscoveryConfigException(
+                                ErrorKind.CONTROL_CHARACTER,
+                                key,
+                                "control character is forbidden in key '" + key + "'"
+                        );
+                    }
                     if (val.contains("-----BEGIN") || val.contains("-----END")) {
                         throw new ManagedDiscoveryConfigException(
                                 ErrorKind.INLINE_SECRET_FORBIDDEN,
@@ -222,71 +263,14 @@ public final class DiscoveryConnectConfig {
             }
         }
 
-        String tlsVerify = view.getStr("tls_verify");
-        if (tlsVerify != null) {
-            if ("unsafe_off".equals(tlsVerify)) {
-                throw new ManagedDiscoveryConfigException(
-                        ErrorKind.INSECURE_TLS_FORBIDDEN,
-                        "tls_verify",
-                        "tls_verify=unsafe_off is forbidden for discovery connections"
-                );
-            }
-            if (!"on".equals(tlsVerify)) {
-                throw new ManagedDiscoveryConfigException(
-                        ErrorKind.INVALID_TLS_VERIFY,
-                        "tls_verify",
-                        "invalid tls_verify value (expected 'on'; 'unsafe_off' is forbidden)"
-                );
-            }
-        }
-
-        List<HostPort> addrs = parseUniqueAddrList(view.getStr(CONNECT_KEY));
-
-        String rawCluster = view.getStr("discovery_cluster");
-        String cluster = rawCluster != null ? validateCluster(rawCluster) : null;
-
-        String rawAuthority = view.getStr("discovery_authority");
-        String authority = rawAuthority != null
-                ? validateStrictLowerUuid(
-                rawAuthority,
-                ErrorKind.INVALID_AUTHORITY,
-                "invalid authority UUID (expected lower-case hex digits in groups of 8-4-4-4-12)"
-        )
-                : null;
-
-        String rawDiscRoots = view.getStr("discovery_tls_roots");
-        String discRoots = rawDiscRoots != null ? validateFilePath("discovery_tls_roots", rawDiscRoots) : null;
-
-        String rawDiscCert = view.getStr("discovery_tls_cert");
-        String discCert = rawDiscCert != null ? validateFilePath("discovery_tls_cert", rawDiscCert) : null;
-
-        String rawDiscKey = view.getStr("discovery_tls_key");
-        String discKey = rawDiscKey != null ? validateFilePath("discovery_tls_key", rawDiscKey) : null;
-
-        if ((discCert == null) != (discKey == null)) {
+        if (view.getStr("tls_roots") == null && view.has("tls_roots_password")) {
             throw new ManagedDiscoveryConfigException(
-                    ErrorKind.UNPAIRED_MTLS_KEY,
-                    discCert == null ? "discovery_tls_cert" : "discovery_tls_key",
-                    "discovery_tls_cert and discovery_tls_key must be provided together"
+                    ErrorKind.CONFLICTING_KEYS,
+                    "tls_roots_password",
+                    "tls_roots_password requires tls_roots"
             );
         }
-
-        String rawIdentity = view.getStr("discovery_identity");
-        String identity = rawIdentity != null ? validateIdentity(rawIdentity) : null;
-        if (identity != null && discCert == null) {
-            throw new ManagedDiscoveryConfigException(
-                    ErrorKind.IDENTITY_WITHOUT_MTLS_CERT,
-                    "discovery_identity",
-                    "discovery_identity requires discovery_tls_cert and discovery_tls_key"
-            );
-        }
-
-        String rawStale = view.getStr("discovery_stale_after_ms");
-        Long staleAfterMs = rawStale != null ? parseStaleAfterMs(rawStale) : null;
-
-        String rawTlsRoots = view.getStr("tls_roots");
-        String tlsRoots = rawTlsRoots != null ? validateFilePath("tls_roots", rawTlsRoots) : null;
-        if (discRoots == null && view.has("tls_roots_password")) {
+        if (view.getStr("discovery_tls_roots") == null && view.has("tls_roots_password")) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.CONFLICTING_KEYS,
                     "tls_roots_password",
@@ -294,41 +278,33 @@ public final class DiscoveryConnectConfig {
             );
         }
 
-        String rawTarget = view.getStr("target");
-        String target = rawTarget != null ? validateTarget(rawTarget) : DEFAULT_TARGET;
-
-        String rawZone = view.getStr("zone");
-        String zone = rawZone != null ? validateZoneFlexible(rawZone) : null;
-
-        String rawZonePolicy = view.getStr("zone_policy");
-        String zonePolicy = rawZonePolicy != null ? validateZonePolicy(rawZonePolicy) : DEFAULT_ZONE_POLICY;
-        if ("strict".equals(zonePolicy) && zone == null) {
-            throw new ManagedDiscoveryConfigException(
-                    ErrorKind.STRICT_ZONE_POLICY_WITHOUT_ZONE,
-                    "zone_policy",
-                    "zone_policy=strict requires zone to be configured"
-            );
-        }
-
-        return new DiscoveryConnectConfig(
-                addrs,
-                cluster,
-                authority,
-                discRoots,
-                discCert,
-                discKey,
-                identity,
-                staleAfterMs,
-                tlsRoots,
-                target,
-                zone,
-                zonePolicy
+        return validateAndBuild(
+                view.getStr(CONNECT_KEY),
+                view.getStr("tls_verify"),
+                view.getStr("discovery_cluster"),
+                view.getStr("discovery_authority"),
+                view.getStr("discovery_tls_roots"),
+                view.getStr("discovery_tls_cert"),
+                view.getStr("discovery_tls_key"),
+                view.getStr("discovery_identity"),
+                view.getStr("discovery_stale_after_ms"),
+                view.getStr("tls_roots"),
+                view.getStr("target"),
+                view.getStr("zone"),
+                view.getStr("zone_policy")
         );
     }
 
     /**
-     * Strictly parses a standalone {@code wss::discovery=...;} connect string, matching
+     * Strictly parses a standalone discovery-only {@code wss::discovery=...;} connect string
+     * (bounded at {@link #MAX_CONNECT_STRING_BYTES} UTF-8 bytes), matching
      * {@code managed_types::QwpDiscoveryConnectConfig::parse} byte-for-byte.
+     *
+     * <p>Recognized QWP data-plane keys ({@code failover}, {@code request_durable_ack}, {@code sf_dir},
+     * {@code username}, {@code password}, {@code token}, etc.) are rejected with
+     * {@link ErrorKind#DATA_PLANE_KEY_NOT_ALLOWED} rather than silently ignored; use
+     * {@link #parseUnified(CharSequence)} or {@code Sender.fromConfig} / {@code QwpQueryClient.fromConfig}
+     * / {@code QuestDB.builder().fromConfig} for unified QWP connect strings.
      *
      * @throws ManagedDiscoveryConfigException on any syntax, bounds, scheme, secret, or key violation
      */
@@ -336,13 +312,14 @@ public final class DiscoveryConnectConfig {
         if (rawSeq == null || rawSeq.length() == 0) {
             throw new ManagedDiscoveryConfigException(ErrorKind.EMPTY, "connect string is empty");
         }
-        String raw = rawSeq.toString();
-        if (raw.getBytes(StandardCharsets.UTF_8).length > MAX_CONNECT_STRING_BYTES) {
+        if (rawSeq.length() > MAX_CONNECT_STRING_BYTES
+                || ConfigString.utf8ByteLength(rawSeq) > MAX_CONNECT_STRING_BYTES) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.TOO_LONG,
                     "connect string exceeds " + MAX_CONNECT_STRING_BYTES + " bytes"
             );
         }
+        String raw = rawSeq.toString();
         int control = indexOfControlCharacter(raw);
         if (control >= 0) {
             throw new ManagedDiscoveryConfigException(
@@ -393,9 +370,242 @@ public final class DiscoveryConnectConfig {
                     "keys 'addr' and 'discovery' cannot be combined"
             );
         }
-        List<HostPort> addrs = parseUniqueAddrList(discoveryRaw);
 
         String tlsVerify = attrs.remove("tls_verify");
+        String rawCluster = attrs.remove("discovery_cluster");
+        String rawAuthority = attrs.remove("discovery_authority");
+        String rawDiscRoots = attrs.remove("discovery_tls_roots");
+        String rawDiscCert = attrs.remove("discovery_tls_cert");
+        String rawDiscKey = attrs.remove("discovery_tls_key");
+        String rawIdentity = attrs.remove("discovery_identity");
+        String rawStale = attrs.remove("discovery_stale_after_ms");
+        String rawTlsRoots = attrs.remove("tls_roots");
+        String rawTarget = attrs.remove("target");
+        String rawZone = attrs.remove("zone");
+        String rawZonePolicy = attrs.remove("zone_policy");
+
+        DiscoveryConnectConfig cfg = validateAndBuild(
+                discoveryRaw,
+                tlsVerify,
+                rawCluster,
+                rawAuthority,
+                rawDiscRoots,
+                rawDiscCert,
+                rawDiscKey,
+                rawIdentity,
+                rawStale,
+                rawTlsRoots,
+                rawTarget,
+                rawZone,
+                rawZonePolicy
+        );
+
+        if (!attrs.isEmpty()) {
+            String unknown = attrs.keySet().iterator().next();
+            if (ConfigSchema.spec(unknown) != null) {
+                throw new ManagedDiscoveryConfigException(
+                        ErrorKind.DATA_PLANE_KEY_NOT_ALLOWED,
+                        unknown,
+                        "key '" + unknown + "' is a QWP data-plane option not allowed in a discovery-only connect string; "
+                                + "pass unified connect strings to Sender.fromConfig(...), QwpQueryClient.fromConfig(...), "
+                                + "or QuestDB.builder().fromConfig(...)"
+                );
+            }
+            String hint = ConfigView.relocatedHint(unknown);
+            if (hint != null) {
+                throw new ManagedDiscoveryConfigException(
+                        ErrorKind.UNKNOWN_KEY,
+                        unknown,
+                        "unknown key '" + unknown + "' " + hint
+                );
+            }
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.UNKNOWN_KEY,
+                    unknown,
+                    "unknown key '" + unknown + "'"
+            );
+        }
+
+        return cfg;
+    }
+
+    /**
+     * Parses and validates a unified QWP {@code wss::discovery=...;} connect string — both its
+     * 13 discovery keys and all recognized {@link ConfigSchema} data-plane options (ingress,
+     * egress, auth/token-provider syntax, truststore, pool, and {@code lazy_connect} invariants),
+     * bounded at {@link #MAX_UNIFIED_CONNECT_STRING_BYTES} UTF-8 bytes and matching
+     * {@code managed_types::QwpDiscoveryConnectConfig::parse_unified} and {@code QuestDB.connect}
+     * offline without disk PEM reads or optional token-provider SPI jars.
+     *
+     * @throws ManagedDiscoveryConfigException on any syntax, bounds, scheme, secret, unknown-key, discovery, or data-plane violation
+     */
+    public static DiscoveryConnectConfig parseUnified(CharSequence rawSeq) {
+        if (rawSeq == null || rawSeq.length() == 0) {
+            throw new ManagedDiscoveryConfigException(ErrorKind.EMPTY, "connect string is empty");
+        }
+        if (rawSeq.length() > MAX_UNIFIED_CONNECT_STRING_BYTES
+                || ConfigString.utf8ByteLength(rawSeq) > MAX_UNIFIED_CONNECT_STRING_BYTES) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.TOO_LONG,
+                    "unified discovery connect string exceeds " + MAX_UNIFIED_CONNECT_STRING_BYTES + " bytes"
+            );
+        }
+        String raw = rawSeq.toString();
+        int control = indexOfControlCharacter(raw);
+        if (control >= 0) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.CONTROL_CHARACTER,
+                    "control character is forbidden in connect string, at position " + control
+            );
+        }
+        int sep = raw.indexOf("::");
+        if (sep < 0) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.MISSING_SCHEME,
+                    "missing '<scheme>::' prefix"
+            );
+        }
+        String scheme = raw.substring(0, sep);
+        String body = raw.substring(sep + 2);
+        if (!isValidScheme(scheme)) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.INVALID_SCHEME,
+                    "invalid scheme syntax"
+            );
+        }
+        if (body.isEmpty()) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.INVALID_SYNTAX,
+                    "malformed attribute syntax: missing attributes after '::'"
+            );
+        }
+        ConfigString cs;
+        try {
+            cs = ConfigString.parse(raw);
+        } catch (IllegalArgumentException e) {
+            throw new ManagedDiscoveryConfigException(ErrorKind.INVALID_SYNTAX, e.getMessage());
+        }
+        // Enforce strict lowercase [a-z][a-z0-9_]* key syntax and <= MAX_SHOWN_NAME_LENGTH redaction
+        // before inspecting values or constructing ConfigView, so mixed-case or overlong tokens
+        // pasted in key position can never leak into detailKey or exception messages.
+        for (int i = 0, n = cs.size(); i < n; i++) {
+            String key = cs.key(i);
+            if (!isValidKey(key)) {
+                throw new ManagedDiscoveryConfigException(
+                        ErrorKind.INVALID_SYNTAX,
+                        "malformed attribute syntax: attribute key must match [a-z][a-z0-9_]*"
+                );
+            }
+            if (key.length() > MAX_SHOWN_NAME_LENGTH) {
+                throw new ManagedDiscoveryConfigException(
+                        ErrorKind.UNKNOWN_KEY,
+                        null,
+                        "unknown configuration key: <not shown, " + key.length() + " characters>"
+                );
+            }
+        }
+        // Reject inline PEM across all entries before unknown-key diagnostics so raw PEM never leaks.
+        for (int i = 0, n = cs.size(); i < n; i++) {
+            String key = cs.key(i);
+            String val = cs.value(i);
+            if (val.contains("-----BEGIN") || val.contains("-----END")) {
+                String safeKey = isValidKey(key) && key.length() <= MAX_SHOWN_NAME_LENGTH ? key : null;
+                throw new ManagedDiscoveryConfigException(
+                        ErrorKind.INLINE_SECRET_FORBIDDEN,
+                        safeKey,
+                        safeKey != null
+                                ? "inline secret or PEM material is forbidden in key '" + safeKey + "'; pass a file path"
+                                : "inline secret or PEM material is forbidden; pass a file path"
+                );
+            }
+        }
+        ConfigView view;
+        try {
+            view = new ConfigView(cs);
+        } catch (IllegalArgumentException e) {
+            String offendingKey = null;
+            for (int i = 0, n = cs.size(); i < n; i++) {
+                String candidate = cs.key(i);
+                if (ConfigSchema.spec(candidate) == null) {
+                    offendingKey = isValidKey(candidate) && candidate.length() <= MAX_SHOWN_NAME_LENGTH
+                            ? candidate : null;
+                    break;
+                }
+            }
+            throw new ManagedDiscoveryConfigException(ErrorKind.UNKNOWN_KEY, offendingKey, e.getMessage());
+        }
+        DiscoveryConnectConfig cfg = fromConfigView(cs, view, CONNECT_SCHEME.equals(scheme));
+        if (cfg == null) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.MISSING_REQUIRED_KEY,
+                    CONNECT_KEY,
+                    "missing required key '" + CONNECT_KEY + "'"
+            );
+        }
+        validateUnifiedDataPlane(raw, cs, view);
+        return cfg;
+    }
+
+    /**
+     * Returns the immutable set of the 13 coordinator discovery keys owned by discovery-only
+     * connect strings (enforced no-duplicate, no-empty, no-edge-whitespace in both standalone and
+     * unified modes).
+     */
+    public static Set<String> discoveryKeyNames() {
+        return DISCOVERY_ALL_KEYS;
+    }
+
+    private static void validateUnifiedDataPlane(String raw, ConfigString cs, ConfigView view) {
+        try {
+            QwpQueryClient.validateConfigSyntax(cs, view, true);
+            Sender.LineSenderBuilder.validateWsConfigSyntax(raw);
+            QuestDBBuilder.validatePoolConfig(view);
+        } catch (ManagedDiscoveryConfigException e) {
+            throw e;
+        } catch (IllegalArgumentException | LineSenderException e) {
+            throw classifyUnifiedDataPlaneError(e);
+        }
+    }
+
+    private static ManagedDiscoveryConfigException classifyUnifiedDataPlaneError(RuntimeException e) {
+        String msg = e.getMessage() != null ? e.getMessage() : "";
+        if (msg.contains("it holds the option ")) {
+            return new ManagedDiscoveryConfigException(ErrorKind.SWALLOWED_SECRET_OPTION, null, msg, e);
+        }
+        if (msg.contains("token_provider=azure requires azure_resource")) {
+            return new ManagedDiscoveryConfigException(ErrorKind.MISSING_REQUIRED_KEY, "azure_resource", msg, e);
+        }
+        if (msg.contains("must be provided together")
+                || msg.contains("cannot use both")
+                || msg.contains("cannot be combined")
+                || msg.contains("conflicting configuration")
+                || msg.contains("requires tls_roots")
+                || msg.contains("requires token_provider=azure")
+                || msg.contains("is only valid with token_provider=azure")
+                || msg.contains("failover_backoff_max_ms must be >=")
+                || msg.contains("pool_min must be <=")) {
+            return new ManagedDiscoveryConfigException(ErrorKind.CONFLICTING_KEYS, null, msg, e);
+        }
+        return new ManagedDiscoveryConfigException(ErrorKind.INVALID_DATA_PLANE_VALUE, null, msg, e);
+    }
+
+    private static DiscoveryConnectConfig validateAndBuild(
+            String discoveryRaw,
+            String tlsVerify,
+            String rawCluster,
+            String rawAuthority,
+            String rawDiscRoots,
+            String rawDiscCert,
+            String rawDiscKey,
+            String rawIdentity,
+            String rawStale,
+            String rawTlsRoots,
+            String rawTarget,
+            String rawZone,
+            String rawZonePolicy
+    ) {
+        List<HostPort> addrs = parseUniqueAddrList(discoveryRaw);
+
         if (tlsVerify != null) {
             if ("unsafe_off".equals(tlsVerify)) {
                 throw new ManagedDiscoveryConfigException(
@@ -413,10 +623,8 @@ public final class DiscoveryConnectConfig {
             }
         }
 
-        String rawCluster = attrs.remove("discovery_cluster");
         String cluster = rawCluster != null ? validateCluster(rawCluster) : null;
 
-        String rawAuthority = attrs.remove("discovery_authority");
         String authority = rawAuthority != null
                 ? validateStrictLowerUuid(
                 rawAuthority,
@@ -425,13 +633,8 @@ public final class DiscoveryConnectConfig {
         )
                 : null;
 
-        String rawDiscRoots = attrs.remove("discovery_tls_roots");
         String discRoots = rawDiscRoots != null ? validateFilePath("discovery_tls_roots", rawDiscRoots) : null;
-
-        String rawDiscCert = attrs.remove("discovery_tls_cert");
         String discCert = rawDiscCert != null ? validateFilePath("discovery_tls_cert", rawDiscCert) : null;
-
-        String rawDiscKey = attrs.remove("discovery_tls_key");
         String discKey = rawDiscKey != null ? validateFilePath("discovery_tls_key", rawDiscKey) : null;
 
         if ((discCert == null) != (discKey == null)) {
@@ -442,7 +645,6 @@ public final class DiscoveryConnectConfig {
             );
         }
 
-        String rawIdentity = attrs.remove("discovery_identity");
         String identity = rawIdentity != null ? validateIdentity(rawIdentity) : null;
         if (identity != null && discCert == null) {
             throw new ManagedDiscoveryConfigException(
@@ -452,34 +654,16 @@ public final class DiscoveryConnectConfig {
             );
         }
 
-        String rawStale = attrs.remove("discovery_stale_after_ms");
         Long staleAfterMs = rawStale != null ? parseStaleAfterMs(rawStale) : null;
-
-        String rawTlsRoots = attrs.remove("tls_roots");
         String tlsRoots = rawTlsRoots != null ? validateFilePath("tls_roots", rawTlsRoots) : null;
-
-        String rawTarget = attrs.remove("target");
         String target = rawTarget != null ? validateTarget(rawTarget) : DEFAULT_TARGET;
-
-        String rawZone = attrs.remove("zone");
         String zone = rawZone != null ? validateStrictZoneName(rawZone) : null;
-
-        String rawZonePolicy = attrs.remove("zone_policy");
         String zonePolicy = rawZonePolicy != null ? validateZonePolicy(rawZonePolicy) : DEFAULT_ZONE_POLICY;
         if ("strict".equals(zonePolicy) && zone == null) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.STRICT_ZONE_POLICY_WITHOUT_ZONE,
                     "zone_policy",
                     "zone_policy=strict requires zone to be configured"
-            );
-        }
-
-        if (!attrs.isEmpty()) {
-            String unknown = attrs.keySet().iterator().next();
-            throw new ManagedDiscoveryConfigException(
-                    ErrorKind.UNKNOWN_KEY,
-                    unknown,
-                    "unknown key '" + unknown + "'"
             );
         }
 
@@ -754,8 +938,11 @@ public final class DiscoveryConnectConfig {
         }
         int first = val.codePointAt(0);
         int last = val.codePointBefore(val.length());
-        return Character.isWhitespace(first) || first <= 0x20
-                || Character.isWhitespace(last) || last <= 0x20;
+        return isUnicodeWhitespace(first) || isUnicodeWhitespace(last);
+    }
+
+    private static boolean isUnicodeWhitespace(int cp) {
+        return Character.isWhitespace(cp) || Character.isSpaceChar(cp) || cp <= 0x20;
     }
 
     private static int indexOfControlCharacter(CharSequence text) {
@@ -777,16 +964,8 @@ public final class DiscoveryConnectConfig {
         );
     }
 
-    private static boolean isDiscoveryKey(String key) {
-        if (CONNECT_KEY.equals(key)) {
-            return true;
-        }
-        for (int i = 0; i < DISCOVERY_AUX_KEYS.length; i++) {
-            if (DISCOVERY_AUX_KEYS[i].equals(key)) {
-                return true;
-            }
-        }
-        return false;
+    private static boolean isDiscoveryOwnedKey(String key) {
+        return DISCOVERY_ALL_KEYS.contains(key);
     }
 
     private static boolean isValidDnsHostname(String host) {
@@ -796,6 +975,7 @@ public final class DiscoveryConnectConfig {
         int start = 0;
         String lastLabel = "";
         int len = host.length();
+        boolean hasPunycode = false;
         while (start <= len) {
             int dot = host.indexOf('.', start);
             int end = dot < 0 ? len : dot;
@@ -814,6 +994,13 @@ public final class DiscoveryConnectConfig {
                     return false;
                 }
             }
+            if (labelLen >= 4
+                    && host.charAt(start) == 'x'
+                    && host.charAt(start + 1) == 'n'
+                    && host.charAt(start + 2) == '-'
+                    && host.charAt(start + 3) == '-') {
+                hasPunycode = true;
+            }
             lastLabel = host.substring(start, end);
             if (dot < 0) {
                 break;
@@ -827,7 +1014,24 @@ public final class DiscoveryConnectConfig {
                 break;
             }
         }
-        return !allDigits;
+        if (allDigits) {
+            return false;
+        }
+        // WHATWG ends_in_a_number: reject 0x/0X hex-only final label (e.g. 0x7f000001, 127.0.0.0x1, 0x).
+        if (lastLabel.length() >= 2 && lastLabel.charAt(0) == '0' && lastLabel.charAt(1) == 'x') {
+            boolean allHex = true;
+            for (int i = 2, n = lastLabel.length(); i < n; i++) {
+                char c = lastLabel.charAt(i);
+                if (!isAsciiDigit(c) && !(c >= 'a' && c <= 'f')) {
+                    allHex = false;
+                    break;
+                }
+            }
+            if (allHex) {
+                return false;
+            }
+        }
+        return !hasPunycode || Uts46Punycode.isValidPunycodeDomain(host);
     }
 
     private static boolean isValidKey(String key) {
@@ -1046,6 +1250,15 @@ public final class DiscoveryConnectConfig {
         if (raw == null || raw.isEmpty()) {
             throw HostPort.invalidAddr(1);
         }
+        try {
+            io.questdb.client.impl.ConfigErrorText.checkSeparated(CONNECT_KEY, raw);
+        } catch (IllegalArgumentException e) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.SWALLOWED_SECRET_OPTION,
+                    CONNECT_KEY,
+                    e.getMessage()
+            );
+        }
         List<HostPort> out = new ArrayList<HostPort>();
         Set<HostPort> seen = new HashSet<HostPort>();
         int start = 0;
@@ -1106,6 +1319,15 @@ public final class DiscoveryConnectConfig {
     }
 
     private static String validateCluster(String raw) {
+        try {
+            io.questdb.client.impl.ConfigErrorText.checkSeparated("discovery_cluster", raw);
+        } catch (IllegalArgumentException e) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.SWALLOWED_SECRET_OPTION,
+                    "discovery_cluster",
+                    e.getMessage()
+            );
+        }
         if (raw.isEmpty() || raw.length() > MAX_CLUSTER_BYTES || !isPrintableAsciiNoWs(raw)) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.INVALID_CLUSTER,
@@ -1148,6 +1370,15 @@ public final class DiscoveryConnectConfig {
     }
 
     private static String validateIdentity(String raw) {
+        try {
+            io.questdb.client.impl.ConfigErrorText.checkSeparated("discovery_identity", raw);
+        } catch (IllegalArgumentException e) {
+            throw new ManagedDiscoveryConfigException(
+                    ErrorKind.SWALLOWED_SECRET_OPTION,
+                    "discovery_identity",
+                    e.getMessage()
+            );
+        }
         if (raw.isEmpty() || raw.length() > MAX_IDENTITY_BYTES || !isPrintableAsciiNoWs(raw)) {
             throw new ManagedDiscoveryConfigException(
                     ErrorKind.INVALID_IDENTITY,
@@ -1196,14 +1427,6 @@ public final class DiscoveryConnectConfig {
                 "target",
                 "invalid target (expected 'any', 'primary', or 'replica')"
         );
-    }
-
-    private static String validateZoneFlexible(String raw) {
-        String trimmed = raw.trim();
-        if (trimmed.isEmpty()) {
-            return null;
-        }
-        return validateStrictZoneName(trimmed.toLowerCase(Locale.ROOT));
     }
 
     private static String validateZonePolicy(String raw) {

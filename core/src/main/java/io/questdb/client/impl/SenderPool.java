@@ -227,6 +227,7 @@ public final class SenderPool implements AutoCloseable {
     // Driver policy: deferred pools are driven by PoolHousekeeper (never spawn
     // a private driver); direct SF pools own the single thread above.
     private final boolean deferStartupRecovery;
+    private final boolean defaultAsyncInitialConnect;
     private final ThreadFactory recoveryThreadFactory;
     // Test-only constructor seam for the failed-retry operation. Production
     // uses waitForStartupRecoveryRetry(), which performs the one-second signal
@@ -517,7 +518,30 @@ public final class SenderPool implements AutoCloseable {
         this(configurationString, minSize, maxSize, acquireTimeoutMillis,
                 idleTimeoutMillis, maxLifetimeMillis, senderFactory,
                 deferStartupRecovery, errorHandler, connectionListener,
-                drainerListener, null, null, null, tokenProvider, null, sharedDiscoveryClient);
+                drainerListener, null, null, null, tokenProvider, null, sharedDiscoveryClient, false);
+    }
+
+    SenderPool(
+            String configurationString,
+            int minSize,
+            int maxSize,
+            long acquireTimeoutMillis,
+            long idleTimeoutMillis,
+            long maxLifetimeMillis,
+            IntFunction<Sender> senderFactory,
+            boolean deferStartupRecovery,
+            SenderErrorHandler errorHandler,
+            SenderConnectionListener connectionListener,
+            BackgroundDrainerListener drainerListener,
+            HttpTokenProvider tokenProvider,
+            ManagedDiscoveryClient sharedDiscoveryClient,
+            boolean defaultAsyncInitialConnect
+    ) {
+        this(configurationString, minSize, maxSize, acquireTimeoutMillis,
+                idleTimeoutMillis, maxLifetimeMillis, senderFactory,
+                deferStartupRecovery, errorHandler, connectionListener,
+                drainerListener, null, null, null, tokenProvider, null, sharedDiscoveryClient,
+                defaultAsyncInitialConnect);
     }
 
     private SenderPool(
@@ -538,6 +562,34 @@ public final class SenderPool implements AutoCloseable {
             HttpTokenProvider tokenProvider,
             Runnable beforeFailedRecoveryJoinHook,
             ManagedDiscoveryClient sharedDiscoveryClient
+    ) {
+        this(configurationString, minSize, maxSize, acquireTimeoutMillis,
+                idleTimeoutMillis, maxLifetimeMillis, senderFactory,
+                deferStartupRecovery, errorHandler, connectionListener,
+                drainerListener, postFactoryHook, recoveryThreadFactory,
+                recoveryWaiter, tokenProvider, beforeFailedRecoveryJoinHook,
+                sharedDiscoveryClient, false);
+    }
+
+    private SenderPool(
+            String configurationString,
+            int minSize,
+            int maxSize,
+            long acquireTimeoutMillis,
+            long idleTimeoutMillis,
+            long maxLifetimeMillis,
+            IntFunction<Sender> senderFactory,
+            boolean deferStartupRecovery,
+            SenderErrorHandler errorHandler,
+            SenderConnectionListener connectionListener,
+            BackgroundDrainerListener drainerListener,
+            Runnable postFactoryHook,
+            ThreadFactory recoveryThreadFactory,
+            Runnable recoveryWaiter,
+            HttpTokenProvider tokenProvider,
+            Runnable beforeFailedRecoveryJoinHook,
+            ManagedDiscoveryClient sharedDiscoveryClient,
+            boolean defaultAsyncInitialConnect
     ) {
         if (minSize < 0 || maxSize < 1 || minSize > maxSize) {
             throw new IllegalArgumentException("invalid pool sizing: min=" + minSize + ", max=" + maxSize);
@@ -561,6 +613,7 @@ public final class SenderPool implements AutoCloseable {
         this.postFactoryHook = postFactoryHook;
         this.beforeFailedStartupRecoveryJoinHook = beforeFailedRecoveryJoinHook;
         this.deferStartupRecovery = deferStartupRecovery;
+        this.defaultAsyncInitialConnect = defaultAsyncInitialConnect;
         this.recoveryThreadFactory = recoveryThreadFactory;
         this.startupRecoveryWaiter = recoveryWaiter != null
                 ? recoveryWaiter
@@ -577,6 +630,9 @@ public final class SenderPool implements AutoCloseable {
         Sender.LineSenderBuilder probe = sharedDiscoveryClient != null
                 ? Sender.builder(configurationString, sharedDiscoveryClient)
                 : Sender.builder(configurationString);
+        if (defaultAsyncInitialConnect) {
+            probe.initialConnectMode(Sender.InitialConnectMode.ASYNC);
+        }
         if (tokenProvider != null) {
             // Validate fixed-config credentials vs. the provider even when the
             // pool is fully lazy and no sender is built yet.
@@ -2165,6 +2221,9 @@ public final class SenderPool implements AutoCloseable {
         Sender.LineSenderBuilder baseBuilder = sharedDiscoveryClient != null
                 ? Sender.builder(configurationString, sharedDiscoveryClient)
                 : Sender.builder(configurationString);
+        if (!forRecovery && defaultAsyncInitialConnect) {
+            baseBuilder.initialConnectMode(Sender.InitialConnectMode.ASYNC);
+        }
         if (!storeAndForward) {
             return applyUserCallbacks(applyTokenProvider(applySegmentBudget(baseBuilder))).build();
         }

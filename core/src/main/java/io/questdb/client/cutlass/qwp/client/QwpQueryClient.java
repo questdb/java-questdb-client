@@ -510,7 +510,7 @@ public class QwpQueryClient implements QuietCloseable {
                     "unsupported schema [schema=" + ConfigErrorText.name(cs.schema()) + ", supported-schemas=[ws, wss]]");
         }
         ConfigView view = new ConfigView(cs);
-        ValidatedConfig validated = validateConfigInternal(cs, view, tls);
+        ValidatedConfig validated = validateConfigInternal(cs, view, tls, true);
         TokenProviderSpec tokenProviderSpec = validated.tokenProviderSpec;
         DiscoveryConnectConfig discConfig = validated.discoveryConfig;
 
@@ -650,7 +650,7 @@ public class QwpQueryClient implements QuietCloseable {
      * {@code tls} is true for the {@code wss} schema.
      */
     public static void validateConfig(ConfigView view, boolean tls) {
-        validateConfigInternal(view == null ? null : view.source(), view, tls);
+        validateConfigInternal(view == null ? null : view.source(), view, tls, true);
     }
 
     /**
@@ -658,7 +658,16 @@ public class QwpQueryClient implements QuietCloseable {
      * {@code discovery*} keys and inline PEM checks match {@link #fromConfig} identically.
      */
     public static void validateConfig(ConfigString cs, ConfigView view, boolean tls) {
-        validateConfigInternal(cs, view, tls);
+        validateConfigInternal(cs, view, tls, true);
+    }
+
+    /**
+     * Offline syntax and cross-key validation matching {@link #validateConfig(ConfigString, ConfigView, boolean)},
+     * without requiring optional {@code token_provider} SPI jars (such as {@code questdb-client-azure})
+     * to be present on the classpath.
+     */
+    public static void validateConfigSyntax(ConfigString cs, ConfigView view, boolean tls) {
+        validateConfigInternal(cs, view, tls, false);
     }
 
     /**
@@ -2000,7 +2009,12 @@ public class QwpQueryClient implements QuietCloseable {
         }
     }
 
-    private static ValidatedConfig validateConfigInternal(ConfigString cs, ConfigView view, boolean tls) {
+    private static ValidatedConfig validateConfigInternal(
+            ConfigString cs,
+            ConfigView view,
+            boolean tls,
+            boolean requireTokenProviderFactory
+    ) {
         ConfigString effectiveCs = cs != null ? cs : (view != null ? view.source() : null);
         DiscoveryConnectConfig discConfig = DiscoveryConnectConfig.fromConfigView(effectiveCs, view, tls);
         if (discConfig == null) {
@@ -2077,9 +2091,19 @@ public class QwpQueryClient implements QuietCloseable {
         if (tlsRoots != null) {
             ConfigErrorText.checkSeparated("tls_roots", tlsRoots);
         }
+        String clientId = view.getStr("client_id");
+        if (clientId != null) {
+            ConfigErrorText.checkSeparated("client_id", clientId);
+        }
         // token_provider and its keys (design/qwp-token-provider-spec.md, section 7.2): resolves the factory, never
         // fetches a token.
-        TokenProviderSpec tokenProviderSpec = TokenProviderSpec.parse(view, tls);
+        TokenProviderSpec tokenProviderSpec;
+        if (requireTokenProviderFactory) {
+            tokenProviderSpec = TokenProviderSpec.parse(view, tls);
+        } else {
+            TokenProviderSpec.validateSyntax(view, tls);
+            tokenProviderSpec = null;
+        }
         // Mirror fromConfig's effective values: a missing bound takes its
         // default, so the ordering is enforced even when only one key is set
         // (e.g. failover_backoff_max_ms alone, below the default initial backoff).

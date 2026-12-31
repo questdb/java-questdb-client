@@ -140,9 +140,16 @@ public final class CoordinatorDiscoveryConfig {
     }
 
     /**
-     * Parses a {@code wss::discovery=...;} connect string, builds the one-way TLS 1.3 or optional
-     * mTLS {@link SSLContext} (verifying PEM files and single-SAN auto-identity when mTLS is
-     * configured), and returns a verified {@link CoordinatorDiscoveryConfig}.
+     * Parses a discovery-only {@code wss::discovery=...;} connect string (bounded at
+     * {@link DiscoveryConnectConfig#MAX_CONNECT_STRING_BYTES} UTF-8 bytes), builds the one-way
+     * TLS 1.3 or optional mTLS {@link SSLContext} (verifying PEM files and single-SAN auto-identity
+     * when mTLS is configured), and returns a verified {@link CoordinatorDiscoveryConfig}.
+     *
+     * <p>Recognized QWP data-plane keys fail closed with
+     * {@link ManagedDiscoveryConfigException.ErrorKind#DATA_PLANE_KEY_NOT_ALLOWED}; to extract a
+     * discovery config from a unified QWP connect string, parse it via
+     * {@link DiscoveryConnectConfig#parseUnified(CharSequence)} and pass the result to
+     * {@link #fromConnectString(DiscoveryConnectConfig, String, String)}.
      */
     public static CoordinatorDiscoveryConfig fromConnectString(CharSequence connectString) {
         return fromConnectString(DiscoveryConnectConfig.parse(connectString), null, null);

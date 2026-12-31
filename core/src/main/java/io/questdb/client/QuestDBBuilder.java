@@ -217,16 +217,19 @@ public final class QuestDBBuilder {
         // wire is up) and the read pool defaults to min=0 -- it connects lazily
         // on the first query once the server is up. Reads stay enabled.
         boolean lazyConnect = view.getBool("lazy_connect", false);
-        String ingestConfig = config;
-        if (lazyConnect) {
-            ingestConfig = resolveLazyConnect(view);
-        }
+        boolean defaultAsyncInitialConnect = lazyConnect && resolveLazyConnect(view);
 
         resolvePoolInt(senderPoolMin, "sender_pool_min", view, DEFAULT_POOL_MIN, this::senderPoolMin);
         resolvePoolInt(senderPoolMax, "sender_pool_max", view, DEFAULT_POOL_MAX, this::senderPoolMax);
+        if (senderPoolMin > senderPoolMax) {
+            throw new IllegalArgumentException("sender_pool_min must be <= sender_pool_max");
+        }
         // lazy_connect makes the read pool lazy (min=0); without it the default min is 1.
         resolvePoolInt(queryPoolMin, "query_pool_min", view, lazyConnect ? 0 : DEFAULT_POOL_MIN, this::queryPoolMin);
         resolvePoolInt(queryPoolMax, "query_pool_max", view, DEFAULT_POOL_MAX, this::queryPoolMax);
+        if (queryPoolMin > queryPoolMax) {
+            throw new IllegalArgumentException("query_pool_min must be <= query_pool_max");
+        }
         resolvePoolLong(acquireTimeoutMillis, "acquire_timeout_ms", view, DEFAULT_ACQUIRE_TIMEOUT_MILLIS, this::acquireTimeoutMillis);
         resolvePoolLong(queryCloseTimeoutMillis, "query_close_timeout_ms", view, DEFAULT_QUERY_CLOSE_TIMEOUT_MILLIS, this::queryCloseTimeoutMillis);
         resolvePoolLong(idleTimeoutMillis, "idle_timeout_ms", view, DEFAULT_IDLE_TIMEOUT_MILLIS, this::idleTimeoutMillis);
@@ -234,7 +237,7 @@ public final class QuestDBBuilder {
         resolvePoolLong(housekeeperIntervalMillis, "housekeeper_interval_ms", view, DEFAULT_HOUSEKEEPER_INTERVAL_MILLIS, this::housekeeperIntervalMillis);
 
         return new QuestDBImpl(
-                ingestConfig,
+                config,
                 config,
                 senderPoolMin,
                 senderPoolMax,
@@ -249,23 +252,52 @@ public final class QuestDBBuilder {
                 errorHandler,
                 connectionListener,
                 drainerListener,
-                discoveryConfig
+                discoveryConfig,
+                defaultAsyncInitialConnect
         );
     }
 
-    // Validates the lazy_connect contract and returns the ingest config to use:
-    // the original string with a non-blocking async initial connect injected
-    // when the user did not set one. lazy_connect requires BOTH sides to start
-    // non-blocking, so an explicit knob that forces a blocking / fail-fast
-    // startup is a configuration conflict and is rejected with a clear remedy.
-    private String resolveLazyConnect(ConfigView view) {
+    /**
+     * Validates all pool-sizing, pool-timeout, and {@code lazy_connect} keys and cross-key
+     * invariants in {@code view} without constructing a {@link QuestDB} instance. Used by
+     * {@link DiscoveryConnectConfig#parseUnified(CharSequence)} so offline unified connect-string
+     * validation enforces the exact same pool rules as {@link #build()}.
+     */
+    public static void validatePoolConfig(ConfigView view) {
+        if (view == null) {
+            throw new IllegalArgumentException("view cannot be null");
+        }
+        boolean lazyConnect = view.getBool("lazy_connect", false);
+        if (lazyConnect) {
+            validateLazyConnectConstraints(view, UNSET);
+        }
+        QuestDBBuilder probe = new QuestDBBuilder();
+        probe.resolvePoolInt(UNSET, "sender_pool_min", view, DEFAULT_POOL_MIN, probe::senderPoolMin);
+        probe.resolvePoolInt(UNSET, "sender_pool_max", view, DEFAULT_POOL_MAX, probe::senderPoolMax);
+        if (probe.senderPoolMin > probe.senderPoolMax) {
+            throw new IllegalArgumentException("sender_pool_min must be <= sender_pool_max");
+        }
+        probe.resolvePoolInt(UNSET, "query_pool_min", view, lazyConnect ? 0 : DEFAULT_POOL_MIN, probe::queryPoolMin);
+        probe.resolvePoolInt(UNSET, "query_pool_max", view, DEFAULT_POOL_MAX, probe::queryPoolMax);
+        if (probe.queryPoolMin > probe.queryPoolMax) {
+            throw new IllegalArgumentException("query_pool_min must be <= query_pool_max");
+        }
+        probe.resolvePoolLong(UNSET, "acquire_timeout_ms", view, DEFAULT_ACQUIRE_TIMEOUT_MILLIS, probe::acquireTimeoutMillis);
+        probe.resolvePoolLong(UNSET, "query_close_timeout_ms", view, DEFAULT_QUERY_CLOSE_TIMEOUT_MILLIS, probe::queryCloseTimeoutMillis);
+        probe.resolvePoolLong(UNSET, "idle_timeout_ms", view, DEFAULT_IDLE_TIMEOUT_MILLIS, probe::idleTimeoutMillis);
+        probe.resolvePoolLong(UNSET, "max_lifetime_ms", view, DEFAULT_MAX_LIFETIME_MILLIS, probe::maxLifetimeMillis);
+        probe.resolvePoolLong(UNSET, "housekeeper_interval_ms", view, DEFAULT_HOUSEKEEPER_INTERVAL_MILLIS, probe::housekeeperIntervalMillis);
+    }
+
+    private static boolean validateLazyConnectConstraints(ConfigView view, int explicitBuilderQueryMin) {
         // (1) ingest side: only initial_connect_retry=async is non-blocking;
         // off/false/on/true/sync all block or fail-fast at startup.
         String mode = view.getStr("initial_connect_retry");
         if (mode != null && !"async".equalsIgnoreCase(mode)) {
             throw new IllegalArgumentException(
                     "conflicting configuration: lazy_connect=true needs a non-blocking startup, but "
-                            + "initial_connect_retry=" + mode + " makes the initial connect block / fail-fast. "
+                            + "initial_connect_retry=" + ConfigErrorText.value(mode)
+                            + " makes the initial connect block / fail-fast. "
                             + "Resolve by removing initial_connect_retry (lazy_connect implies "
                             + "initial_connect_retry=async) or setting initial_connect_retry=async.");
         }
@@ -273,8 +305,8 @@ public final class QuestDBBuilder {
         // does not eagerly fail-fast at startup. An explicit query_pool_min > 0
         // (builder call or connect string) contradicts that.
         int explicitQueryMin;
-        if (queryPoolMin != UNSET) {
-            explicitQueryMin = queryPoolMin; // explicit builder call
+        if (explicitBuilderQueryMin != UNSET) {
+            explicitQueryMin = explicitBuilderQueryMin; // explicit builder call
         } else if (view.has("query_pool_min")) {
             explicitQueryMin = view.getInt("query_pool_min", UNSET); // connect string
         } else {
@@ -287,9 +319,17 @@ public final class QuestDBBuilder {
                             + explicitQueryMin + " was set. Resolve by removing query_pool_min (lazy_connect "
                             + "defaults it to 0) or setting query_pool_min=0.");
         }
-        // No explicit initial_connect_retry -> inject async so the ingest build
-        // is non-blocking. An explicit async needs no injection.
-        return mode == null ? withDefaultAsyncConnect(config) : config;
+        return mode == null;
+    }
+
+    // Validates the lazy_connect contract and returns whether SenderPool should
+    // default initialConnectMode to ASYNC (when the user did not set an explicit
+    // initial_connect_retry). Applying the default on the builder avoids mutating
+    // the connect string past MAX_UNIFIED_CONNECT_STRING_BYTES. lazy_connect
+    // requires BOTH sides to start non-blocking, so an explicit knob that forces
+    // a blocking / fail-fast startup is rejected with a clear remedy.
+    private boolean resolveLazyConnect(ConfigView view) {
+        return validateLazyConnectConstraints(view, queryPoolMin);
     }
 
     /**
@@ -469,17 +509,6 @@ public final class QuestDBBuilder {
         m.put("max_lifetime_ms", maxLifetimeMillis);
         m.put("housekeeper_interval_ms", housekeeperIntervalMillis);
         return m;
-    }
-
-    // Inject a non-blocking async initial connect right after the schema
-    // separator so lazy_connect's build never blocks or fail-fast on a down
-    // server. Only used when the user set no initial_connect_retry of their own
-    // (resolveLazyConnect rejects an explicit blocking mode rather than silently
-    // overriding it), so placement is immaterial -- there is no competing value.
-    private static String withDefaultAsyncConnect(String config) {
-        int sep = config.indexOf("::");
-        // sep >= 0: fromConfig() validated a ws/wss schema, so "::" is present.
-        return config.substring(0, sep + 2) + "initial_connect_retry=async;" + config.substring(sep + 2);
     }
 
     private static void requireWebSocketSchema(CharSequence config, String role) {

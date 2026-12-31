@@ -2582,19 +2582,28 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         }
 
         /**
-         * Configures Seam 2 managed failover discovery from a symmetric {@code wss::} discovery
-         * connect string (matching {@code managed_types::DiscoveryConnectConfig}).
+         * Configures Seam 2 managed failover discovery from a discovery-only {@code wss::discovery=...;}
+         * connect string (matching {@code managed_types::QwpDiscoveryConnectConfig}, capped at 4,096 UTF-8 bytes).
          * <p>
-         * Parses and validates the connect string, PEM roots/cert/key, and single-SAN automatic
+         * Parses and validates the discovery connect string, PEM roots/cert/key, and single-SAN automatic
          * {@code X-QuestDB-Identity} extraction immediately at config time before any socket is opened.
+         * <p>
+         * Only the 13 coordinator discovery keys are accepted here; passing a unified QWP connect string
+         * that also carries data-plane options ({@code failover}, {@code request_durable_ack}, {@code sf_dir},
+         * {@code username}, {@code password}, {@code token}, etc.) fails closed with
+         * {@link ManagedDiscoveryConfigException.ErrorKind#DATA_PLANE_KEY_NOT_ALLOWED} rather than silently
+         * ignoring those options. Use {@link Sender#fromConfig(CharSequence)} or {@link Sender#builder(CharSequence)}
+         * for unified QWP connect strings.
          */
         public LineSenderBuilder managedDiscovery(CharSequence connectString) {
             return managedDiscovery(connectString, 5_000L);
         }
 
         /**
-         * Configures Seam 2 managed failover discovery from a symmetric {@code wss::} discovery
-         * connect string with an explicit per-lookup timeout.
+         * Configures Seam 2 managed failover discovery from a discovery-only {@code wss::discovery=...;}
+         * connect string with an explicit per-lookup timeout. Rejects QWP data-plane keys fail-closed;
+         * use {@link Sender#fromConfig(CharSequence)} or {@link Sender#builder(CharSequence)} for unified
+         * connect strings.
          */
         public LineSenderBuilder managedDiscovery(CharSequence connectString, long lookupTimeoutMillis) {
             if (protocol != PARAMETER_NOT_SET_EXPLICITLY && protocol != PROTOCOL_WEBSOCKET) {
@@ -3357,7 +3366,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             if (protocol != PARAMETER_NOT_SET_EXPLICITLY && protocol != PROTOCOL_WEBSOCKET) {
                 throw new LineSenderException("store_and_forward is only supported for WebSocket transport");
             }
-            if (dir == null || dir.isEmpty()) {
+            if (Chars.isBlank(dir)) {
                 throw new LineSenderException("store_and_forward dir cannot be empty");
             }
             this.sfDir = dir;
@@ -3618,8 +3627,8 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             CharSequence digits = end == len ? value : value.toString().substring(0, end);
             try {
                 long n = Numbers.parseLong(digits);
-                // Overflow check on multiply.
-                if (multiplier != 1 && n != 0 && n > Long.MAX_VALUE / multiplier) {
+                // Overflow check on multiply (both positive and negative).
+                if (multiplier != 1 && (n > Long.MAX_VALUE / multiplier || n < Long.MIN_VALUE / multiplier)) {
                     throw new LineSenderException(name).put(" overflows long [value=").put(value).put(']');
                 }
                 return n * multiplier;
@@ -4414,6 +4423,15 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 ManagedDiscoveryClient sharedDiscoveryClient,
                 boolean validateDiscoveryPem
         ) {
+            return fromConfig(configurationString, sharedDiscoveryClient, validateDiscoveryPem, true);
+        }
+
+        private LineSenderBuilder fromConfig(
+                CharSequence configurationString,
+                ManagedDiscoveryClient sharedDiscoveryClient,
+                boolean validateDiscoveryPem,
+                boolean requireTokenProviderFactory
+        ) {
             if (Chars.isBlank(configurationString)) {
                 throw new LineSenderException("configuration string cannot be empty nor null");
             }
@@ -4458,7 +4476,12 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             }
 
             if (protocol == PROTOCOL_WEBSOCKET) {
-                return fromConfigWebSocket(configurationString, sharedDiscoveryClient, validateDiscoveryPem);
+                return fromConfigWebSocket(
+                        configurationString,
+                        sharedDiscoveryClient,
+                        validateDiscoveryPem,
+                        requireTokenProviderFactory
+                );
             }
 
             String tcpToken = null;
@@ -4976,7 +4999,8 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         private LineSenderBuilder fromConfigWebSocket(
                 CharSequence configurationString,
                 ManagedDiscoveryClient sharedDiscoveryClient,
-                boolean validateDiscoveryPem
+                boolean validateDiscoveryPem,
+                boolean requireTokenProviderFactory
         ) {
             try {
                 ConfigString cs = ConfigString.parse(configurationString);
@@ -4984,13 +5008,17 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 DiscoveryConnectConfig discConfig = validateWsConfig(cs, view, tlsEnabled);
                 // Validates token_provider and its keys (wss:: only, exclusive with static credentials, a
                 // supported provider) without fetching anything; build() acquires the provider.
-                TokenProviderSpec spec = TokenProviderSpec.parse(view, tlsEnabled);
-                if (spec != null) {
-                    if (httpTokenProvider != null) {
-                        throw new LineSenderException("token_provider cannot be combined with an "
-                                + "application-supplied token provider");
+                if (requireTokenProviderFactory) {
+                    TokenProviderSpec spec = TokenProviderSpec.parse(view, tlsEnabled);
+                    if (spec != null) {
+                        if (httpTokenProvider != null) {
+                            throw new LineSenderException("token_provider cannot be combined with an "
+                                    + "application-supplied token provider");
+                        }
+                        tokenProviderSpec = spec;
                     }
-                    tokenProviderSpec = spec;
+                } else {
+                    TokenProviderSpec.validateSyntax(view, tlsEnabled);
                 }
 
                 if (discConfig != null) {
@@ -5158,6 +5186,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 }
                 s = view.getStr("sender_id");
                 if (s != null) {
+                    ConfigErrorText.checkSeparated("sender_id", s);
                     senderId(s);
                 }
                 s = view.getStr("sf_durability");
@@ -5305,10 +5334,28 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         }
 
         static void validateWsConfigString(CharSequence configurationString, boolean validateDiscoveryPem) {
+            validateWsConfigString(configurationString, validateDiscoveryPem, true);
+        }
+
+        static void validateWsConfigString(
+                CharSequence configurationString,
+                boolean validateDiscoveryPem,
+                boolean requireTokenProviderFactory
+        ) {
             LineSenderBuilder builder = new LineSenderBuilder();
-            builder.fromConfig(configurationString, null, validateDiscoveryPem);
+            builder.fromConfig(configurationString, null, validateDiscoveryPem, requireTokenProviderFactory);
             builder.configureDefaults();
             builder.validateParameters();
+        }
+
+        /**
+         * Offline syntax, range, and cross-key validation of a {@code ws}/{@code wss} connect
+         * string using the exact {@link #fromConfigWebSocket} and {@link #validateParameters}
+         * rules, without touching the filesystem for discovery PEM files or requiring optional
+         * {@code token_provider} SPI jars on the classpath.
+         */
+        public static void validateWsConfigSyntax(CharSequence configurationString) {
+            validateWsConfigString(configurationString, false, false);
         }
 
         private static int wsInt(ConfigView view, StringSink v, String key) {

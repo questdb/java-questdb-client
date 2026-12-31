@@ -123,8 +123,34 @@ public final class QuestDBImpl implements QuestDB {
     ) {
         this(ingestConfig, queryConfig, senderMin, senderMax, queryMin, queryMax,
                 acquireTimeoutMillis, idleTimeoutMillis, maxLifetimeMillis,
+                housekeeperIntervalMillis, queryCloseTimeoutMillis, tokenProvider,
+                errorHandler, connectionListener, drainerListener, discoveryConfig, false);
+    }
+
+    public QuestDBImpl(
+            String ingestConfig,
+            String queryConfig,
+            int senderMin,
+            int senderMax,
+            int queryMin,
+            int queryMax,
+            long acquireTimeoutMillis,
+            long idleTimeoutMillis,
+            long maxLifetimeMillis,
+            long housekeeperIntervalMillis,
+            long queryCloseTimeoutMillis,
+            HttpTokenProvider tokenProvider,
+            SenderErrorHandler errorHandler,
+            SenderConnectionListener connectionListener,
+            BackgroundDrainerListener drainerListener,
+            DiscoveryConnectConfig discoveryConfig,
+            boolean defaultAsyncInitialConnect
+    ) {
+        this(ingestConfig, queryConfig, senderMin, senderMax, queryMin, queryMax,
+                acquireTimeoutMillis, idleTimeoutMillis, maxLifetimeMillis,
                 housekeeperIntervalMillis, queryCloseTimeoutMillis, null, null,
-                tokenProvider, errorHandler, connectionListener, drainerListener, discoveryConfig, null);
+                tokenProvider, errorHandler, connectionListener, drainerListener, discoveryConfig, null,
+                defaultAsyncInitialConnect);
     }
 
     // Test-only constructor exposing the senderFactory and connectHook seams:
@@ -180,6 +206,35 @@ public final class QuestDBImpl implements QuestDB {
             DiscoveryConnectConfig discoveryConfig,
             ManagedDiscoveryClient injectedDiscoveryClient
     ) {
+        this(ingestConfig, queryConfig, senderMin, senderMax, queryMin, queryMax,
+                acquireTimeoutMillis, idleTimeoutMillis, maxLifetimeMillis,
+                housekeeperIntervalMillis, queryCloseTimeoutMillis, senderFactory, connectHook,
+                tokenProvider, errorHandler, connectionListener, drainerListener, discoveryConfig,
+                injectedDiscoveryClient, false);
+    }
+
+    QuestDBImpl(
+            String ingestConfig,
+            String queryConfig,
+            int senderMin,
+            int senderMax,
+            int queryMin,
+            int queryMax,
+            long acquireTimeoutMillis,
+            long idleTimeoutMillis,
+            long maxLifetimeMillis,
+            long housekeeperIntervalMillis,
+            long queryCloseTimeoutMillis,
+            IntFunction<Sender> senderFactory,
+            Consumer<QwpQueryClient> connectHook,
+            HttpTokenProvider tokenProvider,
+            SenderErrorHandler errorHandler,
+            SenderConnectionListener connectionListener,
+            BackgroundDrainerListener drainerListener,
+            DiscoveryConnectConfig discoveryConfig,
+            ManagedDiscoveryClient injectedDiscoveryClient,
+            boolean defaultAsyncInitialConnect
+    ) {
         SharedDiscoveryHub builtDiscoveryHub = null;
         SenderPool builtSenderPool = null;
         QueryClientPool builtQueryPool = null;
@@ -200,7 +255,8 @@ public final class QuestDBImpl implements QuestDB {
                     // build() never blocks on a slow / reachable-but-not-acking
                     // server; the housekeeper drives it via runStartupRecoveryStep().
                     true,
-                    errorHandler, connectionListener, drainerListener, tokenProvider, sharedClient);
+                    errorHandler, connectionListener, drainerListener, tokenProvider, sharedClient,
+                    defaultAsyncInitialConnect);
             builtQueryPool = new QueryClientPool(
                     queryConfig, queryMin, queryMax, acquireTimeoutMillis,
                     idleTimeoutMillis, maxLifetimeMillis, connectHook, null, tokenProvider, sharedClient);
