@@ -243,29 +243,48 @@ JNIEXPORT jint JNICALL Java_io_questdb_client_network_Net_close0
 
 JNIEXPORT jint JNICALL Java_io_questdb_client_network_Net_shutdown
         (JNIEnv *e, jclass cl, jint fd) {
-    // Unlike POSIX, a Winsock shutdown() does not unblock a recv() that is
-    // already in progress on another thread. Cancel any outstanding I/O on the
-    // handle first so a worker parked in a blocking recv() wakes up. CancelIoEx
-    // does not close the socket, so the descriptor stays allocated and the fd
-    // cannot be reused underneath the worker before close() releases it. A
-    // FALSE return with ERROR_NOT_FOUND (nothing was pending) is expected here
-    // and deliberately ignored.
-    CancelIoEx((HANDLE) (SOCKET) fd, NULL);
+    // Shut down before cancelling pending I/O so a concurrent recv() cannot
+    // miss CancelIoEx() and then park before shutdown() takes effect. Any
+    // recv()/send() starting after shutdown() fails immediately with
+    // WSAESHUTDOWN, and CancelIoEx() then wakes any blocking operation already
+    // in progress (which Winsock shutdown() alone does not unblock). Ordering
+    // shutdown() first also avoids calling CancelIoEx() on an invalid or
+    // non-socket handle.
     const int result = shutdown((SOCKET) fd, SD_BOTH);
+    int not_connected = 0;
     if (result == SOCKET_ERROR) {
         const int error = WSAGetLastError();
-        // Treat already-disconnected or reset sockets as shut down.
-        if (error == WSAENOTCONN
-                || error == WSAECONNRESET
-                || error == WSAECONNABORTED
-                || error == WSAESHUTDOWN
-                || error == WSAENETRESET) {
-            return 0;
+        // Treat already-disconnected, unconnected, or reset sockets as shut
+        // down, and still cancel any pending I/O on the valid socket handle
+        // (for example, an in-flight blocking connect() where shutdown()
+        // returns WSAENOTCONN, or a repeat shutdown() returning WSAESHUTDOWN).
+        if (error == WSAENOTCONN) {
+            not_connected = 1;
+        } else if (error != WSAECONNRESET
+                && error != WSAECONNABORTED
+                && error != WSAESHUTDOWN
+                && error != WSAENETRESET) {
+            WSASetLastError(error);
+            SaveLastError();
+            return -1;
         }
-        WSASetLastError(error);
-        SaveLastError();
     }
-    return result;
+    // CancelIoEx does not close the socket, so the descriptor stays allocated
+    // and the fd cannot be reused underneath the worker before close()
+    // releases it. A FALSE return with ERROR_NOT_FOUND (nothing was pending)
+    // is expected here and deliberately ignored.
+    CancelIoEx((HANDLE) (SOCKET) fd, NULL);
+    if (not_connected) {
+        // If an in-flight connect() completed between the initial shutdown()
+        // (WSAENOTCONN) and CancelIoEx(), CancelIoEx() had no connect IRP left
+        // to cancel and the socket is now connected without SD_BOTH applied.
+        // Re-issue shutdown() on the validated socket handle and cancel any I/O
+        // that started immediately after connect() returned.
+        if (shutdown((SOCKET) fd, SD_BOTH) == 0) {
+            CancelIoEx((HANDLE) (SOCKET) fd, NULL);
+        }
+    }
+    return 0;
 }
 
 JNIEXPORT jint JNICALL Java_io_questdb_client_network_Net_recv

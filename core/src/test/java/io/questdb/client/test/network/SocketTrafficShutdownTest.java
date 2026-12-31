@@ -431,6 +431,151 @@ public class SocketTrafficShutdownTest {
     }
 
     @Test(timeout = 30_000L)
+    public void testPlainSocketShutdownBeforeRecvReturnsDisconnectAndRetainsFd() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            CloseRecordingNetworkFacade nf = new CloseRecordingNetworkFacade();
+            Socket socket = new PlainSocket(nf, LoggerFactory.getLogger(SocketTrafficShutdownTest.class));
+            AtomicInteger recvResult = new AtomicInteger(Integer.MIN_VALUE);
+            AtomicReference<Throwable> recvFailure = new AtomicReference<>();
+
+            long buffer = 0;
+            int fd = -1;
+            Thread waiter = null;
+            try (ServerSocket listener = new ServerSocket()) {
+                listener.bind(new InetSocketAddress("127.0.0.1", 0));
+                fd = connectBlockingLoopbackSocket(listener.getLocalPort());
+
+                try (java.net.Socket peer = listener.accept()) {
+                    socket.of(fd);
+                    int retainedFd = fd;
+                    fd = -1;
+                    buffer = Unsafe.malloc(1, MemoryTag.NATIVE_DEFAULT);
+                    long recvBuffer = buffer;
+
+                    socket.closeTraffic();
+
+                    waiter = new Thread(() -> {
+                        try {
+                            recvResult.set(socket.recv(recvBuffer, 1));
+                        } catch (Throwable t) {
+                            recvFailure.set(t);
+                        }
+                    }, "socket-traffic-recv-after-shutdown");
+                    waiter.setDaemon(true);
+                    waiter.start();
+
+                    waiter.join(TimeUnit.SECONDS.toMillis(5));
+                    Assert.assertFalse("recv after shutdown must not block", waiter.isAlive());
+                    Assert.assertNull("native receive failed", recvFailure.get());
+                    Assert.assertTrue("recv after shutdown must return disconnect", recvResult.get() < 0);
+                    assertTrafficClosedRetainsFdAndCloseReleases(socket, nf, retainedFd);
+                }
+            } finally {
+                boolean isWaiterAlive = closeSocketAndJoinWaiter(socket, waiter);
+                if (buffer != 0 && !isWaiterAlive) {
+                    Unsafe.free(buffer, 1, MemoryTag.NATIVE_DEFAULT);
+                }
+                if (fd != -1) {
+                    NF.close(fd);
+                }
+            }
+        });
+    }
+
+    @Test(timeout = 30_000L)
+    public void testPlainSocketShutdownWakesBlockingRecvUnderConcurrentRace() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            long buffer = Unsafe.malloc(1, MemoryTag.NATIVE_DEFAULT);
+            boolean isAnyWaiterAlive = false;
+            try (ServerSocket listener = new ServerSocket()) {
+                listener.bind(new InetSocketAddress("127.0.0.1", 0));
+                int port = listener.getLocalPort();
+
+                for (int i = 0; i < 64; i++) {
+                    boolean isMainLeading = (i & 1) == 0;
+                    CountDownLatch waiterReady = new CountDownLatch(1);
+                    AtomicBoolean go = new AtomicBoolean();
+                    AtomicBoolean aborted = new AtomicBoolean();
+                    NetworkFacade nf = isMainLeading ? NF : new NetworkFacadeImpl() {
+                        @Override
+                        public int recvRaw(int socketFd, long buf, int bufLen) {
+                            waiterReady.countDown();
+                            return super.recvRaw(socketFd, buf, bufLen);
+                        }
+                    };
+                    Socket socket = new PlainSocket(nf, LoggerFactory.getLogger(SocketTrafficShutdownTest.class));
+                    AtomicInteger recvResult = new AtomicInteger(Integer.MIN_VALUE);
+                    AtomicReference<Throwable> recvFailure = new AtomicReference<>();
+
+                    int fd = -1;
+                    Thread waiter = null;
+                    try {
+                        fd = connectBlockingLoopbackSocket(port);
+                        try (java.net.Socket peer = listener.accept()) {
+                            socket.of(fd);
+                            int retainedFd = fd;
+                            fd = -1;
+
+                            waiter = new Thread(() -> {
+                                try {
+                                    if (isMainLeading) {
+                                        waiterReady.countDown();
+                                        while (!go.get() && !aborted.get()) {
+                                            // Spin so waiter and main collide right at native entry.
+                                        }
+                                        if (aborted.get()) {
+                                            return;
+                                        }
+                                    }
+                                    recvResult.set(socket.recv(buffer, 1));
+                                } catch (Throwable t) {
+                                    recvFailure.set(t);
+                                }
+                            }, "socket-traffic-recv-race-" + i);
+                            waiter.setDaemon(true);
+                            waiter.start();
+
+                            Assert.assertTrue("waiter did not reach race point on iteration " + i,
+                                    waiterReady.await(5, TimeUnit.SECONDS));
+                            if (isMainLeading) {
+                                go.set(true);
+                            }
+                            socket.closeTraffic();
+
+                            waiter.join(TimeUnit.SECONDS.toMillis(5));
+                            Assert.assertFalse("shutdown did not wake native receive on iteration " + i, waiter.isAlive());
+                            Assert.assertNull("native receive failed on iteration " + i, recvFailure.get());
+                            Assert.assertTrue("shutdown must disconnect native receive on iteration " + i, recvResult.get() < 0);
+                            Assert.assertEquals("traffic cancellation must retain fd ownership", retainedFd, socket.getFd());
+                            Assert.assertFalse("traffic cancellation must not perform full close", socket.isClosed());
+
+                            socket.close();
+                            Assert.assertTrue("full close must release the retained fd", socket.isClosed());
+                        }
+                    } finally {
+                        aborted.set(true);
+                        boolean isWaiterAlive = true;
+                        try {
+                            isWaiterAlive = closeSocketAndJoinWaiter(socket, waiter);
+                        } finally {
+                            if (isWaiterAlive) {
+                                isAnyWaiterAlive = true;
+                            }
+                        }
+                        if (fd != -1) {
+                            NF.close(fd);
+                        }
+                    }
+                }
+            } finally {
+                if (!isAnyWaiterAlive) {
+                    Unsafe.free(buffer, 1, MemoryTag.NATIVE_DEFAULT);
+                }
+            }
+        });
+    }
+
+    @Test(timeout = 30_000L)
     public void testPlainSocketShutdownWakesMacOsKqueueAndRetainsFd() throws Exception {
         assertShutdownWakesMacOsKqueue(new PlainSocket(NF, LoggerFactory.getLogger(SocketTrafficShutdownTest.class)));
     }
@@ -439,84 +584,74 @@ public class SocketTrafficShutdownTest {
     public void testPlainSocketShutdownWakesWindowsRecvAndRetainsFd() throws Exception {
         Assume.assumeTrue("real Winsock cancellation coverage runs on Windows", Os.type == Os.WINDOWS);
 
-        Socket socket = new PlainSocket(NF, LoggerFactory.getLogger(SocketTrafficShutdownTest.class));
-        AtomicBoolean recvDone = new AtomicBoolean();
-        AtomicInteger recvResult = new AtomicInteger(Integer.MIN_VALUE);
-        AtomicReference<Throwable> recvFailure = new AtomicReference<>();
-        CountDownLatch recvStarted = new CountDownLatch(1);
-
-        long buffer = 0;
-        int fd = -1;
-        Thread waiter = null;
-        try (ServerSocket listener = new ServerSocket()) {
-            listener.bind(new InetSocketAddress("127.0.0.1", 0));
-            long addrInfo = NF.getAddrInfo("127.0.0.1", listener.getLocalPort());
-            Assert.assertNotEquals(-1L, addrInfo);
-            try {
-                fd = NF.socketTcp(true);
-                Assert.assertTrue("could not allocate client socket", fd >= 0);
-                Assert.assertEquals(0, NF.connectAddrInfo(fd, addrInfo));
-            } finally {
-                NF.freeAddrInfo(addrInfo);
-            }
-
-            try (java.net.Socket peer = listener.accept()) {
-                socket.of(fd);
-                int retainedFd = fd;
-                fd = -1;
-                buffer = Unsafe.malloc(1, MemoryTag.NATIVE_DEFAULT);
-                long recvBuffer = buffer;
-
-                waiter = new Thread(() -> {
+        TestUtils.assertMemoryLeak(() -> {
+            AtomicBoolean recvDone = new AtomicBoolean();
+            AtomicInteger recvResult = new AtomicInteger(Integer.MIN_VALUE);
+            AtomicReference<Throwable> recvFailure = new AtomicReference<>();
+            CountDownLatch recvStarted = new CountDownLatch(1);
+            NetworkFacade recvLatchFacade = new NetworkFacadeImpl() {
+                @Override
+                public int recvRaw(int fd, long buffer, int bufferLen) {
                     recvStarted.countDown();
-                    try {
-                        recvResult.set(socket.recv(recvBuffer, 1));
-                    } catch (Throwable t) {
-                        recvFailure.set(t);
-                    } finally {
-                        recvDone.set(true);
-                    }
-                }, "socket-traffic-windows-recv-waiter");
-                waiter.setDaemon(true);
-                waiter.start();
+                    return super.recvRaw(fd, buffer, bufferLen);
+                }
+            };
+            Socket socket = new PlainSocket(recvLatchFacade, LoggerFactory.getLogger(SocketTrafficShutdownTest.class));
 
-                Assert.assertTrue("waiter did not reach the receive call",
-                        recvStarted.await(5, TimeUnit.SECONDS));
-                Assert.assertFalse("peer unexpectedly made the receive complete", recvDone.get());
+            long buffer = 0;
+            int fd = -1;
+            Thread waiter = null;
+            try (ServerSocket listener = new ServerSocket()) {
+                listener.bind(new InetSocketAddress("127.0.0.1", 0));
+                fd = connectBlockingLoopbackSocket(listener.getLocalPort());
 
-                socket.closeTraffic();
+                try (java.net.Socket peer = listener.accept()) {
+                    socket.of(fd);
+                    int retainedFd = fd;
+                    fd = -1;
+                    buffer = Unsafe.malloc(1, MemoryTag.NATIVE_DEFAULT);
+                    long recvBuffer = buffer;
 
-                waiter.join(TimeUnit.SECONDS.toMillis(5));
-                Assert.assertFalse("shutdown did not wake the native receive", waiter.isAlive());
-                Assert.assertNull("native receive failed", recvFailure.get());
-                Assert.assertTrue("shutdown must disconnect the native receive", recvResult.get() < 0);
-                Assert.assertEquals("traffic cancellation must retain fd ownership", retainedFd, socket.getFd());
-                Assert.assertFalse("traffic cancellation must not perform full close", socket.isClosed());
-                Assert.assertTrue("shutdown must leave the Winsock descriptor allocated", NF.getSndBuf(retainedFd) > 0);
+                    waiter = new Thread(() -> {
+                        try {
+                            recvResult.set(socket.recv(recvBuffer, 1));
+                        } catch (Throwable t) {
+                            recvFailure.set(t);
+                        } finally {
+                            recvDone.set(true);
+                        }
+                    }, "socket-traffic-windows-recv-waiter");
+                    waiter.setDaemon(true);
+                    waiter.start();
 
-                socket.close();
-                Assert.assertTrue("full close must release the retained fd", socket.isClosed());
-                Assert.assertEquals("released Winsock descriptor must reject socket operations", -1, NF.getSndBuf(retainedFd));
-            }
-        } finally {
-            if (waiter != null && waiter.isAlive()) {
-                try {
+                    Assert.assertTrue("waiter did not reach the receive call",
+                            recvStarted.await(5, TimeUnit.SECONDS));
+                    Assert.assertFalse("peer unexpectedly made the receive complete", recvDone.get());
+
                     socket.closeTraffic();
-                } catch (Throwable ignored) {
-                    // Full close below is the final wake-up fallback.
+
+                    waiter.join(TimeUnit.SECONDS.toMillis(5));
+                    Assert.assertFalse("shutdown did not wake the native receive", waiter.isAlive());
+                    Assert.assertNull("native receive failed", recvFailure.get());
+                    Assert.assertTrue("shutdown must disconnect the native receive", recvResult.get() < 0);
+                    Assert.assertEquals("traffic cancellation must retain fd ownership", retainedFd, socket.getFd());
+                    Assert.assertFalse("traffic cancellation must not perform full close", socket.isClosed());
+                    Assert.assertTrue("shutdown must leave the Winsock descriptor allocated", NF.getSndBuf(retainedFd) > 0);
+
+                    socket.close();
+                    Assert.assertTrue("full close must release the retained fd", socket.isClosed());
+                    Assert.assertEquals("released Winsock descriptor must reject socket operations", -1, NF.getSndBuf(retainedFd));
+                }
+            } finally {
+                boolean isWaiterAlive = closeSocketAndJoinWaiter(socket, waiter);
+                if (buffer != 0 && !isWaiterAlive) {
+                    Unsafe.free(buffer, 1, MemoryTag.NATIVE_DEFAULT);
+                }
+                if (fd != -1) {
+                    NF.close(fd);
                 }
             }
-            socket.close();
-            if (waiter != null) {
-                waiter.join(TimeUnit.SECONDS.toMillis(5));
-            }
-            if (buffer != 0 && (waiter == null || !waiter.isAlive())) {
-                Unsafe.free(buffer, 1, MemoryTag.NATIVE_DEFAULT);
-            }
-            if (fd != -1) {
-                NF.close(fd);
-            }
-        }
+        });
     }
 
     @Test
@@ -592,18 +727,7 @@ public class SocketTrafficShutdownTest {
     ) {
         socket.closeTraffic();
         socket.closeTraffic();
-        Assert.assertEquals("traffic cancellation must retain fd ownership", retainedFd, socket.getFd());
-        Assert.assertFalse("traffic cancellation must not perform full close", socket.isClosed());
-        Assert.assertEquals("traffic cancellation must not close the fd", 0, nf.closeCount);
-        Assert.assertTrue("shutdown must leave the descriptor allocated", NF.getSndBuf(retainedFd) > 0);
-
-        socket.close();
-        Assert.assertTrue("full close must release the retained fd", socket.isClosed());
-        // Check the OS close result rather than probing the fd afterwards: on Windows,
-        // getsockopt() still succeeds on a never-connected socket closed with CloseHandle().
-        Assert.assertEquals("full close must close the fd exactly once", 1, nf.closeCount);
-        Assert.assertEquals("full close must close the retained fd", retainedFd, nf.lastClosedFd);
-        Assert.assertEquals("OS close of the retained fd must succeed", 0, nf.lastCloseResult);
+        assertTrafficClosedRetainsFdAndCloseReleases(socket, nf, retainedFd);
     }
 
     private static void assertPlainSocketShutdownAfterPeerCloseRetainsFd(boolean resetPeer) throws Exception {
@@ -614,15 +738,7 @@ public class SocketTrafficShutdownTest {
         int fd = -1;
         try (ServerSocket listener = new ServerSocket()) {
             listener.bind(new InetSocketAddress("127.0.0.1", 0));
-            long addrInfo = NF.getAddrInfo("127.0.0.1", listener.getLocalPort());
-            Assert.assertNotEquals(-1L, addrInfo);
-            try {
-                fd = NF.socketTcp(true);
-                Assert.assertTrue("could not allocate client socket", fd >= 0);
-                Assert.assertEquals(0, NF.connectAddrInfo(fd, addrInfo));
-            } finally {
-                NF.freeAddrInfo(addrInfo);
-            }
+            fd = connectBlockingLoopbackSocket(listener.getLocalPort());
 
             try (java.net.Socket peer = listener.accept()) {
                 socket.of(fd);
@@ -1164,12 +1280,72 @@ public class SocketTrafficShutdownTest {
         Assert.fail(message + ": connect() must fail");
     }
 
+    private static void assertTrafficClosedRetainsFdAndCloseReleases(
+            Socket socket,
+            CloseRecordingNetworkFacade nf,
+            int retainedFd
+    ) {
+        Assert.assertEquals("traffic cancellation must retain fd ownership", retainedFd, socket.getFd());
+        Assert.assertFalse("traffic cancellation must not perform full close", socket.isClosed());
+        Assert.assertEquals("traffic cancellation must not close the fd", 0, nf.closeCount);
+        Assert.assertTrue("shutdown must leave the descriptor allocated", NF.getSndBuf(retainedFd) > 0);
+
+        socket.close();
+        Assert.assertTrue("full close must release the retained fd", socket.isClosed());
+        // Check the OS close result rather than probing the fd afterwards: on Windows,
+        // getsockopt() still succeeds on a never-connected socket closed with CloseHandle().
+        Assert.assertEquals("full close must close the fd exactly once", 1, nf.closeCount);
+        Assert.assertEquals("full close must close the retained fd", retainedFd, nf.lastClosedFd);
+        Assert.assertEquals("OS close of the retained fd must succeed", 0, nf.lastCloseResult);
+    }
+
     private static void assertUnsupported(Runnable operation) {
         try {
             operation.run();
             Assert.fail("expected unsupported traffic shutdown");
         } catch (UnsupportedOperationException expected) {
             // Expected compatibility behavior: no native or destructive fallback.
+        }
+    }
+
+    private static boolean closeSocketAndJoinWaiter(Socket socket, Thread waiter) {
+        if (waiter != null && waiter.isAlive()) {
+            try {
+                socket.closeTraffic();
+            } catch (Throwable ignored) {
+                // Full close below is the final wake-up fallback.
+            }
+        }
+        try {
+            socket.close();
+        } finally {
+            if (waiter != null) {
+                try {
+                    waiter.join(TimeUnit.SECONDS.toMillis(5));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+        return waiter != null && waiter.isAlive();
+    }
+
+    private static int connectBlockingLoopbackSocket(int port) {
+        long addrInfo = NF.getAddrInfo("127.0.0.1", port);
+        Assert.assertNotEquals(-1L, addrInfo);
+        int fd = -1;
+        try {
+            fd = NF.socketTcp(true);
+            Assert.assertTrue("could not allocate client socket", fd >= 0);
+            Assert.assertEquals(0, NF.connectAddrInfo(fd, addrInfo));
+            int connectedFd = fd;
+            fd = -1;
+            return connectedFd;
+        } finally {
+            if (fd != -1) {
+                NF.close(fd);
+            }
+            NF.freeAddrInfo(addrInfo);
         }
     }
 
