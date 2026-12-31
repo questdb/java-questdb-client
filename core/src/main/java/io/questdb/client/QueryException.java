@@ -41,10 +41,13 @@ import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
  * {@link QwpConstants#STATUS_QUERY_TIMEOUT}; {@link #isTimeout()} tests for it.
  * When the query asked for the error position with
  * {@link QwpQueryOptions#errorPosition(boolean)}, {@link #getPosition()} points
- * at the offending character of the SQL text.
+ * at the offending character of the SQL text, or of the variables the query
+ * declared with {@link QwpQueryOptions#variables(CharSequence)} when
+ * {@link #getErrorSource()} says the error lies in them.
  */
 public class QueryException extends RuntimeException {
 
+    private final byte errorSource;
     private final int position;
     private final byte status;
 
@@ -53,23 +56,43 @@ public class QueryException extends RuntimeException {
     }
 
     public QueryException(byte status, String message, int position) {
+        this(status, message, position, QwpEgressMsgKind.ERROR_SOURCE_SQL);
+    }
+
+    public QueryException(byte status, String message, int position, byte errorSource) {
         super(message);
         this.status = status;
         this.position = position;
+        this.errorSource = errorSource;
     }
 
     public QueryException(byte status, String message, Throwable cause) {
         super(message, cause);
         this.status = status;
         this.position = QwpEgressMsgKind.NO_ERROR_POSITION;
+        this.errorSource = QwpEgressMsgKind.ERROR_SOURCE_SQL;
+    }
+
+    /**
+     * Returns where the server-reported error lies:
+     * {@link QwpEgressMsgKind#ERROR_SOURCE_VARIABLES} when it lies in the
+     * variables the query declared with
+     * {@link QwpQueryOptions#variables(CharSequence)}, and then
+     * {@link #getPosition()} indexes into their text, otherwise
+     * {@link QwpEgressMsgKind#ERROR_SOURCE_SQL}.
+     */
+    public byte getErrorSource() {
+        return errorSource;
     }
 
     /**
      * Returns the {@code char} index into the SQL text the server-reported
-     * error points at, or {@link QwpEgressMsgKind#NO_ERROR_POSITION} when the
-     * query did not ask for it with {@link QwpQueryOptions#errorPosition(boolean)},
-     * the server did not report it, or the error does not come from the SQL
-     * text.
+     * error points at, into the text of the variables when
+     * {@link #getErrorSource()} is {@link QwpEgressMsgKind#ERROR_SOURCE_VARIABLES},
+     * or {@link QwpEgressMsgKind#NO_ERROR_POSITION} when the query did not ask
+     * for it with {@link QwpQueryOptions#errorPosition(boolean)}, the server did
+     * not report it, or the error does not come from the SQL text or the
+     * variables.
      */
     public int getPosition() {
         return position;

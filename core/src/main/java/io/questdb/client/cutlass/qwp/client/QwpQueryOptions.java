@@ -24,23 +24,39 @@
 
 package io.questdb.client.cutlass.qwp.client;
 
+import io.questdb.client.std.str.StringSink;
+
 /**
  * Per-query options of
  * {@link QwpQueryClient#execute(CharSequence, QwpBindSetter, QwpColumnBatchHandler, QwpQueryOptions)}
  * and {@link io.questdb.client.Query#options(QwpQueryOptions)}: a row window
- * that pages through the result set, and what the server reports besides the
- * rows -- the row count of the whole result set, execution statistics and the
- * position of an error in the SQL text. A new instance has every option off,
- * and a query run with it is the same on the wire as one run without options.
+ * that pages through the result set, what the server reports besides the rows
+ * -- the row count of the whole result set, execution statistics, the
+ * designated timestamp column and the position of an error in the SQL text --
+ * and whether it leaves the bytes of BINARY values out. A new instance has
+ * every option off, and a query run with it is the same on the wire as one run
+ * without options.
  * <p>
- * The row window, the row count, the statistics and the error position need a
- * server that advertises {@link QwpEgressMsgKind#CAP_QUERY_DETAILS}. Against a
- * server without it, the client fails a query that sets a row window, since the
- * server would stream every row, and runs a query that asks only for the row
- * count, the statistics or the error position without them: the handler then
- * sees {@link QwpQueryDetails#hasRowCount()} and
- * {@link QwpQueryDetails#hasStats()} false and the position
- * {@link QwpEgressMsgKind#NO_ERROR_POSITION}.
+ * The row window, the row count, the statistics, the designated timestamp, the
+ * error position and leaving out BINARY values need a server that advertises
+ * {@link QwpEgressMsgKind#CAP_QUERY_DETAILS}. Against a server without it, the
+ * client fails a query that sets a row window, since the server would stream
+ * every row, and runs any other query without those options: the handler then
+ * sees {@link QwpQueryDetails#hasRowCount()},
+ * {@link QwpQueryDetails#hasStats()} and
+ * {@link QwpQueryDetails#hasDesignatedTimestampIndex()} false, the position
+ * {@link QwpEgressMsgKind#NO_ERROR_POSITION}, and BINARY values in full. The
+ * designated timestamp and leaving out BINARY values also need a connection
+ * that negotiated QWP version 3: on a version 1 connection, which a server that
+ * advertises {@link QwpEgressMsgKind#CAP_QUERY_DETAILS} may still run, the
+ * client runs the query without them, and the handler sees
+ * {@link QwpQueryDetails#hasDesignatedTimestampIndex()} false and BINARY
+ * values in full.
+ * <p>
+ * The variables need a server that advertises
+ * {@link QwpEgressMsgKind#CAP_QUERY_FLAGS} on a connection that negotiated QWP
+ * version 3. Against any other, the client fails a query that declares
+ * variables before it is sent, since the server would run it without them.
  * <p>
  * The client reads the options when the query starts, so one instance can be
  * reused for any number of queries, and changing it does not affect a query
@@ -48,6 +64,9 @@ package io.questdb.client.cutlass.qwp.client;
  */
 public final class QwpQueryOptions {
 
+    private final StringSink variables = new StringSink();
+    private boolean isBinaryValueOmissionRequested;
+    private boolean isDesignatedTimestampRequested;
     private boolean isErrorPositionRequested;
     private boolean isRowCountRequested;
     private boolean isStatsRequested;
@@ -62,12 +81,15 @@ public final class QwpQueryOptions {
      * @return this instance
      */
     public QwpQueryOptions clear() {
+        isBinaryValueOmissionRequested = false;
+        isDesignatedTimestampRequested = false;
         isErrorPositionRequested = false;
         isRowCountRequested = false;
         isStatsRequested = false;
         isSymbolDictResetRequested = false;
         maxRows = Long.MAX_VALUE;
         skipRows = 0;
+        variables.clear();
         return this;
     }
 
@@ -81,12 +103,19 @@ public final class QwpQueryOptions {
         if (other == null) {
             return clear();
         }
+        isBinaryValueOmissionRequested = other.isBinaryValueOmissionRequested;
+        isDesignatedTimestampRequested = other.isDesignatedTimestampRequested;
         isErrorPositionRequested = other.isErrorPositionRequested;
         isRowCountRequested = other.isRowCountRequested;
         isStatsRequested = other.isStatsRequested;
         isSymbolDictResetRequested = other.isSymbolDictResetRequested;
         maxRows = other.maxRows;
         skipRows = other.skipRows;
+        if (other != this) {
+            // clearing first would empty the text a copy of itself reads
+            variables.clear();
+            variables.put(other.variables);
+        }
         return this;
     }
 
@@ -103,6 +132,24 @@ public final class QwpQueryOptions {
      */
     public QwpQueryOptions countRows(boolean isRequested) {
         isRowCountRequested = isRequested;
+        return this;
+    }
+
+    /**
+     * Asks the server which column of the result is its designated timestamp,
+     * as the {@code timestamp} of the {@code /exec} HTTP endpoint reports it.
+     * The column's index, in the schema of the result's batches, or
+     * {@link QwpEgressMsgKind#NO_DESIGNATED_TIMESTAMP} when the result has none,
+     * reaches {@link QwpColumnBatchHandler#onEnd(long, long, QwpQueryDetails)}.
+     * Statements that do not produce rows report none, and so does a server that
+     * does not support it: one without
+     * {@link QwpEgressMsgKind#CAP_QUERY_DETAILS}, or a connection that
+     * negotiated a QWP version below 3.
+     *
+     * @return this instance
+     */
+    public QwpQueryOptions designatedTimestamp(boolean isRequested) {
+        isDesignatedTimestampRequested = isRequested;
         return this;
     }
 
@@ -134,6 +181,23 @@ public final class QwpQueryOptions {
      */
     public long getSkipRows() {
         return skipRows;
+    }
+
+    /**
+     * Returns the variables the query declares outside its text, see
+     * {@link #variables(CharSequence)}: empty when it declares none. Valid until
+     * the next change of these options.
+     */
+    public CharSequence getVariables() {
+        return variables;
+    }
+
+    public boolean isBinaryValueOmissionRequested() {
+        return isBinaryValueOmissionRequested;
+    }
+
+    public boolean isDesignatedTimestampRequested() {
+        return isDesignatedTimestampRequested;
     }
 
     public boolean isErrorPositionRequested() {
@@ -168,6 +232,23 @@ public final class QwpQueryOptions {
             throw new IllegalArgumentException("maxRows must be >= 0 [maxRows=" + rows + ']');
         }
         maxRows = rows;
+        return this;
+    }
+
+    /**
+     * Asks the server to leave the bytes of BINARY values out of the result, as
+     * the {@code /exec} HTTP endpoint does, which sends every BINARY value as
+     * {@code []}. Every non-NULL BINARY value then reaches the handler empty,
+     * zero bytes long, and a NULL stays NULL; the other columns are unchanged.
+     * The server neither copies nor sends the bytes. A server that does not
+     * support it sends the values in full: one without
+     * {@link QwpEgressMsgKind#CAP_QUERY_DETAILS}, or a connection that
+     * negotiated a QWP version below 3.
+     *
+     * @return this instance
+     */
+    public QwpQueryOptions omitBinaryValues(boolean isRequested) {
+        isBinaryValueOmissionRequested = isRequested;
         return this;
     }
 
@@ -225,8 +306,39 @@ public final class QwpQueryOptions {
                 + ", countRows=" + isRowCountRequested
                 + ", stats=" + isStatsRequested
                 + ", errorPosition=" + isErrorPositionRequested
+                + ", designatedTimestamp=" + isDesignatedTimestampRequested
+                + ", omitBinaryValues=" + isBinaryValueOmissionRequested
                 + ", resetSymbolDict=" + isSymbolDictResetRequested
+                + ", variables=" + variables
                 + '}';
+    }
+
+    /**
+     * Declares variables for the query outside its text, as the
+     * {@code variables} parameter of the {@code /exec} HTTP endpoint does: the
+     * assignments of a DECLARE block without the DECLARE keyword, such as
+     * {@code @lo := 10, @sym := 'BTC-USD'}. The server reads them as a DECLARE
+     * block that opens the query. An error in them reaches
+     * {@link QwpColumnBatchHandler#onError(long, byte, String, int, byte)} with
+     * {@link QwpEgressMsgKind#ERROR_SOURCE_VARIABLES}, and the position, when the
+     * query asked for it with {@link #errorPosition(boolean)}, as a {@code char}
+     * index into {@code variables}. The options keep a copy of the text. Null or
+     * empty text declares none, the default.
+     * <p>
+     * Needs a server that advertises {@link QwpEgressMsgKind#CAP_QUERY_FLAGS} on a
+     * connection that negotiated QWP version 3. Against any other, the query fails
+     * through {@link QwpColumnBatchHandler#onError(long, byte, String, int, byte)}
+     * before it is sent, since the server would run it without the variables.
+     *
+     * @param variables the assignments, or null for none
+     * @return this instance
+     */
+    public QwpQueryOptions variables(CharSequence variables) {
+        this.variables.clear();
+        if (variables != null) {
+            this.variables.put(variables);
+        }
+        return this;
     }
 
     /**
@@ -252,6 +364,15 @@ public final class QwpQueryOptions {
         }
         if (maxRows != Long.MAX_VALUE) {
             flags |= QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS;
+        }
+        if (isDesignatedTimestampRequested) {
+            flags |= QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP;
+        }
+        if (isBinaryValueOmissionRequested) {
+            flags |= QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES;
+        }
+        if (variables.length() > 0) {
+            flags |= QwpEgressMsgKind.QUERY_FLAG_VARIABLES;
         }
         return flags;
     }

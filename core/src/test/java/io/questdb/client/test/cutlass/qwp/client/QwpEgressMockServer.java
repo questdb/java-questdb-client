@@ -25,6 +25,7 @@
 package io.questdb.client.test.cutlass.qwp.client;
 
 import io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind;
+import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 import org.junit.Assert;
 
@@ -33,6 +34,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.function.ToIntFunction;
 
 /**
@@ -40,23 +42,48 @@ import java.util.function.ToIntFunction;
  * records every {@code QUERY_REQUEST} it receives, and answers each with the
  * frames a test-supplied {@link Responder} builds from it. A responder that
  * returns null drops the connection instead, the way a node that dies
- * mid-query does.
+ * mid-query does. Like a real server, it stamps the QWP version the upgrade
+ * negotiated, see {@link #setAdvertisedQwpVersion}, on every frame it sends,
+ * and ends the {@code RESULT_END}, {@code EXEC_DONE} or {@code QUERY_ERROR} of a
+ * request that carries {@code QUERY_FLAG_SERVICE_ACCOUNT} with the account the
+ * request runs as after it, see {@link #setServiceAccountReporter}. After that,
+ * it ends the {@code QUERY_ERROR} of a request that carries
+ * {@code QUERY_FLAG_VARIABLES} with where the error lies, see
+ * {@link #setErrorSourceReporter}.
  */
 public final class QwpEgressMockServer implements AutoCloseable {
+    // offset of the version byte in the QWP message header
+    private static final int HEADER_OFFSET_VERSION = 4;
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
     private final List<QwpEgressFrames.QueryRequest> requests = new CopyOnWriteArrayList<>();
     private final TestWebSocketServer server;
+    // where the error of a request that carries variables lies: outside them,
+    // unless a test says otherwise
+    private volatile Function<QwpEgressFrames.QueryRequest, Byte> errorSourceReporter = r -> QwpEgressMsgKind.ERROR_SOURCE_SQL;
+    // the service account a request runs as after it, null for none: the one it
+    // names, unless a test says otherwise
+    private volatile Function<QwpEgressFrames.QueryRequest, String> serviceAccountReporter = r -> r.serviceAccount;
 
     public QwpEgressMockServer(int capabilities, Responder responder) throws IOException, InterruptedException {
+        this(capabilities, 0, responder);
+    }
+
+    /**
+     * As {@link #QwpEgressMockServer(int, Responder)}, naming {@code qwpVersion}
+     * as the negotiated QWP version from the first upgrade on, see
+     * {@link #setAdvertisedQwpVersion}.
+     */
+    public QwpEgressMockServer(int capabilities, int qwpVersion, Responder responder) throws IOException, InterruptedException {
         server = new TestWebSocketServer(new TestWebSocketServer.WebSocketServerHandler() {
             @Override
             public void onBinaryMessage(TestWebSocketServer.ClientHandler client, byte[] data) {
                 if (data.length == 0 || data[0] != QwpEgressMsgKind.QUERY_REQUEST) {
                     return;
                 }
+                QwpEgressFrames.QueryRequest request = null;
                 byte[][] frames;
                 try {
-                    QwpEgressFrames.QueryRequest request = QwpEgressFrames.parseQueryRequest(data);
+                    request = QwpEgressFrames.parseQueryRequest(data);
                     requests.add(request);
                     frames = responder.respond(request);
                 } catch (Throwable th) {
@@ -70,7 +97,8 @@ public final class QwpEgressMockServer implements AutoCloseable {
                 }
                 try {
                     for (byte[] frame : frames) {
-                        client.sendBinary(frame);
+                        frame[HEADER_OFFSET_VERSION] = (byte) client.getQwpVersion();
+                        client.sendBinary(reportErrorSource(request, reportServiceAccount(request, frame)));
                     }
                 } catch (IOException e) {
                     // surfaces to the client as a transport error
@@ -79,6 +107,7 @@ public final class QwpEgressMockServer implements AutoCloseable {
         });
         server.setSendServerInfo(true);
         server.setCapabilities(capabilities);
+        server.setAdvertisedQwpVersion(qwpVersion);
         server.start();
         Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
     }
@@ -115,6 +144,24 @@ public final class QwpEgressMockServer implements AutoCloseable {
     }
 
     /**
+     * Blocks up to {@code timeout} for the {@code X-QWP-Max-Version} value of
+     * the next upgrade request, "" when it carried none.
+     */
+    public String pollMaxVersionRequest(long timeout, TimeUnit unit) throws InterruptedException {
+        return server.pollMaxVersionRequest(timeout, unit);
+    }
+
+    /**
+     * Names {@code version} as the negotiated QWP version on new upgrades, in
+     * {@code X-QWP-Version}, and stamps it on every frame of those connections;
+     * 0 names none, which clients read as version 1. See
+     * {@link TestWebSocketServer#setAdvertisedQwpVersion}.
+     */
+    public void setAdvertisedQwpVersion(int version) {
+        server.setAdvertisedQwpVersion(version);
+    }
+
+    /**
      * Decides every new egress upgrade from its {@code Authorization} header: a
      * positive return is the HTTP status the server rejects the upgrade with;
      * see {@link TestWebSocketServer#setAuthorizationValidator}. Null removes it.
@@ -132,11 +179,56 @@ public final class QwpEgressMockServer implements AutoCloseable {
     }
 
     /**
+     * Decides the {@code error_source} trailer of the {@code QUERY_ERROR} of a
+     * request that carries {@code QUERY_FLAG_VARIABLES}: by default
+     * {@code ERROR_SOURCE_SQL}. A null reporter sends the frames as the
+     * responder built them, for a test of frames that lack the trailer.
+     */
+    public void setErrorSourceReporter(Function<QwpEgressFrames.QueryRequest, Byte> reporter) {
+        this.errorSourceReporter = reporter;
+    }
+
+    /**
      * While set, the server drops every new egress connection before the
      * upgrade completes, so connects and failover reconnects fail.
      */
     public void setRejectUpgrades(boolean isRejecting) {
         server.setRejectReadUpgrade(isRejecting);
+    }
+
+    /**
+     * Decides the service account the {@code service_account} trailer reports
+     * for a request that carries {@code QUERY_FLAG_SERVICE_ACCOUNT}: the
+     * account the connection runs as after it, null or "" for the user. By
+     * default the one the request names, as after a query that neither assumes
+     * nor leaves an account. A null reporter sends the frames as the responder
+     * built them, for a test of frames that lack the trailer.
+     */
+    public void setServiceAccountReporter(Function<QwpEgressFrames.QueryRequest, String> reporter) {
+        this.serviceAccountReporter = reporter;
+    }
+
+    private byte[] reportErrorSource(QwpEgressFrames.QueryRequest request, byte[] frame) {
+        final Function<QwpEgressFrames.QueryRequest, Byte> reporter = errorSourceReporter;
+        if (reporter == null
+                || !request.has(QwpEgressMsgKind.QUERY_FLAG_VARIABLES)
+                || frame.length <= QwpConstants.HEADER_SIZE
+                || frame[QwpConstants.HEADER_SIZE] != QwpEgressMsgKind.QUERY_ERROR) {
+            return frame;
+        }
+        return QwpEgressFrames.appendErrorSource(frame, reporter.apply(request));
+    }
+
+    private byte[] reportServiceAccount(QwpEgressFrames.QueryRequest request, byte[] frame) {
+        final Function<QwpEgressFrames.QueryRequest, String> reporter = serviceAccountReporter;
+        if (reporter == null || !request.has(QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT) || frame.length <= QwpConstants.HEADER_SIZE) {
+            return frame;
+        }
+        byte kind = frame[QwpConstants.HEADER_SIZE];
+        if (kind != QwpEgressMsgKind.RESULT_END && kind != QwpEgressMsgKind.EXEC_DONE && kind != QwpEgressMsgKind.QUERY_ERROR) {
+            return frame;
+        }
+        return QwpEgressFrames.appendServiceAccount(frame, reporter.apply(request));
     }
 
     @FunctionalInterface

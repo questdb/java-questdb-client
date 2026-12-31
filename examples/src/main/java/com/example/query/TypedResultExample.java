@@ -23,7 +23,7 @@ import io.questdb.client.std.Uuid;
  *       i INT, l LONG, f FLOAT, d DOUBLE,
  *       dt DATE, ts TIMESTAMP,
  *       s STRING, v VARCHAR, sy SYMBOL,
- *       u UUID, l256 LONG256,
+ *       u UUID, l128 LONG128, l256 LONG256,
  *       g GEOHASH(20b),
  *       d64 DECIMAL(18,2)
  *   );
@@ -114,12 +114,17 @@ public class TypedResultExample {
                 out.append(batch.getDoubleValue(col, row));
                 break;
             case QwpConstants.TYPE_SYMBOL:
+            case QwpConstants.TYPE_STRING:
             case QwpConstants.TYPE_VARCHAR:
                 out.append(batch.getString(col, row));
                 break;
             case QwpConstants.TYPE_UUID:
                 batch.getUuid(col, row, uuidSink);
                 out.append(String.format("%016x-%016x", uuidSink.getHi(), uuidSink.getLo()));
+                break;
+            case QwpConstants.TYPE_LONG128:
+                // the high half first, as hex reads
+                out.append(String.format("0x%016x%016x", batch.getLong128Hi(col, row), batch.getLong128Lo(col, row)));
                 break;
             case QwpConstants.TYPE_LONG256:
             case QwpConstants.TYPE_DECIMAL256:
@@ -139,6 +144,15 @@ public class TypedResultExample {
                         .append(batch.getDecimal128Low(col, row)).append(',')
                         .append(batch.getDecimal128High(col, row)).append(')');
                 break;
+            case QwpConstants.TYPE_INTERVAL:
+                // in the unit getIntervalUnit(col) names: TIMESTAMP bounds are both
+                // included, while a raw lo:hi range excludes its upper bound
+                out.append('[').append(batch.getIntervalLo(col, row))
+                        .append(", ").append(batch.getIntervalHi(col, row))
+                        .append(batch.getIntervalUnit(col) == QwpConstants.INTERVAL_UNIT_RAW ? ')' : ']');
+                break;
+            // A TYPE_NULL column, the type of an untyped NULL such as SELECT NULL,
+            // never gets here: isNull() is true for its every cell.
             default:
                 out.append("(type 0x").append(Integer.toHexString(type & 0xFF)).append(")");
                 break;

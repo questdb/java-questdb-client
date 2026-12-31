@@ -26,6 +26,7 @@ package io.questdb.client.test.cutlass.qwp.client;
 
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
+import io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind;
 import io.questdb.client.cutlass.qwp.client.QwpQueryDetails;
 import io.questdb.client.cutlass.qwp.client.QwpServerInfo;
 import org.junit.Assert;
@@ -51,16 +52,19 @@ public class RecordingQueryHandler implements QwpColumnBatchHandler {
     public long clientWaitNanos;
     public long compileNanos;
     public long countNanos;
+    public int designatedTimestampIndex;
     public int endCount;
     public long endRequestId;
     public int errorCount;
     public String errorMessage;
     public int errorPosition;
     public long errorRequestId;
+    public byte errorSource;
     public byte errorStatus;
     public int execDoneCount;
     public long executeNanos;
     public int failoverResetCount;
+    public boolean hasDesignatedTimestampIndex;
     public boolean hasRowCount;
     public boolean hasStats;
     public boolean isJitCompiled;
@@ -72,10 +76,12 @@ public class RecordingQueryHandler implements QwpColumnBatchHandler {
     private final List<String> wrongOverloads = new CopyOnWriteArrayList<>();
 
     /**
-     * Asserts that {@code details} carries neither a row count nor statistics:
-     * every getter returns its absent value.
+     * Asserts that {@code details} carries no row count, statistics or
+     * designated timestamp: every getter returns its absent value.
      */
     public static void assertNoDetails(QwpQueryDetails details) {
+        Assert.assertFalse(details.hasDesignatedTimestampIndex());
+        Assert.assertEquals(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, details.getDesignatedTimestampIndex());
         Assert.assertFalse(details.hasRowCount());
         Assert.assertEquals(-1, details.getRowCount());
         Assert.assertFalse(details.hasStats());
@@ -89,6 +95,8 @@ public class RecordingQueryHandler implements QwpColumnBatchHandler {
 
     public void assertNoDetails() {
         assertNoWrongOverloads();
+        Assert.assertFalse("designated timestamp", hasDesignatedTimestampIndex);
+        Assert.assertEquals(QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP, designatedTimestampIndex);
         Assert.assertFalse("row count", hasRowCount);
         Assert.assertEquals(-1, rowCount);
         Assert.assertFalse("stats", hasStats);
@@ -136,16 +144,22 @@ public class RecordingQueryHandler implements QwpColumnBatchHandler {
 
     @Override
     public void onError(byte status, String message) {
-        wrongOverload("the client must call onError(requestId, status, message, position)");
+        wrongOverload("the client must call onError(requestId, status, message, position, errorSource)");
     }
 
     @Override
     public void onError(long requestId, byte status, String message, int position) {
+        wrongOverload("the client must call onError(requestId, status, message, position, errorSource)");
+    }
+
+    @Override
+    public void onError(long requestId, byte status, String message, int position, byte errorSource) {
         errorCount++;
         errorRequestId = requestId;
         errorStatus = status;
         errorMessage = message;
         errorPosition = position;
+        this.errorSource = errorSource;
     }
 
     @Override
@@ -169,6 +183,8 @@ public class RecordingQueryHandler implements QwpColumnBatchHandler {
 
     private void copy(QwpQueryDetails details) {
         Assert.assertNotNull("details must never be null", details);
+        hasDesignatedTimestampIndex = details.hasDesignatedTimestampIndex();
+        designatedTimestampIndex = details.getDesignatedTimestampIndex();
         hasRowCount = details.hasRowCount();
         rowCount = details.getRowCount();
         hasStats = details.hasStats();

@@ -63,7 +63,20 @@ jobs:
           distribution: temurin
           java-version: "8"
           architecture: ${{ matrix.jdk_arch }}
-          cache: maven
+
+      - name: Cache Maven repository
+        # Not setup-java's `cache: maven`: on x64 its key (OS, arch, pom hash) is
+        # shared with compile-modern-jdk, which finishes first and saves a
+        # repository that `package` alone filled. That cache lacks the plugins
+        # only the later phases of this job use (maven-dependency-plugin,
+        # maven-install-plugin), so the job downloaded them from Maven Central
+        # on every run, and one stalled download failed the job after Maven's
+        # 30-minute request timeout. A key of its own lets this job save
+        # everything it uses.
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-jdk8-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/pom.xml') }}
 
       - name: Show test runtime
         run: |
