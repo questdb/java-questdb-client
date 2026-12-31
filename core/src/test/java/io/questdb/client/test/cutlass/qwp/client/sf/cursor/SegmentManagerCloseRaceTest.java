@@ -484,18 +484,13 @@ public class SegmentManagerCloseRaceTest {
     @Test(timeout = 20_000L)
     public void testSecondBoundedJoinReapsWorkerFinishingExitCleanups() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            long segSize = MmapSegment.HEADER_SIZE + (MmapSegment.FRAME_HEADER_SIZE + 32);
-            String slot = tmpDir + "/second-join-slot";
-            Assert.assertEquals(0, Files.mkdir(slot, Files.DIR_MODE_DEFAULT));
-            MmapSegment initial = MmapSegment.create(slot + "/sf-initial.sfa", 0L, segSize);
-            SegmentRing ring = new SegmentRing(initial, segSize);
-            SegmentManager manager = new SegmentManager(segSize);
+            SegmentManager manager = new SegmentManager(SEGMENT_SIZE);
             CountDownLatch cleanupEntered = new CountDownLatch(1);
             CountDownLatch releaseCleanup = new CountDownLatch(1);
             AtomicReference<Throwable> err = new AtomicReference<>();
             Thread releaser = null;
             try {
-                manager.register(ring, slot);
+                // Leave the worker idle so only exit cleanup can outlast the first join.
                 manager.start();
                 // Deferred exit cleanup that parks: once the worker runs it,
                 // workerLoopExited is already true (set before cleanups) and
@@ -575,7 +570,6 @@ public class SegmentManagerCloseRaceTest {
                 }
                 Thread.interrupted();
                 manager.close();
-                ring.close();
             }
         });
     }
