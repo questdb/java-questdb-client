@@ -36,7 +36,19 @@ import java.util.concurrent.TimeUnit;
 public class TestTlsTest {
     @Test(timeout = 20_000)
     public void testFailedKeytoolReportsOutput() throws Exception {
-        assertKeytoolResult("fail", "keytool failed: test-keytool-output", 10_000);
+        assertKeytoolResult("fail", "keytool failed: ", 10_000, "test-keytool-output");
+    }
+
+    @Test(timeout = 20_000)
+    public void testFailedKeytoolReportsOutputAfterStderrPreamble() throws Exception {
+        // Preloaded libraries (e.g. jemalloc) or JVM options can emit stderr lines ahead of process output.
+        assertKeytoolResult(
+                "fail-with-preamble",
+                "keytool failed: ",
+                10_000,
+                "runtime-stderr-preamble",
+                "test-keytool-output"
+        );
     }
 
     @Test(timeout = 20_000)
@@ -72,18 +84,33 @@ public class TestTlsTest {
         assertKeytoolResult("stall", "keytool timed out", 100);
     }
 
-    private static void assertKeytoolResult(String mode, String expectedMessage, long timeoutMillis) throws Exception {
+    private static void assertKeytoolResult(
+            String mode,
+            String expectedPrefix,
+            long timeoutMillis,
+            String... expectedOutputs
+    ) throws Exception {
         Path output = Files.createTempFile("qdb-test-keytool-result", ".log");
         Process process = null;
         try {
             process = startProcess(output, mode);
             try {
                 TestTls.waitForKeytool(process, output, timeoutMillis, TimeUnit.MILLISECONDS);
-                Assert.assertNull("the process must fail", expectedMessage);
+                Assert.assertNull("the process must fail", expectedPrefix);
                 Assert.assertEquals(0, process.exitValue());
             } catch (IOException e) {
-                Assert.assertNotNull("the process must succeed", expectedMessage);
-                Assert.assertTrue(e.getMessage(), e.getMessage().contains(expectedMessage));
+                Assert.assertNotNull("the process must succeed", expectedPrefix);
+                String message = e.getMessage();
+                Assert.assertNotNull("expected an error message", message);
+                if (expectedOutputs.length == 0) {
+                    Assert.assertEquals(expectedPrefix, message);
+                } else {
+                    Assert.assertTrue(message, message.startsWith(expectedPrefix));
+                    String reportedOutput = message.substring(expectedPrefix.length());
+                    for (String expectedOutput : expectedOutputs) {
+                        Assert.assertTrue(message, reportedOutput.contains(expectedOutput));
+                    }
+                }
             }
             Assert.assertFalse("the wait must reap the process", process.isAlive());
         } finally {
@@ -111,9 +138,14 @@ public class TestTlsTest {
 
     public static class KeytoolProcess {
         public static void main(String[] args) throws InterruptedException {
+            if ("fail-with-preamble".equals(args[0])) {
+                System.err.println("runtime-stderr-preamble");
+                System.err.flush();
+            }
             System.out.println("test-keytool-output");
             switch (args[0]) {
                 case "fail":
+                case "fail-with-preamble":
                     System.exit(7);
                     break;
                 case "stall":
