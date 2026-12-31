@@ -3660,6 +3660,92 @@ public class QwpLargeTransactionTest {
     }
 
     @Test
+    public void testTransactionalKeepsCommitFrameReserveInLastSegment() throws Exception {
+        // transaction=on reserves COMMIT_FRAME_MAX_BYTES (12-byte QWP header + up to 6-byte
+        // empty symbol delta = 18 bytes, so 26 raw bytes with the 8-byte MmapSegment frame
+        // header) in the last allowed segment so commitTransactionPart() can always publish
+        // its bare commit frame without rotating. Because the server never acks deferred
+        // frames before a commit, a frame that left <= 21 raw bytes (less than 8 + 14 for
+        // even a no-symbol bare commit) would block until sf_append_deadline_millis and fail.
+        int maxCommitRawBytes = MmapSegment.FRAME_HEADER_SIZE + QwpConstants.HEADER_SIZE + 6;
+        // 21 raw bytes: smaller than the 22-byte minimum bare commit frame (deadlocks without reserve).
+        assertTransactionalCommitFrameReserveBoundary(21, true);
+        // 25 vs 26 raw bytes: exact boundary of COMMIT_FRAME_MAX_BYTES (18 + 8 = 26).
+        assertTransactionalCommitFrameReserveBoundary(maxCommitRawBytes - 1, true);
+        assertTransactionalCommitFrameReserveBoundary(maxCommitRawBytes, false);
+    }
+
+    private static void assertTransactionalCommitFrameReserveBoundary(
+            long targetRawBytes,
+            boolean expectEarlyCommit
+    ) throws Exception {
+        assertMemoryLeak(() -> {
+            TxnServer h = new TxnServer();
+            try (TestWebSocketServer server = start(h, CAP)) {
+                String config = conf(server)
+                        + "transaction=on;auto_flush_rows=10;auto_flush_bytes=off;auto_flush_interval=off;"
+                        + "sf_max_segment_bytes=16k;sf_max_total_bytes=32k;sf_append_deadline_millis=5000;";
+                int framesBeforeFinal = 0;
+                try (QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(config)) {
+                    long firstSegmentBase = s.getCursorEngineForTesting().activeSegment().baseSeq();
+                    while (s.getCursorEngineForTesting().activeSegment().baseSeq() == firstSegmentBase
+                            || rawBytesRemaining(s) > 3_500) {
+                        writeRows(s, "t", framesBeforeFinal * 10, 10);
+                        framesBeforeFinal++;
+                        Assert.assertTrue("must reach second segment", framesBeforeFinal < 50);
+                    }
+                    Assert.assertEquals(2, s.getCursorEngineForTesting().getRingForTesting().liveSegmentCount());
+                    Assert.assertEquals(0L, s.getTxnRowsCommittedInPartsForTesting());
+
+                    // Calibrate exact per-frame overhead (same technique as packDeferredFramesLeavingRawBytes)
+                    // so the next 10-row frame would leave exactly targetRawBytes in the last allowed segment.
+                    long rawBeforeCalib = rawBytesRemaining(s);
+                    for (int r = 0; r < 9; r++) {
+                        s.table("t").longColumn("v", 50_000L + r).stringColumn("s", "").atNow();
+                    }
+                    s.table("t").longColumn("v", 50_009L).stringColumn("s", TestUtils.repeat("c", 500)).atNow();
+                    framesBeforeFinal++;
+                    long baseOverhead = (rawBeforeCalib - rawBytesRemaining(s)) - 500;
+                    int finalPadLen = (int) (rawBytesRemaining(s) - targetRawBytes - baseOverhead);
+                    Assert.assertTrue("finalPadLen must stay in 2-byte varint range [128, 16383]: " + finalPadLen,
+                            finalPadLen >= 128 && finalPadLen <= 16_383);
+
+                    long start = System.nanoTime();
+                    for (int r = 0; r < 9; r++) {
+                        s.table("t").longColumn("v", 60_000L + r).stringColumn("s", "").atNow();
+                    }
+                    s.table("t").longColumn("v", 60_009L).stringColumn("s", TestUtils.repeat("z", finalPadLen)).atNow();
+
+                    long committedInPartsAfterFinal = s.getTxnRowsCommittedInPartsForTesting();
+                    long rawAfterFinal = rawBytesRemaining(s);
+
+                    // Flush one more row: without the commit-frame reserve at <= 21 raw bytes,
+                    // commitTransactionPart() cannot fit the bare commit and blocks until the deadline.
+                    writeRows(s, "t", 70_000, 1);
+                    s.flush();
+                    Assert.assertTrue("must commit without hitting sf_append_deadline_millis",
+                            System.nanoTime() - start < TimeUnit.SECONDS.toNanos(4));
+                    Assert.assertTrue(s.drain(5_000));
+
+                    if (expectEarlyCommit) {
+                        Assert.assertEquals("part must commit before leaving " + targetRawBytes + " raw bytes",
+                                framesBeforeFinal * 10L, committedInPartsAfterFinal);
+                    } else {
+                        Assert.assertEquals("exact reserve boundary must fit without committing early",
+                                0L, committedInPartsAfterFinal);
+                        Assert.assertEquals(targetRawBytes, rawAfterFinal);
+                    }
+                }
+                String expectedKinds = expectEarlyCommit
+                        ? TestUtils.repeat("D", framesBeforeFinal) + "cDC"
+                        : TestUtils.repeat("D", framesBeforeFinal + 1) + "cC";
+                Assert.assertEquals("targetRawBytes=" + targetRawBytes, expectedKinds, frameKinds(h));
+                Assert.assertEquals("every frame commits", h.frames, h.committedFrames());
+            }
+        });
+    }
+
+    @Test
     public void testTransactionalDiscardAfterCommitInPartsWarns() throws Exception {
         // The frames committed when the transaction outgrew the client buffer cannot be
         // rolled back. rollback() and reset() discard the rest of the transaction, and
