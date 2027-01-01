@@ -29,18 +29,25 @@ import io.questdb.client.std.Files;
 import io.questdb.client.std.FilesFacade;
 import io.questdb.client.std.MemoryTag;
 import io.questdb.client.std.Unsafe;
+import io.questdb.client.test.tools.DelegatingFilesFacade;
 import io.questdb.client.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
 import java.nio.file.Paths;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 public class AckWatermarkTest {
 
@@ -296,6 +303,126 @@ public class AckWatermarkTest {
             }
             assertEquals("after open+write, file must be the expected size",
                     AckWatermark.FILE_SIZE, Files.length(path));
+        });
+    }
+
+    @Test
+    public void testSyncSerializesConcurrentCallersAndRedirtiesBothSlotsOnFailure() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            AtomicBoolean isFailFsync = new AtomicBoolean(true);
+            AtomicBoolean isInsideSync = new AtomicBoolean();
+            AtomicBoolean isOverlapObserved = new AtomicBoolean();
+            AtomicInteger mlockCalls = new AtomicInteger();
+            AtomicInteger munlockCalls = new AtomicInteger();
+            AtomicInteger msyncCalls = new AtomicInteger();
+            AtomicInteger fsyncCalls = new AtomicInteger();
+            CountDownLatch enteredFirstMsync = new CountDownLatch(1);
+            CountDownLatch releaseFirstMsync = new CountDownLatch(1);
+            AtomicBoolean isHoldingFirst = new AtomicBoolean(false);
+
+            FilesFacade ff = new DelegatingFilesFacade() {
+                @Override
+                public int fsync(int fd) {
+                    fsyncCalls.incrementAndGet();
+                    return isFailFsync.get() ? -1 : super.fsync(fd);
+                }
+
+                @Override
+                public int mlock(long addr, long len) {
+                    assertEquals(AckWatermark.FILE_SIZE, len);
+                    mlockCalls.incrementAndGet();
+                    return 0;
+                }
+
+                @Override
+                public int msync(long addr, long len, boolean async) {
+                    if (!isInsideSync.compareAndSet(false, true)) {
+                        isOverlapObserved.set(true);
+                    }
+                    try {
+                        msyncCalls.incrementAndGet();
+                        if (isHoldingFirst.compareAndSet(true, false)) {
+                            enteredFirstMsync.countDown();
+                            try {
+                                releaseFirstMsync.await(5, TimeUnit.SECONDS);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                        return super.msync(addr, len, async);
+                    } finally {
+                        isInsideSync.set(false);
+                    }
+                }
+
+                @Override
+                public int munlock(long addr, long len) {
+                    assertEquals(AckWatermark.FILE_SIZE, len);
+                    munlockCalls.incrementAndGet();
+                    return 0;
+                }
+            };
+
+            try (AckWatermark watermark = AckWatermark.open(ff, slotDir)) {
+                assertNotNull(watermark);
+                watermark.write(41L);
+                watermark.write(42L);
+
+                // 1) Failure arm: mlock -> msync -> fsync fails -> re-dirty both slots -> munlock,
+                //    leaving both 64-byte CRC records intact.
+                try {
+                    watermark.sync();
+                    fail("expected fsync failure");
+                } catch (IllegalStateException expected) {
+                    TestUtils.assertContains(expected.getMessage(), "could not fsync ack watermark");
+                }
+                assertEquals(1, mlockCalls.get());
+                assertEquals(1, munlockCalls.get());
+                assertEquals(1L, watermark.redirtyPassesForTest());
+                assertEquals(42L, watermark.read());
+
+                // 2) Concurrent callers serialize under syncLock with zero overlap on msync/fsync.
+                isFailFsync.set(false);
+                isHoldingFirst.set(true);
+                AtomicReference<Throwable> err1 = new AtomicReference<>();
+                AtomicReference<Throwable> err2 = new AtomicReference<>();
+                CountDownLatch secondDone = new CountDownLatch(1);
+                Thread t1 = new Thread(() -> {
+                    try {
+                        watermark.sync();
+                    } catch (Throwable t) {
+                        err1.set(t);
+                    }
+                });
+                Thread t2 = new Thread(() -> {
+                    try {
+                        watermark.sync();
+                    } catch (Throwable t) {
+                        err2.set(t);
+                    } finally {
+                        secondDone.countDown();
+                    }
+                });
+                try {
+                    t1.start();
+                    assertTrue("first sync did not enter msync", enteredFirstMsync.await(5, TimeUnit.SECONDS));
+                    t2.start();
+                    assertFalse("second sync must block behind syncLock while first sync is in flight",
+                            secondDone.await(50, TimeUnit.MILLISECONDS));
+                } finally {
+                    releaseFirstMsync.countDown();
+                    t1.join(5_000);
+                    t2.join(5_000);
+                }
+                assertNull(err1.get());
+                assertNull(err2.get());
+                assertFalse("concurrent AckWatermark.sync() must never overlap on fd", isOverlapObserved.get());
+                assertEquals(3, msyncCalls.get());
+                assertEquals(3, fsyncCalls.get());
+                assertEquals(3, mlockCalls.get());
+                assertEquals(3, munlockCalls.get());
+                assertEquals(42L, watermark.read());
+            }
         });
     }
 

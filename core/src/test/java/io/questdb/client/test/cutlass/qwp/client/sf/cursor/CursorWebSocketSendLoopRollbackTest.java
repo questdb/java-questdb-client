@@ -36,6 +36,7 @@ import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorWebSocketSendLoop;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.MmapSegment;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.MmapSegmentException;
+import io.questdb.client.cutlass.qwp.client.sf.cursor.SegmentManager;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.SegmentRing;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.cutlass.qwp.websocket.WebSocketCloseCode;
@@ -62,9 +63,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
@@ -161,6 +164,28 @@ public class CursorWebSocketSendLoopRollbackTest {
                 Assert.assertEquals(3, clientCount(clients));
             }
         });
+    }
+
+    @Test
+    public void testRandomDurableStrictTransactionsWithRefusalsAndRollback() throws Exception {
+        // Exercises DurableAckTiers.REPLICATED with delayed durable ACKs, random
+        // server disconnects, strict transactions hitting a lowered server row cap
+        // (STATUS_TRANSACTION_TOO_LARGE) followed by rollback, servers toggling
+        // rollback support, and on-disk VERSION_ROLLBACK rotation. Verifies exact
+        // committed transactions, zero rollbacks sent to non-rollback servers, and
+        // that engine.ackedFsn() never advances past an undurable commit.
+        long s0 = System.nanoTime();
+        long s1 = System.currentTimeMillis();
+        Rnd rnd = TestUtils.generateRandom(null, s0, s1);
+        try {
+            TestUtils.assertMemoryLeak(() -> {
+                for (int iteration = 0; iteration < Math.max(20, FUZZ_ITERATIONS / 2); iteration++) {
+                    runRandomDurableStrictTransactions(rnd, iteration);
+                }
+            });
+        } catch (Throwable t) {
+            throw new AssertionError("seeds=" + s0 + "L, " + s1 + "L", t);
+        }
     }
 
     @Test
@@ -338,6 +363,153 @@ public class CursorWebSocketSendLoopRollbackTest {
                 Unsafe.free(rollbackBuf, QwpConstants.HEADER_SIZE, MemoryTag.NATIVE_DEFAULT);
             }
         });
+    }
+
+    @Test
+    public void testRollbackRotationSyncsHeaderBeforeWritingAndRetriesCleanlyAfterFailure() throws Exception {
+        // Covers both manifest==null and manifest!=null disk rings using the real
+        // SegmentProvisioner (installed via SegmentManager.register), which calls
+        // spare.syncHeader() before handing spare to SegmentRing (so spare.isHeaderDurable()
+        // is already true and baseSeq == actualBase -> rebaseSeq() does NOT run).
+        // Therefore setRollbackVersion() is the sole trigger that clears headerDurable and
+        // drives the rollback-rotation spare.syncHeader().
+        for (boolean isWithManifest : new boolean[]{false, true}) {
+            String dir = temporaryFolder.newFolder("rollback-rot-sync-" + isWithManifest).getAbsolutePath();
+            TestUtils.assertMemoryLeak(() -> {
+                AtomicBoolean isCapturingSpare = new AtomicBoolean(false);
+                AtomicBoolean isFailRollbackHeaderFsync = new AtomicBoolean(false);
+                AtomicInteger spareCreates = new AtomicInteger();
+                AtomicInteger spareMsyncCalls = new AtomicInteger();
+                AtomicInteger spareFsyncCalls = new AtomicInteger();
+                AtomicInteger spareFd = new AtomicInteger(-1);
+                AtomicLong spareMmapAddr = new AtomicLong(-1L);
+                String seg0Path = dir + "/sf-initial.sfa";
+
+                FilesFacade ff = new DelegatingFilesFacade() {
+                    @Override
+                    public int fsync(int fd) {
+                        if (fd >= 0 && fd == spareFd.get()) {
+                            int n = spareFsyncCalls.incrementAndGet();
+                            // Call 1 is SegmentProvisioner's initial syncHeader() (sets headerDurable=true).
+                            // Call 2 is SegmentRing's rollback-rotation syncHeader() after setRollbackVersion().
+                            if (n == 2 && isFailRollbackHeaderFsync.get()) {
+                                return -1;
+                            }
+                        }
+                        return super.fsync(fd);
+                    }
+
+                    @Override
+                    public long mmap(int fd, long len, long offset, int flags, int memoryTag) {
+                        long addr = super.mmap(fd, len, offset, flags, memoryTag);
+                        if (fd >= 0 && fd == spareFd.get()) {
+                            spareMmapAddr.set(addr);
+                        }
+                        return addr;
+                    }
+
+                    @Override
+                    public int msync(long addr, long len, boolean async) {
+                        if (spareMmapAddr.get() != -1L && addr == spareMmapAddr.get()
+                                && len == MmapSegment.HEADER_SIZE) {
+                            spareMsyncCalls.incrementAndGet();
+                        }
+                        return super.msync(addr, len, async);
+                    }
+
+                    @Override
+                    public int openRWExclusive(long pathPtr) {
+                        int fd = super.openRWExclusive(pathPtr);
+                        if (isCapturingSpare.get()) {
+                            spareCreates.incrementAndGet();
+                            spareFd.set(fd);
+                        }
+                        return fd;
+                    }
+                };
+
+                int dataPayloadLen = 16;
+                long segmentSize = MmapSegment.HEADER_SIZE + MmapSegment.FRAME_HEADER_SIZE + dataPayloadLen;
+                long dataBuf = Unsafe.malloc(dataPayloadLen, MemoryTag.NATIVE_DEFAULT);
+                long rollbackBuf = Unsafe.malloc(QwpConstants.HEADER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                try {
+                    Unsafe.getUnsafe().setMemory(dataBuf, dataPayloadLen, (byte) 0);
+                    Unsafe.getUnsafe().putInt(dataBuf, QwpConstants.MAGIC_MESSAGE);
+                    Unsafe.getUnsafe().putByte(dataBuf + QwpConstants.HEADER_OFFSET_FLAGS, QwpConstants.FLAG_DEFER_COMMIT);
+                    Unsafe.getUnsafe().setMemory(rollbackBuf, QwpConstants.HEADER_SIZE, (byte) 0);
+                    Unsafe.getUnsafe().putInt(rollbackBuf, QwpConstants.MAGIC_MESSAGE);
+                    Unsafe.getUnsafe().putByte(rollbackBuf + 4, QwpConstants.VERSION);
+                    Unsafe.getUnsafe().putByte(rollbackBuf + QwpConstants.HEADER_OFFSET_FLAGS,
+                            QwpConstants.ROLLBACK_FRAME_FLAGS);
+
+                    MmapSegment seg0 = MmapSegment.create(ff, seg0Path, 0L, segmentSize);
+                    SegmentRing ring;
+                    if (isWithManifest) {
+                        seg0.close();
+                        ring = SegmentRing.openExisting(ff, dir, segmentSize);
+                        Assert.assertNotNull(ring);
+                        seg0 = ring.getActive();
+                    } else {
+                        ring = new SegmentRing(seg0, segmentSize);
+                    }
+
+                    // Register without starting worker so SegmentProvisioner creates spare synchronously
+                    // with exact actualBase=1 and runs initial syncHeader() (headerDurable=true).
+                    SegmentManager mgr = new SegmentManager(segmentSize, segmentSize * 4L, ff, System::nanoTime);
+                    mgr.register(ring, dir, null, 0L);
+                    try {
+                        Assert.assertEquals(0L, ring.appendOrFsn(dataBuf, dataPayloadLen));
+                        Assert.assertTrue("seg0 must be full before rollback rotation",
+                                seg0.capacityRemaining() < QwpConstants.HEADER_SIZE);
+
+                        isCapturingSpare.set(true);
+                        isFailRollbackHeaderFsync.set(true);
+                        try {
+                            ring.appendOrFsn(rollbackBuf, QwpConstants.HEADER_SIZE);
+                            Assert.fail("expected rollback rotation header sync failure");
+                        } catch (MmapSegmentException expected) {
+                            TestUtils.assertContains(expected.getMessage(), "could not sync segment header");
+                        }
+                        Assert.assertEquals("provisioner must have created exactly one spare",
+                                1, spareCreates.get());
+                        Assert.assertEquals("expected initial provisioner msync + rollback-rotation msync",
+                                2, spareMsyncCalls.get());
+                        Assert.assertEquals("expected initial provisioner fsync + failing rollback-rotation fsync",
+                                2, spareFsyncCalls.get());
+                        Assert.assertSame("active must remain seg0 on failed rotation", seg0, ring.getActive());
+                        Assert.assertEquals(0L, ring.publishedFsn());
+                        Assert.assertEquals(MmapSegment.VERSION, seg0.version());
+
+                        // Clear fault and retry: provisioner hands back the retained spare (no second create),
+                        // setRollbackVersion() re-dirties and syncHeader() succeeds on call 3.
+                        isFailRollbackHeaderFsync.set(false);
+                        Assert.assertEquals(1L, ring.appendOrFsn(rollbackBuf, QwpConstants.HEADER_SIZE));
+                        Assert.assertEquals("retry must reuse discarded spare instead of creating another",
+                                1, spareCreates.get());
+                        Assert.assertEquals("retry must re-run spare msync",
+                                3, spareMsyncCalls.get());
+                        Assert.assertEquals("retry must re-run spare fsync",
+                                3, spareFsyncCalls.get());
+                        MmapSegment active = ring.getActive();
+                        Assert.assertNotSame(seg0, active);
+                        Assert.assertEquals(1L, active.frameCount());
+                        Assert.assertEquals(MmapSegment.VERSION_ROLLBACK, active.version());
+                        Assert.assertEquals(MmapSegment.VERSION, seg0.version());
+                    } finally {
+                        mgr.deregister(ring);
+                        ring.close();
+                        mgr.close();
+                    }
+                    List<File> files = sortedSegmentFiles(dir);
+                    Assert.assertEquals(2, files.size());
+                    Assert.assertEquals(MmapSegment.VERSION, readSegmentVersion(files.get(0)));
+                    Assert.assertEquals(MmapSegment.VERSION_ROLLBACK, readSegmentVersion(files.get(1)));
+                } finally {
+                    Unsafe.free(dataBuf, dataPayloadLen, MemoryTag.NATIVE_DEFAULT);
+                    Unsafe.free(rollbackBuf, QwpConstants.HEADER_SIZE, MemoryTag.NATIVE_DEFAULT);
+                }
+            });
+        }
     }
 
     private static List<File> sortedSegmentFiles(String dir) throws IOException {
@@ -1434,6 +1606,117 @@ public class CursorWebSocketSendLoopRollbackTest {
         client(clients, 0).closeFromServer();
     }
 
+    private void runRandomDurableStrictTransactions(Rnd rnd, int iteration) throws Exception {
+        boolean isDisk = (iteration & 1) == 0;
+        String dir = isDisk ? temporaryFolder.newFolder("rand-durable-strict-" + iteration).getAbsolutePath() : null;
+        // Small segment in disk mode forces multi-segment VERSION_ROLLBACK rotation across iterations.
+        long segBytes = isDisk ? 512L : SEGMENT_SIZE_BYTES;
+        try (CursorSendEngine engine = isDisk
+                ? new CursorSendEngine(dir, segBytes)
+                : newEngine()) {
+            final int serverCap = 10;
+            List<String> expectedCommitted = new ArrayList<>();
+            List<String> txnLabels = new ArrayList<>();
+            List<Runnable> appends = new ArrayList<>();
+            long firstCommitFsn = -1L;
+            int nextId = 1;
+            for (int t = 0, n = 1 + rnd.nextInt(8); t < n; t++) {
+                txnLabels.clear();
+                int kind = rnd.nextInt(3); // 0=strict commit under cap, 1=strict rollback under cap, 2=strict over cap + rollback
+                if (kind == 0) {
+                    int frames = rnd.nextInt(3);
+                    for (int i = 0; i < frames; i++) {
+                        int id = nextId++;
+                        txnLabels.add("D" + id);
+                        appends.add(() -> appendStrict(engine, true, id, 2));
+                    }
+                    int id = nextId++;
+                    txnLabels.add("C" + id);
+                    expectedCommitted.addAll(txnLabels);
+                    if (firstCommitFsn < 0L) {
+                        firstCommitFsn = appends.size();
+                    }
+                    appends.add(() -> appendStrict(engine, false, id, 2));
+                } else if (kind == 1) {
+                    int frames = 1 + rnd.nextInt(3);
+                    for (int i = 0; i < frames; i++) {
+                        int id = nextId++;
+                        appends.add(() -> appendStrict(engine, true, id, 2));
+                    }
+                    appends.add(() -> appendRollback(engine));
+                } else {
+                    // Exceed serverCap (10) across 2-3 strict deferred frames, then roll back.
+                    int id1 = nextId++;
+                    int id2 = nextId++;
+                    appends.add(() -> appendStrict(engine, true, id1, 6));
+                    appends.add(() -> appendStrict(engine, true, id2, 6));
+                    if (rnd.nextBoolean()) {
+                        int id3 = nextId++;
+                        appends.add(() -> appendStrict(engine, true, id3, 3));
+                    }
+                    appends.add(() -> appendRollback(engine));
+                }
+            }
+            int beforeStart = rnd.nextInt(appends.size() + 1);
+            for (int i = 0; i < beforeStart; i++) {
+                appends.get(i).run();
+            }
+            ServerModel server = new ServerModel();
+            server.setCap(serverCap);
+            List<ModelClient> clients = new ArrayList<>();
+            Rnd ioRnd = new Rnd(rnd.nextLong(), rnd.nextLong());
+            boolean isHoldingInitially = ioRnd.nextBoolean();
+            CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(
+                    null, engine, 0L,
+                    () -> {
+                        ModelClient c = newClient(server, clients, ioRnd.nextBoolean(), true);
+                        c.isHoldingAcks = isHoldingInitially && c.connection == 0;
+                        return c;
+                    },
+                    1L, 5L, DurableAckTiers.REPLICATED, 0L);
+            try {
+                loop.start();
+                for (int i = beforeStart, n = appends.size(); i < n; i++) {
+                    appends.get(i).run();
+                }
+                if (isHoldingInitially) {
+                    if (firstCommitFsn >= 0L) {
+                        final long targetCommitFsn = firstCommitFsn;
+                        awaitTrue("first client OKs commit or recycles while holding durable acks",
+                                () -> clientCount(clients) > 1
+                                        || (clientCount(clients) >= 1 && loop.getHighestOkFsn() >= targetCommitFsn));
+                        if (clientCount(clients) == 1 && loop.getHighestOkFsn() >= targetCommitFsn) {
+                            Assert.assertTrue(
+                                    "engine.ackedFsn() must not advance past undurable commit while holding durable acks",
+                                    engine.ackedFsn() < targetCommitFsn
+                            );
+                        }
+                    } else {
+                        awaitTrue("first client created", () -> clientCount(clients) >= 1);
+                    }
+                    if (rnd.nextBoolean()) {
+                        client(clients, 0).closeFromServer();
+                    } else {
+                        client(clients, 0).releaseAcks();
+                    }
+                }
+                awaitAckedFsn(engine, appends.size() - 1L);
+            } finally {
+                loop.close();
+            }
+            Assert.assertNull("rolled-back refusals must never halt loop", loop.getTerminalError());
+            String shape = "iter=" + iteration + ", disk=" + isDisk + ", frames=" + appends.size()
+                    + ", received=" + server.received();
+            // Durable-ack replay after a mid-flight disconnect is at-least-once for
+            // undurable commits, so deduplicate while preserving exact commit order
+            // and asserting zero rolled-back or refused frames committed.
+            Assert.assertEquals(shape,
+                    expectedCommitted,
+                    new ArrayList<>(new LinkedHashSet<>(server.committed())));
+            Assert.assertEquals(shape, 0, server.rollbacksToServerWithoutRollback());
+        }
+    }
+
     private static void runRandomTransactions(Rnd rnd) throws Exception {
         try (CursorSendEngine engine = newEngine()) {
             List<String> expectedCommitted = new ArrayList<>();
@@ -1593,7 +1876,9 @@ public class CursorWebSocketSendLoopRollbackTest {
                     int outcome = server.process(connection, isRollbackConfirmed, frame);
                     if (outcome == ServerModel.ACK) {
                         pendingOkSeq = seq;
-                        pendingOkSeqTxn = frame.kind == 'R' ? 0 : server.seqTxn();
+                        if (frame.kind != 'R') {
+                            pendingOkSeqTxn = server.seqTxn();
+                        }
                     } else if (outcome == ServerModel.REFUSE) {
                         pendingErrorSeq = seq;
                     }
@@ -1604,6 +1889,7 @@ public class CursorWebSocketSendLoopRollbackTest {
             if (pendingOkSeq >= 0) {
                 sendOk(handler, pendingOkSeq, isDurable && pendingOkSeqTxn > 0 ? pendingOkSeqTxn : 0);
                 pendingOkSeq = -1L;
+                pendingOkSeqTxn = 0L;
                 return true;
             }
             if (pendingErrorSeq >= 0) {

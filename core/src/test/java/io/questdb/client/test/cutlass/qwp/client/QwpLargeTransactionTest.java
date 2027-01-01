@@ -4055,10 +4055,15 @@ public class QwpLargeTransactionTest {
 
                     revived = start(after, OUTAGE_SPLIT_CAP, port, true);
                     Assert.assertTrue(after.awaitFrames(fillers));
-                    // Empty flush completes the rollback and returns -1 (no user batch published).
-                    Assert.assertEquals(-1L, s.flushAndGetSequence());
+                    // Empty flush completes the pending rollback and returns the published
+                    // rollback frame's external FSN so awaitAckedFsn(flushAndGetSequence(), ...)
+                    // waits until the server acknowledges the rollback.
+                    long rollbackFsn = s.flushAndGetSequence();
+                    Assert.assertEquals(s.getCursorEngineForTesting().publishedFsn(), rollbackFsn);
+                    Assert.assertTrue(rollbackFsn >= 0L);
                     Assert.assertFalse(s.hasPendingRollbackForTesting());
                     Assert.assertFalse(s.hasDeferredMessagesForTesting());
+                    Assert.assertTrue(s.awaitAckedFsn(rollbackFsn, 10_000));
                     Assert.assertTrue(s.drain(10_000));
                 }
             } finally {

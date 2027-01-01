@@ -2891,11 +2891,12 @@ public class QwpWebSocketSender implements Sender {
         }
         ensureNoInProgressRow();
         ensureConnected();
+
+        long beforeFsn = cursorEngine != null ? cursorEngine.publishedFsn() : -1L;
+
         if (pendingRollbackAction != null) {
             completePendingRollback();
         }
-
-        long beforeFsn = cursorEngine != null ? cursorEngine.publishedFsn() : -1L;
 
         if (strictTransactional) {
             // Before anything goes out: a commit the server would refuse must not.
@@ -2908,8 +2909,11 @@ public class QwpWebSocketSender implements Sender {
         // is published in its mmap'd segment. PERIODIC stable-storage barriers
         // run independently in the manager. No processingCount to drain and no
         // awaitPendingAcks here; just surface any I/O thread error.
-        flushPendingRows(deferCommit, false);
-        invalidateRowContract();
+        try {
+            flushPendingRows(deferCommit, false);
+        } finally {
+            invalidateRowContract();
+        }
         if (!deferCommit && hasDeferredMessages) {
             sendCommitMessage();
         }
@@ -7299,6 +7303,11 @@ public class QwpWebSocketSender implements Sender {
         // the snapshot is the current table's bytes, 0 when the split emptied it.
         assert currentTableBuffer != null;
         currentTableBufferSnapshotBytes = currentTableBuffer.getBufferedBytes();
+        // Record schema frame freshness for the prefix that actually reached the ring
+        // and drop the cached row contract so an implicit row on an emptied current
+        // table re-resolves schema state and strict refusals.
+        recordSchemaFramesAfterFlush(sentTables);
+        invalidateRowContract();
     }
 
     /**
@@ -7310,7 +7319,7 @@ public class QwpWebSocketSender implements Sender {
     private QwpTableBuffer newTableBuffer(String tableName) {
         QwpTableBuffer buffer = new QwpTableBuffer(tableName, this);
         tableBuffers.put(tableName, buffer);
-        String lowerCaseName = Chars.toLowerCase(tableName);
+        String lowerCaseName = buffer.getSchemaKey();
         int index = firstSpellings.keyIndex(lowerCaseName);
         if (index < 0) {
             firstSpellings.valueAtQuick(index).addSpelling(buffer);
@@ -7340,9 +7349,13 @@ public class QwpWebSocketSender implements Sender {
      * reply covering the highest FSN also delivers that frame's feedback.
      */
     private void recordSchemaFramesAfterFlush() {
+        recordSchemaFramesAfterFlush(flushTableBuffers.size());
+    }
+
+    private void recordSchemaFramesAfterFlush(int tableCount) {
         long frameFsn = -1L;
         long okFsn = -1L;
-        for (int i = 0, n = flushTableBuffers.size(); i < n; i++) {
+        for (int i = 0; i < tableCount; i++) {
             QwpSchemaFreshness freshness = flushTableBuffers.getQuick(i).getSchemaFreshness();
             if (freshness.isConsulted()) {
                 if (frameFsn < 0) {
@@ -7358,11 +7371,16 @@ public class QwpWebSocketSender implements Sender {
         CursorWebSocketSendLoop loop = cursorSendLoop;
         assert loop != null && cursorEngine != null;
         long publishedRaw = cursorEngine.publishedFsn();
-        long sentRaw = loop.getHighestSentFsn();
+        long ackedRaw = cursorEngine.ackedFsn();
+        long sentRaw = Math.max(loop.getHighestSentFsn(), ackedRaw);
+        long okRaw = Math.max(loop.getHighestOkFsn(), ackedRaw);
         long unsentFrames = publishedRaw > sentRaw ? publishedRaw - sentRaw : 0L;
+        long epochBase = fsnEpochBase;
+        long recycleFloor = lastRecycleDurableFsn;
         return sendBacklog.isBacklogged(
                 backlogNanoClock.getAsLong(),
-                okFsn(),
+                toExternalFsn(okRaw, epochBase, recycleFloor),
+                toExternalFsn(sentRaw, epochBase, recycleFloor),
                 unsentFrames,
                 loop.getConnectionEpoch()
         );
@@ -7373,15 +7391,30 @@ public class QwpWebSocketSender implements Sender {
     }
 
     /**
-     * Highest external FSN acknowledged at the OK level across both legacy and
-     * schema-enabled connections, or -1. {@link #sendBacklog} reads this so
-     * frames acknowledged on a legacy server clear before a failover to a
-     * schema-enabled peer.
+     * Highest external FSN completed at the OK level or retired locally by the
+     * cursor engine (e.g. a rolled-back or refused transaction whose rollback
+     * frame is acknowledged locally rather than sent to the server), or -1.
+     * {@link #sendBacklog} reads this so both server-OKed and locally-retired
+     * frames drain the backlog monitor.
      */
-    private long okFsn() {
+    private long okFsn(long epochBase, long recycleFloor) {
         CursorWebSocketSendLoop loop = cursorSendLoop;
         long ok = loop != null ? loop.getHighestOkFsn() : -1L;
-        return ok < 0 ? lastRecycleDurableFsn : Math.max(lastRecycleDurableFsn, fsnEpochBase + ok);
+        long acked = cursorEngine != null ? cursorEngine.ackedFsn() : -1L;
+        return toExternalFsn(Math.max(ok, acked), epochBase, recycleFloor);
+    }
+
+    /**
+     * Highest external FSN the I/O loop has already written onto the wire or
+     * retired locally, or -1. {@link #sendBacklog} reads this for deferred
+     * frames so unsent send-queue bursts clear as soon as the frames leave the
+     * client rather than waiting for a commit ACK.
+     */
+    private long sentFsn(long epochBase, long recycleFloor) {
+        CursorWebSocketSendLoop loop = cursorSendLoop;
+        long sent = loop != null ? loop.getHighestSentFsn() : -1L;
+        long acked = cursorEngine != null ? cursorEngine.ackedFsn() : -1L;
+        return toExternalFsn(Math.max(sent, acked), epochBase, recycleFloor);
     }
 
     /**
@@ -7395,7 +7428,11 @@ public class QwpWebSocketSender implements Sender {
     private long schemaOkFsn() {
         CursorWebSocketSendLoop loop = cursorSendLoop;
         long ok = loop != null ? loop.getHighestSchemaOkFsn() : -1L;
-        return ok < 0 ? lastRecycleDurableFsn : Math.max(lastRecycleDurableFsn, fsnEpochBase + ok);
+        return toExternalFsn(ok, fsnEpochBase, lastRecycleDurableFsn);
+    }
+
+    private static long toExternalFsn(long rawFsn, long epochBase, long recycleFloor) {
+        return rawFsn < 0 ? recycleFloor : Math.max(recycleFloor, epochBase + rawFsn);
     }
 
     private void onSlotLockReleased() {
@@ -9027,7 +9064,18 @@ public class QwpWebSocketSender implements Sender {
             }
             toSend.markRecycled();
             if (schemaMode != Sender.SchemaMode.OFF) {
-                sendBacklog.onFramePublished(fsnEpochBase + fsn, backlogNanoClock.getAsLong(), okFsn());
+                long epochBase = fsnEpochBase;
+                long recycleFloor = lastRecycleDurableFsn;
+                long extFsn = epochBase + fsn;
+                long now = backlogNanoClock.getAsLong();
+                if (isDeferredFrame) {
+                    // Deferred frames receive no server OK until the transaction
+                    // commits or rolls back; track them against wire send
+                    // progress so an idle open transaction never trips ACK backlog.
+                    sendBacklog.onDeferredFramePublished(extFsn, now, sentFsn(epochBase, recycleFloor));
+                } else {
+                    sendBacklog.onFramePublished(extFsn, now, okFsn(epochBase, recycleFloor));
+                }
             }
             return true;
         } catch (Throwable t) {

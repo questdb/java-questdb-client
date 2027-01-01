@@ -35,6 +35,7 @@ import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.std.FilesFacade;
 import io.questdb.client.std.MemoryTag;
 import io.questdb.client.std.Unsafe;
+import io.questdb.client.test.tools.DelegatingFilesFacade;
 import io.questdb.client.test.tools.TestUtils;
 import org.junit.Test;
 
@@ -58,6 +59,205 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 public class SegmentManagerPeriodicSyncTest {
+
+    @Test
+    public void testConcurrentTrimAckedAndOrphanTailRetirementSerializesWatermarkSyncAndPreservesBarrier()
+            throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final long intervalNanos = 100L;
+            final long segmentSize = 4096L;
+            final int payloadLen = 512;
+            long deferred = Unsafe.malloc(payloadLen, MemoryTag.NATIVE_DEFAULT);
+            long commit = Unsafe.malloc(payloadLen, MemoryTag.NATIVE_DEFAULT);
+            long rollback = Unsafe.malloc(QwpConstants.HEADER_SIZE, MemoryTag.NATIVE_DEFAULT);
+            try {
+                Unsafe.getUnsafe().setMemory(deferred, payloadLen, (byte) 0);
+                Unsafe.getUnsafe().putInt(deferred, QwpConstants.MAGIC_MESSAGE);
+                Unsafe.getUnsafe().putByte(deferred + QwpConstants.HEADER_OFFSET_FLAGS, QwpConstants.FLAG_DEFER_COMMIT);
+                Unsafe.getUnsafe().setMemory(commit, payloadLen, (byte) 0);
+                Unsafe.getUnsafe().putInt(commit, QwpConstants.MAGIC_MESSAGE);
+                Unsafe.getUnsafe().setMemory(rollback, QwpConstants.HEADER_SIZE, (byte) 0);
+                Unsafe.getUnsafe().putInt(rollback, QwpConstants.MAGIC_MESSAGE);
+                Unsafe.getUnsafe().putByte(rollback + QwpConstants.HEADER_OFFSET_FLAGS, QwpConstants.ROLLBACK_FRAME_FLAGS);
+
+                String dir = TestUtils.createTmpDir("qdb-wm-race-");
+                try {
+                    // Session 1: write deferred frames across 2 segments (segment 0 sealed, segment 1 active)
+                    // with no commit or rollback frame, leaving a multi-segment orphaned deferred tail.
+                    long orphanTip;
+                    try (CursorSendEngine s1 = new CursorSendEngine(dir, segmentSize)) {
+                        int n = 0;
+                        while (s1.activeSegment().baseSeq() == 0L) {
+                            s1.appendBlocking(deferred, payloadLen);
+                            n++;
+                        }
+                        s1.appendBlocking(deferred, payloadLen);
+                        orphanTip = n;
+                        s1.activeSegment().syncPublished();
+                    }
+
+                    AtomicInteger wmFd = new AtomicInteger(-1);
+                    AtomicBoolean isInsideWmSync = new AtomicBoolean();
+                    AtomicBoolean isOverlapObserved = new AtomicBoolean();
+                    AtomicInteger wmFsyncFailures = new AtomicInteger();
+                    AtomicBoolean isHoldingFirstWmMsync = new AtomicBoolean(false);
+                    AtomicReference<Thread> firstWmThread = new AtomicReference<>();
+                    CountDownLatch firstWmEntered = new CountDownLatch(1);
+                    CountDownLatch releaseFirstWm = new CountDownLatch(1);
+                    AtomicBoolean isWmFsyncFailureArmed = new AtomicBoolean(false);
+                    AtomicInteger wmMlockCalls = new AtomicInteger();
+
+                    FilesFacade ff = new DelegatingFilesFacade() {
+                        @Override
+                        public int fsync(int fd) {
+                            if (fd >= 0 && fd == wmFd.get() && isWmFsyncFailureArmed.get()) {
+                                wmFsyncFailures.incrementAndGet();
+                                return -1;
+                            }
+                            return super.fsync(fd);
+                        }
+
+                        @Override
+                        public int mlock(long addr, long len) {
+                            if (len == AckWatermark.FILE_SIZE) {
+                                wmMlockCalls.incrementAndGet();
+                            }
+                            return 0;
+                        }
+
+                        @Override
+                        public int msync(long addr, long len, boolean async) {
+                            if (len == AckWatermark.FILE_SIZE) {
+                                if (!isInsideWmSync.compareAndSet(false, true)) {
+                                    isOverlapObserved.set(true);
+                                }
+                                try {
+                                    if (isHoldingFirstWmMsync.compareAndSet(true, false)) {
+                                        firstWmThread.set(Thread.currentThread());
+                                        firstWmEntered.countDown();
+                                        try {
+                                            releaseFirstWm.await(5, TimeUnit.SECONDS);
+                                        } catch (InterruptedException e) {
+                                            Thread.currentThread().interrupt();
+                                        }
+                                    }
+                                    return super.msync(addr, len, async);
+                                } finally {
+                                    isInsideWmSync.set(false);
+                                }
+                            }
+                            return super.msync(addr, len, async);
+                        }
+
+                        @Override
+                        public int munlock(long addr, long len) {
+                            return 0;
+                        }
+
+                        @Override
+                        public int openCleanRW(String path) {
+                            int fd = super.openCleanRW(path);
+                            if (path.endsWith(AckWatermark.FILE_NAME)) {
+                                wmFd.set(fd);
+                            }
+                            return fd;
+                        }
+
+                        @Override
+                        public int openRW(String path) {
+                            int fd = super.openRW(path);
+                            if (path.endsWith(AckWatermark.FILE_NAME)) {
+                                wmFd.set(fd);
+                            }
+                            return fd;
+                        }
+                    };
+
+                    AtomicLong ticks = new AtomicLong();
+                    SegmentManager mgr = new SegmentManager(segmentSize, segmentSize * 4L, ff, ticks::get);
+                    AtomicReference<Thread> mgrWorker = new AtomicReference<>();
+                    CountDownLatch trimReachedAfterAck = new CountDownLatch(1);
+                    try (CursorSendEngine recovered = new CursorSendEngine(dir, segmentSize, mgr, intervalNanos)) {
+                        assertEquals(orphanTip, recovered.recoveredOrphanTipFsn());
+                        assertTrue(recovered.isRecoveredOrphanTailBarrierPending());
+
+                        mgr.setBeforeTrimSyncHook(() -> {
+                            mgrWorker.compareAndSet(null, Thread.currentThread());
+                            if (recovered.ackedFsn() >= orphanTip) {
+                                trimReachedAfterAck.countDown();
+                            }
+                        });
+                        mgr.start();
+
+                        // Arm watermark fsync failure and pause whichever thread enters AckWatermark.sync()
+                        // first so trimAcked() and retireRecoveredOrphanTailIfReady() contend on syncLock.
+                        isWmFsyncFailureArmed.set(true);
+                        isHoldingFirstWmMsync.set(true);
+
+                        AtomicReference<Throwable> retireErr = new AtomicReference<>();
+                        Thread ioThread = new Thread(() -> {
+                            try {
+                                assertTrue(recovered.retireRecoveredOrphanTailIfReady());
+                            } catch (Throwable t) {
+                                retireErr.set(t);
+                            }
+                        }, "retire-io-thread");
+                        try {
+                            ioThread.start();
+                            assertTrue("watermark sync was not reached", firstWmEntered.await(5, TimeUnit.SECONDS));
+                            assertTrue("SegmentManager worker did not reach trimAcked after acknowledge",
+                                    trimReachedAfterAck.await(5, TimeUnit.SECONDS));
+                            Thread contender = firstWmThread.get() == ioThread ? mgrWorker.get() : ioThread;
+                            assertTrue("contending thread reference missing", contender != null);
+                            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                            while (contender.getState() != Thread.State.BLOCKED && !isOverlapObserved.get()) {
+                                if (System.nanoTime() > deadline) {
+                                    fail("contending thread did not block on AckWatermark.syncLock; state="
+                                            + contender.getState());
+                                }
+                                Thread.yield();
+                            }
+                        } finally {
+                            releaseFirstWm.countDown();
+                            ioThread.join(5_000);
+                        }
+
+                        // Wait for both retireRecoveredOrphanTailIfReady() and trimAcked() to finish sync().
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                        while (wmFsyncFailures.get() < 2) {
+                            if (System.nanoTime() > deadline) {
+                                fail("expected both threads to run watermark fsync; failures=" + wmFsyncFailures.get());
+                            }
+                            Thread.yield();
+                        }
+
+                        assertNull(retireErr.get());
+                        assertFalse("AckWatermark.sync() must serialize trimAcked and orphan-tail retirement",
+                                isOverlapObserved.get());
+                        assertTrue("AckWatermark.sync() must mlock on both callers", wmMlockCalls.get() >= 2);
+                        assertTrue("both callers must observe watermark fsync failure", wmFsyncFailures.get() >= 2);
+                        assertTrue("barrier must stay pending when watermark fsync failed so next append writes [R]",
+                                recovered.isRecoveredOrphanTailBarrierPending());
+
+                        // Disarm fault for clean close; verify appending [R] + commit preserves orphan separation.
+                        isWmFsyncFailureArmed.set(false);
+                        recovered.appendBlocking(rollback, QwpConstants.HEADER_SIZE);
+                        recovered.clearRecoveredOrphanTailBarrierPending();
+                        long commitFsn = recovered.appendBlocking(commit, payloadLen);
+                        assertEquals(orphanTip + 2L, commitFsn);
+                    } finally {
+                        mgr.close();
+                    }
+                } finally {
+                    TestUtils.removeTmpDirRec(dir);
+                }
+            } finally {
+                Unsafe.free(deferred, payloadLen, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(commit, payloadLen, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(rollback, QwpConstants.HEADER_SIZE, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
 
     @Test
     public void testDeadlineAndFailurePropagation() throws Exception {
