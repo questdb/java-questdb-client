@@ -2695,8 +2695,15 @@ public class QwpQueryClient implements QuietCloseable {
                     // stream delivers it. Refresh once and immediately retry if a newer eligible topology arrived.
                     TopologyEndpointRouter.EligibilitySnapshot preRefresh =
                             topologyRouter.summarizeEligibilityWithSnapshot();
-                    if (!isFreshZeroEligiblePlannedUpgrade(preRefresh) && preRefresh.summary.eligible > 0) {
+                    if (isFreshZeroEligiblePlannedUpgrade(preRefresh)) {
+                        sawZeroEligiblePlannedUpgrade = true;
+                    } else if (preRefresh.summary.eligible > 0) {
                         refreshedAfterExhaustion = true;
+                        if (preRefresh.cursor != null
+                                && (initial.cursor == null || !preRefresh.cursor.equals(initial.cursor))) {
+                            topologyRouter.beginRound(false);
+                            continue;
+                        }
                         try {
                             if (refreshDiscoveryTopologyForRead()) {
                                 sawZeroEligiblePlannedUpgrade = true;
@@ -2709,7 +2716,7 @@ public class QwpQueryClient implements QuietCloseable {
                         TopologyEndpointRouter.EligibilitySnapshot afterRefresh =
                                 topologyRouter.summarizeEligibilityWithSnapshot();
                         if (afterRefresh.cursor != null
-                                && (preRefresh.cursor == null || !afterRefresh.cursor.equals(preRefresh.cursor))
+                                && (initial.cursor == null || !afterRefresh.cursor.equals(initial.cursor))
                                 && afterRefresh.summary.eligible > 0) {
                             topologyRouter.beginRound(false);
                             continue;
