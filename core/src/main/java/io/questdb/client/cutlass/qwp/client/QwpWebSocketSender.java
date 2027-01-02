@@ -503,6 +503,12 @@ public class QwpWebSocketSender implements Sender {
     // retireCursorSendLoop() exports and startCursorSendLoop() imports this
     // cache across a symbol-dictionary recycle. Producer thread only.
     private final HashMap<String, QwpSchemaResponse> recycledSchemaCache = new HashMap<>();
+    // Highest symbol ID seeded from an unretired recovered deferred tail, or -1
+    // when none needs mirroring into the first CursorWebSocketSendLoop. Preserved
+    // across a failed ensureConnected() start so retries build an identical mirror
+    // directly from globalSymbolDictionary without touching the live ring, and
+    // cleared once the loop starts (or on recycle). Producer thread only.
+    private int recoveredTailMirrorMaxSymbolId = -1;
     // FSN of the last commit-bearing (non-FLAG_DEFER_COMMIT) frame this session
     // published, or -1 when none. Frames above it are deferred and uncommitted:
     // the server withholds their acks by design (their rows are rolled back on
@@ -843,6 +849,10 @@ public class QwpWebSocketSender implements Sender {
     // Tables with rows in deferred frames of the open transaction, so a commit
     // or rollback resets only those tables' counters. Producer thread only.
     private final ObjList<QwpTableBuffer> txnTables = new ObjList<>();
+    // Monotonic stamp incremented by checkTransactionFitsServerLimit() so each
+    // spelling chain is summed at most once across txnTables and pendingTables.
+    // Producer thread only.
+    private long txnLimitCheckEpoch;
     // Logs the reset()-cannot-roll-back warning once per sender.
     private boolean isResetRollbackWarned;
     // Transactional mode: payload bytes of the open transaction's frames on the
@@ -6248,6 +6258,12 @@ public class QwpWebSocketSender implements Sender {
                     catchUpCapGapMinEscalationWindowMillis,
                     CursorWebSocketSendLoop.ReconnectPolicy.FOREGROUND,
                     fsnEpochBase);
+            // Seed recovered tail symbols before wiring healthTracker / dispatchers so
+            // a transient pre-start mirror allocation failure cannot latch the shared
+            // healthTracker in FAILED across an ensureConnected() retry.
+            if (recoveredTailMirrorMaxSymbolId >= 0 && deltaDictEnabled) {
+                cursorSendLoop.seedMirrorUpTo(globalSymbolDictionary, recoveredTailMirrorMaxSymbolId);
+            }
             cursorSendLoop.setAckProgressListener(ackWaiters::signal);
             // Sender-lifetime counters: adopted before start(), like the
             // dispatchers, so the fresh loop keeps counting where the recycle's
@@ -6297,8 +6313,9 @@ public class QwpWebSocketSender implements Sender {
                 loopStartFault.run();
             }
             cursorSendLoop.start();
-            // The started loop owns its copy; a failed start keeps this one for the retry.
+            // The started loop owns its copy; a failed start keeps these for the retry.
             recycledSchemaCache.clear();
+            recoveredTailMirrorMaxSymbolId = -1;
         } catch (Throwable t) {
             // start() (or dispatcher construction) failed after cursorSendLoop was
             // assigned. Close it so a caller that retries -- re-entering
@@ -7716,6 +7733,7 @@ public class QwpWebSocketSender implements Sender {
         rollFsnEpochBase(recyclePendingLastPublishedFsn);
         globalSymbolDictionary = fresh;
         sentMaxSymbolId = -1;
+        recoveredTailMirrorMaxSymbolId = -1;
         currentBatchMaxSymbolId = -1;
         lastCommitBoundaryFsn = -1L;
         symbolDictEpoch++;
@@ -8223,6 +8241,7 @@ public class QwpWebSocketSender implements Sender {
             // degrade (the watermark tracks the ringed coverage), never leave this arm
             // reachable with a null loop.
             recycleResume = RecycleResume.NONE;
+            recoveredTailMirrorMaxSymbolId = -1;
             // Snapshot the volatile cap ONCE, as flushPendingRows and sendRow do:
             // serverMaxBatchSize can drop mid-stream via applyServerBatchSizeLimit,
             // and re-reading it between the guard and the publish call could size
@@ -8903,7 +8922,11 @@ public class QwpWebSocketSender implements Sender {
         // the whole way. recoveredMaxSymbolId + 1 is the upper bound the seed can reach.
         long expected = Math.max(pd == null ? 0L : pd.recoveredSize(),
                 cursorEngine.recoveredMaxSymbolId() + 1L);
-        if (expected > globalSymbolDictionary.size() && expected <= Integer.MAX_VALUE) {
+        if (cursorEngine.hasRecoveredTailSymbols()) {
+            expected = Math.max(expected, cursorEngine.recoveredTailCoverage());
+        }
+        expected = Math.min(expected, QwpConstants.MAX_SYMBOL_DICTIONARY_SIZE);
+        if (expected > globalSymbolDictionary.size()) {
             globalSymbolDictionary = new GlobalSymbolDictionary((int) expected);
         }
         int baseline = 0;
@@ -8934,12 +8957,24 @@ public class QwpWebSocketSender implements Sender {
             long ackedFsn = cursorEngine.ackedFsn();
             long commitBoundaryFsn = cursorEngine.recoveredCommitBoundaryFsn();
             if (ackedFsn >= commitBoundaryFsn) {
+                if (cursorEngine.hasRecoveredTailSymbols()) {
+                    // Every committed frame is already acked, and a self-sufficient
+                    // deferred tail repaired the gap: reserve those tail IDs so new
+                    // commits appended ahead of tail retirement never collide with
+                    // them on a later crash recovery.
+                    int preTailSize = globalSymbolDictionary.size();
+                    cursorEngine.addRecoveredTailSymbolsTo(globalSymbolDictionary);
+                    if (globalSymbolDictionary.size() > preTailSize) {
+                        recoveredTailMirrorMaxSymbolId = globalSymbolDictionary.size() - 1;
+                    }
+                }
                 sentMaxSymbolId = globalSymbolDictionary.size() - 1;
+                healPersistedDictionary(pd);
                 LOG.info("recovered store-and-forward slot has a torn/incomplete symbol dictionary, "
                                 + "but every committed frame was already acked so nothing needs replaying; "
                                 + "resuming on the intact prefix without quarantine and without data loss "
-                                + "[recoveredPrefixSize={}, ackedFsn={}, commitBoundaryFsn={}]",
-                        baseline, ackedFsn, commitBoundaryFsn);
+                                + "[recoveredPrefixSize={}, seededSize={}, ackedFsn={}, commitBoundaryFsn={}]",
+                        baseline, globalSymbolDictionary.size(), ackedFsn, commitBoundaryFsn);
                 return;
             }
             // Genuine loss: unacked committed frames reference ids nothing still holds.
@@ -8953,6 +8988,16 @@ public class QwpWebSocketSender implements Sender {
                             + "were introduced by frames since acked and trimmed away, so nothing still "
                             + "holds them; the recovered dictionary holds only "
                             + (pd == null ? 0 : pd.size()) + " id(s) -- resend the affected data");
+        }
+        if (cursorEngine.hasRecoveredTailSymbols()) {
+            // Reserve symbol IDs already defined by an unretired deferred tail
+            // (including rolled-back frames behind [R]) so new commits appended
+            // before the tail retires never reassign those IDs to different strings.
+            int preTailSize = globalSymbolDictionary.size();
+            cursorEngine.addRecoveredTailSymbolsTo(globalSymbolDictionary);
+            if (globalSymbolDictionary.size() > preTailSize) {
+                recoveredTailMirrorMaxSymbolId = globalSymbolDictionary.size() - 1;
+            }
         }
         // Producer baseline == the coverage the replay will establish == the mirror's
         // sentDictCount once those frames have gone out. The first new frame therefore
@@ -9131,6 +9176,23 @@ public class QwpWebSocketSender implements Sender {
         table.setTxnSentRows(sentRows + table.getRowCount());
     }
 
+    private void checkTablesFitServerLimit(ObjList<QwpTableBuffer> tables, long maxRows, long checkEpoch) {
+        for (int i = 0, n = tables.size(); i < n; i++) {
+            QwpTableBuffer first = tables.getQuick(i).getFirstSpelling();
+            if (first.getTxnLimitCheckEpoch() == checkEpoch) {
+                continue;
+            }
+            first.setTxnLimitCheckEpoch(checkEpoch);
+            long rows = 0;
+            for (QwpTableBuffer spelling = first; spelling != null; spelling = spelling.getNextSpelling()) {
+                rows += spelling.getTxnSentRows() + spelling.getRowCount();
+            }
+            if (rows >= maxRows) {
+                throw refuseTransactionOverLimit(first.getTableName(), rows, maxRows, first);
+            }
+        }
+    }
+
     private void checkTransactionAcceptsRow() {
         if (!strictTransactional) {
             return;
@@ -9187,21 +9249,9 @@ public class QwpWebSocketSender implements Sender {
         if (maxRows >= txnMaxCheckedRows) {
             return;
         }
-        ObjList<CharSequence> keys = tableBuffers.keys();
-        for (int i = 0, n = keys.size(); i < n; i++) {
-            QwpTableBuffer table = tableBuffers.get(keys.getQuick(i));
-            // Count each table once, from its first spelling.
-            if (table.getFirstSpelling() != table) {
-                continue;
-            }
-            long rows = 0;
-            for (QwpTableBuffer spelling = table; spelling != null; spelling = spelling.getNextSpelling()) {
-                rows += spelling.getTxnSentRows() + spelling.getRowCount();
-            }
-            if (rows >= maxRows) {
-                throw refuseTransactionOverLimit(table.getTableName(), rows, maxRows, table);
-            }
-        }
+        long checkEpoch = ++txnLimitCheckEpoch;
+        checkTablesFitServerLimit(txnTables, maxRows, checkEpoch);
+        checkTablesFitServerLimit(pendingTables, maxRows, checkEpoch);
         txnMaxCheckedRows = maxRows;
     }
 

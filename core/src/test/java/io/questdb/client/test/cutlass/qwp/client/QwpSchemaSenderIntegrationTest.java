@@ -2112,6 +2112,9 @@ public class QwpSchemaSenderIntegrationTest {
                             () -> sender.table("a").longColumn("value", 3L)
                                     .stringColumn("pad", TestUtils.repeat("a", 900)).atNow());
                     Assert.assertEquals(1, handler.awaitDataFrames(1).size());
+                    // Wait for FSN 0's ACK (which also ensures highestSentFsn >= 0) before
+                    // advancing the shared backlog/TTL clock and mutating handler.version.
+                    Assert.assertTrue(sender.awaitAckedFsn(0L, 5_000));
                     // Advance past schema TTL and alter server schema for a.
                     clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(2_000L));
                     handler.version = 371;

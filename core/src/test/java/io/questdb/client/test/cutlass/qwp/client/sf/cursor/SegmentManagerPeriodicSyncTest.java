@@ -1009,7 +1009,6 @@ public class SegmentManagerPeriodicSyncTest {
                         try {
                             CountDownLatch prefetchPaused = new CountDownLatch(1);
                             CountDownLatch releasePrefetch = new CountDownLatch(1);
-                            Thread prefetchReleaser = null;
                             // Allow 3 segments plus side-file headroom, never 4 segments.
                             CursorSendEngine prefetchEngine = new CursorSendEngine(
                                     dir3,
@@ -1018,6 +1017,8 @@ public class SegmentManagerPeriodicSyncTest {
                                     TimeUnit.SECONDS.toNanos(5L),
                                     0L
                             );
+                            SegmentRing prefetchRing = prefetchEngine.getRingForTesting();
+                            SegmentSource originalSource = prefetchRing.getSegmentSourceForTesting();
                             try {
                                 SegmentManager mgr = prefetchEngine.getManagerForTesting();
                                 mgr.setBeforePrefetchInstallHook(() -> {
@@ -1038,25 +1039,53 @@ public class SegmentManagerPeriodicSyncTest {
                                 assertEquals(3L, prefetchEngine.appendBlocking(prefetchPayload, prefetchPayloadLen));
                                 assertTrue("prefetch never reached pause hook", prefetchPaused.await(5, TimeUnit.SECONDS));
 
-                                prefetchReleaser = new Thread(() -> {
-                                    try {
-                                        Thread.sleep(25L);
-                                    } catch (InterruptedException ignored) {
-                                        Thread.currentThread().interrupt();
-                                    } finally {
-                                        mgr.setBeforePrefetchInstallHook(null);
-                                        releasePrefetch.countDown();
+                                // Release the paused worker deterministically only after appendIfSpaceAvailable
+                                // has actually observed a null rotation attempt while prefetch is in flight.
+                                AtomicInteger nullReturns = new AtomicInteger();
+                                prefetchRing.setSegmentSource(new SegmentSource() {
+                                    @Override
+                                    public void close() {
+                                        originalSource.close();
                                     }
-                                }, "prefetch-ifspace-releaser");
-                                prefetchReleaser.start();
+
+                                    @Override
+                                    public void discard(MmapSegment segment) {
+                                        originalSource.discard(segment);
+                                    }
+
+                                    @Override
+                                    public long heldBytes() {
+                                        return originalSource.heldBytes();
+                                    }
+
+                                    @Override
+                                    public boolean isProvisionInFlight() {
+                                        return originalSource.isProvisionInFlight();
+                                    }
+
+                                    @Override
+                                    public MmapSegment next(long baseSeq) {
+                                        MmapSegment seg = originalSource.next(baseSeq);
+                                        if (seg == null && nullReturns.incrementAndGet() == 1) {
+                                            mgr.setBeforePrefetchInstallHook(null);
+                                            releasePrefetch.countDown();
+                                        }
+                                        return seg;
+                                    }
+
+                                    @Override
+                                    public void rotated() {
+                                        originalSource.rotated();
+                                    }
+                                });
 
                                 assertEquals(4L, prefetchEngine.appendIfSpaceAvailable(prefetchPayload, prefetchPayloadLen));
                                 assertEquals(4L, prefetchEngine.activeSegment().baseSeq());
+                                assertTrue("appendIfSpaceAvailable must retry after observing in-flight prefetch",
+                                        nullReturns.get() >= 1);
                             } finally {
                                 releasePrefetch.countDown();
-                                if (prefetchReleaser != null) {
-                                    prefetchReleaser.join(5_000L);
-                                }
+                                prefetchRing.setSegmentSource(originalSource);
                                 prefetchEngine.close();
                             }
                         } finally {

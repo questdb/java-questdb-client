@@ -43,6 +43,7 @@ final class RecoveredFrameAnalysis implements QuietCloseable {
     private static final int MAX_RAW_BYTES = Integer.MAX_VALUE - 8;
     private final long ackedFsn;
     private final int baseline;
+    private final boolean isIncludingDeferredTail;
     private long committedBoundaryFsn = -1L;
     private long committedCoverage;
     private boolean committedGap;
@@ -55,12 +56,16 @@ final class RecoveredFrameAnalysis implements QuietCloseable {
     // checkpoint. Still set at finish() => the committed snapshot's bytes were
     // overwritten by an uncommitted tail and must not be published. See finish().
     private boolean hasRewoundSinceCommit;
+    private boolean hasUncommittedTailSymbols;
     private boolean isLastFrameRollback;
+    private boolean isTailGap;
     private boolean runningGap;
     private boolean runningUnackedGap;
     private long runningMaxDeltaEnd;
     private long runningMaxDeltaStart;
     private long symbolEntriesVisited;
+    private long tailCoverage;
+    private long tailRunningCoverage;
     private long rawAddr;
     private int rawCapacity;
     private int runningRawCount;
@@ -68,10 +73,17 @@ final class RecoveredFrameAnalysis implements QuietCloseable {
     private long runningCoverage;
 
     RecoveredFrameAnalysis(int baseline, long ackedFsn) {
+        this(baseline, ackedFsn, false);
+    }
+
+    RecoveredFrameAnalysis(int baseline, long ackedFsn, boolean isIncludingDeferredTail) {
         this.baseline = baseline;
         this.ackedFsn = ackedFsn;
+        this.isIncludingDeferredTail = isIncludingDeferredTail;
         this.runningCoverage = baseline;
         this.committedCoverage = baseline;
+        this.tailCoverage = baseline;
+        this.tailRunningCoverage = baseline;
     }
 
     void accept(long fsn, long payload, int payloadLen) {
@@ -82,26 +94,31 @@ final class RecoveredFrameAnalysis implements QuietCloseable {
         byte flags = isQwp
                 ? Unsafe.getUnsafe().getByte(payload + QwpConstants.HEADER_OFFSET_FLAGS)
                 : 0;
+        // Only a positively identified deferred QWP frame can belong to an
+        // uncommitted tail. Short, foreign or otherwise non-QWP payloads remain
+        // retirement barriers.
+        boolean isCommitCheckpoint = !isQwp || (flags & QwpConstants.FLAG_DEFER_COMMIT) == 0;
         if (isQwp && (flags & QwpConstants.FLAG_DELTA_SYMBOL_DICT) != 0) {
-            foldDelta(fsn, payload + QwpConstants.HEADER_SIZE, payload + payloadLen);
+            foldDelta(fsn, payload + QwpConstants.HEADER_SIZE, payload + payloadLen, !isCommitCheckpoint);
         }
 
         isLastFrameRollback = isQwp
                 && payloadLen == QwpConstants.HEADER_SIZE
                 && flags == QwpConstants.ROLLBACK_FRAME_FLAGS;
 
-        // Only a positively identified deferred QWP frame can belong to an
-        // uncommitted tail. Short, foreign or otherwise non-QWP payloads remain
-        // retirement barriers.
-        if (!isQwp || (flags & QwpConstants.FLAG_DEFER_COMMIT) == 0) {
+        if (isCommitCheckpoint) {
             committedBoundaryFsn = fsn;
-            committedCoverage = runningCoverage;
-            committedGap = runningGap;
             committedMaxDeltaEnd = runningMaxDeltaEnd;
             committedMaxDeltaStart = runningMaxDeltaStart;
+        }
+        if (isCommitCheckpoint || isIncludingDeferredTail) {
+            committedCoverage = runningCoverage;
+            committedGap = runningGap;
             committedRawLen = runningRawLen;
             committedRawCount = runningRawCount;
             hasRewoundSinceCommit = false;
+            isTailGap = false;
+            tailRunningCoverage = committedGap ? baseline : committedCoverage;
         }
     }
 
@@ -169,7 +186,24 @@ final class RecoveredFrameAnalysis implements QuietCloseable {
             committedRawCount = 0;
             committedGap = true;
         }
-        if (rawCapacity == committedRawLen) {
+        if (!isIncludingDeferredTail && !isTailGap) {
+            if (!committedGap && tailRunningCoverage > committedCoverage) {
+                hasUncommittedTailSymbols = true;
+                tailCoverage = tailRunningCoverage;
+            } else if (committedGap && ackedFsn >= committedBoundaryFsn && tailRunningCoverage > baseline) {
+                // Every committed frame is already ACKed, and a self-sufficient
+                // deferred tail frame (deltaStart == 0) repaired the acked gap:
+                // reserve those tail IDs so a new commit appended ahead of tail
+                // retirement cannot collide with them on a later crash recovery.
+                hasUncommittedTailSymbols = true;
+                tailCoverage = tailRunningCoverage;
+            } else {
+                tailCoverage = committedGap ? -1L : committedCoverage;
+            }
+        } else {
+            tailCoverage = committedGap ? -1L : committedCoverage;
+        }
+        if (isIncludingDeferredTail || rawCapacity == committedRawLen) {
             return;
         }
         if (committedRawLen == 0) {
@@ -184,6 +218,10 @@ final class RecoveredFrameAnalysis implements QuietCloseable {
                 committedRawLen,
                 MemoryTag.NATIVE_DEFAULT);
         rawCapacity = committedRawLen;
+    }
+
+    boolean hasUncommittedTailSymbols() {
+        return hasUncommittedTailSymbols;
     }
 
     boolean isLastFrameRollback() {
@@ -235,6 +273,10 @@ final class RecoveredFrameAnalysis implements QuietCloseable {
         return symbolEntriesVisited;
     }
 
+    long tailCoverage() {
+        return tailCoverage;
+    }
+
     @Override
     public void close() {
         releaseRawStorage();
@@ -265,10 +307,26 @@ final class RecoveredFrameAnalysis implements QuietCloseable {
         runningRawCount += count;
     }
 
-    private void foldDelta(long fsn, long p, long limit) {
+    private void applyValidatedTailAdvance(long deltaStart, long deltaEnd, long tailBaseline) {
+        if (isTailGap) {
+            if (deltaStart == 0L) {
+                isTailGap = false;
+                tailRunningCoverage = Math.max(tailBaseline, deltaEnd);
+            }
+        } else if (deltaStart > tailRunningCoverage) {
+            isTailGap = true;
+        } else if (deltaEnd > tailRunningCoverage) {
+            tailRunningCoverage = deltaEnd;
+        }
+    }
+
+    private void foldDelta(long fsn, long p, long limit, boolean isDeferred) {
         long encodedStart = readVarint(p, limit);
         if (encodedStart < 0L) {
             markGap(fsn);
+            if (isDeferred) {
+                isTailGap = true;
+            }
             return;
         }
         int startLen = (int) (encodedStart & 7L);
@@ -281,6 +339,9 @@ final class RecoveredFrameAnalysis implements QuietCloseable {
         long encodedCount = readVarint(p, limit);
         if (encodedCount < 0L) {
             markGap(fsn);
+            if (isDeferred) {
+                isTailGap = true;
+            }
             return;
         }
         int countLen = (int) (encodedCount & 7L);
@@ -292,13 +353,26 @@ final class RecoveredFrameAnalysis implements QuietCloseable {
         if (deltaEnd > runningMaxDeltaEnd) {
             runningMaxDeltaEnd = deltaEnd;
         }
+        long tailBaseline = (committedGap || hasRewoundSinceCommit) ? baseline : committedCoverage;
         if (runningGap) {
             // A full dictionary is a new self-sufficient epoch, but it may only
             // repair a gap that is entirely behind the durable ACK watermark.
             // If any gapped frame will replay first, accepting this reset would
             // hide the unsafe wire-order gap and let the server observe missing
             // ids before it reaches the full frame.
-            if (deltaStart != 0L || runningUnackedGap) {
+            if (deltaStart != 0L) {
+                if (fsn > ackedFsn) {
+                    runningUnackedGap = true;
+                }
+                if (isDeferred && !isIncludingDeferredTail) {
+                    updateDeferredTailState(p, limit, deltaStart, deltaCount, deltaEnd, tailBaseline);
+                }
+                return;
+            }
+            if (runningUnackedGap) {
+                if (isDeferred && !isIncludingDeferredTail) {
+                    updateDeferredTailState(p, limit, deltaStart, deltaCount, deltaEnd, tailBaseline);
+                }
                 return;
             }
             runningGap = false;
@@ -310,17 +384,24 @@ final class RecoveredFrameAnalysis implements QuietCloseable {
             // deferred TAIL never gets that refresh, and finish() would then hand out
             // the old counts over the tail's bytes: silent symbol misattribution.
             hasRewoundSinceCommit = true;
+            tailBaseline = baseline;
             runningRawLen = 0;
             runningRawCount = 0;
         }
         if (deltaStart > runningCoverage) {
             markGap(fsn);
+            if (isDeferred && !isIncludingDeferredTail) {
+                updateDeferredTailState(p, limit, deltaStart, deltaCount, deltaEnd, tailBaseline);
+            }
             return;
         }
         // The segment scan already CRC-validated this frame. When its entire
         // range is covered, entry parsing cannot extend recovery state, so skip
         // the cardinality-proportional payload walk.
         if (deltaEnd <= runningCoverage) {
+            if (isDeferred && !isIncludingDeferredTail) {
+                updateDeferredTailState(p, limit, deltaStart, deltaCount, deltaEnd, tailBaseline);
+            }
             return;
         }
 
@@ -348,6 +429,9 @@ final class RecoveredFrameAnalysis implements QuietCloseable {
             long encodedLen = readVarint(p, limit);
             if (encodedLen < 0L) {
                 markGap(fsn);
+                if (isDeferred) {
+                    isTailGap = true;
+                }
                 return;
             }
             int varintLen = (int) (encodedLen & 7L);
@@ -355,6 +439,9 @@ final class RecoveredFrameAnalysis implements QuietCloseable {
             p += varintLen;
             if (symbolLen > limit - p) {
                 markGap(fsn);
+                if (isDeferred) {
+                    isTailGap = true;
+                }
                 return;
             }
             p += symbolLen;
@@ -371,6 +458,9 @@ final class RecoveredFrameAnalysis implements QuietCloseable {
         if (deltaEnd > runningCoverage) {
             runningCoverage = deltaEnd;
         }
+        if (isDeferred && !isIncludingDeferredTail) {
+            applyValidatedTailAdvance(deltaStart, deltaEnd, tailBaseline);
+        }
     }
 
     private void markGap(long fsn) {
@@ -378,6 +468,47 @@ final class RecoveredFrameAnalysis implements QuietCloseable {
         if (fsn > ackedFsn) {
             runningUnackedGap = true;
         }
+    }
+
+    private void updateDeferredTailState(
+            long p,
+            long limit,
+            long deltaStart,
+            long deltaCount,
+            long deltaEnd,
+            long tailBaseline
+    ) {
+        boolean wouldReset = isTailGap && deltaStart == 0L;
+        boolean wouldExtend = !isTailGap && deltaStart <= tailRunningCoverage && deltaEnd > tailRunningCoverage;
+        if (!wouldReset && !wouldExtend) {
+            if (!isTailGap && deltaStart > tailRunningCoverage) {
+                isTailGap = true;
+            }
+            return;
+        }
+        if (!validateDeltaEntries(p, limit, deltaCount)) {
+            isTailGap = true;
+            return;
+        }
+        applyValidatedTailAdvance(deltaStart, deltaEnd, tailBaseline);
+    }
+
+    private boolean validateDeltaEntries(long p, long limit, long deltaCount) {
+        for (long i = 0; i < deltaCount; i++) {
+            symbolEntriesVisited++;
+            long encodedLen = readVarint(p, limit);
+            if (encodedLen < 0L) {
+                return false;
+            }
+            int varintLen = (int) (encodedLen & 7L);
+            long symbolLen = encodedLen >>> 3;
+            p += varintLen;
+            if (symbolLen > limit - p) {
+                return false;
+            }
+            p += symbolLen;
+        }
+        return true;
     }
 
     /**

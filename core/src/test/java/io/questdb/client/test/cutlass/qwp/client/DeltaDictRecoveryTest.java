@@ -50,9 +50,11 @@ import java.io.IOException;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -2429,6 +2431,1071 @@ public class DeltaDictRecoveryTest {
                 recoveredEngine.close(false);
             }
         });
+    }
+
+    @Test
+    public void testRollbackAndOrphanBarrierWithDegradedDictDoNotCollideOrMisattributeSymbols() throws Exception {
+        // Regression test: when .symbol-dict fails to append (disableDeltaDict) before a
+        // deferred frame D introducing "A" (id 2), and [R] is written via rollback(),
+        // uncommitted strict close(), or Session 2's ensureRecoveredOrphanTailBarrier(),
+        // Session 2 must reserve D's symbol IDs so a new commit "Z" gets id 3 rather than
+        // colliding on id 2. Otherwise Session 3 heals id 2 as "A", replays D (id 2="A")
+        // + [R] + C_new (id 2="Z"), and silently commits Session 3's "A" rows as "Z".
+        for (boolean isRollbackSupported : new boolean[]{true, false}) {
+            for (int mode = 0; mode < 3; mode++) {
+                // mode 0: Session 1 rollback() + Session 2 .symbol-dict still unwritable (silent corruption path)
+                // mode 1: Session 1 rollback() + Session 2 .symbol-dict writable (delta mode)
+                // mode 2: Session 1 strict close() (uncommitted tail with disk barrier [R]) + Session 2 .symbol-dict unwritable
+                final int scenario = mode;
+                assertMemoryLeak(() -> {
+                    java.nio.file.Path slot = temporaryFolder.newFolder(
+                            "qdb-rb-dict-conflict-" + isRollbackSupported + "-" + scenario).toPath();
+                    AtomicBoolean failDictAppend = new AtomicBoolean(false);
+                    DelegatingFilesFacade dictFaultFf = newWriteFailingDictFacade(failDictAppend);
+
+                    // Session 1: silent server (ackedFsn stays -1). Commit S0 and S1 into .symbol-dict,
+                    // then fail .symbol-dict writes so deferred frame D introducing "A" lands in full-dict
+                    // mode without persisting "A", followed by rollback() or uncommitted strict close().
+                    try (TestWebSocketServer silent = new TestWebSocketServer(new SilentHandler())) {
+                        silent.setRollbackSupported(isRollbackSupported);
+                        silent.setAdvertisedMaxUncommittedRows(10_000);
+                        silent.start();
+                        Assert.assertTrue(silent.awaitStart(5, TimeUnit.SECONDS));
+
+                        CursorSendEngine e1 = new CursorSendEngine(
+                                slot.toString(), 4L * 1024 * 1024,
+                                CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS,
+                                CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                        try (QwpWebSocketSender s1 = QwpWebSocketSender.connectWithCredentialSupplier(
+                                Collections.singletonList(new QwpWebSocketSender.Endpoint("localhost", silent.getPort())),
+                                null, 1, 0, 0L, null, DurableAckTiers.NONE, e1, 0L,
+                                0L, 10L, 50L, Sender.InitialConnectMode.OFF,
+                                null, 16, 0L, 5_000L, 5_000, null, 16,
+                                3, 0L, 0L, false, 100_000, 0L, 0L, null,
+                                true, scenario == 2, false)) {
+                            s1.table("m").symbol("s", "S0").longColumn("v", 0).atNow();
+                            s1.flush();
+                            s1.table("m").symbol("s", "S1").longColumn("v", 1).atNow();
+                            s1.flush();
+
+                            // Force PersistedSymbolDict write to fail -> disableDeltaDict() throws once
+                            // instructing caller to retry; the next row's auto-flush publishes deferred D
+                            // in full-dict mode with "A" at id 2 while .symbol-dict stays ["S0", "S1"].
+                            failDictAppend.set(true);
+                            Assert.assertThrows(LineSenderException.class,
+                                    () -> s1.table("m").symbol("s", "A").longColumn("v", 2).atNow());
+                            s1.table("m").symbol("s", "A").longColumn("v", 3).atNow();
+                            Assert.assertTrue("retry auto-flush must publish deferred frame D",
+                                    s1.hasDeferredMessagesForTesting());
+                            if (scenario != 2) {
+                                s1.rollback();
+                            }
+                        }
+
+                        // Session 2: server still unreachable. Keep failDictAppend on in modes 0 & 2
+                        // (disk still full), clear it in mode 1 (disk space recovered).
+                        failDictAppend.set(scenario != 1);
+                        CursorSendEngine e2 = new CursorSendEngine(
+                                slot.toString(), 4L * 1024 * 1024,
+                                CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS,
+                                CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                        try (QwpWebSocketSender s2 = QwpWebSocketSender.connectWithCredentialSupplier(
+                                Collections.singletonList(new QwpWebSocketSender.Endpoint("localhost", silent.getPort())),
+                                null, 1, 0, 0L, null, DurableAckTiers.NONE, e2, 0L,
+                                0L, 10L, 50L, Sender.InitialConnectMode.OFF,
+                                null, 16, 0L, 5_000L, 5_000, null, 16,
+                                3, 0L, 0L, false, 100_000, 0L, 0L, null,
+                                true, false, false)) {
+                            Assert.assertTrue("recovery must detect uncommitted tail symbols above .symbol-dict",
+                                    e2.hasRecoveredTailSymbols());
+                            s2.table("m").symbol("s", "Z").longColumn("v", 4).atNow();
+                            s2.flush();
+                        }
+                    }
+
+                    // Session 3: server is back and disk is writable. Write a fresh row with "A"
+                    // and drain everything, verifying zero symbol-ID conflicts and exact committed values.
+                    failDictAppend.set(false);
+                    SymbolReplayVerifierHandler verifier = new SymbolReplayVerifierHandler(isRollbackSupported);
+                    try (TestWebSocketServer live = new TestWebSocketServer(verifier)) {
+                        live.setRollbackSupported(isRollbackSupported);
+                        live.setAdvertisedMaxUncommittedRows(10_000);
+                        live.start();
+                        Assert.assertTrue(live.awaitStart(5, TimeUnit.SECONDS));
+
+                        CursorSendEngine e3 = new CursorSendEngine(
+                                slot.toString(), 4L * 1024 * 1024,
+                                CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS,
+                                CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                        try (QwpWebSocketSender s3 = QwpWebSocketSender.connectWithCredentialSupplier(
+                                Collections.singletonList(new QwpWebSocketSender.Endpoint("localhost", live.getPort())),
+                                null, 1, 0, 0L, null, DurableAckTiers.NONE, e3, 5_000L,
+                                0L, 10L, 50L, Sender.InitialConnectMode.OFF,
+                                null, 16, 0L, 5_000L, 5_000, null, 16,
+                                3, 0L, 0L, false, 100_000, 0L, 0L, null,
+                                true, false, false)) {
+                            s3.table("m").symbol("s", "A").longColumn("v", 5).atNow();
+                            s3.flush();
+                            Assert.assertTrue("Session 3 must drain cleanly: " + verifier.conflictError,
+                                    s3.drain(5_000));
+                        }
+                    }
+                    Assert.assertNull("no conflicting symbol-ID redefinition allowed on wire",
+                            verifier.conflictError);
+                    Assert.assertEquals(
+                            "rollback=" + isRollbackSupported + ", scenario=" + scenario,
+                            Arrays.asList("S0", "S1", "Z", "A"),
+                            verifier.committedSymbols);
+                });
+            }
+        }
+    }
+
+    @Test
+    public void testSession2DrainingAfterTailRetirementWithDegradedRollbackDoesNotHitIncompleteDict() throws Exception {
+        // Companion check: when Session 2 connects to a live server (so tryRetireOrphanTail()
+        // retires D..[R] without ever transmitting D) and appends a new delta frame "Z",
+        // CursorWebSocketSendLoop must have seeded its mirror with D's tail symbol too so
+        // deltaStart == sentMaxSymbolId + 1 does not trip the torn-dictionary guard.
+        assertMemoryLeak(() -> {
+            java.nio.file.Path slot = temporaryFolder.newFolder("qdb-rb-tail-retire-mirror").toPath();
+            AtomicBoolean failDictAppend = new AtomicBoolean(false);
+            DelegatingFilesFacade dictFaultFf = newWriteFailingDictFacade(failDictAppend);
+
+            try (TestWebSocketServer silent = new TestWebSocketServer(new SilentHandler())) {
+                silent.setRollbackSupported(true);
+                silent.setAdvertisedMaxUncommittedRows(10_000);
+                silent.start();
+                Assert.assertTrue(silent.awaitStart(5, TimeUnit.SECONDS));
+
+                CursorSendEngine e1 = new CursorSendEngine(
+                        slot.toString(), 4L * 1024 * 1024,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                try (QwpWebSocketSender s1 = QwpWebSocketSender.connectWithCredentialSupplier(
+                        Collections.singletonList(new QwpWebSocketSender.Endpoint("localhost", silent.getPort())),
+                        null, 1, 0, 0L, null, DurableAckTiers.NONE, e1, 0L,
+                        0L, 10L, 50L, Sender.InitialConnectMode.OFF,
+                        null, 16, 0L, 5_000L, 5_000, null, 16,
+                        3, 0L, 0L, false, 100_000, 0L, 0L, null,
+                        true, false, false)) {
+                    // Single committed frame C0 (deltaStart == 0 -> recoveredMaxSymbolDeltaStart == 0L).
+                    s1.table("m").symbol("s", "S0").longColumn("v", 0).atNow();
+                    s1.flush();
+
+                    failDictAppend.set(true);
+                    Assert.assertThrows(LineSenderException.class,
+                            () -> s1.table("m").symbol("s", "A-é-日本語").longColumn("v", 1).atNow());
+                    s1.table("m").symbol("s", "A-é-日本語").longColumn("v", 2).atNow();
+                    Assert.assertTrue(s1.hasDeferredMessagesForTesting());
+                    s1.rollback();
+                }
+            }
+
+            failDictAppend.set(false);
+            SymbolReplayVerifierHandler verifier = new SymbolReplayVerifierHandler(true);
+            try (TestWebSocketServer live = new TestWebSocketServer(verifier)) {
+                live.setRollbackSupported(true);
+                live.setAdvertisedMaxUncommittedRows(10_000);
+                live.start();
+                Assert.assertTrue(live.awaitStart(5, TimeUnit.SECONDS));
+
+                CursorSendEngine e2 = new CursorSendEngine(
+                        slot.toString(), 4L * 1024 * 1024,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                try (QwpWebSocketSender s2 = QwpWebSocketSender.connectWithCredentialSupplier(
+                        Collections.singletonList(new QwpWebSocketSender.Endpoint("localhost", live.getPort())),
+                        null, 1, 0, 0L, null, DurableAckTiers.NONE, e2, 5_000L,
+                        0L, 10L, 50L, Sender.InitialConnectMode.OFF,
+                        null, 16, 0L, 5_000L, 5_000, null, 16,
+                        3, 0L, 0L, false, 100_000, 0L, 0L, null,
+                        true, false, false)) {
+                    Assert.assertTrue(e2.hasRecoveredTailSymbols());
+                    // Reference both a brand-new symbol ("Z") AND the multi-byte tail-seeded
+                    // symbol ("A-é-日本語") so seedMirrorUpTo's UTF-8 catch-up payload bytes
+                    // are verified end-to-end on the server, not just the dictionary size.
+                    s2.table("m").symbol("s", "Z").longColumn("v", 3).atNow();
+                    s2.flush();
+                    s2.table("m").symbol("s", "A-é-日本語").longColumn("v", 4).atNow();
+                    s2.flush();
+                    Assert.assertTrue("Session 2 must drain without incompleteDictionary: " + verifier.conflictError,
+                            s2.drain(5_000));
+                }
+            }
+            Assert.assertNull(verifier.conflictError);
+            Assert.assertEquals(Arrays.asList("S0", "Z", "A-é-日本語"), verifier.committedSymbols);
+            Assert.assertEquals(Arrays.asList("S0", "A-é-日本語", "Z"), verifier.connDictSnapshot());
+        });
+    }
+
+    @Test
+    public void testOrphanTailWithoutTrailingRollbackBarrierReservesTipFrameSymbols() throws Exception {
+        // Exercises a crash-style orphan deferred tail with NO trailing [R] frame, so
+        // isRecoveredOrphanTailBarrierPending() is true, D itself sits at fsn == toFsn
+        // (recoveredOrphanTipFsn) in MmapSegment.scanRecoveryRange, and Session 2 writes
+        // [R] via ensureRecoveredOrphanTailBarrier() before committing "Z".
+        assertMemoryLeak(() -> {
+            java.nio.file.Path slot = temporaryFolder.newFolder("qdb-rb-orphan-no-r").toPath();
+            AtomicBoolean failDictAppend = new AtomicBoolean(false);
+            DelegatingFilesFacade dictFaultFf = newWriteFailingDictFacade(failDictAppend);
+
+            try (TestWebSocketServer live1 = new TestWebSocketServer(new SymbolReplayVerifierHandler(false))) {
+                live1.setRollbackSupported(false);
+                live1.setAdvertisedMaxUncommittedRows(10_000);
+                live1.start();
+                Assert.assertTrue(live1.awaitStart(5, TimeUnit.SECONDS));
+
+                CursorSendEngine e1 = new CursorSendEngine(
+                        slot.toString(), 4L * 1024 * 1024,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                try (QwpWebSocketSender s1 = QwpWebSocketSender.connectWithCredentialSupplier(
+                        Collections.singletonList(new QwpWebSocketSender.Endpoint("localhost", live1.getPort())),
+                        null, 1, 0, 0L, null, DurableAckTiers.NONE, e1, 0L,
+                        0L, 10L, 50L, Sender.InitialConnectMode.OFF,
+                        null, 16, 0L, 5_000L, 5_000, null, 16,
+                        3, 0L, 0L, false, 100_000, 0L, 0L, null,
+                        true, true, false)) {
+                    s1.table("m").symbol("s", "S0").longColumn("v", 0).atNow();
+                    s1.flush();
+                    // Drain S0 so hasDiskBarrierNeed == false on close() -> strict close()
+                    // does NOT write [R], leaving deferred frame D as the raw tip on disk.
+                    Assert.assertTrue(s1.drain(5_000));
+
+                    failDictAppend.set(true);
+                    Assert.assertThrows(LineSenderException.class,
+                            () -> s1.table("m").symbol("s", "A").longColumn("v", 1).atNow());
+                    s1.table("m").symbol("s", "A").longColumn("v", 2).atNow();
+                    Assert.assertTrue(s1.hasDeferredMessagesForTesting());
+                }
+            }
+            // Simulate unsynced watermark behind S0's commit so Session 2 cannot retire D
+            // before appending "Z" and must write [R] via ensureRecoveredOrphanTailBarrier().
+            writeAckWatermark(slot.resolve(".ack-watermark"), 0L);
+
+            try (TestWebSocketServer silent = new TestWebSocketServer(new SilentHandler())) {
+                silent.setRollbackSupported(false);
+                silent.setAdvertisedMaxUncommittedRows(10_000);
+                silent.start();
+                Assert.assertTrue(silent.awaitStart(5, TimeUnit.SECONDS));
+
+                failDictAppend.set(true);
+                CursorSendEngine e2 = new CursorSendEngine(
+                        slot.toString(), 4L * 1024 * 1024,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                try (QwpWebSocketSender s2 = QwpWebSocketSender.connectWithCredentialSupplier(
+                        Collections.singletonList(new QwpWebSocketSender.Endpoint("localhost", silent.getPort())),
+                        null, 1, 0, 0L, null, DurableAckTiers.NONE, e2, 0L,
+                        0L, 10L, 50L, Sender.InitialConnectMode.OFF,
+                        null, 16, 0L, 5_000L, 5_000, null, 16,
+                        3, 0L, 0L, false, 100_000, 0L, 0L, null,
+                        true, false, false)) {
+                    Assert.assertTrue("tail without [R] must leave orphan barrier pending",
+                            e2.isRecoveredOrphanTailBarrierPending());
+                    Assert.assertTrue("tip deferred frame D at fsn == toFsn must be detected",
+                            e2.hasRecoveredTailSymbols());
+                    s2.table("m").symbol("s", "Z").longColumn("v", 3).atNow();
+                    s2.flush();
+                    Assert.assertFalse("ensureRecoveredOrphanTailBarrier must have cleared barrier flag",
+                            e2.isRecoveredOrphanTailBarrierPending());
+                }
+            }
+
+            failDictAppend.set(false);
+            SymbolReplayVerifierHandler verifier = new SymbolReplayVerifierHandler(false);
+            try (TestWebSocketServer live3 = new TestWebSocketServer(verifier)) {
+                live3.setRollbackSupported(false);
+                live3.setAdvertisedMaxUncommittedRows(10_000);
+                live3.start();
+                Assert.assertTrue(live3.awaitStart(5, TimeUnit.SECONDS));
+
+                CursorSendEngine e3 = new CursorSendEngine(
+                        slot.toString(), 4L * 1024 * 1024,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                try (QwpWebSocketSender s3 = QwpWebSocketSender.connectWithCredentialSupplier(
+                        Collections.singletonList(new QwpWebSocketSender.Endpoint("localhost", live3.getPort())),
+                        null, 1, 0, 0L, null, DurableAckTiers.NONE, e3, 5_000L,
+                        0L, 10L, 50L, Sender.InitialConnectMode.OFF,
+                        null, 16, 0L, 5_000L, 5_000, null, 16,
+                        3, 0L, 0L, false, 100_000, 0L, 0L, null,
+                        true, false, false)) {
+                    s3.table("m").symbol("s", "A").longColumn("v", 4).atNow();
+                    s3.flush();
+                    Assert.assertTrue("Session 3 must drain cleanly: " + verifier.conflictError,
+                            s3.drain(5_000));
+                }
+            }
+            Assert.assertNull(verifier.conflictError);
+            Assert.assertEquals(Arrays.asList("Z", "A"), verifier.committedSymbols);
+            Assert.assertEquals("S0(0), A(1), Z(2) must all occupy distinct IDs", 3, verifier.connDictSize());
+        });
+    }
+
+    @Test
+    public void testAckedCommittedGapWithFullDictDeferredTailReservesTailSymbols() throws Exception {
+        // When every committed frame is already ACKed and its torn .symbol-dict leaves a
+        // committed gap, a full-dict (deltaStart == 0) deferred tail that repairs the gap
+        // must still have its symbol IDs reserved by Session 2 so a new commit does not
+        // collide with the tail's IDs or trip incompleteDictionary.
+        assertMemoryLeak(() -> {
+            java.nio.file.Path slot = temporaryFolder.newFolder("qdb-rb-acked-gap-tail").toPath();
+            AtomicBoolean failDictAppend = new AtomicBoolean(false);
+            DelegatingFilesFacade dictFaultFf = newWriteFailingDictFacade(failDictAppend);
+
+            long commitBoundaryFsn;
+            try (TestWebSocketServer partial = new TestWebSocketServer(new PrefixAckHandler(ACK_THROUGH))) {
+                partial.setRollbackSupported(true);
+                partial.setAdvertisedMaxUncommittedRows(10_000);
+                partial.start();
+                Assert.assertTrue(partial.awaitStart(5, TimeUnit.SECONDS));
+
+                // Small segments (256 bytes) with PrefixAckHandler(ACK_THROUGH): early committed
+                // frames rotate and trim away, while later committed frames (deltaStart > 0) stay on disk.
+                CursorSendEngine e1 = new CursorSendEngine(
+                        slot.toString(), 256L, 4L * 1024 * 1024,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                try (QwpWebSocketSender s1 = QwpWebSocketSender.connectWithCredentialSupplier(
+                        Collections.singletonList(new QwpWebSocketSender.Endpoint("localhost", partial.getPort())),
+                        null, 1, 0, 0L, null, DurableAckTiers.NONE, e1, 0L,
+                        0L, 10L, 50L, Sender.InitialConnectMode.OFF,
+                        null, 16, 0L, 5_000L, 5_000, null, 16,
+                        3, 0L, 0L, false, 100_000, 0L, 0L, null,
+                        true, false, false)) {
+                    for (int i = 0; i < FRAMES; i++) {
+                        s1.table("m").symbol("s", "S" + i).longColumn("v", i).atNow();
+                        s1.flush();
+                    }
+                    commitBoundaryFsn = e1.publishedFsn();
+                    Assert.assertTrue("prefix frames must be acknowledged",
+                            s1.awaitAckedFsn(ACK_THROUGH, 5_000));
+                    // Wait for the initial segment to be trimmed so surviving committed frames
+                    // start at deltaStart > 0.
+                    long deadline = System.currentTimeMillis() + 10_000;
+                    while (java.nio.file.Files.exists(slot.resolve("sf-initial.sfa"))
+                            && System.currentTimeMillis() < deadline) {
+                        Thread.sleep(5);
+                    }
+                    Assert.assertFalse("initial segment must be trimmed",
+                            java.nio.file.Files.exists(slot.resolve("sf-initial.sfa")));
+                    // Degrade .symbol-dict writes and publish a full-dict deferred frame D + [R].
+                    failDictAppend.set(true);
+                    Assert.assertThrows(LineSenderException.class,
+                            () -> s1.table("m").symbol("s", "A").longColumn("v", 10).atNow());
+                    s1.table("m").symbol("s", "A").longColumn("v", 11).atNow();
+                    Assert.assertTrue(s1.hasDeferredMessagesForTesting());
+                    s1.rollback();
+                }
+            }
+            // Tear .symbol-dict to its 8-byte header (0 entries) and pin .ack-watermark at
+            // the commit boundary so surviving committed frames have committedGap == true
+            // with ackedFsn == commitBoundaryFsn, while D (deltaStart == 0) repairs the gap.
+            java.nio.file.Path dict = slot.resolve(".symbol-dict");
+            java.nio.file.Files.write(dict, Arrays.copyOf(java.nio.file.Files.readAllBytes(dict), 8));
+            writeAckWatermark(slot.resolve(".ack-watermark"), commitBoundaryFsn);
+
+            failDictAppend.set(false);
+            SymbolReplayVerifierHandler verifier = new SymbolReplayVerifierHandler(true);
+            try (TestWebSocketServer live2 = new TestWebSocketServer(verifier)) {
+                live2.setRollbackSupported(true);
+                live2.setAdvertisedMaxUncommittedRows(10_000);
+                live2.start();
+                Assert.assertTrue(live2.awaitStart(5, TimeUnit.SECONDS));
+
+                CursorSendEngine e2 = new CursorSendEngine(
+                        slot.toString(), 256L, 4L * 1024 * 1024,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                try (QwpWebSocketSender s2 = QwpWebSocketSender.createForTesting(
+                        "localhost", live2.getPort(), 1, 0, 0L)) {
+                    s2.setTransactional(true);
+                    s2.setCursorEngine(e2, true);
+                    e2 = null; // owned by s2
+                    CursorSendEngine recovered = s2.getCursorEngineForTesting();
+                    Assert.assertTrue("committedGap must be detected on the acked prefix",
+                            recovered.recoveredMaxSymbolDeltaStart() > 0L);
+                    Assert.assertEquals(commitBoundaryFsn, recovered.recoveredCommitBoundaryFsn());
+                    Assert.assertEquals(commitBoundaryFsn, recovered.ackedFsn());
+                    Assert.assertTrue("full-dict tail repairing acked committed gap must be detected",
+                            recovered.hasRecoveredTailSymbols());
+                    // Verify healPersistedDictionary(pd) persisted the tail symbols immediately
+                    // during seeding (before any Session 2 flush runs).
+                    Assert.assertEquals("acked-gap tail seeding must heal .symbol-dict before flush",
+                            FRAMES + 1, recovered.getPersistedSymbolDict().size());
+                    s2.table("m").symbol("s", "Z").longColumn("v", 12).atNow();
+                    s2.flush();
+                    Assert.assertTrue("Session 2 must drain cleanly after acked-gap tail repair: "
+                            + verifier.conflictError, s2.drain(5_000));
+                } finally {
+                    if (e2 != null) {
+                        e2.close();
+                    }
+                }
+            }
+            Assert.assertNull(verifier.conflictError);
+            Assert.assertEquals(Collections.singletonList("Z"), verifier.committedSymbols);
+            Assert.assertEquals("tail symbol 'A' must stay reserved so 'Z' is assigned id " + (FRAMES + 1),
+                    FRAMES + 2, verifier.connDictSize());
+        });
+    }
+
+    @Test
+    public void testAckedCommittedGapWithDeltaThenFullDictDeferredTailReservesTailSymbols() throws Exception {
+        // Multi-frame deferred tail variant: after an acked committed prefix with torn
+        // .symbol-dict, Session 1 publishes a delta deferred frame D1 ("A") BEFORE
+        // .symbol-dict fails, then retries and publishes a full-dict deferred frame D2
+        // ("B", deltaStart == 0) + [R]. Pass 1 (analyzeRecovery) and Pass 2
+        // (analyzeTailRecovery) must both accept D2 so all tail symbols are reserved.
+        assertMemoryLeak(() -> {
+            java.nio.file.Path slot = temporaryFolder.newFolder("qdb-rb-acked-gap-multi-tail").toPath();
+            AtomicBoolean failDictAppend = new AtomicBoolean(false);
+            DelegatingFilesFacade dictFaultFf = newWriteFailingDictFacade(failDictAppend);
+
+            long commitBoundaryFsn;
+            try (TestWebSocketServer partial = new TestWebSocketServer(new PrefixAckHandler(ACK_THROUGH))) {
+                partial.setRollbackSupported(true);
+                partial.setAdvertisedMaxUncommittedRows(10_000);
+                partial.start();
+                Assert.assertTrue(partial.awaitStart(5, TimeUnit.SECONDS));
+
+                CursorSendEngine e1 = new CursorSendEngine(
+                        slot.toString(), 256L, 4L * 1024 * 1024,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                try (QwpWebSocketSender s1 = QwpWebSocketSender.connectWithCredentialSupplier(
+                        Collections.singletonList(new QwpWebSocketSender.Endpoint("localhost", partial.getPort())),
+                        null, 1, 0, 0L, null, DurableAckTiers.NONE, e1, 0L,
+                        0L, 10L, 50L, Sender.InitialConnectMode.OFF,
+                        null, 16, 0L, 5_000L, 5_000, null, 16,
+                        3, 0L, 0L, false, 100_000, 0L, 0L, null,
+                        true, false, false)) {
+                    for (int i = 0; i < FRAMES; i++) {
+                        s1.table("m").symbol("s", "S" + i).longColumn("v", i).atNow();
+                        s1.flush();
+                    }
+                    commitBoundaryFsn = e1.publishedFsn();
+                    Assert.assertTrue(s1.awaitAckedFsn(ACK_THROUGH, 5_000));
+                    long deadline = System.currentTimeMillis() + 10_000;
+                    while (java.nio.file.Files.exists(slot.resolve("sf-initial.sfa"))
+                            && System.currentTimeMillis() < deadline) {
+                        Thread.sleep(5);
+                    }
+                    Assert.assertFalse(java.nio.file.Files.exists(slot.resolve("sf-initial.sfa")));
+
+                    // D1: delta deferred frame introducing "A" before .symbol-dict fails.
+                    s1.table("m").symbol("s", "A").longColumn("v", 100).atNow();
+                    Assert.assertTrue(s1.hasDeferredMessagesForTesting());
+
+                    // D2: .symbol-dict write fails mid-transaction -> retry publishes full-dict
+                    // deferred frame (deltaStart == 0) carrying S0..S11, A, B, followed by [R].
+                    failDictAppend.set(true);
+                    Assert.assertThrows(LineSenderException.class,
+                            () -> s1.table("m").symbol("s", "B").longColumn("v", 101).atNow());
+                    s1.table("m").symbol("s", "B").longColumn("v", 102).atNow();
+                    s1.rollback();
+                }
+            }
+            java.nio.file.Path dict = slot.resolve(".symbol-dict");
+            java.nio.file.Files.write(dict, Arrays.copyOf(java.nio.file.Files.readAllBytes(dict), 8));
+            writeAckWatermark(slot.resolve(".ack-watermark"), commitBoundaryFsn);
+
+            failDictAppend.set(false);
+            SymbolReplayVerifierHandler verifier = new SymbolReplayVerifierHandler(true);
+            try (TestWebSocketServer live2 = new TestWebSocketServer(verifier)) {
+                live2.setRollbackSupported(true);
+                live2.setAdvertisedMaxUncommittedRows(10_000);
+                live2.start();
+                Assert.assertTrue(live2.awaitStart(5, TimeUnit.SECONDS));
+
+                CursorSendEngine e2 = new CursorSendEngine(
+                        slot.toString(), 256L, 4L * 1024 * 1024,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                try (QwpWebSocketSender s2 = QwpWebSocketSender.createForTesting(
+                        "localhost", live2.getPort(), 1, 0, 0L)) {
+                    s2.setTransactional(true);
+                    s2.setCursorEngine(e2, true);
+                    e2 = null;
+                    CursorSendEngine recovered = s2.getCursorEngineForTesting();
+                    Assert.assertTrue(recovered.recoveredMaxSymbolDeltaStart() > 0L);
+                    Assert.assertEquals(commitBoundaryFsn, recovered.recoveredCommitBoundaryFsn());
+                    Assert.assertEquals(commitBoundaryFsn, recovered.ackedFsn());
+                    Assert.assertTrue("multi-frame tail (D1 delta + D2 full-dict) must be detected",
+                            recovered.hasRecoveredTailSymbols());
+                    s2.table("m").symbol("s", "Z").longColumn("v", 103).atNow();
+                    s2.flush();
+                    Assert.assertTrue("Session 2 must drain cleanly: " + verifier.conflictError,
+                            s2.drain(5_000));
+                } finally {
+                    if (e2 != null) {
+                        e2.close();
+                    }
+                }
+            }
+            Assert.assertNull(verifier.conflictError);
+            Assert.assertEquals(Collections.singletonList("Z"), verifier.committedSymbols);
+            Assert.assertEquals("all 14 symbols (S0..S11, A, B) must be reserved before Z",
+                    FRAMES + 3, verifier.connDictSize());
+        });
+    }
+
+    @Test
+    public void testAllCommittedSegmentsTrimmedWithDeltaThenFullDictTailHealsBeforeSession3() throws Exception {
+        // When every committed segment has already been trimmed (committedBoundaryFsn == -1)
+        // and .symbol-dict tore, a surviving deferred tail [D1(delta), D2(full-dict), [R]]
+        // must still be detected, reserved, and healed into .symbol-dict by Session 2 so
+        // Session 3 replays cleanly without quarantining Session 2's commit.
+        assertMemoryLeak(() -> {
+            java.nio.file.Path slot = temporaryFolder.newFolder("qdb-rb-all-committed-trimmed").toPath();
+            AtomicBoolean failDictAppend = new AtomicBoolean(false);
+            DelegatingFilesFacade dictFaultFf = newWriteFailingDictFacade(failDictAppend);
+
+            long commitBoundaryFsn;
+            SymbolReplayVerifierHandler session1Handler = new SymbolReplayVerifierHandler(true);
+            try (TestWebSocketServer live1 = new TestWebSocketServer(session1Handler)) {
+                live1.setRollbackSupported(true);
+                live1.setAdvertisedMaxUncommittedRows(10_000);
+                live1.start();
+                Assert.assertTrue(live1.awaitStart(5, TimeUnit.SECONDS));
+
+                CursorSendEngine e1 = new CursorSendEngine(
+                        slot.toString(), 256L, 4L * 1024 * 1024,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                try (QwpWebSocketSender s1 = QwpWebSocketSender.connectWithCredentialSupplier(
+                        Collections.singletonList(new QwpWebSocketSender.Endpoint("localhost", live1.getPort())),
+                        null, 1, 0, 0L, null, DurableAckTiers.NONE, e1, 0L,
+                        0L, 10L, 50L, Sender.InitialConnectMode.OFF,
+                        null, 16, 0L, 5_000L, 5_000, null, 16,
+                        3, 0L, 0L, false, 100_000, 0L, 0L, null,
+                        true, false, false)) {
+                    // Fill multiple segments and drain so every committed frame is ACKed.
+                    for (int i = 0; i < 6; i++) {
+                        s1.table("m").symbol("s", "S" + i).longColumn("v", i).atNow();
+                        s1.flush();
+                    }
+                    Assert.assertTrue(s1.drain(5_000));
+                    // Stop acknowledging further frames (including [R]) so s1.close() never
+                    // races ahead of [R]'s ACK and unlinks the slot before Session 2 starts.
+                    session1Handler.isAckingEnabled = false;
+                    commitBoundaryFsn = e1.publishedFsn();
+                    // Push D1 (delta) across the active segment boundary so the last committed
+                    // segment rotates and trims away, leaving only tail segments on disk.
+                    int tailIdx = 0;
+                    long deadline = System.currentTimeMillis() + 10_000;
+                    while (e1.getRingForTesting().getActive().baseSeq() <= commitBoundaryFsn
+                            && System.currentTimeMillis() < deadline) {
+                        s1.table("m").symbol("s", "D" + (tailIdx++)).longColumn("v", 100 + tailIdx).atNow();
+                    }
+                    Assert.assertTrue("tail must rotate past commitBoundaryFsn",
+                            e1.getRingForTesting().getActive().baseSeq() > commitBoundaryFsn);
+                    // Wait until every sealed segment covering <= commitBoundaryFsn is trimmed.
+                    while (System.currentTimeMillis() < deadline) {
+                        io.questdb.client.cutlass.qwp.client.sf.cursor.MmapSegment head =
+                                e1.getRingForTesting().firstSealed();
+                        if (head == null || head.baseSeq() > commitBoundaryFsn) {
+                            break;
+                        }
+                        Thread.sleep(5);
+                    }
+                    io.questdb.client.cutlass.qwp.client.sf.cursor.MmapSegment head =
+                            e1.getRingForTesting().firstSealed();
+                    Assert.assertTrue("all committed segments must be trimmed",
+                            head == null || head.baseSeq() > commitBoundaryFsn);
+
+                    // Degrade .symbol-dict -> publish full-dict deferred D2 + [R].
+                    failDictAppend.set(true);
+                    Assert.assertThrows(LineSenderException.class,
+                            () -> s1.table("m").symbol("s", "B").longColumn("v", 200).atNow());
+                    s1.table("m").symbol("s", "B").longColumn("v", 201).atNow();
+                    s1.rollback();
+                }
+            }
+            java.nio.file.Path dict = slot.resolve(".symbol-dict");
+            java.nio.file.Files.write(dict, Arrays.copyOf(java.nio.file.Files.readAllBytes(dict), 8));
+            writeAckWatermark(slot.resolve(".ack-watermark"), commitBoundaryFsn);
+
+            // Session 2: server offline (silent), disk writable -> must heal .symbol-dict from D2
+            // and assign "Z" above D2's symbols.
+            failDictAppend.set(false);
+            try (TestWebSocketServer silent = new TestWebSocketServer(new SilentHandler())) {
+                silent.setRollbackSupported(true);
+                silent.setAdvertisedMaxUncommittedRows(10_000);
+                silent.start();
+                Assert.assertTrue(silent.awaitStart(5, TimeUnit.SECONDS));
+
+                CursorSendEngine e2 = new CursorSendEngine(
+                        slot.toString(), 256L, 4L * 1024 * 1024,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                try {
+                    Assert.assertEquals("all committed segments were trimmed",
+                            -1L, e2.recoveredCommitBoundaryFsn());
+                    Assert.assertTrue("tail symbols from D2 must be detected despite D1 gap",
+                            e2.hasRecoveredTailSymbols());
+                    QwpWebSocketSender s2 = QwpWebSocketSender.connectWithCredentialSupplier(
+                            Collections.singletonList(new QwpWebSocketSender.Endpoint("localhost", silent.getPort())),
+                            null, 1, 0, 0L, null, DurableAckTiers.NONE, e2, 0L,
+                            0L, 10L, 50L, Sender.InitialConnectMode.OFF,
+                            null, 16, 0L, 5_000L, 5_000, null, 16,
+                            3, 0L, 0L, false, 100_000, 0L, 0L, null,
+                            true, false, false);
+                    e2 = null; // owned by s2
+                    try (QwpWebSocketSender sender2 = s2) {
+                        Assert.assertTrue("Session 2 must heal .symbol-dict from D2's full-dict tail",
+                                sender2.getCursorEngineForTesting().getPersistedSymbolDict().size() >= 8);
+                        sender2.table("m").symbol("s", "Z").longColumn("v", 300).atNow();
+                        sender2.flush();
+                    }
+                } finally {
+                    if (e2 != null) {
+                        e2.close();
+                    }
+                }
+            }
+            // Simulate a crash before retireRecoveredOrphanTailIfReady() synced .ack-watermark,
+            // so Session 3 still replays D1..D2..[R] ahead of Session 2's committed "Z".
+            writeAckWatermark(slot.resolve(".ack-watermark"), commitBoundaryFsn);
+
+            // Session 3: server recovers; healed .symbol-dict covers D1..D2 so Session 3 drains
+            // cleanly without UnreplayableSlotException quarantine or symbol conflicts.
+            SymbolReplayVerifierHandler verifier = new SymbolReplayVerifierHandler(true);
+            try (TestWebSocketServer live3 = new TestWebSocketServer(verifier)) {
+                live3.setRollbackSupported(true);
+                live3.setAdvertisedMaxUncommittedRows(10_000);
+                live3.start();
+                Assert.assertTrue(live3.awaitStart(5, TimeUnit.SECONDS));
+
+                CursorSendEngine e3 = new CursorSendEngine(
+                        slot.toString(), 256L, 4L * 1024 * 1024,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                try (QwpWebSocketSender s3 = QwpWebSocketSender.connectWithCredentialSupplier(
+                        Collections.singletonList(new QwpWebSocketSender.Endpoint("localhost", live3.getPort())),
+                        null, 1, 0, 0L, null, DurableAckTiers.NONE, e3, 5_000L,
+                        0L, 10L, 50L, Sender.InitialConnectMode.OFF,
+                        null, 16, 0L, 5_000L, 5_000, null, 16,
+                        3, 0L, 0L, false, 100_000, 0L, 0L, null,
+                        true, false, false)) {
+                    s3.table("m").symbol("s", "B").longColumn("v", 301).atNow();
+                    s3.flush();
+                    Assert.assertTrue("Session 3 must drain cleanly without quarantine: "
+                            + verifier.conflictError, s3.drain(5_000));
+                }
+            }
+            Assert.assertNull(verifier.conflictError);
+            Assert.assertEquals(Arrays.asList("Z", "B"), verifier.committedSymbols);
+        });
+    }
+
+    @Test
+    public void testEnsureConnectedRetryAfterFailedLoopStartPreservesTailMirror() throws Exception {
+        // If CursorWebSocketSendLoop.start() fails on the first ensureConnected() attempt,
+        // the retry must still seed the replacement loop's mirror from globalSymbolDictionary
+        // so sentDictCount matches sentMaxSymbolId + 1 without re-scanning the live ring.
+        assertMemoryLeak(() -> {
+            java.nio.file.Path slot = temporaryFolder.newFolder("qdb-rb-retry-start-mirror").toPath();
+            AtomicBoolean failDictAppend = new AtomicBoolean(false);
+            DelegatingFilesFacade dictFaultFf = newWriteFailingDictFacade(failDictAppend);
+
+            try (TestWebSocketServer silent = new TestWebSocketServer(new SilentHandler())) {
+                silent.setRollbackSupported(true);
+                silent.setAdvertisedMaxUncommittedRows(10_000);
+                silent.start();
+                Assert.assertTrue(silent.awaitStart(5, TimeUnit.SECONDS));
+
+                CursorSendEngine e1 = new CursorSendEngine(
+                        slot.toString(), 4L * 1024 * 1024,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                try (QwpWebSocketSender s1 = QwpWebSocketSender.connectWithCredentialSupplier(
+                        Collections.singletonList(new QwpWebSocketSender.Endpoint("localhost", silent.getPort())),
+                        null, 1, 0, 0L, null, DurableAckTiers.NONE, e1, 0L,
+                        0L, 10L, 50L, Sender.InitialConnectMode.OFF,
+                        null, 16, 0L, 5_000L, 5_000, null, 16,
+                        3, 0L, 0L, false, 100_000, 0L, 0L, null,
+                        true, false, false)) {
+                    s1.table("m").symbol("s", "S0").longColumn("v", 0).atNow();
+                    s1.flush();
+
+                    failDictAppend.set(true);
+                    Assert.assertThrows(LineSenderException.class,
+                            () -> s1.table("m").symbol("s", "A").longColumn("v", 1).atNow());
+                    s1.table("m").symbol("s", "A").longColumn("v", 2).atNow();
+                    Assert.assertTrue(s1.hasDeferredMessagesForTesting());
+                    s1.rollback();
+                }
+            }
+
+            failDictAppend.set(false);
+            SymbolReplayVerifierHandler verifier = new SymbolReplayVerifierHandler(true);
+            try (TestWebSocketServer live = new TestWebSocketServer(verifier)) {
+                live.setRollbackSupported(true);
+                live.setAdvertisedMaxUncommittedRows(10_000);
+                live.start();
+                Assert.assertTrue(live.awaitStart(5, TimeUnit.SECONDS));
+
+                CursorSendEngine e2 = new CursorSendEngine(
+                        slot.toString(), 4L * 1024 * 1024,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                try (QwpWebSocketSender s2 = QwpWebSocketSender.createForTesting(
+                        "localhost", live.getPort(), 1, 0, 0L)) {
+                    s2.setTransactional(true);
+                    s2.setCursorEngine(e2, true);
+                    e2 = null; // owned by s2
+                    Assert.assertTrue(s2.getCursorEngineForTesting().hasRecoveredTailSymbols());
+                    AtomicBoolean failOnce = new AtomicBoolean(true);
+                    s2.setLoopStartFaultForTesting(() -> {
+                        if (failOnce.compareAndSet(true, false)) {
+                            throw new RuntimeException("simulated loop start failure");
+                        }
+                    });
+                    Assert.assertThrows(LineSenderException.class, s2::flush);
+                    Assert.assertFalse("fault must have fired on first ensureConnected()", failOnce.get());
+                    // Retry after failed loop start: mirror must still receive tail symbols.
+                    s2.table("m").symbol("s", "Z").longColumn("v", 3).atNow();
+                    s2.flush();
+                    Assert.assertTrue("retry after loop-start failure must drain cleanly: "
+                            + verifier.conflictError, s2.drain(5_000));
+                } finally {
+                    if (e2 != null) {
+                        e2.close();
+                    }
+                }
+            }
+            Assert.assertNull(verifier.conflictError);
+            Assert.assertEquals(Arrays.asList("S0", "Z"), verifier.committedSymbols);
+        });
+    }
+
+    @Test
+    public void testRecoveryTailTrimFloorHoldsAckedSealedTailUntilSeeded() throws Exception {
+        // When a recovered deferred tail spans a sealed segment whose lastSeq is already
+        // <= ackedFsn, recoveryTailTrimFloor must prevent SegmentManager from trimming that
+        // segment before seedGlobalDictionaryFromPersisted() reads it, release it right after
+        // seeding, and still seed the send loop's mirror even if the segment trims before
+        // ensureConnected() runs.
+        assertMemoryLeak(() -> {
+            java.nio.file.Path slot = temporaryFolder.newFolder("qdb-rb-trim-floor").toPath();
+            AtomicBoolean failDictAppend = new AtomicBoolean(false);
+            DelegatingFilesFacade dictFaultFf = newWriteFailingDictFacade(failDictAppend);
+
+            long tailFrameFsn;
+            int tailSymbols;
+            try (TestWebSocketServer silent = new TestWebSocketServer(new SilentHandler())) {
+                silent.setRollbackSupported(true);
+                silent.setAdvertisedMaxUncommittedRows(10_000);
+                silent.start();
+                Assert.assertTrue(silent.awaitStart(5, TimeUnit.SECONDS));
+
+                // Small 256-byte segments: write committed prefix across Segment 0 (strictly below
+                // floorFsn so stagePendingTrims trims it while the floor holds the sealed tail),
+                // then write deferred tail frames until all symbol-bearing tail frames sit in
+                // sealed segments and ONLY symbol-less [R] sits in active.
+                CursorSendEngine e1 = new CursorSendEngine(
+                        slot.toString(), 256L, 4L * 1024 * 1024,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                try (QwpWebSocketSender s1 = QwpWebSocketSender.connectWithCredentialSupplier(
+                        Collections.singletonList(new QwpWebSocketSender.Endpoint("localhost", silent.getPort())),
+                        null, 1, 0, 0L, null, DurableAckTiers.NONE, e1, 0L,
+                        0L, 10L, 50L, Sender.InitialConnectMode.OFF,
+                        null, 16, 0L, 5_000L, 5_000, null, 16,
+                        3, 0L, 0L, false, 100_000, 0L, 0L, null,
+                        true, false, false)) {
+                    for (int i = 0; i < 4; i++) {
+                        s1.table("m").symbol("s", "S" + i).longColumn("v", i).atNow();
+                        s1.flush();
+                    }
+                    Assert.assertNotNull("committed prefix must have at least one sealed segment",
+                            e1.getRingForTesting().firstSealed());
+
+                    failDictAppend.set(true);
+                    Assert.assertThrows(LineSenderException.class,
+                            () -> s1.table("m").symbol("s", "A").longColumn("v", 10).atNow());
+                    // Append a full-dict deferred frame sized (~211 B) to fill its 256-byte
+                    // segment past the 12-byte [R] threshold so [R] rotates into a fresh active
+                    // segment (frameCount == 1), guaranteeing every symbol-bearing tail frame
+                    // lives in sealed segments (exercising analyzeTailRecovery's sealed loop).
+                    StringBuilder bigTailSym = new StringBuilder("TAIL-");
+                    for (int p = 0; p < 155; p++) {
+                        bigTailSym.append('x');
+                    }
+                    s1.table("m").symbol("s", bigTailSym.toString()).longColumn("v", 20).atNow();
+                    Assert.assertTrue("remaining space must force [R] to rotate",
+                            e1.activeSegment().capacityRemaining()
+                                    < io.questdb.client.cutlass.qwp.protocol.QwpConstants.HEADER_SIZE);
+                    tailSymbols = 1;
+                    tailFrameFsn = e1.publishedFsn();
+                    s1.rollback();
+                    Assert.assertEquals("active segment must hold only symbol-less [R]",
+                            1L, e1.activeSegment().frameCount());
+                }
+            }
+            // Mark every frame up through the last deferred frame (before [R]) as already ACKed.
+            // Sealed committed segments (< floorFsn) are trimmable via stagePendingTrims while
+            // sealed tail segments (>= floorFsn) must remain held until seeded.
+            writeAckWatermark(slot.resolve(".ack-watermark"), tailFrameFsn);
+
+            failDictAppend.set(false);
+            SymbolReplayVerifierHandler verifier = new SymbolReplayVerifierHandler(true);
+            try (TestWebSocketServer live = new TestWebSocketServer(verifier)) {
+                live.setRollbackSupported(true);
+                live.setAdvertisedMaxUncommittedRows(10_000);
+                live.start();
+                Assert.assertTrue(live.awaitStart(5, TimeUnit.SECONDS));
+
+                CursorSendEngine e2 = new CursorSendEngine(
+                        slot.toString(), 256L, 4L * 1024 * 1024,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                try {
+                    Assert.assertTrue(e2.hasRecoveredTailSymbols());
+                    long floorFsn = Math.max(0L, e2.recoveredCommitBoundaryFsn() + 1L);
+                    // Wait for SegmentManager.stagePendingTrims to trim the committed prefix
+                    // below floorFsn, then verify the sealed tail segment(s) stay held.
+                    long trimDeadline = System.currentTimeMillis() + 5_000;
+                    while (System.currentTimeMillis() < trimDeadline) {
+                        io.questdb.client.cutlass.qwp.client.sf.cursor.MmapSegment head =
+                                e2.getRingForTesting().firstSealed();
+                        if (head != null && head.baseSeq() + head.frameCount() - 1L >= floorFsn) {
+                            break;
+                        }
+                        Thread.sleep(5);
+                    }
+                    io.questdb.client.cutlass.qwp.client.sf.cursor.MmapSegment heldHead =
+                            e2.getRingForTesting().firstSealed();
+                    Assert.assertNotNull("sealed tail segment must be held by trim floor", heldHead);
+                    Assert.assertTrue("held head must reach or cross floorFsn",
+                            heldHead.baseSeq() + heldHead.frameCount() - 1L >= floorFsn);
+                    Assert.assertNull("firstTrimmable must return null while blocked by floor",
+                            e2.getRingForTesting().firstTrimmable());
+                    Assert.assertFalse("removeTrimmable must refuse a floor-blocked segment",
+                            e2.getRingForTesting().removeTrimmable(heldHead));
+                    Assert.assertNull("drainTrimmable must return null while blocked by floor",
+                            e2.getRingForTesting().drainTrimmable());
+
+                    // Attaching to QwpWebSocketSender (before ensureConnected) runs
+                    // seedGlobalDictionaryFromPersisted(), reads tail symbols from the sealed
+                    // segment(s), and releases the trim floor.
+                    try (QwpWebSocketSender sender = QwpWebSocketSender.createForTesting(
+                            "localhost", live.getPort(), 1, 0, 0L)) {
+                        sender.setTransactional(true);
+                        sender.setCursorEngine(e2, true);
+                        e2 = null; // owned by sender
+                        // Allow SegmentManager to trim the now-released acked tail segment(s)
+                        // BEFORE ensureConnected() runs on flush().
+                        long deadline = System.currentTimeMillis() + 5_000;
+                        while (sender.getCursorEngineForTesting().getRingForTesting().firstSealed() != null
+                                && System.currentTimeMillis() < deadline) {
+                            Thread.sleep(5);
+                        }
+                        Assert.assertNull("releasing the trim floor must allow acked sealed tail segments to trim",
+                                sender.getCursorEngineForTesting().getRingForTesting().firstSealed());
+                        sender.table("m").symbol("s", "Z").longColumn("v", 99).atNow();
+                        sender.flush();
+                        Assert.assertTrue("Session 2 must drain cleanly even after sealed tail trimmed before connect: "
+                                + verifier.conflictError, sender.drain(5_000));
+                    }
+                } finally {
+                    if (e2 != null) {
+                        e2.close();
+                    }
+                }
+            }
+            Assert.assertNull(verifier.conflictError);
+            Assert.assertEquals(Collections.singletonList("Z"), verifier.committedSymbols);
+            // S0..S3 (4) + A (1) + TAIL-0..TAIL-(tailSymbols-1) + Z (1) = 4 + 1 + tailSymbols + 1.
+            Assert.assertEquals("all sealed tail symbols must have been reserved before Z",
+                    4 + 1 + tailSymbols + 1, verifier.connDictSize());
+        });
+    }
+
+    @Test
+    public void testRetireRecoveredOrphanTailReleasesTrimFloorForNonForegroundEngine() throws Exception {
+        // Exercises CursorSendEngine.retireRecoveredOrphanTailIfReady() releasing the
+        // recovery tail trim floor when a non-foreground owner (e.g. BackgroundDrainer)
+        // never calls addRecoveredTailSymbolsTo().
+        assertMemoryLeak(() -> {
+            java.nio.file.Path slot = temporaryFolder.newFolder("qdb-rb-retire-releases-floor").toPath();
+            AtomicBoolean failDictAppend = new AtomicBoolean(false);
+            DelegatingFilesFacade dictFaultFf = newWriteFailingDictFacade(failDictAppend);
+
+            long tailFrameFsn;
+            try (TestWebSocketServer silent = new TestWebSocketServer(new SilentHandler())) {
+                silent.setRollbackSupported(true);
+                silent.setAdvertisedMaxUncommittedRows(10_000);
+                silent.start();
+                Assert.assertTrue(silent.awaitStart(5, TimeUnit.SECONDS));
+
+                CursorSendEngine e1 = new CursorSendEngine(
+                        slot.toString(), 256L, 4L * 1024 * 1024,
+                        CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf);
+                try (QwpWebSocketSender s1 = QwpWebSocketSender.connectWithCredentialSupplier(
+                        Collections.singletonList(new QwpWebSocketSender.Endpoint("localhost", silent.getPort())),
+                        null, 1, 0, 0L, null, DurableAckTiers.NONE, e1, 0L,
+                        0L, 10L, 50L, Sender.InitialConnectMode.OFF,
+                        null, 16, 0L, 5_000L, 5_000, null, 16,
+                        3, 0L, 0L, false, 100_000, 0L, 0L, null,
+                        true, false, false)) {
+                    s1.table("m").symbol("s", "S0").longColumn("v", 0).atNow();
+                    s1.flush();
+                    failDictAppend.set(true);
+                    Assert.assertThrows(LineSenderException.class,
+                            () -> s1.table("m").symbol("s", "A").longColumn("v", 1).atNow());
+                    for (int i = 0; i < 4; i++) {
+                        s1.table("m").symbol("s", "TAIL-" + i).longColumn("v", 10 + i).atNow();
+                    }
+                    tailFrameFsn = e1.publishedFsn();
+                    s1.rollback();
+                    Assert.assertNotNull(e1.getRingForTesting().firstSealed());
+                }
+            }
+            writeAckWatermark(slot.resolve(".ack-watermark"), tailFrameFsn);
+            failDictAppend.set(false);
+
+            try (CursorSendEngine orphan = new CursorSendEngine(
+                    slot.toString(), 256L, 4L * 1024 * 1024,
+                    CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS, dictFaultFf)) {
+                Assert.assertTrue(orphan.hasRecoveredTailSymbols());
+                Assert.assertNull("trim floor must block sealed tail before retirement",
+                        orphan.getRingForTesting().firstTrimmable());
+                Assert.assertNotNull(orphan.getRingForTesting().firstSealed());
+
+                Assert.assertTrue("retireRecoveredOrphanTailIfReady must retire and clear trim floor",
+                        orphan.retireRecoveredOrphanTailIfReady());
+                long deadline = System.currentTimeMillis() + 5_000;
+                while (orphan.getRingForTesting().firstSealed() != null
+                        && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(5);
+                }
+                Assert.assertNull("clearing the trim floor on retirement must let SegmentManager trim sealed tail",
+                        orphan.getRingForTesting().firstSealed());
+            }
+        });
+    }
+
+    private static DelegatingFilesFacade newWriteFailingDictFacade(AtomicBoolean failDictAppend) {
+        return new DelegatingFilesFacade() {
+            @Override
+            public long write(int fd, long address, long len, long offset) {
+                if (failDictAppend.get()) {
+                    return -1L;
+                }
+                return super.write(fd, address, len, offset);
+            }
+        };
+    }
+
+    private static final class SymbolReplayVerifierHandler implements TestWebSocketServer.WebSocketServerHandler {
+        final List<String> committedSymbols = new ArrayList<>();
+        volatile String conflictError;
+        volatile boolean isAckingEnabled = true;
+        private final List<String> connDict = new ArrayList<>();
+        private final boolean isRollbackSupported;
+        private final List<String> uncommittedSymbols = new ArrayList<>();
+        private TestWebSocketServer.ClientHandler currentClient;
+        private long nextSeq;
+
+        private SymbolReplayVerifierHandler(boolean isRollbackSupported) {
+            this.isRollbackSupported = isRollbackSupported;
+        }
+
+        @Override
+        public synchronized void onBinaryMessage(TestWebSocketServer.ClientHandler client, byte[] data) {
+            if (currentClient != client) {
+                currentClient = client;
+                connDict.clear();
+                uncommittedSymbols.clear();
+                nextSeq = 0L;
+            }
+            long seq = nextSeq++;
+            byte flags = data[io.questdb.client.cutlass.qwp.protocol.QwpConstants.HEADER_OFFSET_FLAGS];
+            if (data.length == io.questdb.client.cutlass.qwp.protocol.QwpConstants.HEADER_SIZE
+                    && flags == io.questdb.client.cutlass.qwp.protocol.QwpConstants.ROLLBACK_FRAME_FLAGS) {
+                if (!isRollbackSupported) {
+                    conflictError = "rollback frame sent to server without rollback support";
+                    return;
+                }
+                uncommittedSymbols.clear();
+                if (isAckingEnabled) {
+                    sendAck(client, seq);
+                }
+                return;
+            }
+            int[] pos = new int[]{io.questdb.client.cutlass.qwp.protocol.QwpConstants.HEADER_SIZE};
+            if ((flags & io.questdb.client.cutlass.qwp.protocol.QwpConstants.FLAG_DELTA_SYMBOL_DICT) != 0) {
+                int start = QwpWireTestUtils.readVarint(data, pos);
+                int count = QwpWireTestUtils.readVarint(data, pos);
+                if (start > connDict.size()) {
+                    conflictError = "dictionary gap: start=" + start + " dictSize=" + connDict.size();
+                    return;
+                }
+                for (int i = 0; i < count; i++) {
+                    int len = QwpWireTestUtils.readVarint(data, pos);
+                    String sym = new String(data, pos[0], len, java.nio.charset.StandardCharsets.UTF_8);
+                    pos[0] += len;
+                    int id = start + i;
+                    if (id < connDict.size()) {
+                        String existing = connDict.get(id);
+                        if (!existing.equals(sym)) {
+                            conflictError = "conflicting symbol id=" + id + " existing=" + existing + " new=" + sym;
+                        }
+                        connDict.set(id, sym);
+                    } else {
+                        connDict.add(sym);
+                    }
+                }
+            }
+            int tableCount = QwpWireTestUtils.tableCount(data);
+            for (int t = 0; t < tableCount; t++) {
+                int nameLen = QwpWireTestUtils.readVarint(data, pos);
+                pos[0] += nameLen;
+                int rowCount = QwpWireTestUtils.readVarint(data, pos);
+                int colCount = QwpWireTestUtils.readVarint(data, pos);
+                byte[] colTypes = new byte[colCount];
+                for (int c = 0; c < colCount; c++) {
+                    int cnLen = QwpWireTestUtils.readVarint(data, pos);
+                    pos[0] += cnLen;
+                    colTypes[c] = data[pos[0]++];
+                }
+                for (int c = 0; c < colCount; c++) {
+                    int nullFlag = data[pos[0]++] & 0xFF;
+                    if (nullFlag != 0) {
+                        pos[0] += (rowCount + 7) / 8;
+                    }
+                    if (colTypes[c] == io.questdb.client.cutlass.qwp.protocol.QwpConstants.TYPE_SYMBOL) {
+                        for (int r = 0; r < rowCount; r++) {
+                            int symId = QwpWireTestUtils.readVarint(data, pos);
+                            uncommittedSymbols.add(connDict.get(symId));
+                        }
+                    } else if (colTypes[c] == io.questdb.client.cutlass.qwp.protocol.QwpConstants.TYPE_LONG) {
+                        pos[0] += rowCount * 8;
+                    } else {
+                        conflictError = "unexpected column type=" + colTypes[c];
+                        return;
+                    }
+                }
+            }
+            if ((flags & io.questdb.client.cutlass.qwp.protocol.QwpConstants.FLAG_DEFER_COMMIT) == 0) {
+                committedSymbols.addAll(uncommittedSymbols);
+                uncommittedSymbols.clear();
+                if (isAckingEnabled) {
+                    sendAck(client, seq);
+                }
+            }
+        }
+
+        synchronized int connDictSize() {
+            return connDict.size();
+        }
+
+        synchronized List<String> connDictSnapshot() {
+            return new ArrayList<>(connDict);
+        }
+
+        private static void sendAck(TestWebSocketServer.ClientHandler client, long seq) {
+            try {
+                client.sendBinary(QwpWireTestUtils.buildAck(seq));
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+        }
     }
 
     private static boolean hasSegmentFile(java.nio.file.Path dir) {

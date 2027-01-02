@@ -94,6 +94,10 @@ public class QwpTableBuffer implements QuietCloseable {
     private QwpTableBuffer nextSpelling;
     private int rowCount;
     private QwpSchemaBinding schemaBinding;
+    // Epoch stamped on firstSpelling during checkTransactionFitsServerLimit()
+    // so each spelling chain is summed at most once across txnTables and
+    // pendingTables without allocation. Producer thread only.
+    private long txnLimitCheckEpoch;
     // Rows of this buffer the sender already shipped in FLAG_DEFER_COMMIT frames
     // of the open transaction, not counting the other spellings of its table.
     // Producer thread only.
@@ -397,6 +401,14 @@ public class QwpTableBuffer implements QuietCloseable {
     }
 
     /**
+     * Last {@code checkTransactionFitsServerLimit} epoch that summed this
+     * table's spelling chain; 0 until checked.
+     */
+    public long getTxnLimitCheckEpoch() {
+        return txnLimitCheckEpoch;
+    }
+
+    /**
      * Rows of this buffer already shipped in FLAG_DEFER_COMMIT frames of the
      * sender's open transaction, not counting the other spellings of its table
      * (see {@link #getFirstSpelling()}); 0 outside a transaction.
@@ -550,6 +562,13 @@ public class QwpTableBuffer implements QuietCloseable {
      */
     public void setListedPending(boolean listedPending) {
         this.listedPending = listedPending;
+    }
+
+    /**
+     * Records the epoch reported by {@link #getTxnLimitCheckEpoch()}.
+     */
+    public void setTxnLimitCheckEpoch(long txnLimitCheckEpoch) {
+        this.txnLimitCheckEpoch = txnLimitCheckEpoch;
     }
 
     /**

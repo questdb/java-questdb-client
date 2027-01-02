@@ -3197,6 +3197,16 @@ public class QwpLargeTransactionTest {
                     assertRefused(refusal, s::flush);
                     assertRefused(refusal, () -> writeRows(s, "a", 1, 1));
                     s.rollback();
+                    // Exact-equality boundary: 30 rows across spellings of "t" reach a newly
+                    // lowered limit of 30, so flush() must refuse instead of sending a commit.
+                    s.applyServerTransactionLimits(100, true);
+                    writeRows(s, "t", 0, 15);
+                    writeRows(s, "T", 15, 15);
+                    s.applyServerTransactionLimits(30, true);
+                    String exactRefusal = overLimitError("t", 30, 30, true);
+                    assertRefused(exactRefusal, s::flush);
+                    assertRefused(exactRefusal, () -> writeRows(s, "a", 2, 1));
+                    s.rollback();
                     // Checked under 30; the limit drops to 20, which the 10 rows still fit.
                     writeRows(s, "c", 0, 10);
                     s.applyServerTransactionLimits(20, true);
@@ -3204,6 +3214,59 @@ public class QwpLargeTransactionTest {
                     Assert.assertTrue(s.drain(5_000));
                 }
                 Assert.assertEquals("C", frameKinds(h));
+            }
+        });
+    }
+
+    @Test
+    public void testStrictFlushChecksAutoFlushedTxnTablesAgainstLimitLearnedLate() throws Exception {
+        // Exercises checkTablesFitServerLimit(txnTables, maxRows) when deferred frames have
+        // already moved rows out of pendingTables into txnTables before the server lowers
+        // its uncommitted-row limit. Both > and exact == must be refused on flush().
+        assertMemoryLeak(() -> {
+            TxnServer h = new TxnServer();
+            try (TestWebSocketServer server = start(h, CAP)) {
+                server.setRollbackSupported(true);
+                try (QwpWebSocketSender s = (QwpWebSocketSender) Sender.fromConfig(
+                        conf(server) + "transaction=strict;auto_flush_rows=20;")) {
+                    // 20 rows auto-flush into txnTables; 15 more of "T" (same canonical table)
+                    // sit in pendingTables, then another 5 auto-flush so all 40 live in txnTables.
+                    writeRows(s, "t", 0, 20);
+                    writeRows(s, "T", 20, 20);
+                    Assert.assertTrue("auto-flush must have moved deferred frames into txnTables",
+                            s.hasDeferredMessagesForTesting());
+                    s.applyServerTransactionLimits(30, true);
+                    // Only an unrelated table "a" sits in pendingTables; "t" lives purely in txnTables.
+                    writeRows(s, "a", 0, 1);
+                    String overRefusal = overLimitError("t", 40, 30, true);
+                    assertRefused(overRefusal, s::flush);
+                    s.rollback();
+
+                    // Exact-equality boundary purely in txnTables: 20 rows of "t" + 10 rows of "T"
+                    // + 10 rows of "b" = 40 rows (2 auto-flushes), so pendingTables is empty and
+                    // txnTables holds "t" == 30 against a newly lowered limit of 30.
+                    s.applyServerTransactionLimits(100, true);
+                    writeRows(s, "t", 0, 20);
+                    writeRows(s, "T", 20, 10);
+                    writeRows(s, "b", 0, 10);
+                    Assert.assertTrue(s.hasDeferredMessagesForTesting());
+                    s.applyServerTransactionLimits(30, true);
+                    String exactRefusal = overLimitError("t", 30, 30, true);
+                    assertRefused(exactRefusal, s::flush);
+                    s.rollback();
+
+                    // 29 rows across spellings of "t" (20 auto-flushed into txnTables + 9 pending)
+                    // written under limit 100, then limit drops to 30 so flush() enters
+                    // checkTablesFitServerLimit (maxRows < txnMaxCheckedRows) and allows 29 < 30.
+                    s.applyServerTransactionLimits(100, true);
+                    writeRows(s, "t", 0, 20);
+                    writeRows(s, "T", 20, 9);
+                    Assert.assertTrue(s.hasDeferredMessagesForTesting());
+                    s.applyServerTransactionLimits(30, true);
+                    s.flush();
+                    Assert.assertTrue(s.drain(5_000));
+                }
+                Assert.assertEquals("only the final under-limit transaction commits", 1, h.commitFrames());
             }
         });
     }

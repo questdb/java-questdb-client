@@ -896,6 +896,33 @@ public final class MmapSegment implements QuietCloseable {
     }
 
     /**
+     * Feeds recovered frames whose FSN lies in {@code [fromFsn, toFsn]} to
+     * {@code analysis}, skipping segments outside that range in O(1).
+     */
+    void scanRecoveryRange(RecoveredFrameAnalysis analysis, long fromFsn, long toFsn) {
+        long frames = frameCount;
+        if (frames <= 0L) {
+            return;
+        }
+        long lastFsn = baseSeq + frames - 1L;
+        if (lastFsn < fromFsn || baseSeq > toFsn) {
+            return;
+        }
+        long off = HEADER_SIZE;
+        for (long i = 0; i < frames; i++) {
+            long fsn = baseSeq + i;
+            if (fsn > toFsn) {
+                break;
+            }
+            int payloadLen = Unsafe.getUnsafe().getInt(mmapAddress + off + 4);
+            if (fsn >= fromFsn) {
+                analysis.accept(fsn, mmapAddress + off + FRAME_HEADER_SIZE, payloadLen);
+            }
+            off += FRAME_HEADER_SIZE + payloadLen;
+        }
+    }
+
+    /**
      * Number of frames written since {@link #create} (or recovered by
      * {@link #openExisting}). Used by {@code SegmentRing} to compute
      * {@code lastSeq = baseSeq + frameCount - 1} for ACK / trim decisions.

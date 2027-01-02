@@ -34,6 +34,7 @@ import io.questdb.client.cutlass.http.client.WebSocketFrameHandler;
 import io.questdb.client.cutlass.http.client.WebSocketUpgradeException;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.qwp.client.DurableAckTiers;
+import io.questdb.client.cutlass.qwp.client.GlobalSymbolDictionary;
 import io.questdb.client.cutlass.qwp.client.NativeBufferWriter;
 import io.questdb.client.cutlass.qwp.client.QwpAuthFailedException;
 import io.questdb.client.cutlass.qwp.client.QwpCapabilityMismatchException;
@@ -53,6 +54,7 @@ import io.questdb.client.std.CharSequenceLongHashMap;
 import io.questdb.client.std.MemoryTag;
 import io.questdb.client.std.QuietCloseable;
 import io.questdb.client.std.Unsafe;
+import io.questdb.client.std.str.Utf8s;
 import org.jetbrains.annotations.TestOnly;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -1440,6 +1442,49 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      */
     public void exportSchemaCache(Map<String, QwpSchemaResponse> sink) {
         schemaCoordinator.exportCache(sink);
+    }
+
+    /**
+     * Extends the catch-up mirror from {@code sentDictCount} through
+     * {@code maxSymbolId} (inclusive) using the producer's already-seeded
+     * {@link GlobalSymbolDictionary}. Used by a foreground sender after
+     * reserving symbol IDs from an unretired recovered deferred tail so the
+     * loop's mirror matches the producer's delta baseline without re-scanning
+     * live ring segments that may already have been trimmed or retired.
+     * Call before {@link #start()}.
+     */
+    public void seedMirrorUpTo(GlobalSymbolDictionary dict, int maxSymbolId) {
+        if (running) {
+            throw new IllegalStateException("seedMirrorUpTo must be called before start()");
+        }
+        if (dict == null || maxSymbolId < sentDictCount) {
+            return;
+        }
+        if (maxSymbolId >= dict.size()) {
+            throw new IllegalArgumentException(
+                    "maxSymbolId out of range [maxSymbolId=" + maxSymbolId
+                            + ", dictSize=" + dict.size() + ']');
+        }
+        long additionalBytes = 0L;
+        for (int id = sentDictCount; id <= maxSymbolId; id++) {
+            int utf8Len = NativeBufferWriter.utf8Length(dict.getSymbol(id));
+            additionalBytes += NativeBufferWriter.varintSize(utf8Len) + (long) utf8Len;
+        }
+        if (additionalBytes > 0L) {
+            ensureSentDictCapacity((long) sentDictBytesLen + additionalBytes);
+            long p = sentDictBytesAddr + sentDictBytesLen;
+            for (int id = sentDictCount; id <= maxSymbolId; id++) {
+                String symbol = dict.getSymbol(id);
+                int utf8Len = NativeBufferWriter.utf8Length(symbol);
+                p = NativeBufferWriter.writeVarint(p, utf8Len);
+                if (utf8Len > 0) {
+                    Utf8s.strCpyUtf8(symbol, p, utf8Len);
+                    p += utf8Len;
+                }
+            }
+            sentDictBytesLen = (int) (p - sentDictBytesAddr);
+            sentDictCount = maxSymbolId + 1;
+        }
     }
 
     /**

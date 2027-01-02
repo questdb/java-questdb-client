@@ -1036,6 +1036,108 @@ public class CursorWebSocketSendLoopRollbackTest {
     }
 
     @Test
+    public void testNonOrderlyCloseInDurableAckModeAfterCommitOkDoesNotStrikeOrHalt() throws Exception {
+        // Durable-ack mode: C1 (FSN 0) is OK'd (connectionHighestOkFsn == 0) while its
+        // durable ack is still withheld (engine.ackedFsn() == -1), and strict D3 is
+        // refused (refusedTxnStartFsn == 1). A non-orderly close must see
+        // connectionHighestOkFsn >= refusedTxnStartFsn - 1 and skip poison strikes even
+        // though engine.ackedFsn() < refusedTxnStartFsn - 1.
+        TestUtils.assertMemoryLeak(() -> {
+            for (int code : new int[]{WebSocketCloseCode.INTERNAL_ERROR, 0}) {
+                try (CursorSendEngine engine = newEngine()) {
+                    appendStrict(engine, false, 1, 1);
+                    appendStrict(engine, true, 2, 6);
+                    appendStrict(engine, true, 3, 6);
+                    ServerModel server = new ServerModel();
+                    server.setCap(10);
+                    List<ModelClient> clients = new ArrayList<>();
+                    CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(
+                            null, engine, 0L,
+                            () -> {
+                                ModelClient c = newClient(server, clients, true, true);
+                                if (clients.size() == 1) {
+                                    c.isHoldingAcks = true;
+                                }
+                                return c;
+                            },
+                            1L, 5L, DurableAckTiers.REPLICATED, 0L, 1, 0L);
+                    try {
+                        loop.start();
+                        awaitTrue("C1 OK'd and D3 refused while durable ack held",
+                                () -> loop.getRefusedTransactionFsn() == 1L);
+                        Assert.assertEquals(-1L, engine.ackedFsn());
+                        client(clients, 0).closeFromServer(code);
+                        awaitTrue("loop reconnects without halting on non-orderly close",
+                                () -> clientCount(clients) == 2);
+                        Assert.assertNull("durable-ack non-orderly close after C1 OK must not halt loop",
+                                loop.getTerminalError());
+                        Assert.assertEquals(1L, loop.getRefusedTransactionFsn());
+
+                        appendRollback(engine);
+                        appendStrict(engine, true, 4, 2);
+                        appendStrict(engine, false, 5, 1);
+                        awaitAckedFsn(engine, 5L);
+                    } finally {
+                        loop.close();
+                    }
+                    Assert.assertEquals(Arrays.asList("C1", "C1", "D4", "C5"), server.committed());
+                    Assert.assertEquals(3, clientCount(clients));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNonOrderlyCloseInDurableAckModeBeforeReplayedCommitOkStrikesAndHalts() throws Exception {
+        // Durable-ack mode: connection 0 OKs C1 (no durable ack -> engine.ackedFsn() == -1)
+        // and refuses D3 (refusedTxnStartFsn == 1), then closes orderly. Connection 1 replays
+        // C1 (connectionHighestOkFsn == -1) and immediately closes non-orderly before OKing C1.
+        // Because Math.max(engine.ackedFsn(), connectionHighestOkFsn) < refusedTxnStartFsn - 1,
+        // onClose must NOT exempt this failure from head-rejection poison detection.
+        TestUtils.assertMemoryLeak(() -> {
+            try (CursorSendEngine engine = newEngine()) {
+                appendStrict(engine, false, 1, 1);
+                appendStrict(engine, true, 2, 6);
+                appendStrict(engine, true, 3, 6);
+                ServerModel server = new ServerModel();
+                server.setCap(10);
+                List<ModelClient> clients = new ArrayList<>();
+                CursorWebSocketSendLoop loop = new CursorWebSocketSendLoop(
+                        null, engine, 0L,
+                        () -> {
+                            ModelClient c = newClient(server, clients, true, true);
+                            if (clients.size() == 1) {
+                                c.isHoldingAcks = true;
+                            } else if (clients.size() == 2) {
+                                c.isHoldingAllReplies = true;
+                            }
+                            return c;
+                        },
+                        1L, 5L, DurableAckTiers.REPLICATED, 0L, 1, 0L);
+                try {
+                    loop.start();
+                    awaitTrue("C1 OK'd and D3 refused while durable ack held",
+                            () -> loop.getRefusedTransactionFsn() == 1L);
+                    Assert.assertEquals(-1L, engine.ackedFsn());
+                    client(clients, 0).closeFromServer();
+                    awaitTrue("connection 1 receives replayed C1",
+                            () -> clientCount(clients) >= 2 && client(clients, 1).flushedFrames >= 1);
+                    client(clients, 1).closeFromServer(WebSocketCloseCode.INTERNAL_ERROR);
+                    awaitTrue("non-orderly close before replayed C1 OK must halt with PROTOCOL_VIOLATION",
+                            () -> loop.getTerminalError() != null);
+                    Throwable terminal = loop.getTerminalError();
+                    Assert.assertTrue("expected LineSenderServerException, got " + terminal,
+                            terminal instanceof LineSenderServerException);
+                    Assert.assertEquals(SenderError.Category.PROTOCOL_VIOLATION,
+                            ((LineSenderServerException) terminal).getServerError().getCategory());
+                } finally {
+                    loop.close();
+                }
+            }
+        });
+    }
+
+    @Test
     public void testRefusedTransactionStaysUnsentAcrossReconnects() throws Exception {
         // The connection drops while the loop waits for the refused transaction to end.
         // The next connection replays from the transaction's first frame, which the loop
@@ -1800,6 +1902,7 @@ public class CursorWebSocketSendLoopRollbackTest {
         volatile int flushedFrames;
         volatile int flushes;
         volatile boolean isHoldingAcks;
+        volatile boolean isHoldingAllReplies;
         volatile boolean isServerClosing;
         volatile int polls;
         private long durableReported;
@@ -1870,7 +1973,7 @@ public class CursorWebSocketSendLoopRollbackTest {
             }
             // Durable mode: the server processes and OKs at once and holds back the
             // durable ack. Otherwise holding back the acks means not processing at all.
-            if (isDurable || !isHoldingAcks) {
+            if (!isHoldingAllReplies && (isDurable || !isHoldingAcks)) {
                 for (Frame frame; (frame = inFlight.pollFirst()) != null; ) {
                     long seq = nextSeq++;
                     int outcome = server.process(connection, isRollbackConfirmed, frame);

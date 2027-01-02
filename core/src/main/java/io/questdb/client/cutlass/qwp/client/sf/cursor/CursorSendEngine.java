@@ -820,6 +820,15 @@ public final class CursorSendEngine implements QuietCloseable {
                     ringInProgress.syncAllLiveSegments();
                 }
             }
+            if (recoveredFrameAnalysisInProgress != null
+                    && recoveredFrameAnalysisInProgress.hasUncommittedTailSymbols()
+                    && this.recoveredOrphanTipFsn >= 0L) {
+                // Hold already-acked sealed tail segments from background trimming
+                // until seedGlobalDictionaryFromPersisted() reads the tail symbols
+                // (or retireRecoveredOrphanTailIfReady() retires the tail).
+                ringInProgress.setRecoveryTailTrimFloor(
+                        Math.max(0L, this.recoveredCommitBoundaryFsn + 1L));
+            }
             if (ownsManager) {
                 manager.start();
             }
@@ -1817,6 +1826,48 @@ public final class CursorSendEngine implements QuietCloseable {
         return coverage;
     }
 
+    /**
+     * Decodes any symbol dictionary entries defined by an unretired recovered
+     * deferred tail (including frames behind a trailing {@code [R]} rollback
+     * barrier) above {@code target.size()}. Keeping these IDs reserved in a
+     * foreground producer prevents a subsequent session from reassigning an ID
+     * that a later restart will replay ahead of the new commit.
+     */
+    public long addRecoveredTailSymbolsTo(GlobalSymbolDictionary target) {
+        int baseline = target.size();
+        try (RecoveredFrameAnalysis tail = analyzeRecoveredTail(baseline)) {
+            if (tail == null) {
+                return baseline;
+            }
+            long coverage = tail.coverage();
+            if (coverage >= 0L) {
+                tail.addDecodedSymbolsTo(target);
+            }
+            return coverage;
+        } finally {
+            ring.clearRecoveryTailTrimFloor();
+            manager.wakeWorker();
+        }
+    }
+
+    /**
+     * True when recovery observed non-gapped symbol definitions in an unretired
+     * deferred tail above the committed recovery coverage.
+     */
+    public boolean hasRecoveredTailSymbols() {
+        return recoveredFrameAnalysis != null
+                && recoveredFrameAnalysis.hasUncommittedTailSymbols()
+                && recoveredOrphanTipFsn >= 0L;
+    }
+
+    /**
+     * Total symbol coverage including any non-gapped uncommitted deferred tail,
+     * or {@code 0} when no recovery analysis exists.
+     */
+    public long recoveredTailCoverage() {
+        return recoveredFrameAnalysis == null ? 0L : recoveredFrameAnalysis.tailCoverage();
+    }
+
     long recoveredSymbolCoverage(int baseline) {
         return checkedRecoveryAnalysis(baseline).coverage();
     }
@@ -1855,6 +1906,17 @@ public final class CursorSendEngine implements QuietCloseable {
     @TestOnly
     public int recoverySymbolNativeCapacity() {
         return recoveredFrameAnalysis == null ? 0 : recoveredFrameAnalysis.rawCapacity();
+    }
+
+    private RecoveredFrameAnalysis analyzeRecoveredTail(int baseline) {
+        long orphanTip = recoveredOrphanTipFsn;
+        if (orphanTip < 0L
+                || recoveredFrameAnalysis == null
+                || !recoveredFrameAnalysis.hasUncommittedTailSymbols()) {
+            return null;
+        }
+        long fromFsn = Math.max(0L, recoveredCommitBoundaryFsn + 1L);
+        return ring.analyzeTailRecovery(baseline, fromFsn, orphanTip);
     }
 
     private RecoveredFrameAnalysis checkedRecoveryAnalysis(int baseline) {
@@ -2151,6 +2213,8 @@ public final class CursorSendEngine implements QuietCloseable {
             }
         }
         recoveredOrphanTipFsn = -1L;
+        ring.clearRecoveryTailTrimFloor();
+        manager.wakeWorker();
         if (isBarrierRetired) {
             isRecoveredOrphanTailBarrierPending = false;
         }
