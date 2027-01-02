@@ -3250,9 +3250,11 @@ public class CoordinatorDiscoveryClientTest {
                     conn.send101(headers.get("sec-websocket-key"), AUTH_ID);
                     String reqId = extractRequestId(conn.readClientTextFrame());
                     conn.sendTextFrame(snapshotFrameJson(reqId, c2, plannedSnap));
-                    // Modes 3-5 use graceful 1001 close so resnapshotNotified stays false until the
-                    // attach/stream error frame arrives, allowing us to assert the exact decoded reason!
-                    conn.sendCloseFrame(testMode >= 3 ? 1001 : 1011);
+                    // Modes 3 and 5 fail inside handleAttachFrame (never reaching if (attached)), so they use
+                    // graceful 1001 close on attempt 1 to keep resnapshotNotified=false until attach refusal/error.
+                    // Mode 4 uses 1011 (leaving consecutiveGracefulCloses==0) so it verifies exponential backoff
+                    // escalation on attach-then-stream rate_limited without relying on graceful-close dwell state!
+                    conn.sendCloseFrame((testMode == 3 || testMode == 5) ? 1001 : 1011);
                     return;
                 }
                 if (testMode == 0) {

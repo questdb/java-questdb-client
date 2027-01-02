@@ -2841,6 +2841,26 @@ public class QwpQueryClient implements QuietCloseable {
                             + ", totalServers=" + latestSummary.totalServers + ']'
             );
         }
+        TopologyEndpointRouter.EligibilitySnapshot postWalk = topologyRouter.summarizeEligibilityWithSnapshot();
+        if (!sawZeroEligiblePlannedUpgrade
+                && !isFreshZeroEligiblePlannedUpgrade(postWalk)
+                && lastDiscoveryRefreshFresh
+                && postWalk.summary.eligible > 0
+                && !refreshedOnRoleMismatch) {
+            // On an in-place Primary upgrade (P(g) exit(75)), P(g) may close/refuse the socket right as
+            // the coordinator publishes NoActive(planned_upgrade) before the watch stream delivers it.
+            // Perform one best-effort fresh discovery lookup so zero-eligible planned_upgrade is observed.
+            try {
+                refreshDiscoveryTopologyForRead();
+                postWalk = topologyRouter.summarizeEligibilityWithSnapshot();
+            } catch (RuntimeException refreshErr) {
+                if (closedFlag.get() || isShutdownRequested) {
+                    throw refreshErr;
+                }
+            }
+        }
+        lastConnectWalkZeroEligiblePlannedUpgrade = sawZeroEligiblePlannedUpgrade
+                || isFreshZeroEligiblePlannedUpgrade(postWalk);
         HttpClientException failure = new HttpClientException(
                 "all discovered QWP endpoints unreachable [eligible=" + summary.eligible
                         + ", totalServers=" + summary.totalServers
@@ -3143,7 +3163,9 @@ public class QwpQueryClient implements QuietCloseable {
                     try {
                         connect();
                         break;
-                    } catch (QwpRoleMismatchException | QwpNoEligibleServerException plannedErr) {
+                    } catch (QwpAuthFailedException authErr) {
+                        throw authErr;
+                    } catch (HttpClientException plannedErr) {
                         int action = awaitPlannedUpgradeRetryStep(
                                 true,
                                 ++zeroBackoffPlannedRetries,
@@ -3302,7 +3324,10 @@ public class QwpQueryClient implements QuietCloseable {
                         reconnectViaTracker();
                         healthTracker.upgraded();
                         break;
-                    } catch (QwpRoleMismatchException | QwpNoEligibleServerException plannedErr) {
+                    } catch (QwpAuthFailedException authErr) {
+                        healthTracker.roundFailed(authErr);
+                        throw authErr;
+                    } catch (HttpClientException plannedErr) {
                         healthTracker.roundFailed(plannedErr);
                         int action = awaitPlannedUpgradeRetryStep(
                                 false,

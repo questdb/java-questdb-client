@@ -2826,6 +2826,9 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 boolean gracefulClose = false;
                 Long retryAfterHint = null;
                 boolean suppressPlannedUpgradeCadence = false;
+                long preAttachBackoffMs = backoffMs;
+                long attachedSinceNanos = 0L;
+                boolean attachedThisAttempt = false;
                 try {
                     long attachDeadline = nanoClock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(attachTimeoutMs);
                     conn = connectAndUpgrade(endpoint, () -> attachDeadline, connectingSocket, running, null, dialStartOffset);
@@ -2907,7 +2910,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                             backoffMs = 50L;
                         }
                         resnapshotNotified = false;
-                        long attachedSinceNanos = nanoClock.getAsLong();
+                        attachedSinceNanos = nanoClock.getAsLong();
+                        attachedThisAttempt = true;
 
                         // Stream events with bounded read timeout so staleness is observed promptly.
                         int pollSliceMs = (int) Math.min(500L, Math.max(25L, config.staleThresholdMillis() / 4L));
@@ -2952,6 +2956,10 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                                             singleEndpoint
                                     );
                                     if (!streamOutcome.keepStreaming) {
+                                        if (streamOutcome.suppressPlannedUpgrade
+                                                && nanoClock.getAsLong() - attachedSinceNanos < GRACEFUL_RECONNECT_DWELL_NANOS) {
+                                            backoffMs = Math.max(backoffMs, preAttachBackoffMs);
+                                        }
                                         retryAfterHint = streamOutcome.retryAfterMs;
                                         suppressPlannedUpgradeCadence = streamOutcome.suppressPlannedUpgrade;
                                         resumeCursor = null;
@@ -2960,6 +2968,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                                     if (streamOutcome.deliveredNewEvent) {
                                         consecutiveGracefulCloses = 0;
                                         backoffMs = 50L;
+                                        preAttachBackoffMs = 50L;
                                     }
                                     resumeCursor = stateMachine.currentCursor();
                                 } catch (SocketTimeoutException timeout) {
@@ -2998,6 +3007,10 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                         checkStaleness();
                         if (e instanceof ManagedProtocolException) {
                             suppressPlannedUpgradeCadence = true;
+                            if (attachedThisAttempt
+                                    && nanoClock.getAsLong() - attachedSinceNanos < GRACEFUL_RECONNECT_DWELL_NANOS) {
+                                backoffMs = Math.max(backoffMs, preAttachBackoffMs);
+                            }
                         }
                         if (stateMachine.currentCursor() != null) {
                             notifyResnapshotOnce(

@@ -2300,6 +2300,54 @@ public class QwpTopologyDiscoveryIntegrationTest {
                         switcherRef[0].join(5_000L);
                     }
                 }
+
+                // 9. Pass 6 (P6-1): Mid-walk TCP close/reject (HttpClientException on P(g) exit(75)) on
+                //    target=primary right as coordinator transitions Active(P1) -> NoActive(planned_upgrade)
+                //    MUST perform post-walk discovery refresh, set lastConnectWalkZeroEligiblePlannedUpgrade=true,
+                //    enter awaitPlannedUpgradeRetryStep, and succeed on P2!
+                c5.setState(cursor(AUTH_ID, 32L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b1), Arrays.asList(sP1, sR1)));
+                final Thread[] switcherRef2 = new Thread[1];
+                try (QwpQueryClient tcpDropClient = QwpQueryClient.fromConfig(primaryCfg)) {
+                    tcpDropClient.connect();
+                    Assert.assertEquals(100L, executeSingleLong(tcpDropClient, "SELECT 1"));
+                    final AtomicBoolean sawTcpDropHook = new AtomicBoolean(false);
+                    final AtomicBoolean triggeredTcpDrop = new AtomicBoolean(false);
+                    p1.setOnRejectConnectionHook(() -> {
+                        if (sawTcpDropHook.compareAndSet(false, true)) {
+                            c5.setState(cursor(AUTH_ID, 33L), DiscoverySnapshot.noActive(
+                                    PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1)));
+                            Thread switcher = new Thread(() -> {
+                                try {
+                                    Thread.sleep(350L);
+                                    c5.setState(cursor(AUTH_ID, 34L), new DiscoverySnapshot(
+                                            PrimaryProjection.active(b2), Arrays.asList(sP2, sR1)));
+                                } catch (InterruptedException ignored) {
+                                    Thread.currentThread().interrupt();
+                                }
+                            }, "test-midwalk-tcpdrop-switcher");
+                            switcher.setDaemon(true);
+                            switcherRef2[0] = switcher;
+                            switcher.start();
+                        }
+                    });
+                    p1.setBeforeQueryReplyHook(() -> {
+                        if (triggeredTcpDrop.compareAndSet(false, true)) {
+                            p1.setRejectConnections(true);
+                        }
+                    });
+                    long val = executeSingleLong(tcpDropClient, "SELECT 1");
+                    Assert.assertEquals("P(g) exit(75) TCP drop -> planned_upgrade -> Active(P2) must succeed on P2", 200L, val);
+                    Assert.assertTrue("P1 must have deterministically dropped reconnect socket before planned_upgrade refresh",
+                            sawTcpDropHook.get());
+                } finally {
+                    p1.setOnRejectConnectionHook(null);
+                    p1.setRejectConnections(false);
+                    p1.setBeforeQueryReplyHook(null);
+                    if (switcherRef2[0] != null) {
+                        switcherRef2[0].join(5_000L);
+                    }
+                }
             }
         });
     }

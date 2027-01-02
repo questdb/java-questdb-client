@@ -96,6 +96,7 @@ final class TestManagedQwpQueryServer implements Closeable {
     private volatile int batchCountPerQuery = 1;
     private volatile Runnable beforeQueryReplyHook;
     private volatile Runnable onReject421Hook;
+    private volatile Runnable onRejectConnectionHook;
     private volatile String expectedAuthorizationHeader;
     private volatile String expectedBinding;
     private volatile boolean rejectConnections;
@@ -248,6 +249,10 @@ final class TestManagedQwpQueryServer implements Closeable {
 
     void setOnReject421Hook(Runnable hook) {
         this.onReject421Hook = hook;
+    }
+
+    void setOnRejectConnectionHook(Runnable hook) {
+        this.onRejectConnectionHook = hook;
     }
 
     void setRejectConnections(boolean reject) {
@@ -408,6 +413,10 @@ final class TestManagedQwpQueryServer implements Closeable {
             try {
                 SSLSocket sock = (SSLSocket) serverSocket.accept();
                 if (rejectConnections) {
+                    Runnable hook = onRejectConnectionHook;
+                    if (hook != null && running.get()) {
+                        hook.run();
+                    }
                     closeQuietly(sock);
                     continue;
                 }
@@ -423,6 +432,10 @@ final class TestManagedQwpQueryServer implements Closeable {
                     }
                 }
                 if (!started) {
+                    Runnable hook = onRejectConnectionHook;
+                    if (hook != null && running.get()) {
+                        hook.run();
+                    }
                     closeQuietly(sock);
                 }
             } catch (SocketTimeoutException ignored) {
