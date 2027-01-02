@@ -62,6 +62,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
 /**
@@ -345,6 +346,7 @@ public class QwpQueryClient implements QuietCloseable {
     // currentRequestId. Volatile so a cancel from any thread is visible to the
     // worker thread's post-requestId read.
     private volatile boolean pendingCancel;
+    private volatile BooleanSupplier externalCancelCheck;
     // Decoded SERVER_INFO from the current connection's handshake. Null before
     // connect() has succeeded; non-null on every established connection (the
     // server always emits the frame). Volatile so getServerInfo(), callable
@@ -378,6 +380,7 @@ public class QwpQueryClient implements QuietCloseable {
     private volatile Thread inFlightDiscoveryLookupThread;
     private volatile boolean ownsDiscoveryClient;
     private boolean lastDiscoveryRefreshFresh;
+    private boolean lastDiscoveryRefreshPlannedUpgrade;
     private boolean plannedUpgradeActive;
     private ManagedCursor plannedUpgradeCursor;
     private boolean plannedUpgradeWindowActive;
@@ -687,6 +690,18 @@ public class QwpQueryClient implements QuietCloseable {
      */
     public static QwpQueryClient newPlainText(CharSequence host, int port) {
         return new QwpQueryClient(host.toString(), port);
+    }
+
+    public void setExternalCancelCheck(BooleanSupplier externalCancelCheck) {
+        this.externalCancelCheck = externalCancelCheck;
+    }
+
+    private boolean isCancelled() {
+        if (pendingCancel) {
+            return true;
+        }
+        BooleanSupplier check = externalCancelCheck;
+        return check != null && check.getAsBoolean();
     }
 
     /**
@@ -2518,6 +2533,7 @@ public class QwpQueryClient implements QuietCloseable {
             throw new IllegalStateException("QwpQueryClient is closed");
         }
         lastDiscoveryRefreshFresh = false;
+        lastDiscoveryRefreshPlannedUpgrade = false;
         ManagedDiscoveryClient client = this.discoveryClient;
         if (client == null) {
             throw new IllegalStateException("QwpQueryClient is closed");
@@ -2549,6 +2565,7 @@ public class QwpQueryClient implements QuietCloseable {
         }
         if (lookup.isOk()) {
             lastDiscoveryRefreshFresh = true;
+            lastDiscoveryRefreshPlannedUpgrade = lookup.isPlannedUpgrade();
             TopologyEndpointRouter router = topologyRouter;
             router.updateTopology(lookup.cursor(), lookup.snapshot());
             int plannedUpgradeTransition = 0;
@@ -3069,6 +3086,7 @@ public class QwpQueryClient implements QuietCloseable {
             connected = false;
             reconnectNeeded = false;
             isReconnectOnNextExecute = true;
+            healthTracker.connectionLost();
         }
         if (!connected && !isReconnectOnNextExecute) {
             throw new IllegalStateException("QwpQueryClient not connected; call connect() first");
@@ -3085,7 +3103,7 @@ public class QwpQueryClient implements QuietCloseable {
             try {
                 int zeroBackoffPlannedRetries = 0;
                 while (true) {
-                    if (pendingCancel) {
+                    if (isCancelled()) {
                         deliverClientError(handler, -1L, QwpConstants.STATUS_CANCELLED, "query cancelled");
                         return;
                     }
@@ -3097,51 +3115,23 @@ public class QwpQueryClient implements QuietCloseable {
                         connect();
                         break;
                     } catch (QwpRoleMismatchException | QwpNoEligibleServerException plannedErr) {
-                        if (pendingCancel) {
-                            deliverClientError(handler, -1L, QwpConstants.STATUS_CANCELLED, "query cancelled");
+                        int action = awaitPlannedUpgradeRetryStep(
+                                true,
+                                ++zeroBackoffPlannedRetries,
+                                hasFailoverDeadline,
+                                failoverStartNanos,
+                                failoverDurationNanos,
+                                nanoClock,
+                                handler,
+                                -1L,
+                                WebSocketResponse.STATUS_INTERNAL_ERROR,
+                                "reconnect interrupted while waiting for planned primary upgrade"
+                        );
+                        if (action < 0) {
                             return;
                         }
-                        if (!failoverEnabled
-                                || !isDiscoveryMode()
-                                || !lastDiscoveryRefreshFresh
-                                || isShutdownRequested
-                                || closedFlag.get()
-                                || !isWithinPlannedUpgradeWindow(failoverNanoClock.getAsLong())) {
+                        if (action == 0) {
                             throw plannedErr;
-                        }
-                        long waitRemainingNanos = 0L;
-                        if (hasFailoverDeadline) {
-                            waitRemainingNanos = failoverRemainingNanos(
-                                    failoverStartNanos, failoverDurationNanos, nanoClock.getAsLong());
-                            if (waitRemainingNanos <= 0L) {
-                                throw plannedErr;
-                            }
-                        }
-                        if (failoverInitialBackoffMs <= 0L) {
-                            if (++zeroBackoffPlannedRetries >= failoverMaxAttempts) {
-                                throw plannedErr;
-                            }
-                        } else {
-                            long plannedDelay;
-                            synchronized (failoverRandomLock) {
-                                plannedDelay = CoordinatorWatchStateMachine.plannedUpgradeReconnectDelayMillis(failoverRandom);
-                            }
-                            if (hasFailoverDeadline) {
-                                long remainingMs = waitRemainingNanos / 1_000_000L;
-                                if (plannedDelay > remainingMs) {
-                                    plannedDelay = remainingMs;
-                                }
-                            }
-                            if (plannedDelay > 0L) {
-                                try {
-                                    Thread.sleep(plannedDelay);
-                                } catch (InterruptedException ie) {
-                                    Thread.currentThread().interrupt();
-                                    deliverClientError(handler, -1L, WebSocketResponse.STATUS_INTERNAL_ERROR,
-                                            "reconnect interrupted while waiting for planned primary upgrade");
-                                    return;
-                                }
-                            }
                         }
                     }
                 }
@@ -3269,7 +3259,7 @@ public class QwpQueryClient implements QuietCloseable {
             try {
                 int zeroBackoffPlannedRetries = 0;
                 while (true) {
-                    if (pendingCancel) {
+                    if (isCancelled()) {
                         deliverClientError(handler, probe.interceptedRequestId, QwpConstants.STATUS_CANCELLED,
                                 "query cancelled");
                         return;
@@ -3285,61 +3275,24 @@ public class QwpQueryClient implements QuietCloseable {
                         break;
                     } catch (QwpRoleMismatchException | QwpNoEligibleServerException plannedErr) {
                         healthTracker.roundFailed(plannedErr);
-                        if (pendingCancel) {
-                            deliverClientError(handler, probe.interceptedRequestId, QwpConstants.STATUS_CANCELLED,
-                                    "query cancelled");
+                        int action = awaitPlannedUpgradeRetryStep(
+                                false,
+                                ++zeroBackoffPlannedRetries,
+                                hasFailoverDeadline,
+                                failoverStartNanos,
+                                failoverDurationNanos,
+                                nanoClock,
+                                handler,
+                                probe.interceptedRequestId,
+                                probe.interceptedStatus,
+                                "failover interrupted while waiting for planned primary upgrade after attempt "
+                                        + attempt + "; last error: " + probe.interceptedMessage
+                        );
+                        if (action < 0) {
                             return;
                         }
-                        if (!isDiscoveryMode()
-                                || !lastDiscoveryRefreshFresh
-                                || isShutdownRequested
-                                || closedFlag.get()
-                                || !isWithinPlannedUpgradeWindow(failoverNanoClock.getAsLong())) {
+                        if (action == 0) {
                             throw plannedErr;
-                        }
-                        long waitRemainingNanos = 0L;
-                        if (hasFailoverDeadline) {
-                            waitRemainingNanos = failoverRemainingNanos(
-                                    failoverStartNanos, failoverDurationNanos, nanoClock.getAsLong());
-                            if (waitRemainingNanos <= 0L) {
-                                throw plannedErr;
-                            }
-                        }
-                        if (failoverInitialBackoffMs <= 0L) {
-                            if (++zeroBackoffPlannedRetries >= failoverMaxAttempts) {
-                                throw plannedErr;
-                            }
-                        } else {
-                            long plannedDelay;
-                            synchronized (failoverRandomLock) {
-                                plannedDelay = CoordinatorWatchStateMachine.plannedUpgradeReconnectDelayMillis(failoverRandom);
-                            }
-                            if (hasFailoverDeadline) {
-                                long remainingMs = waitRemainingNanos / 1_000_000L;
-                                if (plannedDelay > remainingMs) {
-                                    plannedDelay = remainingMs;
-                                }
-                            }
-                            if (plannedDelay > 0L) {
-                                try {
-                                    Thread.sleep(plannedDelay);
-                                } catch (InterruptedException ie) {
-                                    Thread.currentThread().interrupt();
-                                    deliverClientError(handler, probe.interceptedRequestId, probe.interceptedStatus,
-                                            "failover interrupted while waiting for planned primary upgrade after attempt "
-                                                    + attempt + "; last error: " + probe.interceptedMessage);
-                                    return;
-                                }
-                            }
-                        }
-                        if (pendingCancel) {
-                            deliverClientError(handler, probe.interceptedRequestId, QwpConstants.STATUS_CANCELLED,
-                                    "query cancelled");
-                            return;
-                        }
-                        if (isShutdownRequested || closedFlag.get()) {
-                            deliverClientError(handler, probe.interceptedRequestId, probe.interceptedStatus, "query client shut down");
-                            return;
                         }
                     } catch (RuntimeException e) {
                         healthTracker.roundFailed(e);
@@ -3378,6 +3331,90 @@ public class QwpQueryClient implements QuietCloseable {
             }
             handler.onFailoverReset(probe.interceptedRequestId, serverInfo);
         }
+    }
+
+    /**
+     * Shared planned-upgrade retry step used by both the pre-execute {@code !connected} reconnect
+     * path and the mid-stream {@link #reconnectViaTracker()} failover path in {@link #executeImpl}.
+     *
+     * @return {@code 1} to retry, {@code 0} to stop retrying and rethrow the caller's exception,
+     *         or {@code -1} when a terminal cancel/shutdown/interrupt error has already been
+     *         delivered to {@code handler}
+     */
+    private int awaitPlannedUpgradeRetryStep(
+            boolean requireFailoverEnabled,
+            int retryIndex,
+            boolean hasFailoverDeadline,
+            long failoverStartNanos,
+            long failoverDurationNanos,
+            LongSupplier nanoClock,
+            QwpColumnBatchHandler handler,
+            long requestId,
+            byte errorStatus,
+            String interruptMessage
+    ) {
+        if (isCancelled()) {
+            deliverClientError(handler, requestId, QwpConstants.STATUS_CANCELLED, "query cancelled");
+            return -1;
+        }
+        if ((requireFailoverEnabled && !failoverEnabled)
+                || !isDiscoveryMode()
+                || !lastDiscoveryRefreshFresh
+                || isShutdownRequested
+                || closedFlag.get()) {
+            return 0;
+        }
+        TopologyEndpointRouter router = topologyRouter;
+        boolean primaryRestoredDuringAttempt = lastDiscoveryRefreshPlannedUpgrade
+                && router != null
+                && router.summarizeEligibility().eligible > 0;
+        if (!primaryRestoredDuringAttempt && !isWithinPlannedUpgradeWindow(failoverNanoClock.getAsLong())) {
+            return 0;
+        }
+        long waitRemainingNanos = 0L;
+        if (hasFailoverDeadline) {
+            waitRemainingNanos = failoverRemainingNanos(
+                    failoverStartNanos, failoverDurationNanos, nanoClock.getAsLong());
+            if (waitRemainingNanos <= 0L) {
+                return 0;
+            }
+        }
+        if (primaryRestoredDuringAttempt) {
+            // Watch delivered Active P(g+1) right after our lookup saw planned_upgrade:
+            // retry immediately rather than failing or sleeping another 200ms.
+            return 1;
+        }
+        if (failoverInitialBackoffMs <= 0L) {
+            return retryIndex >= failoverMaxAttempts ? 0 : 1;
+        }
+        long plannedDelay;
+        synchronized (failoverRandomLock) {
+            plannedDelay = CoordinatorWatchStateMachine.plannedUpgradeReconnectDelayMillis(failoverRandom);
+        }
+        if (hasFailoverDeadline) {
+            long remainingMs = waitRemainingNanos / 1_000_000L;
+            if (plannedDelay > remainingMs) {
+                plannedDelay = remainingMs;
+            }
+        }
+        if (plannedDelay > 0L) {
+            try {
+                Thread.sleep(plannedDelay);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                deliverClientError(handler, requestId, errorStatus, interruptMessage);
+                return -1;
+            }
+        }
+        if (isCancelled()) {
+            deliverClientError(handler, requestId, QwpConstants.STATUS_CANCELLED, "query cancelled");
+            return -1;
+        }
+        if (isShutdownRequested || closedFlag.get()) {
+            deliverClientError(handler, requestId, errorStatus, "query client shut down");
+            return -1;
+        }
+        return 1;
     }
 
     /**

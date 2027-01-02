@@ -2680,7 +2680,8 @@ public class CoordinatorDiscoveryClientTest {
                     Assert.assertTrue("reconnect gap " + i + " must stay tight (< 380ms), got " + gapMs + "ms", gapMs < 380L);
                 }
                 long resumeMs = TimeUnit.NANOSECONDS.toMillis(activeObservedNanos.get() - activePublishedNanos.get());
-                Assert.assertTrue("expected < 300ms resume after Active publication, got " + resumeMs + "ms", resumeMs < 300L);
+                Assert.assertTrue("expected tight reconnect resume (< 380ms including 200ms +/- 50ms sleep + TLS), got " + resumeMs + "ms",
+                        resumeMs < 380L);
             }
         }
     }

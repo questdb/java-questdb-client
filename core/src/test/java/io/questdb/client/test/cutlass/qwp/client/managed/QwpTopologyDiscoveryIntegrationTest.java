@@ -1880,6 +1880,253 @@ public class QwpTopologyDiscoveryIntegrationTest {
                     p1.setBeforeQueryReplyHook(null);
                     c5.setOnLookupHook(null);
                 }
+
+                // Part H (H-T2, H-T3, H1, H2):
+                // 1. P2-2 deterministic regression: pre-install planned_upgrade in topologyRouter BEFORE
+                //    refreshDiscoveryTopologyForRead so router.updateTopology returns false (DUPLICATE); verify
+                //    plannedUpgradeWindowActive still becomes true!
+                c5.setState(cursor(AUTH_ID, 15L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b1), Arrays.asList(sP1, sR1)));
+                try (QwpQueryClient p22Client = QwpQueryClient.fromConfig(primaryCfg)) {
+                    p22Client.connect();
+                    ManagedCursor c16 = cursor(AUTH_ID, 16L);
+                    DiscoverySnapshot planned16 = DiscoverySnapshot.noActive(
+                            PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1));
+                    c5.setState(c16, planned16);
+                    java.lang.reflect.Field routerField = QwpQueryClient.class.getDeclaredField("topologyRouter");
+                    routerField.setAccessible(true);
+                    Object router = routerField.get(p22Client);
+                    java.lang.reflect.Method updateTopo = router.getClass().getDeclaredMethod(
+                            "updateTopology", ManagedCursor.class, DiscoverySnapshot.class);
+                    updateTopo.setAccessible(true);
+                    updateTopo.invoke(router, c16, planned16);
+                    // Reset plannedUpgradeWindowActive to simulate watch preempted before discoveryStateLock!
+                    java.lang.reflect.Field winFieldH = QwpQueryClient.class.getDeclaredField("plannedUpgradeWindowActive");
+                    winFieldH.setAccessible(true);
+                    java.lang.reflect.Field activeFieldH = QwpQueryClient.class.getDeclaredField("plannedUpgradeActive");
+                    activeFieldH.setAccessible(true);
+                    java.lang.reflect.Field cursorFieldH = QwpQueryClient.class.getDeclaredField("plannedUpgradeCursor");
+                    cursorFieldH.setAccessible(true);
+                    java.lang.reflect.Field lockFieldH = QwpQueryClient.class.getDeclaredField("discoveryStateLock");
+                    lockFieldH.setAccessible(true);
+                    synchronized (lockFieldH.get(p22Client)) {
+                        winFieldH.setBoolean(p22Client, false);
+                        activeFieldH.setBoolean(p22Client, false);
+                        cursorFieldH.set(p22Client, cursor(AUTH_ID, 15L));
+                    }
+                    java.lang.reflect.Method refreshMethod = QwpQueryClient.class.getDeclaredMethod("refreshDiscoveryTopologyForRead");
+                    refreshMethod.setAccessible(true);
+                    refreshMethod.invoke(p22Client);
+                    synchronized (lockFieldH.get(p22Client)) {
+                        Assert.assertTrue("refreshDiscoveryTopologyForRead must sync plannedUpgradeWindowActive even on DUPLICATE router update",
+                                winFieldH.getBoolean(p22Client));
+                    }
+                }
+
+                // 2. H-T3: Drive 30s window expiry AND failoverMaxDurationMs expiry AND InterruptedException
+                //    through executeImpl's shared awaitPlannedUpgradeRetryStep!
+                c5.setState(cursor(AUTH_ID, 17L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b1), Arrays.asList(sP1, sR1)));
+                final AtomicLong clock30s = new AtomicLong(1_000_000_000L);
+                String unboundedDurPrimaryCfg = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_tls_roots=" + caPath
+                        + ";zone=eu-west-1a;target=primary;failover=on;failover_backoff_initial_ms=50;"
+                        + "failover_backoff_max_ms=5000;failover_max_duration_ms=0;";
+                try (QwpQueryClient exp30Client = QwpQueryClient.fromConfig(unboundedDurPrimaryCfg)) {
+                    java.lang.reflect.Field clockField = QwpQueryClient.class.getDeclaredField("failoverNanoClock");
+                    clockField.setAccessible(true);
+                    clockField.set(exp30Client, (java.util.function.LongSupplier) clock30s::get);
+                    exp30Client.connect();
+                    Assert.assertEquals(100L, executeSingleLong(exp30Client, "SELECT 1"));
+                    final AtomicInteger exp30Lookups = new AtomicInteger();
+                    final AtomicBoolean droppedExp30 = new AtomicBoolean(false);
+                    c5.setOnLookupHook(() -> {
+                        if (droppedExp30.get() && exp30Lookups.incrementAndGet() == 2) {
+                            // Jump past 30s window -> executeImpl MUST stop immediately on lookup 2!
+                            clock30s.addAndGet(TimeUnit.SECONDS.toNanos(31L));
+                        }
+                    });
+                    p1.setBeforeQueryReplyHook(() -> {
+                        if (droppedExp30.compareAndSet(false, true)) {
+                            c5.setState(cursor(AUTH_ID, 18L), DiscoverySnapshot.noActive(
+                                    PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1)));
+                            p1.disconnectAll();
+                        }
+                    });
+                    final AtomicReference<String> exp30Err = new AtomicReference<>();
+                    exp30Client.execute("SELECT 1", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                        }
+
+                        @Override
+                        public void onError(byte status, String message) {
+                            exp30Err.set(message);
+                        }
+                    });
+                    Assert.assertNotNull("30s window expiry must end planned_upgrade retry loop", exp30Err.get());
+                    Assert.assertEquals("expected exactly 2 lookups before 30s expiry exit", 2, exp30Lookups.get());
+                } finally {
+                    p1.setBeforeQueryReplyHook(null);
+                    c5.setOnLookupHook(null);
+                }
+
+                // 3. H-T3: failoverMaxDurationMs expiry (within 30s window) + InterruptedException exit + H1/H2!
+                c5.setState(cursor(AUTH_ID, 19L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b1), Arrays.asList(sP1, sR1)));
+                final AtomicLong clockDur = new AtomicLong(1_000_000_000L);
+                try (QwpQueryClient durClient = QwpQueryClient.fromConfig(primaryCfg)) {
+                    java.lang.reflect.Field clockField = QwpQueryClient.class.getDeclaredField("failoverNanoClock");
+                    clockField.setAccessible(true);
+                    clockField.set(durClient, (java.util.function.LongSupplier) clockDur::get);
+                    durClient.connect();
+                    Assert.assertEquals(100L, executeSingleLong(durClient, "SELECT 1"));
+                    final AtomicInteger durLookups = new AtomicInteger();
+                    final AtomicBoolean droppedDur = new AtomicBoolean(false);
+                    c5.setOnLookupHook(() -> {
+                        if (droppedDur.get() && durLookups.incrementAndGet() == 2) {
+                            // Jump +6s (> 5s failoverMaxDurationMs, still < 30s planned_upgrade window)!
+                            clockDur.addAndGet(TimeUnit.SECONDS.toNanos(6L));
+                        }
+                    });
+                    p1.setBeforeQueryReplyHook(() -> {
+                        if (droppedDur.compareAndSet(false, true)) {
+                            c5.setState(cursor(AUTH_ID, 20L), DiscoverySnapshot.noActive(
+                                    PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1)));
+                            p1.disconnectAll();
+                        }
+                    });
+                    final AtomicReference<String> durErr = new AtomicReference<>();
+                    durClient.execute("SELECT 1", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                        }
+
+                        @Override
+                        public void onError(byte status, String message) {
+                            durErr.set(message);
+                        }
+                    });
+                    Assert.assertNotNull("failoverMaxDurationMs expiry must end planned_upgrade retry loop", durErr.get());
+                    Assert.assertEquals("expected exactly 2 lookups before failoverMaxDurationMs exit", 2, durLookups.get());
+                } finally {
+                    p1.setBeforeQueryReplyHook(null);
+                    c5.setOnLookupHook(null);
+                }
+
+                // 4. H1 + H2: externalCancelCheck set before execute() on reconnectNeeded client returns
+                //    STATUS_CANCELLED immediately (never enters retry loop) AND transitions health out of CONNECTED!
+                c5.setState(cursor(AUTH_ID, 21L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b1), Arrays.asList(sP1, sR1)));
+                try (QwpQueryClient cancelHealthClient = QwpQueryClient.fromConfig(primaryCfg)) {
+                    cancelHealthClient.connect();
+                    Assert.assertEquals(ConnectionHealth.State.CONNECTED, cancelHealthClient.health().getState());
+                    java.lang.reflect.Field reconnectNeededF = QwpQueryClient.class.getDeclaredField("reconnectNeeded");
+                    reconnectNeededF.setAccessible(true);
+                    c5.setState(cursor(AUTH_ID, 22L), DiscoverySnapshot.noActive(
+                            PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1)));
+                    long waitEnd = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                    while (!reconnectNeededF.getBoolean(cancelHealthClient) && System.nanoTime() < waitEnd) {
+                        Thread.sleep(5L);
+                    }
+                    Assert.assertTrue(reconnectNeededF.getBoolean(cancelHealthClient));
+                    // Simulate QueryWorker dispatch-window cancelRequested = true BEFORE executeExclusive() runs!
+                    cancelHealthClient.setExternalCancelCheck(() -> true);
+                    final AtomicInteger cancelLookups = new AtomicInteger();
+                    c5.setOnLookupHook(cancelLookups::incrementAndGet);
+                    final AtomicReference<Byte> h1Status = new AtomicReference<>();
+                    cancelHealthClient.execute("SELECT 1", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                        }
+
+                        @Override
+                        public void onError(byte status, String message) {
+                            h1Status.set(Byte.valueOf(status));
+                        }
+                    });
+                    Assert.assertEquals("H1: dispatch-window cancel must return STATUS_CANCELLED immediately",
+                            Byte.valueOf(io.questdb.client.cutlass.qwp.protocol.QwpConstants.STATUS_CANCELLED),
+                            h1Status.get());
+                    Assert.assertEquals("H1: cancelled pre-execute reconnect must not run discovery lookups", 0, cancelLookups.get());
+                    Assert.assertFalse("client must be disconnected after reconnectNeeded teardown", cancelHealthClient.isConnected());
+                    Assert.assertNotEquals("H2: disconnected client health must not remain CONNECTED",
+                            ConnectionHealth.State.CONNECTED, cancelHealthClient.health().getState());
+                } finally {
+                    c5.setOnLookupHook(null);
+                }
+
+                // 5. H-T3: Interrupt during planned_upgrade retry sleep exits cleanly and preserves interrupt status!
+                c5.setState(cursor(AUTH_ID, 23L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b1), Arrays.asList(sP1, sR1)));
+                final ExecutorService bgInt = Executors.newSingleThreadExecutor();
+                try (QwpQueryClient intClient = QwpQueryClient.fromConfig(primaryCfg)) {
+                    intClient.connect();
+                    Assert.assertEquals(100L, executeSingleLong(intClient, "SELECT 1"));
+                    final AtomicBoolean droppedInt = new AtomicBoolean(false);
+                    final Thread execThread = Thread.currentThread();
+                    final CountDownLatch firstLookupHit = new CountDownLatch(1);
+                    c5.setOnLookupHook(() -> {
+                        if (droppedInt.get()) {
+                            firstLookupHit.countDown();
+                        }
+                    });
+                    p1.setBeforeQueryReplyHook(() -> {
+                        if (droppedInt.compareAndSet(false, true)) {
+                            c5.setState(cursor(AUTH_ID, 24L), DiscoverySnapshot.noActive(
+                                    PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1)));
+                            p1.disconnectAll();
+                        }
+                    });
+                    Future<?> interrupter = bgInt.submit(() -> {
+                        try {
+                            if (firstLookupHit.await(5, TimeUnit.SECONDS)) {
+                                Thread.sleep(30L);
+                                execThread.interrupt();
+                            }
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                    });
+                    final AtomicReference<String> intErr = new AtomicReference<>();
+                    intClient.execute("SELECT 1", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                        }
+
+                        @Override
+                        public void onError(byte status, String message) {
+                            intErr.set(message);
+                        }
+                    });
+                    boolean wasInterrupted = Thread.interrupted();
+                    interrupter.get(5, TimeUnit.SECONDS);
+                    Assert.assertTrue("interrupt status must be preserved after InterruptedException", wasInterrupted);
+                    Assert.assertNotNull(intErr.get());
+                    Assert.assertTrue("expected interrupted message, got: " + intErr.get(),
+                            intErr.get().contains("interrupted"));
+                } finally {
+                    Thread.interrupted();
+                    p1.setBeforeQueryReplyHook(null);
+                    c5.setOnLookupHook(null);
+                    bgInt.shutdownNow();
+                }
             }
         });
     }
