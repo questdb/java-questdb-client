@@ -39,7 +39,6 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.IOException;
-import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -329,7 +328,7 @@ public class QwpQueryClientTokenProviderTest {
             // resolveAuthorizationHeader runs once before the endpoint walk, so the throw propagates straight
             // out of connect() as the provider's own error (not wrapped as "all endpoints unreachable")
             try (
-                    ServerSocket listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+                    ServerSocket listener = TestPorts.openEphemeralLoopbackServerSocket();
                     QwpQueryClient client = QwpQueryClient.fromConfig(
                             "ws::addr=127.0.0.1:" + listener.getLocalPort() + ";failover=off;target=any;"
                     ).withBearerTokenProvider(() -> {

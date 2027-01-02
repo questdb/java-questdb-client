@@ -25,15 +25,17 @@
 package io.questdb.client.test.cutlass.qwp.client;
 
 import io.questdb.client.Sender;
+import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.IOException;
 import java.io.OutputStream;
-import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class QwpRoleRejectCloseRaceTest {
@@ -83,11 +85,14 @@ public class QwpRoleRejectCloseRaceTest {
 
     private static final class RoleRejectServer implements AutoCloseable {
         final AtomicInteger upgrades = new AtomicInteger();
+        private final List<Thread> handlerThreads = new CopyOnWriteArrayList<>();
+        private final List<Socket> openSockets = new CopyOnWriteArrayList<>();
         private final ServerSocket socket;
+        private volatile Thread acceptThread;
         private volatile boolean running = true;
 
         RoleRejectServer() throws IOException {
-            this.socket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+            this.socket = TestPorts.openEphemeralLoopbackServerSocket();
         }
 
         int port() {
@@ -97,21 +102,47 @@ public class QwpRoleRejectCloseRaceTest {
         void start() {
             Thread t = new Thread(this::loop, "role-reject-server");
             t.setDaemon(true);
+            acceptThread = t;
             t.start();
         }
 
         @Override
         public void close() throws IOException {
             running = false;
-            socket.close();
+            try {
+                socket.close();
+            } finally {
+                TestWebSocketServer.joinUninterruptibly(acceptThread, 5_000L);
+                for (Socket s : openSockets) {
+                    try {
+                        s.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+                for (Thread t : handlerThreads) {
+                    t.interrupt();
+                }
+                for (Thread t : handlerThreads) {
+                    TestWebSocketServer.joinUninterruptibly(t, 5_000L);
+                }
+            }
         }
 
         private void loop() {
             while (running) {
                 try {
                     Socket s = socket.accept();
+                    if (!running) {
+                        try {
+                            s.close();
+                        } catch (IOException ignored) {
+                        }
+                        return;
+                    }
+                    openSockets.add(s);
                     Thread h = new Thread(() -> handle(s), "role-reject-handler");
                     h.setDaemon(true);
+                    handlerThreads.add(h);
                     h.start();
                 } catch (IOException e) {
                     if (!running) return;

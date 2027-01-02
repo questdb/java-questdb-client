@@ -38,6 +38,10 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.math.BigInteger;
+import java.security.SecureRandom;
 import java.util.Map;
 
 import static io.questdb.client.test.cutlass.auth.TokenTestKit.await;
@@ -136,6 +140,30 @@ public class TokenProviderConfigTest {
                 Assert.assertEquals("azure", snap.get("token_provider"));
                 Assert.assertEquals("api://qdb-app", snap.get("azure_resource"));
             }
+        });
+    }
+
+    @Test
+    public void testErrorsShowOnlyWhatTheKeyTakes() throws Exception {
+        assertMemoryLeak(() -> {
+            // letters and digits only, as long as a client secret
+            String secret = 'S' + new BigInteger(256, new SecureRandom()).setBit(255).toString(36);
+            String azure = WSS + "token_provider=azure;azure_resource=api://x";
+            String guid = ": expected a GUID such as 00000000-0000-0000-0000-000000000000, got ";
+            assertRejectedExactly(azure + ";azure_client_id=" + secret + ';', secret,
+                    "invalid azure_client_id" + guid + "<not shown, " + secret.length() + " characters>");
+            assertRejectedExactly(azure + ";azure_client_id=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee;", secret,
+                    "invalid azure_client_id" + guid + "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee");
+            assertRejectedExactly(azure + " password=" + secret + ';', secret,
+                    "azure_resource must be an application ID URI (api://<app-id>) or a client ID without spaces or "
+                            + "non-ASCII characters, got <not shown, " + (17 + secret.length())
+                            + " characters; options are separated by ';'>");
+            assertRejectedExactly(WSS + "token_provider=azure password=" + secret + ';', secret,
+                    "unsupported token_provider: <not shown, " + (15 + secret.length())
+                            + " characters; options are separated by ';'>; supported values: [azure, vault]");
+            assertRejectedExactly(azure + ";azure_credential=default password=" + secret + ';', secret,
+                    "invalid azure_credential: <not shown, " + (17 + secret.length()) + " characters; options are "
+                            + "separated by ';'> (expected default, managed_identity, workload_identity, environment)");
         });
     }
 
@@ -325,6 +353,25 @@ public class TokenProviderConfigTest {
     private static void assertRejectedOnBoth(String cfg, String... fragments) {
         assertRejected(() -> Sender.builder(cfg), fragments);
         assertRejected(() -> QwpQueryClient.fromConfig(cfg).close(), fragments);
+    }
+
+    private static void assertRejectedExactly(String cfg, String secret, String expected) {
+        for (Runnable action : new Runnable[]{
+                () -> Sender.builder(cfg),
+                () -> QuestDB.connect(cfg).close(),
+                () -> QwpQueryClient.fromConfig(cfg).close()
+        }) {
+            try {
+                action.run();
+            } catch (IllegalArgumentException | LineSenderException e) {
+                Assert.assertEquals(expected, e.getMessage());
+                StringWriter trace = new StringWriter();
+                e.printStackTrace(new PrintWriter(trace, true));
+                Assert.assertFalse(trace.toString().contains(secret));
+                continue;
+            }
+            Assert.fail("expected the configuration to be rejected with: " + expected);
+        }
     }
 
     private static TokenProviderSpec spec(String keys) {

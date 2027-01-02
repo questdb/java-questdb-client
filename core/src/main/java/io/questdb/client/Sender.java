@@ -39,6 +39,10 @@ import io.questdb.client.cutlass.line.tcp.PlainTcpLineChannel;
 import io.questdb.client.cutlass.qwp.client.DurableAckTiers;
 import io.questdb.client.cutlass.qwp.client.QwpUdpSender;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
+import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryClient;
+import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryConfig;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryConnectConfig;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorWebSocketSendLoop;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.OrphanScanner;
@@ -51,6 +55,7 @@ import io.questdb.client.cutlass.qwp.client.sf.cursor.SfSanitizedResidueExceptio
 import io.questdb.client.cutlass.qwp.client.sf.cursor.UnreplayableSlotException;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.impl.ConfStringParser;
+import io.questdb.client.impl.ConfigErrorText;
 import io.questdb.client.impl.ConfigString;
 import io.questdb.client.impl.ConfigView;
 import io.questdb.client.network.NetworkFacade;
@@ -165,6 +170,20 @@ public interface Sender extends Closeable, ArraySender<Sender> {
      */
     static LineSenderBuilder builder(CharSequence configurationString) {
         return new LineSenderBuilder().fromConfig(configurationString);
+    }
+
+    /**
+     * Create a Sender builder from a configuration string using a pre-constructed shared
+     * {@link ManagedDiscoveryClient} (e.g. owned by {@code QuestDBImpl}'s {@code SharedDiscoveryHub}).
+     * Skips redundant disk PEM loading during config parsing so pool growth and SF recovery remain
+     * resilient across live discovery certificate rotations while still preserving effective
+     * {@code tls_roots} fallback from {@code discovery_tls_roots}.
+     */
+    static LineSenderBuilder builder(CharSequence configurationString, ManagedDiscoveryClient sharedDiscoveryClient) {
+        if (sharedDiscoveryClient == null) {
+            return builder(configurationString);
+        }
+        return new LineSenderBuilder().fromConfig(configurationString, sharedDiscoveryClient, false);
     }
 
     /**
@@ -1263,7 +1282,8 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         private int bufferCapacity = PARAMETER_NOT_SET_EXPLICITLY;
         private long closeFlushTimeoutMillis = CLOSE_FLUSH_TIMEOUT_NOT_SET;
         // Upper bound (ms) on the TCP connect. PARAMETER_NOT_SET_EXPLICITLY ->
-        // 0 (no application-level connect timeout; OS connect timeout applies).
+        // 0: the OS connect timeout applies, except with managed discovery and
+        // in background drainers, see QwpWebSocketSender.effectiveConnectTimeoutMs.
         private int connectTimeoutMillis = PARAMETER_NOT_SET_EXPLICITLY;
         // Optional user-supplied async connection-event listener. When null,
         // the sender uses DefaultSenderConnectionListener.INSTANCE
@@ -1294,7 +1314,13 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         private String orphanDrainBase;
         private int orphanDrainSlotCount;
         private long durableAckKeepaliveIntervalMillis = DURABLE_ACK_KEEPALIVE_NOT_SET;
+        private boolean durableAckTiersExplicitlySet;
         private long keepaliveIntervalMillis = CursorWebSocketSendLoop.DEFAULT_KEEPALIVE_INTERVAL_MILLIS;
+        private ManagedDiscoveryClient managedDiscoveryClient;
+        private DiscoveryConnectConfig managedDiscoveryConnectConfig;
+        private String managedStorageNamespace;
+        private String managedDatabaseId;
+        private long managedLookupTimeoutMillis = 5_000L;
         // Optional user-supplied async error handler. When null, the sender
         // uses DefaultSenderErrorHandler.INSTANCE (loud-not-silent log).
         private io.questdb.client.SenderErrorHandler errorHandler;
@@ -1404,6 +1430,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         private long sfSyncIntervalMillis = PARAMETER_NOT_SET_EXPLICITLY;
         private boolean shouldDestroyPrivKey;
         private boolean tlsEnabled;
+        private boolean tlsEnabledExplicitly;
         private TlsValidationMode tlsValidationMode;
         private char[] trustStorePassword;
         private String trustStorePath;
@@ -1496,7 +1523,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * QuestDB endpoint. When set, a connect that does not complete within
          * this budget is aborted (instead of riding the much longer OS-level
          * connect timeout). Applies to both HTTP/WebSocket transports. Default
-         * is unset (0), which falls back to the OS connect timeout.
+         * is unset (0), which falls back to the OS connect timeout, or to
+         * {@value QwpWebSocketSender#DEFAULT_BACKGROUND_CONNECT_TIMEOUT_MS} ms
+         * with managed discovery.
          *
          * @param millis connect timeout in milliseconds; must be &gt; 0
          * @return this instance for method chaining
@@ -2086,11 +2115,14 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * <p>
          * Close-latency note: {@code close()} stops adopted drainers. A
          * drainer still connecting (e.g. during an outage) is stop-signaled
-         * immediately and exits within ~50ms; a drainer actively replaying
-         * frames is given a ~2.5s grace window to finish, plus a 0.5s stop
-         * window — so {@code close()} may take up to ~3s while orphan
-         * drainers are in flight (and a drainer parked in a blocking native
-         * connect is abandoned to exit on its own daemon thread).
+         * immediately, which also breaks a connect that blocks, and exits
+         * within ~50ms; a drainer actively replaying frames is given a ~2.5s
+         * grace window to finish, plus a 0.5s stop window — so
+         * {@code close()} may take up to ~3s while orphan drainers are in
+         * flight. A drainer in a wait that nothing breaks, such as a host
+         * name lookup or a token provider's request to an identity provider,
+         * is then abandoned to exit on its own daemon thread, and its slot
+         * stays locked until it does.
          * Un-drained slots stay on disk and are re-adopted by the next
          * sender that enables {@code drain_orphans}.
          */
@@ -2140,7 +2172,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         public LineSenderBuilder.AuthBuilder enableAuth(String keyId) {
             if (this.keyId != null) {
                 throw new LineSenderException("authentication keyId was already configured ")
-                        .put("[keyId=").put(this.keyId).put("]");
+                        .put("[keyId=").put(ConfigErrorText.freeText(this.keyId)).put("]");
             }
             if (Chars.isBlank(keyId)) {
                 throw new LineSenderException("keyId cannot be empty nor null");
@@ -2155,10 +2187,11 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * @return this instance for method chaining.
          */
         public LineSenderBuilder enableTls() {
-            if (tlsEnabled) {
+            if (tlsEnabledExplicitly) {
                 throw new LineSenderException("tls was already enabled");
             }
             tlsEnabled = true;
+            tlsEnabledExplicitly = true;
             return this;
         }
 
@@ -2320,7 +2353,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             }
             if (this.username != null) {
                 throw new LineSenderException("authentication username was already configured ")
-                        .put("[username=").put(this.username).put("]");
+                        .put("[username=").put(ConfigErrorText.freeText(this.username)).put("]");
             }
             if (this.httpToken != null) {
                 throw new LineSenderException("token was already configured");
@@ -2389,7 +2422,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             }
             if (this.username != null) {
                 throw new LineSenderException("authentication username was already configured ")
-                        .put("[username=").put(this.username).put("]");
+                        .put("[username=").put(ConfigErrorText.freeText(this.username)).put("]");
             }
             if (this.httpToken != null) {
                 throw new LineSenderException("token was already configured");
@@ -2421,7 +2454,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             }
             if (this.username != null) {
                 throw new LineSenderException("authentication username was already configured ")
-                        .put("[username=").put(this.username).put("]");
+                        .put("[username=").put(ConfigErrorText.freeText(this.username)).put("]");
             }
             if (Chars.isBlank(username)) {
                 throw new LineSenderException("username cannot be empty nor null");
@@ -2512,6 +2545,126 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 throw new LineSenderException("keepalive_interval_millis is only supported for WebSocket transport");
             }
             this.keepaliveIntervalMillis = millis;
+            return this;
+        }
+
+        /**
+         * Configures Seam 2 managed failover discovery for WebSocket QWP transport.
+         *
+         * <p>Every new connection and reconnect performs a fresh quorum-linearizable lookup via
+         * {@link ManagedDiscoveryClient#lookupFresh(long)} (never falling back to cached routes),
+         * enforces direct TLS ({@code wss://}), validates canonical {@code X-QWP-Managed-Format}
+         * and {@code X-QWP-Managed-Binding} headers before sending application bytes, and requires
+         * replicated {@code STATUS_DURABLE_ACK} ({@code request_durable_ack=on}).
+         */
+        public LineSenderBuilder managedDiscovery(ManagedDiscoveryClient discoveryClient) {
+            return managedDiscovery(discoveryClient, 5_000L);
+        }
+
+        public LineSenderBuilder managedDiscovery(ManagedDiscoveryClient discoveryClient, long lookupTimeoutMillis) {
+            if (protocol != PARAMETER_NOT_SET_EXPLICITLY && protocol != PROTOCOL_WEBSOCKET) {
+                throw new LineSenderException("managedDiscovery is only supported for WebSocket transport");
+            }
+            if (discoveryClient == null) {
+                throw new LineSenderException("managedDiscovery client cannot be null");
+            }
+            if (managedDiscoveryConnectConfig != null) {
+                throw new LineSenderException("cannot combine managedDiscovery(connectString) with managedDiscovery(ManagedDiscoveryClient)");
+            }
+            if (lookupTimeoutMillis <= 0L) {
+                throw new LineSenderException("managedLookupTimeoutMillis must be > 0: ").put(lookupTimeoutMillis);
+            }
+            this.protocol = PROTOCOL_WEBSOCKET;
+            this.managedDiscoveryClient = discoveryClient;
+            this.managedLookupTimeoutMillis = lookupTimeoutMillis;
+            this.tlsEnabled = true;
+            return this;
+        }
+
+        /**
+         * Configures Seam 2 managed failover discovery from a discovery-only {@code wss::discovery=...;}
+         * connect string (matching {@code managed_types::QwpDiscoveryConnectConfig}, capped at 4,096 UTF-8 bytes).
+         * <p>
+         * Parses and validates the discovery connect string, PEM roots/cert/key, and single-SAN automatic
+         * {@code X-QuestDB-Identity} extraction immediately at config time before any socket is opened.
+         * <p>
+         * Only the 13 coordinator discovery keys are accepted here; passing a unified QWP connect string
+         * that also carries data-plane options ({@code failover}, {@code request_durable_ack}, {@code sf_dir},
+         * {@code username}, {@code password}, {@code token}, etc.) fails closed with
+         * {@link ManagedDiscoveryConfigException.ErrorKind#DATA_PLANE_KEY_NOT_ALLOWED} rather than silently
+         * ignoring those options. Use {@link Sender#fromConfig(CharSequence)} or {@link Sender#builder(CharSequence)}
+         * for unified QWP connect strings.
+         */
+        public LineSenderBuilder managedDiscovery(CharSequence connectString) {
+            return managedDiscovery(connectString, 5_000L);
+        }
+
+        /**
+         * Configures Seam 2 managed failover discovery from a discovery-only {@code wss::discovery=...;}
+         * connect string with an explicit per-lookup timeout. Rejects QWP data-plane keys fail-closed;
+         * use {@link Sender#fromConfig(CharSequence)} or {@link Sender#builder(CharSequence)} for unified
+         * connect strings.
+         */
+        public LineSenderBuilder managedDiscovery(CharSequence connectString, long lookupTimeoutMillis) {
+            if (protocol != PARAMETER_NOT_SET_EXPLICITLY && protocol != PROTOCOL_WEBSOCKET) {
+                throw new LineSenderException("managedDiscovery is only supported for WebSocket transport");
+            }
+            if (managedDiscoveryClient != null) {
+                throw new LineSenderException("cannot combine managedDiscovery(connectString) with managedDiscovery(ManagedDiscoveryClient)");
+            }
+            if (lookupTimeoutMillis <= 0L) {
+                throw new LineSenderException("managedLookupTimeoutMillis must be > 0: ").put(lookupTimeoutMillis);
+            }
+            DiscoveryConnectConfig parsed = DiscoveryConnectConfig.parse(connectString);
+            // Fail closed immediately on unreadable PEM files, 0 SANs, >1 SANs without explicit
+            // discovery_identity=<san>;, or mismatched explicit identity before any socket is opened.
+            CoordinatorDiscoveryConfig.fromConnectString(parsed, managedStorageNamespace, managedDatabaseId);
+            this.protocol = PROTOCOL_WEBSOCKET;
+            this.managedDiscoveryConnectConfig = parsed;
+            this.managedLookupTimeoutMillis = lookupTimeoutMillis;
+            this.tlsEnabled = true;
+            return this;
+        }
+
+        /**
+         * Injects a shared non-owning {@link ManagedDiscoveryClient} (owned by {@code QuestDBImpl}'s
+         * {@code SharedDiscoveryHub}), replacing per-sender discovery client creation while keeping
+         * all other parsed connect-string options ({@code tls_roots}, credentials, SF, etc.).
+         */
+        public LineSenderBuilder useSharedManagedDiscovery(ManagedDiscoveryClient sharedClient) {
+            if (sharedClient == null) {
+                throw new LineSenderException("shared managedDiscovery client cannot be null");
+            }
+            if (protocol != PROTOCOL_WEBSOCKET) {
+                throw new LineSenderException("managedDiscovery is only supported for WebSocket transport");
+            }
+            // Preserve effective QWP tls_roots from discovery_tls_roots fallback before clearing connectConfig.
+            if (this.trustStorePath == null && this.managedDiscoveryConnectConfig != null) {
+                this.trustStorePath = this.managedDiscoveryConnectConfig.effectiveQwpTlsRoots();
+            }
+            this.managedDiscoveryConnectConfig = null;
+            this.managedDiscoveryClient = sharedClient;
+            this.tlsEnabled = true;
+            return this;
+        }
+
+        /**
+         * Pins the expected {@code storage_namespace} ({@code sha256:<64-hex>}) when using
+         * {@link #managedDiscovery(CharSequence)}.
+         * {@link #build()} refuses it without a managed connect string, because nothing would check it.
+         */
+        public LineSenderBuilder managedStorageNamespace(String storageNamespace) {
+            this.managedStorageNamespace = storageNamespace;
+            return this;
+        }
+
+        /**
+         * Pins the expected {@code database_id} (canonical lowercase UUID) when using
+         * {@link #managedDiscovery(CharSequence)}.
+         * {@link #build()} refuses it without a managed connect string, because nothing would check it.
+         */
+        public LineSenderBuilder managedDatabaseId(String databaseId) {
+            this.managedDatabaseId = databaseId;
             return this;
         }
 
@@ -2936,6 +3089,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 throw new LineSenderException("request_durable_ack is only supported for WebSocket transport");
             }
             this.durableAckTiers = tiers;
+            this.durableAckTiersExplicitlySet = true;
             return this;
         }
 
@@ -3155,7 +3309,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * cursor segment ring waiting for ACKs to drain space. Default
          * 30 s. Lower for fail-fast services that prefer surfacing
          * backpressure as an error; raise for offline-tolerant pipelines
-         * that should ride out long server pauses.
+         * that should ride out long server pauses. Values exceeding
+         * {@code Long.MAX_VALUE / 1_000_000L} ms saturate at
+         * {@code Long.MAX_VALUE} ns.
          */
         public LineSenderBuilder sfAppendDeadlineMillis(long millis) {
             if (protocol != PARAMETER_NOT_SET_EXPLICITLY && protocol != PROTOCOL_WEBSOCKET) {
@@ -3210,7 +3366,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             if (protocol != PARAMETER_NOT_SET_EXPLICITLY && protocol != PROTOCOL_WEBSOCKET) {
                 throw new LineSenderException("store_and_forward is only supported for WebSocket transport");
             }
-            if (dir == null || dir.isEmpty()) {
+            if (Chars.isBlank(dir)) {
                 throw new LineSenderException("store_and_forward dir cannot be empty");
             }
             this.sfDir = dir;
@@ -3338,6 +3494,14 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             return true;
         }
 
+        private static void checkSeparated(String option, CharSequence value) {
+            try {
+                ConfigErrorText.checkSeparated(option, value);
+            } catch (IllegalArgumentException e) {
+                throw new LineSenderException(e.getMessage());
+            }
+        }
+
         private static int getValue(CharSequence configurationString, int pos, StringSink sink, String name) {
             if ((pos = ConfStringParser.value(configurationString, pos, sink)) < 0) {
                 throw new LineSenderException("invalid ").put(name).put(" [error=").put(sink).put("]");
@@ -3369,7 +3533,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             if (Chars.equalsIgnoreCase("periodic", value)) return SfDurability.PERIODIC;
             if (Chars.equalsIgnoreCase("flush", value)) return SfDurability.FLUSH;
             if (Chars.equalsIgnoreCase("append", value)) return SfDurability.APPEND;
-            throw new LineSenderException("invalid sf_durability [value=").put(value)
+            throw new LineSenderException("invalid sf_durability [value=").put(ConfigErrorText.value(value))
                     .put(", allowed-values=[memory, periodic, flush, append]]");
         }
 
@@ -3380,7 +3544,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             try {
                 return Numbers.parseInt(value);
             } catch (NumericException e) {
-                throw new LineSenderException("invalid ").put(name).put(" [value=").put(value).put("]");
+                throw new LineSenderException("invalid ").put(name).put(" [value=").put(ConfigErrorText.value(value)).put("]");
             }
         }
 
@@ -3391,7 +3555,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             try {
                 return Numbers.parseLong(value);
             } catch (NumericException e) {
-                throw new LineSenderException("invalid ").put(name).put(" [value=").put(value).put("]");
+                throw new LineSenderException("invalid ").put(name).put(" [value=").put(ConfigErrorText.value(value)).put("]");
             }
         }
 
@@ -3463,13 +3627,13 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             CharSequence digits = end == len ? value : value.toString().substring(0, end);
             try {
                 long n = Numbers.parseLong(digits);
-                // Overflow check on multiply.
-                if (multiplier != 1 && n != 0 && n > Long.MAX_VALUE / multiplier) {
+                // Overflow check on multiply (both positive and negative).
+                if (multiplier != 1 && (n > Long.MAX_VALUE / multiplier || n < Long.MIN_VALUE / multiplier)) {
                     throw new LineSenderException(name).put(" overflows long [value=").put(value).put(']');
                 }
                 return n * multiplier;
             } catch (NumericException e) {
-                throw new LineSenderException("invalid ").put(name).put(" [value=").put(value).put("]");
+                throw new LineSenderException("invalid ").put(name).put(" [value=").put(ConfigErrorText.value(value)).put("]");
             }
         }
 
@@ -3755,10 +3919,11 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         }
 
         private void addAddressEntry(CharSequence src, int start, int end, int defaultPort) {
+            int entryNumber = hosts.size() + 1;
             int colon = Chars.indexOf(src, start, end, ':');
             if (colon == end - 1) {
                 throw new LineSenderException("invalid address, use IPv4 address or a domain name [address=")
-                        .put(src.subSequence(start, end)).put("]");
+                        .put(ConfigErrorText.address(src.subSequence(start, end), entryNumber)).put("]");
             }
             int hostEnd = colon < 0 ? end : colon;
             int portStart = colon < 0 ? end : colon + 1;
@@ -3773,7 +3938,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     }
                 } catch (NumericException e) {
                     throw new LineSenderException("cannot parse a port from the address, use IPv4 address or a domain name")
-                            .put(" [address=").put(src.subSequence(start, end)).put("]");
+                            .put(" [address=").put(ConfigErrorText.address(src.subSequence(start, end), entryNumber)).put("]");
                 }
             }
             if (hostEnd == start) {
@@ -3788,7 +3953,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                             ? ports.getQuick(i) : defaultPort;
                     if (storedEffectivePort == effectivePort) {
                         throw new LineSenderException("duplicated addresses are not allowed [address=")
-                                .put(src.subSequence(start, end)).put("]");
+                                .put(ConfigErrorText.address(src.subSequence(start, end), entryNumber)).put("]");
                     }
                 }
             }
@@ -3805,7 +3970,8 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         }
 
         private QwpWebSocketSender buildWebSocket(HttpTokenProvider tokenProvider) {
-            if (hosts.size() < 1) {
+            final boolean managedMode = managedDiscoveryClient != null || managedDiscoveryConnectConfig != null;
+            if (!managedMode && hosts.size() < 1) {
                 throw new LineSenderException("WebSocket transport requires at least one host:port pair");
             }
             if (tokenProvider != null && !tlsEnabled && CLEARTEXT_PROVIDER_WARNED.compareAndSet(false, true)) {
@@ -3830,15 +3996,28 @@ public interface Sender extends Closeable, ArraySender<Sender> {
 
             ClientTlsConfiguration wsTlsConfig = null;
             if (tlsEnabled) {
-                assert trustStorePassword == null || trustStorePath != null;
+                String effectiveTrustStorePath = trustStorePath != null
+                        ? trustStorePath
+                        : (managedDiscoveryConnectConfig != null ? managedDiscoveryConnectConfig.effectiveQwpTlsRoots() : null);
+                assert trustStorePassword == null || effectiveTrustStorePath != null;
                 wsTlsConfig = new ClientTlsConfiguration(
-                        trustStorePath,
+                        effectiveTrustStorePath,
                         trustStorePassword,
                         tlsValidationMode == TlsValidationMode.DEFAULT
                                 ? ClientTlsConfiguration.TLS_VALIDATION_MODE_FULL
                                 : ClientTlsConfiguration.TLS_VALIDATION_MODE_NONE
                 );
             }
+
+            // Reads the PEM files and validates the pins, so it can fail. Load it before
+            // sf_dir, the slot lock or the engine exist: a failure then leaves nothing to release.
+            final CoordinatorDiscoveryConfig managedDiscoveryConfig = managedDiscoveryConnectConfig == null
+                    ? null
+                    : CoordinatorDiscoveryConfig.fromConnectString(
+                    managedDiscoveryConnectConfig,
+                    managedStorageNamespace,
+                    managedDatabaseId
+            );
 
             // Setting sfDir enables store-and-forward (mmap'd, recoverable
             // across sender restarts); omitting it gives memory-only mode
@@ -3950,7 +4129,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             long actualSfAppendDeadlineNanos =
                     sfAppendDeadlineMillis == PARAMETER_NOT_SET_EXPLICITLY
                             ? CursorSendEngine.DEFAULT_APPEND_DEADLINE_NANOS
-                            : sfAppendDeadlineMillis * 1_000_000L;
+                            : TimeUnit.MILLISECONDS.toNanos(sfAppendDeadlineMillis);
             long actualSfSyncIntervalNanos = sfDurability == SfDurability.PERIODIC
                     ? (sfSyncIntervalMillis == PARAMETER_NOT_SET_EXPLICITLY
                     ? DEFAULT_SF_SYNC_INTERVAL_MILLIS : sfSyncIntervalMillis) * 1_000_000L
@@ -4030,7 +4209,13 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                                 ownedBy,
                                 actualSchemaMode,
                                 actualSchemaWaitMillis,
-                                actualSchemaTtlMillis
+                                actualSchemaTtlMillis,
+                                // A failed connect closes the client it owns, so each pass needs its own.
+                                managedDiscoveryConfig != null
+                                        ? new CoordinatorDiscoveryClient(managedDiscoveryConfig)
+                                        : managedDiscoveryClient,
+                                managedLookupTimeoutMillis,
+                                managedDiscoveryConfig != null
                         );
                     } catch (UnreplayableSlotException e) {
                         // The one failure build() recovers from. The slot's frames reference ids
@@ -4191,7 +4376,9 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             } else {
                 defaultPort = DEFAULT_TCP_PORT;
             }
-            int hostsCount = Math.max(hosts.size(), 1);
+            int hostsCount = (managedDiscoveryClient != null || managedDiscoveryConnectConfig != null)
+                    ? hosts.size()
+                    : Math.max(hosts.size(), 1);
             for (int i = 0, n = ports.size(); i < n; i++) {
                 if (ports.getQuick(i) == PORT_NOT_SET) {
                     ports.set(i, defaultPort);
@@ -4228,6 +4415,23 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * @see #fromConfig(CharSequence)
          */
         private LineSenderBuilder fromConfig(CharSequence configurationString) {
+            return fromConfig(configurationString, null, true);
+        }
+
+        private LineSenderBuilder fromConfig(
+                CharSequence configurationString,
+                ManagedDiscoveryClient sharedDiscoveryClient,
+                boolean validateDiscoveryPem
+        ) {
+            return fromConfig(configurationString, sharedDiscoveryClient, validateDiscoveryPem, true);
+        }
+
+        private LineSenderBuilder fromConfig(
+                CharSequence configurationString,
+                ManagedDiscoveryClient sharedDiscoveryClient,
+                boolean validateDiscoveryPem,
+                boolean requireTokenProviderFactory
+        ) {
             if (Chars.isBlank(configurationString)) {
                 throw new LineSenderException("configuration string cannot be empty nor null");
             }
@@ -4249,9 +4453,11 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             } else if (Chars.equals("https", sink)) {
                 http();
                 tlsEnabled = true;
+                tlsEnabledExplicitly = true;
             } else if (Chars.equals("tcps", sink)) {
                 tcp();
                 tlsEnabled = true;
+                tlsEnabledExplicitly = true;
             } else if (Chars.equals("ws", sink)) {
                 if (tlsEnabled) {
                     throw new LineSenderException("cannot use ws protocol when TLS is enabled. use wss instead");
@@ -4260,16 +4466,22 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             } else if (Chars.equals("wss", sink)) {
                 websocket();
                 tlsEnabled = true;
+                tlsEnabledExplicitly = true;
             } else if (Chars.equals("udp", sink)) {
                 udp();
             } else if (Chars.equals("udps", sink)) {
                 throw new LineSenderException("TLS is not supported for UDP");
             } else {
-                throw new LineSenderException("invalid schema [schema=").put(sink).put(", supported-schemas=[http, https, tcp, tcps, ws, wss, udp]]");
+                throw new LineSenderException("invalid schema [schema=").put(ConfigErrorText.name(sink)).put(", supported-schemas=[http, https, tcp, tcps, ws, wss, udp]]");
             }
 
             if (protocol == PROTOCOL_WEBSOCKET) {
-                return fromConfigWebSocket(configurationString);
+                return fromConfigWebSocket(
+                        configurationString,
+                        sharedDiscoveryClient,
+                        validateDiscoveryPem,
+                        requireTokenProviderFactory
+                );
             }
 
             String tcpToken = null;
@@ -4288,6 +4500,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                 }
                 if (Chars.equals("addr", sink)) {
                     pos = getValue(configurationString, pos, sink, "address");
+                    checkSeparated("addr", sink);
                     int defaultPort = protocol == PROTOCOL_HTTP ? DEFAULT_HTTP_PORT
                             : protocol == PROTOCOL_UDP ? DEFAULT_UDP_PORT
                               : protocol == PROTOCOL_WEBSOCKET ? DEFAULT_WEBSOCKET_PORT
@@ -4347,13 +4560,14 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     } else if (Chars.equals("unsafe_off", sink)) {
                         tlsValidationMode = TlsValidationMode.INSECURE;
                     } else {
-                        throw new LineSenderException("invalid tls_verify [value=").put(sink).put(", allowed-values=[on, unsafe_off]]");
+                        throw new LineSenderException("invalid tls_verify [value=").put(ConfigErrorText.value(sink)).put(", allowed-values=[on, unsafe_off]]");
                     }
                 } else if (Chars.equals("tls_roots", sink)) {
                     pos = getValue(configurationString, pos, sink, "tls_roots");
                     if (trustStorePath != null) {
                         throw new LineSenderException("tls_roots was already configured");
                     }
+                    checkSeparated("tls_roots", sink);
                     trustStorePath = sink.toString();
                 } else if (Chars.equals("tls_roots_password", sink)) {
                     pos = getValue(configurationString, pos, sink, "tls_roots_password");
@@ -4453,7 +4667,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     if (Chars.equalsIgnoreCase("off", sink)) {
                         disableAutoFlush();
                     } else if (!Chars.equalsIgnoreCase("on", sink)) {
-                        throw new LineSenderException("invalid auto_flush [value=").put(sink).put(", allowed-values=[on, off]]");
+                        throw new LineSenderException("invalid auto_flush [value=").put(ConfigErrorText.value(sink)).put(", allowed-values=[on, off]]");
                     }
                 } else if (Chars.equals("request_timeout", sink)) {
                     pos = getValue(configurationString, pos, sink, "request_timeout");
@@ -4744,7 +4958,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     // sf-client.md §4.6: parser must reject unknown keys.
                     // Forward-compat is via the spec, not silent ignore — silent
                     // ignore guarantees divergence across language clients.
-                    throw new LineSenderException("unknown configuration key [key=").put(sink).put(']');
+                    throw new LineSenderException("unknown configuration key [key=").put(ConfigErrorText.name(sink)).put(']');
                 }
             }
             if (hosts.size() == 0) {
@@ -4782,23 +4996,36 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * last-write-wins. {@link ConfigView}'s {@link IllegalArgumentException}s
          * surface as {@link LineSenderException} to keep the Sender contract.
          */
-        private LineSenderBuilder fromConfigWebSocket(CharSequence configurationString) {
+        private LineSenderBuilder fromConfigWebSocket(
+                CharSequence configurationString,
+                ManagedDiscoveryClient sharedDiscoveryClient,
+                boolean validateDiscoveryPem,
+                boolean requireTokenProviderFactory
+        ) {
             try {
                 ConfigString cs = ConfigString.parse(configurationString);
                 ConfigView view = new ConfigView(cs);
-                validateWsConfig(view, tlsEnabled);
+                DiscoveryConnectConfig discConfig = validateWsConfig(cs, view, tlsEnabled);
                 // Validates token_provider and its keys (wss:: only, exclusive with static credentials, a
                 // supported provider) without fetching anything; build() acquires the provider.
-                TokenProviderSpec spec = TokenProviderSpec.parse(view, tlsEnabled);
-                if (spec != null) {
-                    if (httpTokenProvider != null) {
-                        throw new LineSenderException("token_provider cannot be combined with an "
-                                + "application-supplied token provider");
+                if (requireTokenProviderFactory) {
+                    TokenProviderSpec spec = TokenProviderSpec.parse(view, tlsEnabled);
+                    if (spec != null) {
+                        if (httpTokenProvider != null) {
+                            throw new LineSenderException("token_provider cannot be combined with an "
+                                    + "application-supplied token provider");
+                        }
+                        tokenProviderSpec = spec;
                     }
-                    tokenProviderSpec = spec;
+                } else {
+                    TokenProviderSpec.validateSyntax(view, tlsEnabled);
                 }
 
-                view.getHostPorts("addr", DEFAULT_WEBSOCKET_PORT, this::appendAddress);
+                if (discConfig != null) {
+                    this.managedDiscoveryConnectConfig = discConfig;
+                } else {
+                    view.getHostPorts("addr", DEFAULT_WEBSOCKET_PORT, this::appendAddress);
+                }
 
                 StringSink v = new StringSink();
                 String s;
@@ -4878,7 +5105,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     if (s.equalsIgnoreCase("off")) {
                         disableAutoFlush();
                     } else if (!s.equalsIgnoreCase("on")) {
-                        throw new LineSenderException("invalid auto_flush [value=").put(s).put(", allowed-values=[on, off]]");
+                        throw new LineSenderException("invalid auto_flush [value=").put(ConfigErrorText.value(s)).put(", allowed-values=[on, off]]");
                     }
                 }
 
@@ -4954,10 +5181,12 @@ public interface Sender extends Closeable, ArraySender<Sender> {
 
                 s = view.getStr("sf_dir");
                 if (s != null) {
+                    ConfigErrorText.checkSeparated("sf_dir", s);
                     storeAndForwardDir(s);
                 }
                 s = view.getStr("sender_id");
                 if (s != null) {
+                    ConfigErrorText.checkSeparated("sender_id", s);
                     senderId(s);
                 }
                 s = view.getStr("sf_durability");
@@ -4973,18 +5202,19 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     } else if (s.equalsIgnoreCase("off")) {
                         transactional(false);
                     } else {
-                        throw new LineSenderException("invalid transaction [value=").put(s).put(", allowed-values=[on, off]]");
+                        throw new LineSenderException("invalid transaction [value=").put(ConfigErrorText.value(s)).put(", allowed-values=[on, off]]");
                     }
                 }
                 s = view.getStr("owned_by");
                 if (s != null) {
+                    ConfigErrorText.checkSeparated("owned_by", s);
                     ownedBy(s);
                 }
                 s = view.getStr("request_durable_ack");
                 if (s != null) {
                     int tiers = DurableAckTiers.parseConfigValue(s);
                     if (tiers < 0) {
-                        throw new LineSenderException("invalid request_durable_ack [value=").put(s).put(", allowed-values=[on, off, local, replicated, local,replicated]]");
+                        throw new LineSenderException("invalid request_durable_ack [value=").put(ConfigErrorText.value(s)).put(", allowed-values=[on, off, local, replicated, local,replicated]]");
                     }
                     requestDurableAckTiers(tiers);
                 }
@@ -4995,7 +5225,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     } else if (s.equalsIgnoreCase("off") || s.equalsIgnoreCase("false")) {
                         drainOrphans(false);
                     } else {
-                        throw new LineSenderException("invalid drain_orphans [value=").put(s).put(", allowed-values=[on, off, true, false]]");
+                        throw new LineSenderException("invalid drain_orphans [value=").put(ConfigErrorText.value(s)).put(", allowed-values=[on, off, true, false]]");
                     }
                 }
                 s = view.getStr("initial_connect_retry");
@@ -5007,7 +5237,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     } else if (s.equalsIgnoreCase("async")) {
                         initialConnectMode(InitialConnectMode.ASYNC);
                     } else {
-                        throw new LineSenderException("invalid initial_connect_retry [value=").put(s).put(", allowed-values=[on, off, true, false, sync, async]]");
+                        throw new LineSenderException("invalid initial_connect_retry [value=").put(ConfigErrorText.value(s)).put(", allowed-values=[on, off, true, false, sync, async]]");
                     }
                 }
                 s = view.getStr("symbol_dict_reset");
@@ -5017,13 +5247,27 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     } else if (s.equalsIgnoreCase("off")) {
                         symbolDictReset(false);
                     } else {
-                        throw new LineSenderException("invalid symbol_dict_reset [value=").put(s).put(", allowed-values=[on, off]]");
+                        throw new LineSenderException("invalid symbol_dict_reset [value=").put(ConfigErrorText.value(s)).put(", allowed-values=[on, off]]");
                     }
                 }
-                return this;
             } catch (IllegalArgumentException e) {
                 throw new LineSenderException(e.getMessage());
             }
+            if (managedDiscoveryConnectConfig != null) {
+                if (sharedDiscoveryClient != null) {
+                    useSharedManagedDiscovery(sharedDiscoveryClient);
+                } else if (validateDiscoveryPem) {
+                    // Fail closed at config time: verify coordinator endpoints, TLS roots, client cert/key, and SAN identity.
+                    // Run outside the catch(IllegalArgumentException) block so CoordinatorDiscoveryConfig's own
+                    // IllegalArgumentException / ManagedDiscoveryConfigException propagate with their exact types.
+                    CoordinatorDiscoveryConfig.fromConnectString(
+                            managedDiscoveryConnectConfig,
+                            managedStorageNamespace,
+                            managedDatabaseId
+                    );
+                }
+            }
+            return this;
         }
 
         /**
@@ -5034,11 +5278,14 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * makes, so the ingress and egress sides reject the same config with the
          * same message.
          */
-        static void validateWsConfig(ConfigView view, boolean tls) {
-            view.getHostPorts("addr", DEFAULT_WEBSOCKET_PORT, (host, port) -> {
-            });
-            if (!view.has("addr")) {
-                throw new IllegalArgumentException("missing required key: addr");
+        static DiscoveryConnectConfig validateWsConfig(ConfigString cs, ConfigView view, boolean tls) {
+            DiscoveryConnectConfig discConfig = DiscoveryConnectConfig.fromConfigView(cs, view, tls);
+            if (discConfig == null) {
+                view.getHostPorts("addr", DEFAULT_WEBSOCKET_PORT, (host, port) -> {
+                });
+                if (!view.has("addr")) {
+                    throw new IllegalArgumentException("missing required key: addr");
+                }
             }
             String user = view.getStr("username");
             String password = view.getStr("password");
@@ -5064,6 +5311,10 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             if (tlsRoots != null && "unsafe_off".equals(tlsVerify)) {
                 throw new IllegalArgumentException(TLS_ROOTS_INSECURE_CONFIG_ERROR);
             }
+            if (tlsRoots != null) {
+                ConfigErrorText.checkSeparated("tls_roots", tlsRoots);
+            }
+            return discConfig;
         }
 
         /**
@@ -5079,10 +5330,32 @@ public interface Sender extends Closeable, ArraySender<Sender> {
          * {@link LineSenderException} on any malformed key or value.
          */
         static void validateWsConfigString(CharSequence configurationString) {
+            validateWsConfigString(configurationString, true);
+        }
+
+        static void validateWsConfigString(CharSequence configurationString, boolean validateDiscoveryPem) {
+            validateWsConfigString(configurationString, validateDiscoveryPem, true);
+        }
+
+        static void validateWsConfigString(
+                CharSequence configurationString,
+                boolean validateDiscoveryPem,
+                boolean requireTokenProviderFactory
+        ) {
             LineSenderBuilder builder = new LineSenderBuilder();
-            builder.fromConfig(configurationString);
+            builder.fromConfig(configurationString, null, validateDiscoveryPem, requireTokenProviderFactory);
             builder.configureDefaults();
             builder.validateParameters();
+        }
+
+        /**
+         * Offline syntax, range, and cross-key validation of a {@code ws}/{@code wss} connect
+         * string using the exact {@link #fromConfigWebSocket} and {@link #validateParameters}
+         * rules, without touching the filesystem for discovery PEM files or requiring optional
+         * {@code token_provider} SPI jars on the classpath.
+         */
+        public static void validateWsConfigSyntax(CharSequence configurationString) {
+            validateWsConfigString(configurationString, false, false);
         }
 
         private static int wsInt(ConfigView view, StringSink v, String key) {
@@ -5101,7 +5374,7 @@ public interface Sender extends Closeable, ArraySender<Sender> {
             if (Chars.equalsIgnoreCase("off", value)) {
                 return SchemaMode.OFF;
             }
-            throw new LineSenderException("invalid schema_mode [value=").put(value)
+            throw new LineSenderException("invalid schema_mode [value=").put(ConfigErrorText.value(value))
                     .put(", allowed-values=[auto, strict, off]]");
         }
 
@@ -5174,6 +5447,14 @@ public interface Sender extends Closeable, ArraySender<Sender> {
                     : tokenProviderSpec.params().get(TokenProviderSpec.KEY_AZURE_CLIENT_ID));
             m.put("azure_credential", tokenProviderSpec == null ? null
                     : tokenProviderSpec.params().get(TokenProviderSpec.KEY_AZURE_CREDENTIAL));
+            m.put("discovery", managedDiscoveryConnectConfig == null ? null : managedDiscoveryConnectConfig.discoveryAddrs());
+            m.put("discovery_cluster", managedDiscoveryConnectConfig == null ? null : managedDiscoveryConnectConfig.discoveryCluster());
+            m.put("discovery_authority", managedDiscoveryConnectConfig == null ? null : managedDiscoveryConnectConfig.discoveryAuthority());
+            m.put("discovery_tls_roots", managedDiscoveryConnectConfig == null ? null : managedDiscoveryConnectConfig.discoveryTlsRoots());
+            m.put("discovery_tls_cert", managedDiscoveryConnectConfig == null ? null : managedDiscoveryConnectConfig.discoveryTlsCert());
+            m.put("discovery_tls_key", managedDiscoveryConnectConfig == null ? null : managedDiscoveryConnectConfig.discoveryTlsKey());
+            m.put("discovery_identity", managedDiscoveryConnectConfig == null ? null : managedDiscoveryConnectConfig.discoveryIdentity());
+            m.put("discovery_stale_after_ms", managedDiscoveryConnectConfig == null ? null : managedDiscoveryConnectConfig.discoveryStaleAfterMs());
             return m;
         }
 
@@ -5222,7 +5503,33 @@ public interface Sender extends Closeable, ArraySender<Sender> {
         }
 
         private void validateParameters() {
-            if (hosts.size() == 0) {
+            if (managedDiscoveryConnectConfig == null && (managedDatabaseId != null || managedStorageNamespace != null)) {
+                throw new LineSenderException("managedDatabaseId and managedStorageNamespace work only with managedDiscovery(connectString);"
+                        + " with your own ManagedDiscoveryClient, set the expected values on that client");
+            }
+            if (managedDiscoveryClient != null || managedDiscoveryConnectConfig != null) {
+                if (managedDiscoveryClient != null && managedDiscoveryConnectConfig != null) {
+                    throw new LineSenderException("cannot combine managedDiscovery(connectString) with managedDiscovery(ManagedDiscoveryClient)");
+                }
+                if (protocol != PROTOCOL_WEBSOCKET) {
+                    throw new LineSenderException("managedDiscovery is only supported for WebSocket transport");
+                }
+                if (hosts.size() > 0 || ports.size() > 0) {
+                    throw new LineSenderException("managedDiscovery cannot be combined with static server addresses/ports");
+                }
+                if (!tlsEnabled) {
+                    throw new LineSenderException("managedDiscovery requires TLS");
+                }
+                if (tlsValidationMode == TlsValidationMode.INSECURE) {
+                    throw new LineSenderException(
+                            "managedDiscovery requires verified TLS certificates (disableCertificateValidation / tls_verify=unsafe_off is forbidden)");
+                }
+                if ((durableAckTiersExplicitlySet || durableAckTiers != DurableAckTiers.NONE)
+                        && durableAckTiers != (DurableAckTiers.REPLICATED | DurableAckTiers.LEGACY_TRUE)) {
+                    throw new LineSenderException(
+                            "managed QWP requires replicated STATUS_DURABLE_ACK (request_durable_ack=on); local-only or disabled mode is forbidden");
+                }
+            } else if (hosts.size() == 0) {
                 throw new LineSenderException("questdb server address not set");
             }
             if (hosts.size() != ports.size()) {

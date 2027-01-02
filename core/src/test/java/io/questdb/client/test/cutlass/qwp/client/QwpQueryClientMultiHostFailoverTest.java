@@ -27,15 +27,17 @@ package io.questdb.client.test.cutlass.qwp.client;
 import io.questdb.client.cutlass.http.client.HttpClientException;
 import io.questdb.client.cutlass.qwp.client.QwpAuthFailedException;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
+import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.io.IOException;
 import java.io.OutputStream;
-import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class QwpQueryClientMultiHostFailoverTest {
@@ -118,15 +120,18 @@ public class QwpQueryClientMultiHostFailoverTest {
 
     private static final class FakeStatusServer implements AutoCloseable {
         final AtomicInteger connections = new AtomicInteger();
+        private final List<Thread> handlerThreads = new CopyOnWriteArrayList<>();
+        private final List<Socket> openSockets = new CopyOnWriteArrayList<>();
         private final String roleHeader;
         private final ServerSocket socket;
         private final int statusCode;
+        private volatile Thread acceptThread;
         private volatile boolean running = true;
 
         FakeStatusServer(int statusCode, String roleHeader) throws IOException {
             this.statusCode = statusCode;
             this.roleHeader = roleHeader;
-            this.socket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+            this.socket = TestPorts.openEphemeralLoopbackServerSocket();
         }
 
         int port() {
@@ -136,21 +141,47 @@ public class QwpQueryClientMultiHostFailoverTest {
         void start() {
             Thread t = new Thread(this::loop, "fake-status-" + statusCode);
             t.setDaemon(true);
+            acceptThread = t;
             t.start();
         }
 
         @Override
         public void close() throws IOException {
             running = false;
-            socket.close();
+            try {
+                socket.close();
+            } finally {
+                TestWebSocketServer.joinUninterruptibly(acceptThread, 5_000L);
+                for (Socket s : openSockets) {
+                    try {
+                        s.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+                for (Thread t : handlerThreads) {
+                    t.interrupt();
+                }
+                for (Thread t : handlerThreads) {
+                    TestWebSocketServer.joinUninterruptibly(t, 5_000L);
+                }
+            }
         }
 
         private void loop() {
             while (running) {
                 try {
                     Socket s = socket.accept();
+                    if (!running) {
+                        try {
+                            s.close();
+                        } catch (IOException ignored) {
+                        }
+                        return;
+                    }
+                    openSockets.add(s);
                     Thread h = new Thread(() -> handle(s), "fake-status-handler-" + statusCode);
                     h.setDaemon(true);
+                    handlerThreads.add(h);
                     h.start();
                 } catch (IOException e) {
                     if (!running) return;

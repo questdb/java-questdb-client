@@ -29,6 +29,7 @@ import io.questdb.client.cutlass.auth.CredentialRedaction;
 import io.questdb.client.cutlass.http.client.HttpClientException;
 import io.questdb.client.cutlass.http.client.WebSocketUpgradeException;
 import io.questdb.client.cutlass.line.LineSenderException;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedProtocolException;
 
 /**
  * Tracks one QWP client's connection health (design/qwp-token-provider-spec.md, section 8.4) and publishes it as
@@ -40,6 +41,7 @@ import io.questdb.client.cutlass.line.LineSenderException;
 public final class QwpConnectionHealthTracker {
     private static final int MAX_CAUSE_DEPTH = 16;
     private final Object lock = new Object();
+    private boolean discoveryDegraded;
     private long failedRounds;
     private long lastConnectedAt = ConnectionHealth.NONE;
     private ConnectionHealth.Failure lastFailure;
@@ -66,8 +68,42 @@ public final class QwpConnectionHealthTracker {
                 return failure(ConnectionHealth.FailureClass.AUTH_REJECTED,
                         ((QwpAuthFailedException) t).getStatusCode(), t, nowMillis);
             }
-            if (t instanceof QwpRoleMismatchException || t instanceof QwpIngressRoleRejectedException) {
+            if (t instanceof QwpRoleMismatchException
+                    || t instanceof QwpNoEligibleServerException
+                    || t instanceof QwpIngressRoleRejectedException) {
                 return failure(ConnectionHealth.FailureClass.ROLE_REJECTED, 0, t, nowMillis);
+            }
+            if (t instanceof QwpManagedHandshakeRefusedException) {
+                QwpManagedHandshakeRefusedException e = (QwpManagedHandshakeRefusedException) t;
+                int status = Math.max(0, e.getStatusCode());
+                if (status == 401 || status == 403) {
+                    return failure(ConnectionHealth.FailureClass.AUTH_REJECTED, status, t, nowMillis);
+                }
+                if (status == 409 || status == 421) {
+                    return failure(ConnectionHealth.FailureClass.ROLE_REJECTED, status, t, nowMillis);
+                }
+                return failure(ConnectionHealth.FailureClass.OTHER, status, t, nowMillis);
+            }
+            if (t instanceof QwpManagedDiscoveryUnavailableException) {
+                QwpManagedDiscoveryUnavailableException e = (QwpManagedDiscoveryUnavailableException) t;
+                if (e.isRefused()) {
+                    String code = e.getCode();
+                    if ("unauthenticated".equals(code) || "not_authorized".equals(code)) {
+                        return failure(ConnectionHealth.FailureClass.AUTH_REJECTED, 0, t, nowMillis);
+                    }
+                    if ("authority_mismatch".equals(code)) {
+                        return failure(ConnectionHealth.FailureClass.ROLE_REJECTED, 0, t, nowMillis);
+                    }
+                    return failure(ConnectionHealth.FailureClass.OTHER, 0, t, nowMillis);
+                }
+                if (e.getReason() == QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY
+                        || e.getReason() == QwpManagedDiscoveryUnavailableException.Reason.SUPERSEDED_BY_NEWER_OBSERVATION) {
+                    return failure(ConnectionHealth.FailureClass.ROLE_REJECTED, 0, t, nowMillis);
+                }
+                return failure(ConnectionHealth.FailureClass.TRANSPORT, 0, t, nowMillis);
+            }
+            if (t instanceof ManagedProtocolException) {
+                return failure(ConnectionHealth.FailureClass.OTHER, 0, t, nowMillis);
             }
             if (t instanceof WebSocketUpgradeException) {
                 WebSocketUpgradeException e = (WebSocketUpgradeException) t;
@@ -182,8 +218,41 @@ public final class QwpConnectionHealthTracker {
         }
     }
 
+    /**
+     * Marks coordinator discovery degraded (e.g., read path fell back to last-known topology during
+     * coordinator quorum loss or watch silence exceeded stale threshold) while preserving the
+     * underlying data connection's {@link ConnectionHealth.State}.
+     */
+    public void discoveryDegraded(Throwable failure) {
+        final long now = System.currentTimeMillis();
+        final ConnectionHealth.Failure classified = failure != null ? classify(failure, now) : null;
+        synchronized (lock) {
+            if (state == ConnectionHealth.State.CLOSED) {
+                return;
+            }
+            discoveryDegraded = true;
+            if (classified != null) {
+                lastFailure = classified;
+            }
+            publish();
+        }
+    }
+
+    /**
+     * Clears the discovery-degraded flag once fresh coordinator topology is observed again.
+     */
+    public void discoveryHealthy() {
+        synchronized (lock) {
+            if (state == ConnectionHealth.State.CLOSED || !discoveryDegraded) {
+                return;
+            }
+            discoveryDegraded = false;
+            publish();
+        }
+    }
+
     // caller holds lock
     private void publish() {
-        snapshot = new ConnectionHealth(state, lastConnectedAt, outageSince, failedRounds, lastFailure);
+        snapshot = new ConnectionHealth(state, lastConnectedAt, outageSince, failedRounds, lastFailure, discoveryDegraded);
     }
 }

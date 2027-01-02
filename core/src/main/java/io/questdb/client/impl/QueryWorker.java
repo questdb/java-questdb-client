@@ -98,6 +98,9 @@ public final class QueryWorker {
         this.client = client;
         this.pool = pool;
         this.query = new QueryImpl(this);
+        if (this.client != null) {
+            this.client.setExternalCancelCheck(this.query::isCancelRequested);
+        }
         this.signalCondition = signalLock.newCondition();
         this.thread = new Thread(this::dispatchThreadMain, "questdb-query-worker-" + slotIndex);
         this.thread.setDaemon(true);

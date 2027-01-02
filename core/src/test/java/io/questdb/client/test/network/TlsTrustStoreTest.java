@@ -33,6 +33,9 @@ import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -206,6 +209,33 @@ public class TlsTrustStoreTest {
             );
         } finally {
             Files.deleteIfExists(trustStorePath);
+        }
+    }
+
+    @Test
+    public void testUnreadablePemErrorNamesTheFileAndHowToCheckIt() throws Exception {
+        Path pemPath = Files.createTempFile("questdb-unreadable-tls-roots", ".pem");
+        try {
+            String marker = "MARKER" + System.nanoTime();
+            Files.write(pemPath, ("-----BEGIN CERTIFICATE-----\nAAAA\n-----END " + marker + "-----\n")
+                    .getBytes(StandardCharsets.US_ASCII));
+            try {
+                TlsTrustStore.load(pemPath.toString(), null, TlsTrustStoreTest.class);
+                Assert.fail("expected an unreadable PEM file to be rejected");
+            } catch (CertificateException e) {
+                Assert.assertEquals(
+                        "could not read PEM TLS roots [path=" + pemPath + "]; "
+                                + "if this is a JKS or PKCS#12 trust store, set tls_roots_password; "
+                                + "keytool -printcert -v -file <file> shows what is wrong with a PEM file",
+                        e.getMessage()
+                );
+                StringWriter stackTrace = new StringWriter();
+                e.printStackTrace(new PrintWriter(stackTrace));
+                Assert.assertFalse(stackTrace.toString(), stackTrace.toString().contains(marker));
+                Assert.assertNull(e.getCause());
+            }
+        } finally {
+            Files.deleteIfExists(pemPath);
         }
     }
 

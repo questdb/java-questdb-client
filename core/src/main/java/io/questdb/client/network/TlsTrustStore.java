@@ -154,10 +154,11 @@ public final class TlsTrustStore {
             try {
                 certificates = certificateFactory.generateCertificates(trustStoreStream);
             } catch (CertificateException e) {
+                // No cause: what the JDK reports differs between versions, keytool gives the full reason.
                 throw new CertificateException(
                         "could not read PEM TLS roots [path=" + trustStorePath + "]; "
-                                + "if this is a JKS or PKCS#12 trust store, set tls_roots_password",
-                        e
+                                + "if this is a JKS or PKCS#12 trust store, set tls_roots_password; "
+                                + "keytool -printcert -v -file <file> shows what is wrong with a PEM file"
                 );
             }
         }

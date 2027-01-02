@@ -1158,6 +1158,9 @@ public final class Numbers {
                         throw NumericException.instance().put("invalid character in long: ").put(sequence, 0, lim);
                     }
                     // val * 10 + (c - '0')
+                    if (val < (Long.MIN_VALUE / 10)) {
+                        throw NumericException.instance().put("long overflow: ").put(sequence, 0, lim);
+                    }
                     long r = (val << 3) + (val << 1) - (c - '0');
                     if (r > val) {
                         throw NumericException.instance().put("long overflow: ").put(sequence, 0, lim);

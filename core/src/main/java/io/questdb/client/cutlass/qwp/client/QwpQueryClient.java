@@ -33,7 +33,17 @@ import io.questdb.client.cutlass.http.client.WebSocketClientFactory;
 import io.questdb.client.cutlass.http.client.WebSocketFrameHandler;
 import io.questdb.client.cutlass.auth.TokenProviderRegistry;
 import io.questdb.client.cutlass.auth.TokenProviderSpec;
+import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryClient;
+import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryConfig;
+import io.questdb.client.cutlass.qwp.client.managed.CoordinatorWatchStateMachine;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryConnectConfig;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoveryServer;
+import io.questdb.client.cutlass.qwp.client.managed.DiscoverySnapshot;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedCursor;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient;
+import io.questdb.client.cutlass.qwp.client.managed.PrimaryProjection;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
+import io.questdb.client.impl.ConfigErrorText;
 import io.questdb.client.impl.ConfigString;
 import io.questdb.client.impl.ConfigView;
 import io.questdb.client.std.Chars;
@@ -52,6 +62,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 /**
  * QWP egress (query results) client.
@@ -136,6 +148,9 @@ public class QwpQueryClient implements QuietCloseable {
     public static final String TARGET_ANY = "any";
     public static final String TARGET_PRIMARY = "primary";
     public static final String TARGET_REPLICA = "replica";
+    public static final String ZONE_POLICY_PREFER = TopologyEndpointRouter.ZONE_POLICY_PREFER;
+    public static final String ZONE_POLICY_STRICT = TopologyEndpointRouter.ZONE_POLICY_STRICT;
+    private static final long DEFAULT_DISCOVERY_LOOKUP_TIMEOUT_MS = 5_000L;
     /**
      * Default ceiling on the exponential failover backoff. A minutes-long
      * outage that burns through {@code failoverMaxAttempts} still completes
@@ -198,9 +213,11 @@ public class QwpQueryClient implements QuietCloseable {
     // full shutdown path again and double-free {@link #bindValues} native
     // scratch.
     private final AtomicBoolean closedFlag = new AtomicBoolean();
+    private final Object ioLifecycleLock = new Object();
     private final List<Endpoint> endpoints = new ArrayList<>();
     private final AtomicBoolean executing = new AtomicBoolean();
-    private final Random failoverRandom = new Random();
+    private final Object failoverRandomLock = new Object();
+    private Random failoverRandom = new Random();
     // Connection health (design/qwp-token-provider-spec.md, section 8.4).
     private final QwpConnectionHealthTracker healthTracker = new QwpConnectionHealthTracker();
     // Deterministic barrier used by failover tests. Null in production. execute()
@@ -231,6 +248,7 @@ public class QwpQueryClient implements QuietCloseable {
     // upgrade header. Ignored when target=primary (writers must be followed
     // across zones).
     private String clientZone;
+    private boolean connectActive;
     private int compressionLevel = 1;
     // User-facing compression preference from the connection string. "raw" is
     // the library default -- no compression, no handshake header, no server-
@@ -273,6 +291,7 @@ public class QwpQueryClient implements QuietCloseable {
     private int failoverMaxAttempts = DEFAULT_FAILOVER_MAX_ATTEMPTS;
     private long failoverMaxBackoffMs = DEFAULT_FAILOVER_MAX_BACKOFF_MS;
     private long failoverMaxDurationMs = DEFAULT_FAILOVER_MAX_DURATION_MS;
+    private volatile LongSupplier failoverNanoClock = System::nanoTime;
     private QwpHostHealthTracker hostTracker;
     // Credit-flow send-ahead budget. 0 = unbounded (Phase-1 default, no CREDIT
     // bookkeeping on either side). A positive value puts the stream under byte-
@@ -327,6 +346,7 @@ public class QwpQueryClient implements QuietCloseable {
     // currentRequestId. Volatile so a cancel from any thread is visible to the
     // worker thread's post-requestId read.
     private volatile boolean pendingCancel;
+    private volatile BooleanSupplier externalCancelCheck;
     // Decoded SERVER_INFO from the current connection's handshake. Null before
     // connect() has succeeded; non-null on every established connection (the
     // server always emits the frame). Volatile so getServerInfo(), callable
@@ -349,6 +369,26 @@ public class QwpQueryClient implements QuietCloseable {
     // Volatile so the post-connect mutation guard observes the live value
     // across threads.
     private volatile String target = TARGET_ANY;
+    // Dynamic coordinator discovery state (null in direct addr= mode).
+    private final Object discoveryLifecycleLock = new Object();
+    private final Object discoveryStateLock = new Object();
+    private volatile DiscoveryServer connectedDiscoveryServer;
+    private volatile ManagedDiscoveryClient discoveryClient;
+    private DiscoveryConnectConfig discoveryConnectConfig;
+    private long discoveryLookupTimeoutMs = DEFAULT_DISCOVERY_LOOKUP_TIMEOUT_MS;
+    private volatile ManagedDiscoveryClient.WatchHandle discoveryWatch;
+    private volatile Thread inFlightDiscoveryLookupThread;
+    private volatile boolean ownsDiscoveryClient;
+    private boolean lastConnectWalkZeroEligiblePlannedUpgrade;
+    private boolean lastDiscoveryRefreshFresh;
+    private boolean plannedUpgradeActive;
+    private ManagedCursor plannedUpgradeCursor;
+    private boolean plannedUpgradeWindowActive;
+    private long plannedUpgradeWindowStartNanos;
+    private volatile boolean reconnectNeeded;
+    private volatile TopologyEndpointRouter topologyRouter;
+    private volatile long watchGeneration;
+    private volatile String zonePolicy = ZONE_POLICY_PREFER;
     private boolean tlsEnabled;
     // Only meaningful when tlsEnabled. Default is full validation against the JVM's trust store.
     private int tlsValidationMode = ClientTlsConfiguration.TLS_VALIDATION_MODE_FULL;
@@ -367,8 +407,37 @@ public class QwpQueryClient implements QuietCloseable {
     private String trustStorePath;
     private volatile WebSocketClient webSocketClient;
 
+    private QwpQueryClient() {
+    }
+
     private QwpQueryClient(String host, int port) {
         this.endpoints.add(new Endpoint(host, port));
+    }
+
+    /**
+     * Computes remaining nanoseconds in a failover duration budget from elapsed
+     * {@code nowNanos - startNanos}, handling negative {@code nanoTime} origins,
+     * signed wraparound across {@link Long#MAX_VALUE}, and backward clock skew.
+     */
+    @TestOnly
+    public static long failoverRemainingNanosForTest(long startNanos, long durationNanos, long nowNanos) {
+        return failoverRemainingNanos(startNanos, durationNanos, nowNanos);
+    }
+
+    /**
+     * Creates a TLS {@link QwpQueryClient} backed by an externally supplied
+     * {@link ManagedDiscoveryClient} (caller owns lifecycle of {@code discoveryClient}).
+     */
+    public static QwpQueryClient fromManagedDiscovery(ManagedDiscoveryClient discoveryClient) {
+        if (discoveryClient == null) {
+            throw new IllegalArgumentException("discoveryClient must not be null");
+        }
+        QwpQueryClient client = new QwpQueryClient();
+        client.tlsEnabled = true;
+        client.tlsValidationMode = ClientTlsConfiguration.TLS_VALIDATION_MODE_FULL;
+        client.discoveryClient = discoveryClient;
+        client.ownsDiscoveryClient = false;
+        return client;
     }
 
     /**
@@ -448,17 +517,25 @@ public class QwpQueryClient implements QuietCloseable {
             tls = true;
         } else {
             throw new IllegalArgumentException(
-                    "unsupported schema [schema=" + cs.schema() + ", supported-schemas=[ws, wss]]");
+                    "unsupported schema [schema=" + ConfigErrorText.name(cs.schema()) + ", supported-schemas=[ws, wss]]");
         }
         ConfigView view = new ConfigView(cs);
-        TokenProviderSpec tokenProviderSpec = validateConfigAndResolveTokenProvider(view, tls);
+        ValidatedConfig validated = validateConfigInternal(cs, view, tls, true);
+        TokenProviderSpec tokenProviderSpec = validated.tokenProviderSpec;
+        DiscoveryConnectConfig discConfig = validated.discoveryConfig;
 
         List<Endpoint> parsedEndpoints = new ArrayList<>();
-        view.getHostPorts("addr", DEFAULT_WS_PORT, (h, p) -> parsedEndpoints.add(new Endpoint(h, p)));
+        if (discConfig == null) {
+            view.getHostPorts("addr", DEFAULT_WS_PORT, (h, p) -> parsedEndpoints.add(new Endpoint(h, p)));
+        }
 
         String target = view.getEnum("target");
         if (target == null) {
             target = TARGET_ANY;
+        }
+        String zonePolicy = view.getEnum("zone_policy");
+        if (zonePolicy == null) {
+            zonePolicy = ZONE_POLICY_PREFER;
         }
         Boolean failover = view.has("failover") ? view.getBoolOnOff("failover", false) : null;
         Integer failoverMaxAttempts = view.has("failover_max_attempts")
@@ -497,8 +574,14 @@ public class QwpQueryClient implements QuietCloseable {
             tlsValidation = ClientTlsConfiguration.TLS_VALIDATION_MODE_NONE;
         }
         boolean hasBasic = username != null || password != null;
-        Endpoint first = parsedEndpoints.get(0);
-        QwpQueryClient client = new QwpQueryClient(first.host, first.port);
+        QwpQueryClient client;
+        if (discConfig != null) {
+            client = new QwpQueryClient();
+            client.discoveryConnectConfig = discConfig;
+        } else {
+            Endpoint first = parsedEndpoints.get(0);
+            client = new QwpQueryClient(first.host, first.port);
+        }
         // The constructor allocated native scratch (bindValues); close it if a
         // setter below rejects its input so a config error cannot leak it.
         // validateConfig above already rejects every value these setters check,
@@ -541,11 +624,14 @@ public class QwpQueryClient implements QuietCloseable {
             client.withBufferPoolSize(poolSize);
             client.withCompression(compression, compressionLevel);
             if (tls) {
-                if (tlsRoots != null) {
+                String effectiveQwpRoots = tlsRoots != null
+                        ? tlsRoots
+                        : (discConfig != null ? discConfig.effectiveQwpTlsRoots() : null);
+                if (effectiveQwpRoots != null) {
                     if (tlsRootsPassword == null) {
-                        client.withTrustStore(tlsRoots);
+                        client.withTrustStore(effectiveQwpRoots);
                     } else {
-                        client.withTrustStore(tlsRoots, tlsRootsPassword.toCharArray());
+                        client.withTrustStore(effectiveQwpRoots, tlsRootsPassword.toCharArray());
                     }
                 } else if (tlsValidation != null && tlsValidation == ClientTlsConfiguration.TLS_VALIDATION_MODE_NONE) {
                     client.withInsecureTls();
@@ -559,6 +645,7 @@ public class QwpQueryClient implements QuietCloseable {
             if (cid != null) client.withClientId(cid);
             if (maxBatchRows > 0) client.withMaxBatchRows(maxBatchRows);
             if (zone != null) client.withZone(zone);
+            client.withZonePolicy(zonePolicy);
             return client;
         } catch (RuntimeException e) {
             client.close();
@@ -573,7 +660,24 @@ public class QwpQueryClient implements QuietCloseable {
      * {@code tls} is true for the {@code wss} schema.
      */
     public static void validateConfig(ConfigView view, boolean tls) {
-        validateConfigAndResolveTokenProvider(view, tls);
+        validateConfigInternal(view == null ? null : view.source(), view, tls, true);
+    }
+
+    /**
+     * Full validation overload accepting the parsed {@link ConfigString} so duplicate
+     * {@code discovery*} keys and inline PEM checks match {@link #fromConfig} identically.
+     */
+    public static void validateConfig(ConfigString cs, ConfigView view, boolean tls) {
+        validateConfigInternal(cs, view, tls, true);
+    }
+
+    /**
+     * Offline syntax and cross-key validation matching {@link #validateConfig(ConfigString, ConfigView, boolean)},
+     * without requiring optional {@code token_provider} SPI jars (such as {@code questdb-client-azure})
+     * to be present on the classpath.
+     */
+    public static void validateConfigSyntax(ConfigString cs, ConfigView view, boolean tls) {
+        validateConfigInternal(cs, view, tls, false);
     }
 
     /**
@@ -586,6 +690,18 @@ public class QwpQueryClient implements QuietCloseable {
      */
     public static QwpQueryClient newPlainText(CharSequence host, int port) {
         return new QwpQueryClient(host.toString(), port);
+    }
+
+    public void setExternalCancelCheck(BooleanSupplier externalCancelCheck) {
+        this.externalCancelCheck = externalCancelCheck;
+    }
+
+    private boolean isCancelled() {
+        if (pendingCancel) {
+            return true;
+        }
+        BooleanSupplier check = externalCancelCheck;
+        return check != null && check.getAsBoolean();
     }
 
     /**
@@ -671,29 +787,79 @@ public class QwpQueryClient implements QuietCloseable {
         // afterwards with the flag still set.
         //
         // Clear it for the duration and restore it in the finally -- the interrupt-neutral shape
-        // FileTokenStore.load()/save() already use, and bounded by shutdownJoinMs. The timeout branch
+        // FileTokenStore.clear() already uses, and bounded by shutdownJoinMs. The timeout branch
         // below is unaffected: with the flag cleared the join really waits, so a genuinely stuck I/O
         // thread still takes the leak-rather-than-SIGSEGV path, and an interrupt delivered DURING the
         // wait still means "we could not join" and still returns.
         final boolean wasInterrupted = Thread.interrupted();
         try {
-            if (ioThread != null) {
-                ioThread.shutdown();
+            final QwpEgressIoThread claimedIo;
+            final Thread claimedHandle;
+            final WebSocketClient claimedWs;
+            synchronized (ioLifecycleLock) {
+                if (connectActive) {
+                    // A connect() attempt currently owns webSocketClient before handing off to an
+                    // I/O thread; leave teardown to spawnIoThread()/cleanupFailedConnect(), which
+                    // will observe closedFlag.get() == true and release it without UAF or double-free.
+                    claimedIo = null;
+                    claimedHandle = null;
+                    claimedWs = null;
+                } else {
+                    claimedIo = ioThread;
+                    claimedHandle = ioThreadHandle;
+                    claimedWs = webSocketClient;
+                    ioThread = null;
+                    ioThreadHandle = null;
+                    webSocketClient = null;
+                }
+            }
+            if (claimedIo != null) {
+                claimedIo.shutdown();
                 // Wake the thread from any blocking poll / recv so it sees the shutdown flag promptly.
-                if (ioThreadHandle != null) {
-                    ioThreadHandle.interrupt();
-                    boolean joined;
-                    try {
-                        ioThreadHandle.join(shutdownJoinMs);
-                        joined = !ioThreadHandle.isAlive();
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        // Don't free anything else -- preserve clean shutdown semantics on the next
-                        // attempt. bindValues still closes via the enclosing finally because its
-                        // bytes are copied into sendScratch at submit time and no other thread
-                        // references it after that.
-                        return;
+                // When no execute() is in flight, also drain any unconsumed KIND_BATCH events so
+                // QwpEgressIoThread cannot remain parked in uninterruptible pendingRelease.take()
+                // after a user onBatch() exception. When execute() IS in flight, the executing thread
+                // is the sole SPSC consumer of claimedIo.events: calling takeEvent() here would violate
+                // QwpSpscQueue's single-consumer contract, steal the I/O thread's shutdown sentinel,
+                // and risk clearing consumerThread while execute() is parked in takeEvent().
+                if (claimedHandle != null) {
+                    claimedHandle.interrupt();
+                    final long stopDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(shutdownJoinMs);
+                    while (claimedHandle.isAlive() && !isPast(stopDeadlineNanos)) {
+                        if (executing.get()) {
+                            long remainingNanos = stopDeadlineNanos - System.nanoTime();
+                            if (remainingNanos <= 0L) {
+                                break;
+                            }
+                            long waitMs = Math.min(10L, Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos)));
+                            try {
+                                claimedHandle.join(waitMs);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                return;
+                            }
+                            continue;
+                        }
+                        long pollDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(10);
+                        if (pollDeadlineNanos - stopDeadlineNanos > 0) {
+                            pollDeadlineNanos = stopDeadlineNanos;
+                        }
+                        QueryEvent ev;
+                        try {
+                            ev = claimedIo.takeEvent(pollDeadlineNanos);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            // Don't free anything else -- preserve clean shutdown semantics on the next
+                            // attempt. bindValues still closes via the enclosing finally because its
+                            // bytes are copied into sendScratch at submit time and no other thread
+                            // references it after that.
+                            return;
+                        }
+                        if (ev != null) {
+                            discardEvent(claimedIo, ev);
+                        }
                     }
+                    boolean joined = !claimedHandle.isAlive();
                     if (!joined) {
                         // Daemon thread is still running -- buffer pool and WebSocketClient may
                         // be in use. Leak them rather than risk a SIGSEGV by freeing under it.
@@ -705,25 +871,60 @@ public class QwpQueryClient implements QuietCloseable {
                                         + "returns (e.g. blocking I/O or deadlock).",
                                 shutdownJoinMs);
                         lastCloseTimedOut = true;
-                        ioThread = null;
-                        ioThreadHandle = null;
-                        webSocketClient = null;
                         return;
                     }
                 }
-                ioThread.closePool();
-                ioThread = null;
-                ioThreadHandle = null;
+                // Once claimedHandle has exited, every KIND_BATCH it published has already been
+                // released (pendingRelease.take() is uninterruptible). Skip polling events if an
+                // executing thread is still consuming the shutdown sentinel from the SPSC queue.
+                claimedIo.closePool(!executing.get());
             }
-            if (webSocketClient != null) {
-                webSocketClient.close();
-                webSocketClient = null;
+            if (claimedWs != null) {
+                claimedWs.close();
             }
         } finally {
             // bindValues owns native scratch that is not shared with the I/O thread
             // (submitQuery copies its bytes into sendScratch), so it is safe to free
             // even when we otherwise leak the I/O thread and buffer pool.
             bindValues.close();
+            // Abort any in-flight blocking discovery lookup and tear down discovery watch
+            // and owned discovery client under discoveryLifecycleLock so concurrent
+            // ensureDiscoveryInitialized() cannot publish or leak them after close().
+            Thread lookupThread = inFlightDiscoveryLookupThread;
+            ManagedDiscoveryClient activeDisc = discoveryClient;
+            if (lookupThread != null && activeDisc != null) {
+                try {
+                    activeDisc.abortInFlightLookup(lookupThread);
+                } catch (Throwable ignored) {
+                    // Best-effort abort.
+                }
+            }
+            ManagedDiscoveryClient.WatchHandle watch;
+            ManagedDiscoveryClient owned;
+            synchronized (discoveryLifecycleLock) {
+                watchGeneration++;
+                watch = discoveryWatch;
+                discoveryWatch = null;
+                owned = ownsDiscoveryClient ? discoveryClient : null;
+                if (ownsDiscoveryClient) {
+                    discoveryClient = null;
+                    ownsDiscoveryClient = false;
+                }
+            }
+            if (watch != null) {
+                try {
+                    watch.close();
+                } catch (Throwable ignored) {
+                    // Best-effort teardown.
+                }
+            }
+            if (owned != null) {
+                try {
+                    owned.close();
+                } catch (Throwable ignored) {
+                    // Best-effort teardown.
+                }
+            }
             // Release the token_provider lease: the registry keeps the shared provider alive for its linger
             // period, which also covers an I/O thread that failed to join above.
             TokenProviderRegistry.Lease lease = tokenProviderLease;
@@ -973,6 +1174,7 @@ public class QwpQueryClient implements QuietCloseable {
         m.put("compression_level", compressionLevel);
         m.put("client_id", clientId);
         m.put("zone", clientZone);
+        m.put("zone_policy", zonePolicy);
         m.put("auth_timeout_ms", authTimeoutMs);
         m.put("connect_timeout", connectTimeoutMs);
         m.put("authorization_header", authorizationHeader);
@@ -986,6 +1188,14 @@ public class QwpQueryClient implements QuietCloseable {
                 : tokenProviderSpec.params().get(TokenProviderSpec.KEY_AZURE_CLIENT_ID));
         m.put("azure_credential", tokenProviderSpec == null ? null
                 : tokenProviderSpec.params().get(TokenProviderSpec.KEY_AZURE_CREDENTIAL));
+        m.put("discovery", discoveryConnectConfig == null ? null : discoveryConnectConfig.discoveryAddrs());
+        m.put("discovery_cluster", discoveryConnectConfig == null ? null : discoveryConnectConfig.discoveryCluster());
+        m.put("discovery_authority", discoveryConnectConfig == null ? null : discoveryConnectConfig.discoveryAuthority());
+        m.put("discovery_tls_roots", discoveryConnectConfig == null ? null : discoveryConnectConfig.discoveryTlsRoots());
+        m.put("discovery_tls_cert", discoveryConnectConfig == null ? null : discoveryConnectConfig.discoveryTlsCert());
+        m.put("discovery_tls_key", discoveryConnectConfig == null ? null : discoveryConnectConfig.discoveryTlsKey());
+        m.put("discovery_identity", discoveryConnectConfig == null ? null : discoveryConnectConfig.discoveryIdentity());
+        m.put("discovery_stale_after_ms", discoveryConnectConfig == null ? null : discoveryConnectConfig.discoveryStaleAfterMs());
         return m;
     }
 
@@ -1122,11 +1332,39 @@ public class QwpQueryClient implements QuietCloseable {
         if (io != null) {
             io.shutdown();
         }
+        Thread lookupThread = inFlightDiscoveryLookupThread;
+        ManagedDiscoveryClient disc = discoveryClient;
+        if (lookupThread != null && disc != null) {
+            try {
+                disc.abortInFlightLookup(lookupThread);
+            } catch (Throwable ignored) {
+                // Best-effort abort of any blocking discovery lookup.
+            }
+        }
+    }
+
+    /**
+     * Computes {@code min(initialMs * 2^(attempt - 1), maxMs)} without signed
+     * left-shift overflow. Non-positive bounds yield {@code 0L}.
+     */
+    @TestOnly
+    public static long failoverBackoffCapMsForTest(long initialMs, long maxMs, int attempt) {
+        return failoverBackoffCapMs(initialMs, maxMs, attempt);
     }
 
     public void seedFailoverRandomForTest(long seed) {
-        synchronized (failoverRandom) {
+        synchronized (failoverRandomLock) {
             failoverRandom.setSeed(seed);
+        }
+    }
+
+    @TestOnly
+    public void setFailoverRandomForTest(Random random) {
+        if (random == null) {
+            throw new IllegalArgumentException("random cannot be null");
+        }
+        synchronized (failoverRandomLock) {
+            failoverRandom = random;
         }
     }
 
@@ -1143,6 +1381,14 @@ public class QwpQueryClient implements QuietCloseable {
     @TestOnly
     public void setBeforeCloseHookForTest(Runnable hook) {
         beforeCloseHook = hook;
+    }
+
+    @TestOnly
+    public void setFailoverNanoClockForTest(LongSupplier nanoClock) {
+        if (nanoClock == null) {
+            throw new IllegalArgumentException("nanoClock cannot be null");
+        }
+        failoverNanoClock = nanoClock;
     }
 
     /**
@@ -1457,6 +1703,7 @@ public class QwpQueryClient implements QuietCloseable {
                     "invalid target: " + target + " (expected any, primary, or replica)");
         }
         this.target = target;
+        resetDiscoveryRouterPreConnect();
     }
 
     /**
@@ -1526,7 +1773,104 @@ public class QwpQueryClient implements QuietCloseable {
             String trimmed = zone.trim();
             this.clientZone = trimmed.isEmpty() ? null : trimmed;
         }
+        resetDiscoveryRouterPreConnect();
         return this;
+    }
+
+    /**
+     * Programmatic equivalent of the {@code zone_policy=} connection-string key
+     * ({@code prefer} [default] or {@code strict}). {@code strict} requires {@link #withZone(String)}
+     * to be set before {@link #connect()}.
+     */
+    public QwpQueryClient withZonePolicy(String zonePolicy) {
+        checkPreConnect("withZonePolicy");
+        if (!ZONE_POLICY_PREFER.equals(zonePolicy) && !ZONE_POLICY_STRICT.equals(zonePolicy)) {
+            throw new IllegalArgumentException(
+                    "invalid zone_policy: " + zonePolicy + " (expected prefer or strict)");
+        }
+        this.zonePolicy = zonePolicy;
+        resetDiscoveryRouterPreConnect();
+        return this;
+    }
+
+    /**
+     * Configures the per-lookup timeout for coordinator topology discovery (default 5,000 ms).
+     */
+    public QwpQueryClient withDiscoveryLookupTimeout(long timeoutMs) {
+        checkPreConnect("withDiscoveryLookupTimeout");
+        if (timeoutMs <= 0L) {
+            throw new IllegalArgumentException("discoveryLookupTimeoutMs must be > 0");
+        }
+        this.discoveryLookupTimeoutMs = timeoutMs;
+        return this;
+    }
+
+    /**
+     * Injects a shared non-owning {@link ManagedDiscoveryClient} (owned by {@code QuestDBImpl}'s
+     * {@code SharedDiscoveryHub}), replacing per-client discovery client construction.
+     */
+    public QwpQueryClient useSharedManagedDiscovery(ManagedDiscoveryClient sharedClient) {
+        checkPreConnect("useSharedManagedDiscovery");
+        if (sharedClient == null) {
+            throw new IllegalArgumentException("sharedClient must not be null");
+        }
+        ManagedDiscoveryClient.WatchHandle oldWatch;
+        ManagedDiscoveryClient oldOwned;
+        synchronized (discoveryLifecycleLock) {
+            watchGeneration++;
+            oldWatch = this.discoveryWatch;
+            this.discoveryWatch = null;
+            oldOwned = this.ownsDiscoveryClient ? this.discoveryClient : null;
+            this.discoveryClient = sharedClient;
+            this.ownsDiscoveryClient = false;
+            this.discoveryConnectConfig = null;
+            this.topologyRouter = null;
+        }
+        synchronized (discoveryStateLock) {
+            connectedDiscoveryServer = null;
+            plannedUpgradeActive = false;
+            plannedUpgradeCursor = null;
+            plannedUpgradeWindowActive = false;
+            plannedUpgradeWindowStartNanos = 0L;
+            reconnectNeeded = false;
+        }
+        if (oldWatch != null) {
+            try {
+                oldWatch.close();
+            } catch (Throwable ignored) {
+                // Best-effort teardown of prior watch.
+            }
+        }
+        if (oldOwned != null) {
+            try {
+                oldOwned.close();
+            } catch (Throwable ignored) {
+                // Best-effort teardown of prior owned discovery client.
+            }
+        }
+        return this;
+    }
+
+    /**
+     * Returns the {@link DiscoveryServer} this client is currently connected to in discovery mode,
+     * or {@code null} when disconnected or in static {@code addr=} mode.
+     */
+    public DiscoveryServer getConnectedDiscoveryServer() {
+        return connectedDiscoveryServer;
+    }
+
+    @TestOnly
+    public boolean isReconnectNeededForTest() {
+        return reconnectNeeded;
+    }
+
+    @TestOnly
+    public void seedTopologyRouterRandomForTest(long seed) {
+        if (topologyRouter == null) {
+            topologyRouter = new TopologyEndpointRouter(target, clientZone, zonePolicy, seed);
+        } else {
+            topologyRouter.reseedWorkerRandomForTest(seed);
+        }
     }
 
     private static String defaultClientId() {
@@ -1557,6 +1901,48 @@ public class QwpQueryClient implements QuietCloseable {
             io.releaseBuffer(ev.buffer);
         }
         io.releaseEvent(ev);
+    }
+
+    /**
+     * Computes the exponential failover backoff ceiling
+     * {@code min(initialMs * 2^(attempt - 1), maxMs)} with overflow saturation
+     * instead of unchecked left-shift wrapping. Non-positive bounds yield {@code 0L}.
+     */
+    private static long failoverBackoffCapMs(long initialMs, long maxMs, int attempt) {
+        if (initialMs <= 0L || maxMs <= 0L) {
+            return 0L;
+        }
+        if (initialMs >= maxMs) {
+            return maxMs;
+        }
+        if (attempt <= 1) {
+            return initialMs;
+        }
+        int shift = attempt - 1;
+        if (shift >= 63 || initialMs > (maxMs >>> shift)) {
+            return maxMs;
+        }
+        return initialMs << shift;
+    }
+
+    /**
+     * Computes remaining nanoseconds in a failover duration budget from elapsed
+     * {@code nowNanos - startNanos}, handling negative {@code nanoTime} origins,
+     * signed wraparound across {@link Long#MAX_VALUE}, and backward clock skew
+     * without overflowing or colliding with a sentinel.
+     */
+    private static long failoverRemainingNanos(long startNanos, long durationNanos, long nowNanos) {
+        if (durationNanos <= 0L) {
+            return 0L;
+        }
+        long elapsedNanos = nowNanos - startNanos;
+        if (elapsedNanos <= 0L) {
+            return durationNanos;
+        }
+        if (elapsedNanos >= durationNanos) {
+            return 0L;
+        }
+        return durationNanos - elapsedNanos;
     }
 
     private static boolean isPast(long deadlineNanos) {
@@ -1649,14 +2035,31 @@ public class QwpQueryClient implements QuietCloseable {
         }
     }
 
-    private static TokenProviderSpec validateConfigAndResolveTokenProvider(ConfigView view, boolean tls) {
-        view.getHostPorts("addr", DEFAULT_WS_PORT, (h, p) -> {
-        });
-        if (!view.has("addr")) {
-            throw new IllegalArgumentException("missing required key: addr");
+    private static ValidatedConfig validateConfigInternal(
+            ConfigString cs,
+            ConfigView view,
+            boolean tls,
+            boolean requireTokenProviderFactory
+    ) {
+        ConfigString effectiveCs = cs != null ? cs : (view != null ? view.source() : null);
+        DiscoveryConnectConfig discConfig = DiscoveryConnectConfig.fromConfigView(effectiveCs, view, tls);
+        if (discConfig == null) {
+            view.getHostPorts("addr", DEFAULT_WS_PORT, (h, p) -> {
+            });
+            if (!view.has("addr")) {
+                throw new IllegalArgumentException("missing required key: addr");
+            }
         }
         // Trigger range/enum validation of every typed value.
         view.getEnum("target");
+        String zonePolicy = view.getEnum("zone_policy");
+        String zone = view.getStr("zone");
+        if (zone != null) {
+            ConfigErrorText.checkSeparated("zone", zone);
+        }
+        if (ZONE_POLICY_STRICT.equals(zonePolicy) && (zone == null || Chars.isBlank(zone))) {
+            throw new IllegalArgumentException("zone_policy=strict requires zone to be configured");
+        }
         view.getEnum("compression");
         view.getEnum("tls_verify");
         view.getBoolOnOff("failover", false);
@@ -1711,9 +2114,22 @@ public class QwpQueryClient implements QuietCloseable {
         if (tlsRoots != null && "unsafe_off".equals(tlsVerify)) {
             throw new IllegalArgumentException(TLS_ROOTS_INSECURE_CONFIG_ERROR);
         }
+        if (tlsRoots != null) {
+            ConfigErrorText.checkSeparated("tls_roots", tlsRoots);
+        }
+        String clientId = view.getStr("client_id");
+        if (clientId != null) {
+            ConfigErrorText.checkSeparated("client_id", clientId);
+        }
         // token_provider and its keys (design/qwp-token-provider-spec.md, section 7.2): resolves the factory, never
         // fetches a token.
-        TokenProviderSpec tokenProviderSpec = TokenProviderSpec.parse(view, tls);
+        TokenProviderSpec tokenProviderSpec;
+        if (requireTokenProviderFactory) {
+            tokenProviderSpec = TokenProviderSpec.parse(view, tls);
+        } else {
+            TokenProviderSpec.validateSyntax(view, tls);
+            tokenProviderSpec = null;
+        }
         // Mirror fromConfig's effective values: a missing bound takes its
         // default, so the ordering is enforced even when only one key is set
         // (e.g. failover_backoff_max_ms alone, below the default initial backoff).
@@ -1725,7 +2141,17 @@ public class QwpQueryClient implements QuietCloseable {
                         "failover_backoff_max_ms must be >= failover_backoff_initial_ms");
             }
         }
-        return tokenProviderSpec;
+        return new ValidatedConfig(tokenProviderSpec, discConfig);
+    }
+
+    private static final class ValidatedConfig {
+        final DiscoveryConnectConfig discoveryConfig;
+        final TokenProviderSpec tokenProviderSpec;
+
+        private ValidatedConfig(TokenProviderSpec tokenProviderSpec, DiscoveryConnectConfig discoveryConfig) {
+            this.tokenProviderSpec = tokenProviderSpec;
+            this.discoveryConfig = discoveryConfig;
+        }
     }
 
     /**
@@ -1773,50 +2199,710 @@ public class QwpQueryClient implements QuietCloseable {
             currentGenerationListener.orphan();
             currentGenerationListener = null;
         }
+        // Keep cleanup interrupt-neutral (like close() and abandonConnection()):
+        // a carried interrupt flag would otherwise make the wait fail at 0 ms and
+        // permanently leak the native buffer pool and WebSocket FD. Also drain any
+        // unconsumed KIND_BATCH events while waiting so QwpEgressIoThread cannot
+        // remain parked in uninterruptible pendingRelease.take().
+        boolean wasInterrupted = Thread.interrupted();
         boolean ioThreadJoined = true;
-        if (ioThread != null) {
-            ioThread.shutdown();
-            if (ioThreadHandle != null) {
-                ioThreadHandle.interrupt();
-                try {
-                    ioThreadHandle.join(shutdownJoinMs);
-                    ioThreadJoined = !ioThreadHandle.isAlive();
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    ioThreadJoined = false;
+        try {
+            final QwpEgressIoThread claimedIo;
+            final Thread claimedHandle;
+            final WebSocketClient claimedWs;
+            synchronized (ioLifecycleLock) {
+                connectActive = false;
+                claimedIo = ioThread;
+                claimedHandle = ioThreadHandle;
+                claimedWs = webSocketClient;
+                ioThread = null;
+                ioThreadHandle = null;
+                webSocketClient = null;
+            }
+            if (claimedIo != null) {
+                claimedIo.shutdown();
+                if (claimedHandle != null) {
+                    claimedHandle.interrupt();
+                    final long stopDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(shutdownJoinMs);
+                    while (claimedHandle.isAlive() && !isPast(stopDeadlineNanos)) {
+                        long pollDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(10);
+                        if (pollDeadlineNanos - stopDeadlineNanos > 0) {
+                            pollDeadlineNanos = stopDeadlineNanos;
+                        }
+                        try {
+                            QueryEvent ev = claimedIo.takeEvent(pollDeadlineNanos);
+                            if (ev != null) {
+                                discardEvent(claimedIo, ev);
+                            }
+                        } catch (InterruptedException ie) {
+                            wasInterrupted = true;
+                        }
+                    }
+                    ioThreadJoined = !claimedHandle.isAlive();
+                }
+                if (ioThreadJoined) {
+                    claimedIo.closePool();
+                } else {
+                    // Daemon thread still alive -- buffer pool and WebSocket may be
+                    // in use. Leak them rather than risk a SIGSEGV by freeing them
+                    // from under a still-running consumer. lastCloseTimedOut is
+                    // surfaced via the existing {@link #wasLastCloseTimedOut()}
+                    // accessor so monitoring and tests can observe the condition.
+                    LOG.error("QwpQueryClient failover cleanup timed out after {} ms; leaking "
+                                    + "I/O thread, buffer pool, and WebSocket to avoid freeing them "
+                                    + "from under a running daemon. Common cause: a batch handler "
+                                    + "that never returns.",
+                            shutdownJoinMs);
+                    lastCloseTimedOut = true;
                 }
             }
-            if (ioThreadJoined) {
-                ioThread.closePool();
-            } else {
-                // Daemon thread still alive -- buffer pool and WebSocket may be
-                // in use. Leak them rather than risk a SIGSEGV by freeing them
-                // from under a still-running consumer. lastCloseTimedOut is
-                // surfaced via the existing {@link #wasLastCloseTimedOut()}
-                // accessor so monitoring and tests can observe the condition.
-                LOG.error("QwpQueryClient failover cleanup timed out after {} ms; leaking "
-                                + "I/O thread, buffer pool, and WebSocket to avoid freeing them "
-                                + "from under a running daemon. Common cause: a batch handler "
-                                + "that never returns.",
-                        shutdownJoinMs);
-                lastCloseTimedOut = true;
+            // Only close the socket if the I/O thread has actually exited; otherwise
+            // the daemon may still be reading from it.
+            if (ioThreadJoined && claimedWs != null) {
+                claimedWs.close();
             }
-            ioThread = null;
-            ioThreadHandle = null;
+            serverInfo = null;
+            currentEndpointIndex = -1;
+            synchronized (discoveryStateLock) {
+                connectedDiscoveryServer = null;
+            }
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
-        // Only close the socket if the I/O thread has actually exited; otherwise
-        // the daemon may still be reading from it.
-        if (ioThreadJoined && webSocketClient != null) {
-            webSocketClient.close();
+    }
+
+    private boolean isWithinPlannedUpgradeWindow(long nowNanos) {
+        synchronized (discoveryStateLock) {
+            return isWithinPlannedUpgradeWindowLocked(nowNanos);
         }
-        webSocketClient = null;
-        serverInfo = null;
-        currentEndpointIndex = -1;
+    }
+
+    private boolean isWithinPlannedUpgradeWindowLocked(long nowNanos) {
+        return plannedUpgradeWindowActive
+                && (nowNanos - plannedUpgradeWindowStartNanos)
+                        < CoordinatorWatchStateMachine.PLANNED_UPGRADE_RECONNECT_WINDOW_NANOS;
+    }
+
+    private boolean isFreshZeroEligiblePlannedUpgrade(TopologyEndpointRouter.EligibilitySnapshot es) {
+        return !TARGET_REPLICA.equals(target)
+                && lastDiscoveryRefreshFresh
+                && es != null
+                && es.summary.eligible == 0
+                && es.snapshot != null
+                && es.snapshot.isPlannedUpgrade();
+    }
+
+    private static void logPlannedUpgradeTransition(int transition) {
+        if (transition > 0) {
+            LOG.info(
+                    "QwpQueryClient discovery observed planned primary upgrade in progress (reason={}); keeping read topology active",
+                    PrimaryProjection.REASON_PLANNED_UPGRADE
+            );
+        } else if (transition < 0) {
+            LOG.info("QwpQueryClient discovery observed active primary restored after planned upgrade");
+        }
+    }
+
+    private int updatePlannedUpgradeStateLocked(ManagedCursor cursor, DiscoverySnapshot snapshot, long nowNanos) {
+        if (cursor == null || snapshot == null) {
+            return 0;
+        }
+        if (plannedUpgradeCursor != null
+                && Long.compareUnsigned(cursor.index(), plannedUpgradeCursor.index()) <= 0) {
+            return 0;
+        }
+        plannedUpgradeCursor = cursor;
+        boolean nowPlanned = snapshot.isPlannedUpgrade();
+        if (nowPlanned) {
+            if (!plannedUpgradeWindowActive) {
+                plannedUpgradeWindowActive = true;
+                plannedUpgradeWindowStartNanos = nowNanos;
+            }
+            if (!plannedUpgradeActive) {
+                plannedUpgradeActive = true;
+                return 1;
+            }
+            return 0;
+        }
+        boolean wasPlanned = plannedUpgradeActive;
+        plannedUpgradeActive = false;
+        plannedUpgradeWindowActive = false;
+        plannedUpgradeWindowStartNanos = 0L;
+        return wasPlanned && snapshot.primary().isActive() ? -1 : 0;
+    }
+
+    private boolean isDiscoveryMode() {
+        return discoveryClient != null || discoveryConnectConfig != null;
+    }
+
+    private void resetDiscoveryRouterPreConnect() {
+        ManagedDiscoveryClient.WatchHandle oldWatch;
+        synchronized (discoveryLifecycleLock) {
+            watchGeneration++;
+            oldWatch = this.discoveryWatch;
+            this.discoveryWatch = null;
+            this.topologyRouter = null;
+        }
+        synchronized (discoveryStateLock) {
+            connectedDiscoveryServer = null;
+            plannedUpgradeActive = false;
+            plannedUpgradeCursor = null;
+            plannedUpgradeWindowActive = false;
+            plannedUpgradeWindowStartNanos = 0L;
+            reconnectNeeded = false;
+        }
+        if (oldWatch != null) {
+            try {
+                oldWatch.close();
+            } catch (Throwable ignored) {
+                // Best-effort teardown of prior watch.
+            }
+        }
+    }
+
+    private void ensureDiscoveryInitialized() {
+        if (closedFlag.get() || isShutdownRequested) {
+            throw new IllegalStateException("QwpQueryClient is closed");
+        }
+        if (ZONE_POLICY_STRICT.equals(zonePolicy) && (clientZone == null || clientZone.isEmpty())) {
+            throw new IllegalArgumentException("zone_policy=strict requires zone to be configured");
+        }
+        ManagedDiscoveryClient clientToWatch = null;
+        boolean needClient = false;
+        boolean needWatch = false;
+        final long myWatchGen;
+        final TopologyEndpointRouter myRouter;
+        synchronized (discoveryLifecycleLock) {
+            if (closedFlag.get() || isShutdownRequested) {
+                throw new IllegalStateException("QwpQueryClient is closed");
+            }
+            if (topologyRouter == null) {
+                topologyRouter = new TopologyEndpointRouter(target, clientZone, zonePolicy);
+            }
+            myRouter = topologyRouter;
+            myWatchGen = watchGeneration;
+            if (discoveryClient == null && discoveryConnectConfig != null) {
+                needClient = true;
+            } else {
+                clientToWatch = discoveryClient;
+            }
+            if (discoveryWatch == null && (needClient || clientToWatch != null)) {
+                needWatch = true;
+            }
+        }
+
+        if (needClient) {
+            CoordinatorDiscoveryConfig cfg = CoordinatorDiscoveryConfig.fromConnectString(
+                    discoveryConnectConfig,
+                    null,
+                    null
+            );
+            ManagedDiscoveryClient created = new CoordinatorDiscoveryClient(cfg);
+            boolean publishFailed = false;
+            synchronized (discoveryLifecycleLock) {
+                if (closedFlag.get() || isShutdownRequested || watchGeneration != myWatchGen) {
+                    publishFailed = true;
+                } else if (discoveryClient == null) {
+                    discoveryClient = created;
+                    ownsDiscoveryClient = true;
+                    clientToWatch = created;
+                } else {
+                    publishFailed = true;
+                    clientToWatch = discoveryClient;
+                }
+            }
+            if (publishFailed) {
+                try {
+                    created.close();
+                } catch (Throwable ignored) {
+                    // Best-effort cleanup on close race.
+                }
+                if (closedFlag.get() || isShutdownRequested) {
+                    throw new IllegalStateException("QwpQueryClient is closed");
+                }
+            }
+        }
+
+        if (needWatch && clientToWatch != null) {
+            ManagedDiscoveryClient.WatchHandle createdWatch = null;
+            try {
+                createdWatch = clientToWatch.watch(null, new ManagedDiscoveryClient.WatchListener() {
+                    @Override
+                    public void onProjection(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+                        if (closedFlag.get() || watchGeneration != myWatchGen) {
+                            return;
+                        }
+                        TopologyEndpointRouter router = topologyRouter;
+                        if (router == null || router != myRouter) {
+                            return;
+                        }
+                        try {
+                            TopologyEndpointRouter.UpdateOutcome outcome =
+                                    router.updateTopologyWithOutcome(cursor, snapshot);
+                            int plannedUpgradeTransition = 0;
+                            synchronized (discoveryStateLock) {
+                                if (closedFlag.get() || watchGeneration != myWatchGen || topologyRouter != router) {
+                                    return;
+                                }
+                                if (outcome != TopologyEndpointRouter.UpdateOutcome.STALE_IGNORED) {
+                                    healthTracker.discoveryHealthy();
+                                }
+                                if (outcome == TopologyEndpointRouter.UpdateOutcome.UPDATED) {
+                                    TopologyEndpointRouter.CursorSnapshot latest = router.currentCursorAndSnapshot();
+                                    if (latest != null) {
+                                        plannedUpgradeTransition = updatePlannedUpgradeStateLocked(
+                                                latest.cursor, latest.snapshot, failoverNanoClock.getAsLong());
+                                    }
+                                }
+                                DiscoveryServer current = connectedDiscoveryServer;
+                                if (current != null && !router.isConnectedServerStillValid(current)) {
+                                    reconnectNeeded = true;
+                                }
+                            }
+                            logPlannedUpgradeTransition(plannedUpgradeTransition);
+                        } catch (RuntimeException e) {
+                            LOG.warn("QwpQueryClient discovery watch rejected projection at {}: {}", cursor, e.getMessage());
+                        }
+                    }
+
+                    @Override
+                    public void onResnapshotRequired(String reason) {
+                        if (closedFlag.get() || watchGeneration != myWatchGen) {
+                            return;
+                        }
+                        LOG.debug("QwpQueryClient discovery watch requires resnapshot [reason={}]", reason);
+                    }
+
+                    @Override
+                    public void onViewStale(long silenceMillis) {
+                        synchronized (discoveryStateLock) {
+                            if (closedFlag.get() || watchGeneration != myWatchGen) {
+                                return;
+                            }
+                            healthTracker.discoveryDegraded(null);
+                        }
+                        LOG.warn("QwpQueryClient discovery view stale after {}ms without committed updates", silenceMillis);
+                    }
+                });
+            } catch (RuntimeException | OutOfMemoryError e) {
+                LOG.warn("QwpQueryClient discovery watch could not start; continuing with lookupFresh(): {}", e.getMessage());
+            }
+            if (createdWatch != null) {
+                boolean discardWatch = false;
+                synchronized (discoveryLifecycleLock) {
+                    if (closedFlag.get() || isShutdownRequested || watchGeneration != myWatchGen
+                            || discoveryWatch != null || discoveryClient != clientToWatch) {
+                        discardWatch = true;
+                    } else {
+                        discoveryWatch = createdWatch;
+                    }
+                }
+                if (discardWatch) {
+                    try {
+                        createdWatch.close();
+                    } catch (Throwable ignored) {
+                        // Best-effort cleanup on close/swap race.
+                    }
+                    if (closedFlag.get() || isShutdownRequested) {
+                        throw new IllegalStateException("QwpQueryClient is closed");
+                    }
+                }
+            }
+        }
+    }
+
+    private void connectToDiscoveryServer(DiscoveryServer server, String authHeader) {
+        synchronized (ioLifecycleLock) {
+            if (closedFlag.get() || isShutdownRequested) {
+                throw new IllegalStateException("QwpQueryClient is closed");
+            }
+            connectActive = true;
+        }
+        if (!tlsEnabled || tlsValidationMode != ClientTlsConfiguration.TLS_VALIDATION_MODE_FULL) {
+            throw new HttpClientException("managed discovery read connections require verified TLS (wss://)");
+        }
+        webSocketClient = WebSocketClientFactory.newTlsInstance(
+                new ClientTlsConfiguration(trustStorePath, trustStorePassword, ClientTlsConfiguration.TLS_VALIDATION_MODE_FULL));
+        webSocketClient.setQwpMaxVersion(QWP_MAX_VERSION);
+        webSocketClient.setQwpClientId(clientId != null ? clientId : defaultClientId());
+        webSocketClient.setQwpAcceptEncoding(buildAcceptEncodingHeader());
+        webSocketClient.setQwpMaxBatchRows(maxBatchRows);
+        webSocketClient.setConnectTimeout(connectTimeoutMs);
+        webSocketClient.setTlsPeerName(server.tlsIdentity());
+        runUpgradeWithTimeout(server.parsedHost(), server.parsedPort(), server.parsedReadPath(), authHeader);
+        negotiatedQwpVersion = webSocketClient.getServerQwpVersion();
+        negotiatedZstdLevel = webSocketClient.getServerNegotiatedZstdLevel();
+
+        serverInfo = receiveServerInfoSync();
+        if (!"raw".equals(compressionPreference)) {
+            probeZstdAvailable();
+        }
+    }
+
+    private boolean refreshDiscoveryTopologyForRead() {
+        if (closedFlag.get() || isShutdownRequested) {
+            throw new IllegalStateException("QwpQueryClient is closed");
+        }
+        lastDiscoveryRefreshFresh = false;
+        ManagedDiscoveryClient client = this.discoveryClient;
+        if (client == null) {
+            throw new IllegalStateException("QwpQueryClient is closed");
+        }
+        inFlightDiscoveryLookupThread = Thread.currentThread();
+        ManagedDiscoveryClient.LookupResult lookup;
+        try {
+            if (closedFlag.get() || isShutdownRequested) {
+                throw new IllegalStateException("QwpQueryClient is closed");
+            }
+            lookup = client.lookupFresh(discoveryLookupTimeoutMs);
+        } finally {
+            inFlightDiscoveryLookupThread = null;
+        }
+        if (closedFlag.get() || isShutdownRequested) {
+            throw new IllegalStateException("QwpQueryClient is closed");
+        }
+        if (lookup == null) {
+            lookup = ManagedDiscoveryClient.LookupResult.unavailable("authority_unavailable");
+        }
+        if (lookup.isRefused()) {
+            String detail = lookup.failure() != null ? lookup.failure() : lookup.reason();
+            throw new QwpManagedDiscoveryUnavailableException(
+                    QwpManagedDiscoveryUnavailableException.Reason.REFUSED,
+                    lookup.errorCode(),
+                    "managed discovery refused (" + lookup.errorCode() + "): " + detail,
+                    lookup.failureCause()
+            );
+        }
+        if (lookup.isOk()) {
+            lastDiscoveryRefreshFresh = true;
+            TopologyEndpointRouter router = topologyRouter;
+            DiscoverySnapshot lookupSnapshot = lookup.snapshot();
+            TopologyEndpointRouter.UpdateOutcome outcome =
+                    router.updateTopologyWithOutcome(lookup.cursor(), lookupSnapshot);
+            boolean lookupZeroEligiblePlannedUpgrade =
+                    outcome != TopologyEndpointRouter.UpdateOutcome.STALE_IGNORED
+                            && !TARGET_REPLICA.equals(target)
+                            && lookupSnapshot.isPlannedUpgrade()
+                            && router.countEligibleInSnapshot(lookupSnapshot) == 0;
+            int plannedUpgradeTransition = 0;
+            synchronized (discoveryStateLock) {
+                if (!closedFlag.get() && !isShutdownRequested && topologyRouter == router) {
+                    TopologyEndpointRouter.CursorSnapshot latest = router.currentCursorAndSnapshot();
+                    if (latest != null) {
+                        plannedUpgradeTransition = updatePlannedUpgradeStateLocked(
+                                latest.cursor, latest.snapshot, failoverNanoClock.getAsLong());
+                    }
+                }
+            }
+            logPlannedUpgradeTransition(plannedUpgradeTransition);
+            healthTracker.discoveryHealthy();
+            return lookupZeroEligiblePlannedUpgrade;
+        }
+        lastDiscoveryRefreshFresh = false;
+        // UNAVAILABLE: local cancellation/interrupt is NOT coordinator quorum loss; surface immediately
+        // instead of marking discoveryDegraded or continuing into cached-topology connect.
+        QwpManagedDiscoveryUnavailableException unavail = new QwpManagedDiscoveryUnavailableException(
+                lookup.isQuorumUnavailable()
+                        ? QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE
+                        : QwpManagedDiscoveryUnavailableException.Reason.LOOKUP_FAILED,
+                lookup.reason(),
+                "managed discovery unavailable (" + lookup.reason() + ')'
+                        + (lookup.failure() != null ? ": " + lookup.failure() : ""),
+                lookup.failureCause()
+        );
+        if ("request_cancelled".equals(lookup.reason()) || "client_closed".equals(lookup.reason())) {
+            throw unavail;
+        }
+        // Read path retains last-known topology on transient coordinator quorum loss,
+        // logging a warning and marking ConnectionHealth discovery-degraded (§7.3 #5).
+        if (topologyRouter.hasSnapshot()) {
+            LOG.warn("QwpQueryClient coordinator discovery unavailable ({}); falling back to last-known topology snapshot",
+                    unavail.getMessage());
+            healthTracker.discoveryDegraded(unavail);
+            return false;
+        }
+        throw unavail;
+    }
+
+    private void connectWalkDiscovery(boolean isFailoverReconnect) {
+        ensureDiscoveryInitialized();
+        lastCloseTimedOut = false;
+        lastConnectWalkZeroEligiblePlannedUpgrade = false;
+        boolean sawZeroEligiblePlannedUpgrade = refreshDiscoveryTopologyForRead();
+
+        TopologyEndpointRouter.EligibilitySnapshot initial = topologyRouter.summarizeEligibilityWithSnapshot();
+        TopologyEndpointRouter.EligibilitySummary summary = initial.summary;
+        if (summary.eligible == 0) {
+            lastConnectWalkZeroEligiblePlannedUpgrade = sawZeroEligiblePlannedUpgrade
+                    || isFreshZeroEligiblePlannedUpgrade(initial);
+            if (summary.totalServers > 0 && summary.targetMatched == 0) {
+                throw new QwpRoleMismatchException(
+                        target,
+                        null,
+                        "no discovered server matches target=" + target + " [totalServers=" + summary.totalServers + ']'
+                );
+            }
+            throw new QwpNoEligibleServerException(
+                    target,
+                    clientZone,
+                    zonePolicy,
+                    summary.totalServers,
+                    "no eligible server in discovered topology [target=" + target
+                            + ", zone=" + (clientZone == null ? "null" : ConfigErrorText.freeText(clientZone))
+                            + ", zone_policy=" + zonePolicy
+                            + ", totalServers=" + summary.totalServers + ']'
+            );
+        }
+
+        // Entering the walk with eligible > 0 means any pre-walk zero-eligible planned_upgrade lookup
+        // has already been superseded by an active eligible topology that we are about to walk.
+        sawZeroEligiblePlannedUpgrade = false;
+        topologyRouter.beginRound(false);
+        QwpServerInfo lastObservedMismatch = null;
+        QwpIngressRoleRejectedException lastUpgradeRoleReject = null;
+        Throwable lastTransportError = null;
+        boolean retriedAfterReset = !isFailoverReconnect;
+        boolean refreshedOnRoleMismatch = false;
+        boolean refreshedAfterExhaustion = false;
+        boolean sawStrictZoneReject = false;
+        boolean sawAnyAttempt = false;
+        boolean strictZone = ZONE_POLICY_STRICT.equals(zonePolicy);
+
+        String authHeader = resolveAuthorizationHeader();
+        boolean isAuthRetryAvailable = tokenProvider != null;
+        DiscoveryServer retryServer = null;
+
+        while (true) {
+            if (closedFlag.get() || isShutdownRequested) {
+                throw new IllegalStateException("QwpQueryClient is closed");
+            }
+            DiscoveryServer server;
+            if (retryServer != null) {
+                server = retryServer;
+                retryServer = null;
+            } else {
+                server = topologyRouter.pickNext();
+            }
+            if (server == null) {
+                if (!retriedAfterReset && (!sawStrictZoneReject || lastTransportError != null)) {
+                    topologyRouter.beginRound(true);
+                    retriedAfterReset = true;
+                    continue;
+                }
+                if (!refreshedAfterExhaustion
+                        && !refreshedOnRoleMismatch
+                        && !sawZeroEligiblePlannedUpgrade
+                        && !TARGET_REPLICA.equals(target)
+                        && lastTransportError != null
+                        && lastObservedMismatch == null
+                        && lastUpgradeRoleReject == null
+                        && lastDiscoveryRefreshFresh) {
+                    // On an in-place Primary upgrade (P(g) exit(75)), P(g) may close/refuse the socket right as
+                    // the coordinator publishes NoActive(planned_upgrade) or Active(P(g+1)) before the watch
+                    // stream delivers it. Refresh once and immediately retry if a newer eligible topology arrived.
+                    refreshedAfterExhaustion = true;
+                    try {
+                        if (refreshDiscoveryTopologyForRead()) {
+                            sawZeroEligiblePlannedUpgrade = true;
+                        }
+                    } catch (RuntimeException refreshErr) {
+                        if (closedFlag.get() || isShutdownRequested) {
+                            throw refreshErr;
+                        }
+                    }
+                    TopologyEndpointRouter.EligibilitySnapshot afterRefresh =
+                            topologyRouter.summarizeEligibilityWithSnapshot();
+                    if (isFreshZeroEligiblePlannedUpgrade(afterRefresh)) {
+                        sawZeroEligiblePlannedUpgrade = true;
+                    } else if (afterRefresh.cursor != null
+                            && (initial.cursor == null || !afterRefresh.cursor.equals(initial.cursor))
+                            && afterRefresh.summary.eligible > 0) {
+                        sawZeroEligiblePlannedUpgrade = false;
+                        topologyRouter.beginRound(false);
+                        continue;
+                    }
+                }
+                break;
+            }
+            sawAnyAttempt = true;
+            try {
+                connectToDiscoveryServer(server, authHeader);
+            } catch (QwpAuthFailedException ae) {
+                cleanupFailedConnect();
+                if (isAuthRetryAvailable && ae.isTokenRefreshable()) {
+                    isAuthRetryAvailable = false;
+                    String refreshed = refreshAfterRejection(authHeader, ae);
+                    if (refreshed != null && !refreshed.equals(authHeader)) {
+                        LOG.info("QwpQueryClient {}:{} rejected the token with {}; retrying once with a refreshed token",
+                                server.parsedHost(), server.parsedPort(), ae.getStatusCode());
+                        authHeader = refreshed;
+                        retryServer = server;
+                        continue;
+                    }
+                }
+                throw ae;
+            } catch (QwpIngressRoleRejectedException re) {
+                lastTransportError = re;
+                lastUpgradeRoleReject = re;
+                topologyRouter.recordRoleReject(server, re.isTransient());
+                topologyRouter.recordObservedZone(server, re.getZoneId());
+                LOG.info("QwpQueryClient {}:{} rejected upgrade with role={}; trying next",
+                        server.parsedHost(), server.parsedPort(), re.getRole());
+                cleanupFailedConnect();
+                if (!refreshedOnRoleMismatch) {
+                    refreshedOnRoleMismatch = true;
+                    try {
+                        if (refreshDiscoveryTopologyForRead()
+                                || isFreshZeroEligiblePlannedUpgrade(topologyRouter.summarizeEligibilityWithSnapshot())) {
+                            sawZeroEligiblePlannedUpgrade = true;
+                        }
+                    } catch (RuntimeException refreshErr) {
+                        if (closedFlag.get() || isShutdownRequested) {
+                            throw refreshErr;
+                        }
+                        // Best-effort refresh on role mismatch; keep walking remaining candidates.
+                    }
+                }
+                continue;
+            } catch (RuntimeException e) {
+                cleanupFailedConnect();
+                if (e instanceof IllegalStateException && (closedFlag.get() || isShutdownRequested)) {
+                    throw e;
+                }
+                lastTransportError = e;
+                topologyRouter.recordTransportError(server);
+                LOG.warn("QwpQueryClient connect failed for {}:{} -- {}",
+                        server.parsedHost(), server.parsedPort(), e.getMessage());
+                continue;
+            } catch (Error e) {
+                cleanupFailedConnect();
+                throw e;
+            }
+
+            QwpServerInfo info = serverInfo;
+            if ((info.getCapabilities() & QwpEgressMsgKind.CAP_ZONE) != 0) {
+                String serverZone = info.getZoneId();
+                if (strictZone && clientZone != null
+                        && serverZone != null && !serverZone.trim().isEmpty()
+                        && !serverZone.trim().equalsIgnoreCase(clientZone)) {
+                    sawStrictZoneReject = true;
+                    topologyRouter.recordRoleReject(server, false);
+                    topologyRouter.recordObservedZone(server, serverZone);
+                    LOG.info("QwpQueryClient {}:{} advertised zone={} violating strict zone={}; trying next",
+                            server.parsedHost(), server.parsedPort(), serverZone, ConfigErrorText.freeText(clientZone));
+                    cleanupFailedConnect();
+                    continue;
+                }
+                topologyRouter.recordObservedZone(server, serverZone);
+            }
+            if (!matchesTarget(info.getRole(), target)) {
+                lastObservedMismatch = info;
+                boolean isTransient = info.getRole() == QwpEgressMsgKind.ROLE_PRIMARY_CATCHUP;
+                topologyRouter.recordRoleReject(server, isTransient);
+                LOG.info("QwpQueryClient {}:{} role={} does not match target={}, trying next",
+                        server.parsedHost(), server.parsedPort(), QwpServerInfo.roleName(info.getRole()), target);
+                cleanupFailedConnect();
+                if (!refreshedOnRoleMismatch) {
+                    refreshedOnRoleMismatch = true;
+                    try {
+                        if (refreshDiscoveryTopologyForRead()
+                                || isFreshZeroEligiblePlannedUpgrade(topologyRouter.summarizeEligibilityWithSnapshot())) {
+                            sawZeroEligiblePlannedUpgrade = true;
+                        }
+                    } catch (RuntimeException refreshErr) {
+                        if (closedFlag.get() || isShutdownRequested) {
+                            throw refreshErr;
+                        }
+                        // Best-effort refresh on role mismatch; keep walking remaining candidates.
+                    }
+                }
+                continue;
+            }
+
+            try {
+                spawnIoThread();
+            } catch (Throwable t) {
+                cleanupFailedConnect();
+                throw t;
+            }
+            topologyRouter.recordSuccess(server);
+            synchronized (discoveryStateLock) {
+                connectedDiscoveryServer = server;
+                reconnectNeeded = !topologyRouter.isConnectedServerStillValid(server);
+            }
+            isReconnectOnNextExecute = false;
+            connected = true;
+            return;
+        }
+
+        if (lastObservedMismatch != null) {
+            TopologyEndpointRouter.EligibilitySnapshot postWalk = topologyRouter.summarizeEligibilityWithSnapshot();
+            lastConnectWalkZeroEligiblePlannedUpgrade = sawZeroEligiblePlannedUpgrade
+                    || isFreshZeroEligiblePlannedUpgrade(postWalk);
+            throw new QwpRoleMismatchException(
+                    target,
+                    lastObservedMismatch,
+                    "no discovered endpoint matches target=" + target + "; last observed role="
+                            + QwpServerInfo.roleName(lastObservedMismatch.getRole())
+                            + " cluster=" + lastObservedMismatch.getClusterId()
+            );
+        }
+        if (lastUpgradeRoleReject != null) {
+            TopologyEndpointRouter.EligibilitySnapshot postWalk = topologyRouter.summarizeEligibilityWithSnapshot();
+            lastConnectWalkZeroEligiblePlannedUpgrade = sawZeroEligiblePlannedUpgrade
+                    || isFreshZeroEligiblePlannedUpgrade(postWalk);
+            QwpRoleMismatchException ex = new QwpRoleMismatchException(
+                    target,
+                    null,
+                    "no discovered endpoint matches target=" + target
+                            + "; last observed role=" + lastUpgradeRoleReject.getRole()
+                            + " at " + lastUpgradeRoleReject.getHost() + ':' + lastUpgradeRoleReject.getPort()
+            );
+            ex.initCause(lastUpgradeRoleReject);
+            throw ex;
+        }
+        if ((strictZone && lastTransportError == null) || !sawAnyAttempt) {
+            TopologyEndpointRouter.EligibilitySnapshot postWalk = topologyRouter.summarizeEligibilityWithSnapshot();
+            TopologyEndpointRouter.EligibilitySummary latestSummary = postWalk.summary;
+            lastConnectWalkZeroEligiblePlannedUpgrade = sawZeroEligiblePlannedUpgrade
+                    || isFreshZeroEligiblePlannedUpgrade(postWalk);
+            if (!sawAnyAttempt && latestSummary.totalServers > 0 && latestSummary.targetMatched == 0) {
+                throw new QwpRoleMismatchException(
+                        target,
+                        null,
+                        "no discovered server matches target=" + target + " [totalServers=" + latestSummary.totalServers + ']'
+                );
+            }
+            throw new QwpNoEligibleServerException(
+                    target,
+                    clientZone,
+                    zonePolicy,
+                    latestSummary.totalServers,
+                    "no eligible server in discovered topology [target=" + target
+                            + ", zone=" + (clientZone == null ? "null" : ConfigErrorText.freeText(clientZone))
+                            + ", zone_policy=" + zonePolicy
+                            + ", totalServers=" + latestSummary.totalServers + ']'
+            );
+        }
+        TopologyEndpointRouter.EligibilitySnapshot postWalk = topologyRouter.summarizeEligibilityWithSnapshot();
+        lastConnectWalkZeroEligiblePlannedUpgrade = sawZeroEligiblePlannedUpgrade
+                || isFreshZeroEligiblePlannedUpgrade(postWalk);
+        HttpClientException failure = new HttpClientException(
+                "all discovered QWP endpoints unreachable [eligible=" + summary.eligible
+                        + ", totalServers=" + summary.totalServers
+                        + ", lastError=" + (lastTransportError == null ? "<none>" : lastTransportError.getMessage()) + ']');
+        failure.initCause(lastTransportError);
+        throw failure;
     }
 
     private void connectToEndpoint(Endpoint ep, String authHeader) {
-        if (isShutdownRequested) {
-            throw new IllegalStateException("QwpQueryClient is closed");
+        synchronized (ioLifecycleLock) {
+            if (closedFlag.get() || isShutdownRequested) {
+                throw new IllegalStateException("QwpQueryClient is closed");
+            }
+            connectActive = true;
         }
         if (tlsEnabled) {
             webSocketClient = WebSocketClientFactory.newTlsInstance(
@@ -1864,6 +2950,13 @@ public class QwpQueryClient implements QuietCloseable {
             LOG.warn("a token provider is used over ws:: (no TLS): bearer tokens cross the network in cleartext; "
                     + "use wss:: in production");
         }
+        if (isDiscoveryMode()) {
+            connectWalkDiscovery(false);
+            return;
+        }
+        if (ZONE_POLICY_STRICT.equals(zonePolicy) && (clientZone == null || clientZone.isEmpty())) {
+            throw new IllegalArgumentException("zone_policy=strict requires zone to be configured");
+        }
         lastCloseTimedOut = false;
         if (hostTracker == null) {
             hostTracker = new QwpHostHealthTracker(
@@ -1885,6 +2978,9 @@ public class QwpQueryClient implements QuietCloseable {
         boolean isAuthRetryAvailable = tokenProvider != null;
         int retryIdx = -1;
         while (true) {
+            if (closedFlag.get() || isShutdownRequested) {
+                throw new IllegalStateException("QwpQueryClient is closed");
+            }
             int i;
             if (retryIdx >= 0) {
                 i = retryIdx;
@@ -1922,17 +3018,36 @@ public class QwpQueryClient implements QuietCloseable {
                 cleanupFailedConnect();
                 continue;
             } catch (RuntimeException e) {
+                cleanupFailedConnect();
+                if (e instanceof IllegalStateException && (closedFlag.get() || isShutdownRequested)) {
+                    throw e;
+                }
                 lastTransportError = e;
                 hostTracker.recordTransportError(i);
                 LOG.warn("QwpQueryClient connect failed for {}:{} -- {}", ep.host, ep.port, e.getMessage());
-                cleanupFailedConnect();
                 continue;
+            } catch (Error e) {
+                cleanupFailedConnect();
+                throw e;
             }
             // info is non-null: connectToEndpoint() returns only after
             // receiveServerInfoSync() set serverInfo (it returns non-null or throws).
             QwpServerInfo info = serverInfo;
             if ((info.getCapabilities() & QwpEgressMsgKind.CAP_ZONE) != 0) {
                 hostTracker.recordZone(i, info.getZoneId());
+                if (ZONE_POLICY_STRICT.equals(zonePolicy) && clientZone != null) {
+                    String serverZone = info.getZoneId();
+                    if (serverZone == null || serverZone.trim().isEmpty()
+                            || !serverZone.trim().equalsIgnoreCase(clientZone)) {
+                        hostTracker.recordRoleReject(i, false);
+                        cleanupFailedConnect();
+                        continue;
+                    }
+                }
+            } else if (ZONE_POLICY_STRICT.equals(zonePolicy)) {
+                hostTracker.recordRoleReject(i, false);
+                cleanupFailedConnect();
+                continue;
             }
             if (!matchesTarget(info.getRole(), target)) {
                 lastObservedMismatch = info;
@@ -1943,7 +3058,12 @@ public class QwpQueryClient implements QuietCloseable {
                 cleanupFailedConnect();
                 continue;
             }
-            spawnIoThread();
+            try {
+                spawnIoThread();
+            } catch (Throwable t) {
+                cleanupFailedConnect();
+                throw t;
+            }
             hostTracker.recordSuccess(i);
             currentEndpointIndex = i;
             isReconnectOnNextExecute = false;
@@ -1974,6 +3094,16 @@ public class QwpQueryClient implements QuietCloseable {
             );
             ex.initCause(lastUpgradeRoleReject);
             throw ex;
+        }
+        if (ZONE_POLICY_STRICT.equals(zonePolicy) && lastTransportError == null) {
+            throw new QwpNoEligibleServerException(
+                    target,
+                    clientZone,
+                    zonePolicy,
+                    endpoints.size(),
+                    "no endpoint matches strict zone=" + (clientZone == null ? "null" : ConfigErrorText.freeText(clientZone))
+                            + " [count=" + endpoints.size() + ']'
+            );
         }
         HttpClientException failure = new HttpClientException(
                 "all QWP endpoints unreachable [count=" + endpoints.size()
@@ -2028,34 +3158,70 @@ public class QwpQueryClient implements QuietCloseable {
         if (closedFlag.get() || isShutdownRequested) {
             throw new IllegalStateException("QwpQueryClient is closed");
         }
+        if (connected && reconnectNeeded && !hasTerminalFailure()) {
+            cleanupFailedConnect();
+            connected = false;
+            reconnectNeeded = false;
+            isReconnectOnNextExecute = true;
+            healthTracker.connectionLost();
+        }
+        if (!connected && !isReconnectOnNextExecute) {
+            throw new IllegalStateException("QwpQueryClient not connected; call connect() first");
+        }
+        final boolean hasFailoverDeadline = failoverMaxDurationMs > 0L;
+        final LongSupplier nanoClock = hasFailoverDeadline ? failoverNanoClock : null;
+        final long failoverStartNanos = hasFailoverDeadline ? nanoClock.getAsLong() : 0L;
+        final long failoverDurationNanos = hasFailoverDeadline
+                ? TimeUnit.MILLISECONDS.toNanos(failoverMaxDurationMs)
+                : 0L;
         if (!connected) {
-            if (!isReconnectOnNextExecute) {
-                throw new IllegalStateException("QwpQueryClient not connected; call connect() first");
-            }
-            // A previous failover reconnect failed. Reconnect on this operation rather than leave the client
-            // permanently unusable (design/qwp-token-provider-spec.md, section 8.3, "Egress recovery") -- a
-            // pooled client is never discarded by its pool on its own, so without this a single failed
-            // failover (say, a token outage) would poison the slot for the life of the pool.
+            // A previous failover reconnect failed (or a watch update invalidated the prior server).
+            // Reconnect on this operation rather than leave the client permanently unusable.
             try {
-                connect();
+                int zeroBackoffPlannedRetries = 0;
+                while (true) {
+                    if (isCancelled()) {
+                        deliverClientError(handler, -1L, QwpConstants.STATUS_CANCELLED, "query cancelled");
+                        return;
+                    }
+                    if (isShutdownRequested || closedFlag.get()) {
+                        deliverClientError(handler, -1L, WebSocketResponse.STATUS_INTERNAL_ERROR, "query client shut down");
+                        return;
+                    }
+                    try {
+                        connect();
+                        break;
+                    } catch (QwpAuthFailedException authErr) {
+                        throw authErr;
+                    } catch (HttpClientException plannedErr) {
+                        int action = awaitPlannedUpgradeRetryStep(
+                                true,
+                                ++zeroBackoffPlannedRetries,
+                                hasFailoverDeadline,
+                                failoverStartNanos,
+                                failoverDurationNanos,
+                                nanoClock,
+                                handler,
+                                -1L,
+                                WebSocketResponse.STATUS_INTERNAL_ERROR,
+                                "reconnect interrupted while waiting for planned primary upgrade"
+                        );
+                        if (action < 0) {
+                            return;
+                        }
+                        if (action == 0) {
+                            throw plannedErr;
+                        }
+                    }
+                }
             } catch (RuntimeException e) {
                 deliverClientError(handler, -1L, WebSocketResponse.STATUS_INTERNAL_ERROR,
                         "reconnect failed: " + e.getMessage());
                 return;
             }
         }
-        hostTracker.beginRound(false);
-        long failoverDeadlineNanos;
-        if (failoverMaxDurationMs > 0L) {
-            long durationNanos = failoverMaxDurationMs > Long.MAX_VALUE / 1_000_000L
-                    ? Long.MAX_VALUE
-                    : failoverMaxDurationMs * 1_000_000L;
-            long start = System.nanoTime();
-            failoverDeadlineNanos = start + durationNanos < start
-                    ? Long.MAX_VALUE
-                    : start + durationNanos;
-        } else {
-            failoverDeadlineNanos = Long.MAX_VALUE;
+        if (!isDiscoveryMode()) {
+            hostTracker.beginRound(false);
         }
         int attempt = 0;
         while (true) {
@@ -2074,6 +3240,15 @@ public class QwpQueryClient implements QuietCloseable {
                 }
             }
             if (!probe.transportFailureIntercepted) {
+                if (connected && reconnectNeeded && !hasTerminalFailure()) {
+                    // Server was invalidated while this query was in flight; close now that the
+                    // query finished cleanly so the next execute reconnects to an eligible server.
+                    cleanupFailedConnect();
+                    connected = false;
+                    reconnectNeeded = false;
+                    isReconnectOnNextExecute = true;
+                    healthTracker.connectionLost();
+                }
                 return;
             }
             Runnable hook = afterTransportFailureHook;
@@ -2089,7 +3264,9 @@ public class QwpQueryClient implements QuietCloseable {
                 deliverClientError(handler, probe.interceptedRequestId, probe.interceptedStatus, probe.interceptedMessage);
                 return;
             }
-            if (attempt >= failoverMaxAttempts || System.nanoTime() - failoverDeadlineNanos >= 0) {
+            if (attempt >= failoverMaxAttempts
+                    || (hasFailoverDeadline
+                    && failoverRemainingNanos(failoverStartNanos, failoverDurationNanos, nanoClock.getAsLong()) <= 0L)) {
                 int failovers = Math.max(0, attempt - 1);
                 deliverClientError(handler, probe.interceptedRequestId, probe.interceptedStatus,
                         "transport failure after " + attempt + " execute attempt"
@@ -2099,9 +3276,16 @@ public class QwpQueryClient implements QuietCloseable {
                                 + probe.interceptedMessage);
                 return;
             }
-            int failedIndex = currentEndpointIndex;
-            if (hostTracker != null && failedIndex >= 0) {
-                hostTracker.recordMidStreamFailure(failedIndex);
+            if (isDiscoveryMode()) {
+                DiscoveryServer failedServer = connectedDiscoveryServer;
+                if (topologyRouter != null && failedServer != null) {
+                    topologyRouter.recordMidStreamFailure(failedServer);
+                }
+            } else {
+                int failedIndex = currentEndpointIndex;
+                if (hostTracker != null && failedIndex >= 0) {
+                    hostTracker.recordMidStreamFailure(failedIndex);
+                }
             }
             cleanupFailedConnect();
             connected = false;
@@ -2112,20 +3296,9 @@ public class QwpQueryClient implements QuietCloseable {
             if (cleanupHook != null) {
                 cleanupHook.run();
             }
-            if (failoverInitialBackoffMs > 0L) {
-                long base = failoverInitialBackoffMs << Math.min(attempt - 1, 30);
-                if (base < 0L) base = failoverMaxBackoffMs;
-                long capped = Math.min(base, failoverMaxBackoffMs);
-                long delay;
-                if (capped > 0L) {
-                    synchronized (failoverRandom) {
-                        delay = (failoverRandom.nextLong() & Long.MAX_VALUE) % capped;
-                    }
-                } else {
-                    delay = 0L;
-                }
-                long remainingNanos = failoverDeadlineNanos - System.nanoTime();
-                long remaining = remainingNanos <= 0L ? 0L : remainingNanos / 1_000_000L;
+            long remainingNanos = 0L;
+            if (hasFailoverDeadline) {
+                remainingNanos = failoverRemainingNanos(failoverStartNanos, failoverDurationNanos, nanoClock.getAsLong());
                 if (remainingNanos <= 0L) {
                     int failovers = Math.max(0, attempt - 1);
                     deliverClientError(handler, probe.interceptedRequestId, probe.interceptedStatus,
@@ -2136,8 +3309,19 @@ public class QwpQueryClient implements QuietCloseable {
                                     + probe.interceptedMessage);
                     return;
                 }
-                if (delay > remaining) {
-                    delay = remaining;
+            }
+            if (failoverInitialBackoffMs > 0L) {
+                // failoverMaxBackoffMs >= failoverInitialBackoffMs > 0L implies capped >= failoverInitialBackoffMs >= 1L.
+                long capped = failoverBackoffCapMs(failoverInitialBackoffMs, failoverMaxBackoffMs, attempt);
+                long delay;
+                synchronized (failoverRandomLock) {
+                    delay = (failoverRandom.nextLong() & Long.MAX_VALUE) % capped;
+                }
+                if (hasFailoverDeadline) {
+                    long remaining = remainingNanos / 1_000_000L;
+                    if (delay > remaining) {
+                        delay = remaining;
+                    }
                 }
                 if (delay > 0L) {
                     try {
@@ -2152,12 +3336,50 @@ public class QwpQueryClient implements QuietCloseable {
                 }
             }
             try {
-                try {
-                    reconnectViaTracker();
-                    healthTracker.upgraded();
-                } catch (RuntimeException e) {
-                    healthTracker.roundFailed(e);
-                    throw e;
+                int zeroBackoffPlannedRetries = 0;
+                while (true) {
+                    if (isCancelled()) {
+                        deliverClientError(handler, probe.interceptedRequestId, QwpConstants.STATUS_CANCELLED,
+                                "query cancelled");
+                        return;
+                    }
+                    if (isShutdownRequested || closedFlag.get()) {
+                        deliverClientError(handler, probe.interceptedRequestId, probe.interceptedStatus,
+                                "query client shut down");
+                        return;
+                    }
+                    try {
+                        reconnectViaTracker();
+                        healthTracker.upgraded();
+                        break;
+                    } catch (QwpAuthFailedException authErr) {
+                        healthTracker.roundFailed(authErr);
+                        throw authErr;
+                    } catch (HttpClientException plannedErr) {
+                        healthTracker.roundFailed(plannedErr);
+                        int action = awaitPlannedUpgradeRetryStep(
+                                false,
+                                ++zeroBackoffPlannedRetries,
+                                hasFailoverDeadline,
+                                failoverStartNanos,
+                                failoverDurationNanos,
+                                nanoClock,
+                                handler,
+                                probe.interceptedRequestId,
+                                probe.interceptedStatus,
+                                "failover interrupted while waiting for planned primary upgrade after attempt "
+                                        + attempt + "; last error: " + probe.interceptedMessage
+                        );
+                        if (action < 0) {
+                            return;
+                        }
+                        if (action == 0) {
+                            throw plannedErr;
+                        }
+                    } catch (RuntimeException e) {
+                        healthTracker.roundFailed(e);
+                        throw e;
+                    }
                 }
             } catch (QwpAuthFailedException authErr) {
                 // failover.md S6: AuthError is terminal across all hosts.
@@ -2191,6 +3413,108 @@ public class QwpQueryClient implements QuietCloseable {
             }
             handler.onFailoverReset(probe.interceptedRequestId, serverInfo);
         }
+    }
+
+    /**
+     * Shared planned-upgrade retry step used by both the pre-execute {@code !connected} reconnect
+     * path and the mid-stream {@link #reconnectViaTracker()} failover path in {@link #executeImpl}.
+     *
+     * @return {@code 1} to retry, {@code 0} to stop retrying and rethrow the caller's exception,
+     *         or {@code -1} when a terminal cancel/shutdown/interrupt error has already been
+     *         delivered to {@code handler}
+     */
+    private int awaitPlannedUpgradeRetryStep(
+            boolean requireFailoverEnabled,
+            int retryIndex,
+            boolean hasFailoverDeadline,
+            long failoverStartNanos,
+            long failoverDurationNanos,
+            LongSupplier nanoClock,
+            QwpColumnBatchHandler handler,
+            long requestId,
+            byte errorStatus,
+            String interruptMessage
+    ) {
+        if (isCancelled()) {
+            deliverClientError(handler, requestId, QwpConstants.STATUS_CANCELLED, "query cancelled");
+            return -1;
+        }
+        if ((requireFailoverEnabled && !failoverEnabled)
+                || !isDiscoveryMode()
+                || TARGET_REPLICA.equals(target)
+                || !lastConnectWalkZeroEligiblePlannedUpgrade
+                || isShutdownRequested
+                || closedFlag.get()) {
+            return 0;
+        }
+        TopologyEndpointRouter router = topologyRouter;
+        int plannedUpgradeTransition = 0;
+        boolean withinWindow;
+        boolean primaryRestoredDuringAttempt;
+        synchronized (discoveryStateLock) {
+            long nowNanos = failoverNanoClock.getAsLong();
+            TopologyEndpointRouter.EligibilitySnapshot latestNow =
+                    router != null ? router.summarizeEligibilityWithSnapshot() : null;
+            if (latestNow != null && latestNow.cursor != null && latestNow.snapshot != null
+                    && !closedFlag.get() && !isShutdownRequested && topologyRouter == router) {
+                plannedUpgradeTransition = updatePlannedUpgradeStateLocked(
+                        latestNow.cursor, latestNow.snapshot, nowNanos);
+            }
+            withinWindow = isWithinPlannedUpgradeWindowLocked(nowNanos);
+            primaryRestoredDuringAttempt = latestNow != null
+                    && latestNow.snapshot != null
+                    && latestNow.snapshot.primary().isActive()
+                    && latestNow.summary.eligible > 0;
+        }
+        logPlannedUpgradeTransition(plannedUpgradeTransition);
+        if (!primaryRestoredDuringAttempt && !withinWindow) {
+            return 0;
+        }
+        long waitRemainingNanos = 0L;
+        if (hasFailoverDeadline) {
+            waitRemainingNanos = failoverRemainingNanos(
+                    failoverStartNanos, failoverDurationNanos, nanoClock.getAsLong());
+            if (waitRemainingNanos <= 0L) {
+                return 0;
+            }
+        }
+        if (primaryRestoredDuringAttempt) {
+            // Watch delivered Active P(g+1) right after our zero-eligible planned_upgrade lookup:
+            // consume the flag and retry immediately rather than failing or sleeping another 200ms.
+            lastConnectWalkZeroEligiblePlannedUpgrade = false;
+            return 1;
+        }
+        if (failoverInitialBackoffMs <= 0L) {
+            return retryIndex >= failoverMaxAttempts ? 0 : 1;
+        }
+        long plannedDelay;
+        synchronized (failoverRandomLock) {
+            plannedDelay = CoordinatorWatchStateMachine.plannedUpgradeReconnectDelayMillis(failoverRandom);
+        }
+        if (hasFailoverDeadline) {
+            long remainingMs = waitRemainingNanos / 1_000_000L;
+            if (plannedDelay > remainingMs) {
+                plannedDelay = remainingMs;
+            }
+        }
+        if (plannedDelay > 0L) {
+            try {
+                Thread.sleep(plannedDelay);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                deliverClientError(handler, requestId, errorStatus, interruptMessage);
+                return -1;
+            }
+        }
+        if (isCancelled()) {
+            deliverClientError(handler, requestId, QwpConstants.STATUS_CANCELLED, "query cancelled");
+            return -1;
+        }
+        if (isShutdownRequested || closedFlag.get()) {
+            deliverClientError(handler, requestId, errorStatus, "query client shut down");
+            return -1;
+        }
+        return 1;
     }
 
     /**
@@ -2460,7 +3784,14 @@ public class QwpQueryClient implements QuietCloseable {
      * as {@link #connect()}.
      */
     private void reconnectViaTracker() {
+        if (isDiscoveryMode()) {
+            connectWalkDiscovery(true);
+            return;
+        }
         int total = endpoints.size();
+        if (ZONE_POLICY_STRICT.equals(zonePolicy) && (clientZone == null || clientZone.isEmpty())) {
+            throw new IllegalArgumentException("zone_policy=strict requires zone to be configured");
+        }
         lastCloseTimedOut = false;
         hostTracker.beginRound(false);
         QwpServerInfo lastMismatch = null;
@@ -2473,6 +3804,9 @@ public class QwpQueryClient implements QuietCloseable {
         boolean isAuthRetryAvailable = tokenProvider != null;
         int retryIdx = -1;
         while (true) {
+            if (closedFlag.get() || isShutdownRequested) {
+                throw new IllegalStateException("QwpQueryClient is closed");
+            }
             int i;
             if (retryIdx >= 0) {
                 i = retryIdx;
@@ -2512,16 +3846,35 @@ public class QwpQueryClient implements QuietCloseable {
                 cleanupFailedConnect();
                 continue;
             } catch (RuntimeException e) {
+                cleanupFailedConnect();
+                if (e instanceof IllegalStateException && (closedFlag.get() || isShutdownRequested)) {
+                    throw e;
+                }
                 lastError = e;
                 hostTracker.recordTransportError(i);
-                cleanupFailedConnect();
                 continue;
+            } catch (Error e) {
+                cleanupFailedConnect();
+                throw e;
             }
             // info is non-null: connectToEndpoint() returns only after
             // receiveServerInfoSync() set serverInfo (it returns non-null or throws).
             QwpServerInfo info = serverInfo;
             if ((info.getCapabilities() & QwpEgressMsgKind.CAP_ZONE) != 0) {
                 hostTracker.recordZone(i, info.getZoneId());
+                if (ZONE_POLICY_STRICT.equals(zonePolicy) && clientZone != null) {
+                    String serverZone = info.getZoneId();
+                    if (serverZone == null || serverZone.trim().isEmpty()
+                            || !serverZone.trim().equalsIgnoreCase(clientZone)) {
+                        hostTracker.recordRoleReject(i, false);
+                        cleanupFailedConnect();
+                        continue;
+                    }
+                }
+            } else if (ZONE_POLICY_STRICT.equals(zonePolicy)) {
+                hostTracker.recordRoleReject(i, false);
+                cleanupFailedConnect();
+                continue;
             }
             if (!matchesTarget(info.getRole(), target)) {
                 lastMismatch = info;
@@ -2530,7 +3883,12 @@ public class QwpQueryClient implements QuietCloseable {
                 cleanupFailedConnect();
                 continue;
             }
-            spawnIoThread();
+            try {
+                spawnIoThread();
+            } catch (Throwable t) {
+                cleanupFailedConnect();
+                throw t;
+            }
             hostTracker.recordSuccess(i);
             currentEndpointIndex = i;
             isReconnectOnNextExecute = false;
@@ -2541,6 +3899,17 @@ public class QwpQueryClient implements QuietCloseable {
             throw new QwpRoleMismatchException(target, lastMismatch,
                     "no endpoint matches target=" + target + " on failover; last observed role="
                             + QwpServerInfo.roleName(lastMismatch.getRole()));
+        }
+        if (ZONE_POLICY_STRICT.equals(zonePolicy) && lastError == null) {
+            throw new QwpNoEligibleServerException(
+                    target,
+                    clientZone,
+                    zonePolicy,
+                    total,
+                    "no QWP endpoint satisfied zone_policy=strict [zone="
+                            + (clientZone == null ? "null" : ConfigErrorText.freeText(clientZone))
+                            + ", count=" + total + "] on failover"
+            );
         }
         HttpClientException failure = new HttpClientException(
                 "all QWP endpoints unreachable on failover [count=" + total
@@ -2650,33 +4019,40 @@ public class QwpQueryClient implements QuietCloseable {
     }
 
     private void runUpgradeWithTimeout(Endpoint ep, String authHeader) {
+        runUpgradeWithTimeout(ep.host, ep.port, DEFAULT_ENDPOINT_PATH, authHeader);
+    }
+
+    private void runUpgradeWithTimeout(String host, int port, String path, String authHeader) {
         // Connect first, OUTSIDE the upgrade try. A connect-phase failure --
         // including a connect_timeout overage flagged via flagAsTimeout() -- must
         // keep its own message ("connect timed out ...") and must NOT be relabeled
         // as an auth_timeout overage below. doConnect() tears down its own socket
         // on failure; the failover walker treats the propagated HttpClientException
         // as a transport error and moves on to the next endpoint.
-        webSocketClient.connect(ep.host, ep.port);
+        webSocketClient.connect(host, port);
 
         int timeoutMs = (int) Math.min(authTimeoutMs, Integer.MAX_VALUE);
         try {
-            webSocketClient.upgrade(DEFAULT_ENDPOINT_PATH, timeoutMs, authHeader);
+            webSocketClient.upgrade(path, timeoutMs, authHeader);
         } catch (HttpClientException ex) {
             if (ex.isTimeout()) {
                 // Reachable only for an upgrade/auth-phase timeout now, so the
                 // auth_timeout attribution is accurate.
                 HttpClientException timeout = new HttpClientException("WebSocket upgrade to ")
-                        .put(ep.host).put(':').put(ep.port)
+                        .put(host).put(':').put(port)
                         .put(" exceeded auth_timeout=").put(authTimeoutMs).put("ms");
                 timeout.initCause(ex);
                 timeout.flagAsTimeout();
                 throw timeout;
             }
-            throw QwpUpgradeFailures.classify(webSocketClient, ep.host, ep.port, ex);
+            throw QwpUpgradeFailures.classify(webSocketClient, host, port, ex);
         }
     }
 
     private void spawnIoThread() {
+        if (closedFlag.get()) {
+            throw new IllegalStateException("QwpQueryClient is closed");
+        }
         // Wire a fresh generation-scoped listener into this I/O thread. Each
         // listener owns its own terminal-failure latch, so even if a dying
         // I/O thread slips a late onTerminalFailure callback past the orphan
@@ -2684,22 +4060,42 @@ public class QwpQueryClient implements QuietCloseable {
         // the next connection's state.
         GenerationListener listener = new GenerationListener();
         currentGenerationListener = listener;
-        // Publish ioThreadHandle BEFORE ioThread. Both fields are volatile;
-        // a third-thread close() that reads ioThread != null is guaranteed
-        // (via the volatile happens-before edge on the write below) to also
-        // see the non-null ioThreadHandle. Without this ordering, close()
-        // could observe (ioThread != null, ioThreadHandle == null), skip the
-        // join, and call closePool() / Misc.free with the daemon still alive.
+        // Start and publish (ioThreadHandle, ioThread) and release connectActive atomically
+        // under ioLifecycleLock so concurrent close() either sees connectActive==true (and
+        // leaves webSocketClient to cleanupFailedConnect() via the closedFlag throw below) or
+        // atomically claims (ioThread, ioThreadHandle, webSocketClient) once with zero UAF,
+        // zero SPSC contention, and zero native double-free.
         QwpEgressIoThread newIoThread = new QwpEgressIoThread(webSocketClient, bufferPoolSize, listener);
-        Thread handle = new Thread(newIoThread, "qwp-egress-io");
-        handle.setDaemon(true);
-        handle.start();
-        ioThreadHandle = handle;
-        ioThread = newIoThread;
-        // Pair the post-publication check with requestShutdown()'s flag-before-read ordering. Even if
-        // shutdown saw the old (or null) ioThread during a reconnect, this generation must stop too.
-        if (isShutdownRequested) {
-            newIoThread.shutdown();
+        synchronized (ioLifecycleLock) {
+            if (closedFlag.get()) {
+                try {
+                    newIoThread.closePool();
+                } catch (Throwable ignored) {
+                    // Best-effort cleanup of native pool when close() raced spawnIoThread().
+                }
+                throw new IllegalStateException("QwpQueryClient is closed");
+            }
+            Thread handle;
+            try {
+                handle = new Thread(newIoThread, "qwp-egress-io");
+                handle.setDaemon(true);
+                handle.start();
+            } catch (Throwable t) {
+                try {
+                    newIoThread.closePool();
+                } catch (Throwable ignored) {
+                    // Best-effort cleanup of native pool when thread creation/start fails.
+                }
+                throw t;
+            }
+            ioThreadHandle = handle;
+            ioThread = newIoThread;
+            connectActive = false;
+            // If requestShutdown() raced during reconnect, shut down the new I/O thread and let
+            // execute() report "query client shut down" on its post-reconnect check.
+            if (isShutdownRequested) {
+                newIoThread.shutdown();
+            }
         }
     }
 

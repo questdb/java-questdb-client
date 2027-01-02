@@ -30,6 +30,8 @@ import io.questdb.client.cutlass.auth.PersistedToken;
 import io.questdb.client.cutlass.auth.TokenStore;
 import io.questdb.client.cutlass.auth.TokenStoreKey;
 import io.questdb.client.std.Os;
+import io.questdb.client.std.Rnd;
+import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Rule;
@@ -41,6 +43,7 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.DirectoryStream;
@@ -57,6 +60,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -66,6 +70,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 import static io.questdb.client.test.tools.TestUtils.assertMemoryLeak;
 import static io.questdb.client.test.tools.TestUtils.repeat;
@@ -710,12 +715,10 @@ public class FileTokenStoreTest {
         Assume.assumeFalse("a root process bypasses the directory permissions this denial relies on",
                 "root".equals(System.getProperty("user.name")));
         assertMemoryLeak(() -> {
-            // replaceTarget's retry backoff is the one interruptible wait on the save path. save() parks and
-            // restores only the flag it saw on ENTRY, so an interrupt arriving mid-save has to survive this
-            // sleep on its own - and that interrupt is exactly what PoolHousekeeper.stop() delivers to break a
-            // recovery step. Os.sleep() swallowed it: it catches InterruptedException, sleeps on to its
-            // deadline and never re-asserts the flag, so the stop signal was destroyed and the caller's later
-            // isInterrupted() checks read false.
+            // An interrupt arriving mid-save has to survive replaceTarget's retry backoff - and that interrupt is
+            // exactly what PoolHousekeeper.stop() delivers to break a recovery step. Os.sleep() swallowed it: it
+            // catches InterruptedException, sleeps on to its deadline and never re-asserts the flag, so the stop
+            // signal was destroyed and the caller's later isInterrupted() checks read false.
             Path dir = storeDir();
             createStoreDir(dir);
             Path tmp = Files.write(dir.resolve("payload.tmp"), "NEW".getBytes(StandardCharsets.UTF_8));
@@ -795,6 +798,42 @@ public class FileTokenStoreTest {
             Assert.assertEquals("the retry must complete the replace once the denial clears",
                     "NEW", new String(Files.readAllBytes(target), StandardCharsets.UTF_8));
             Assert.assertFalse("an atomic move consumes the temp file", Files.exists(tmp));
+        });
+    }
+
+    @Test
+    public void testReplaceTargetRetriesAfterAnInterruptedBackoff() throws Exception {
+        assumePosix();
+        Assume.assumeFalse("a root process bypasses the directory permissions this denial relies on",
+                "root".equals(System.getProperty("user.name")));
+        assertMemoryLeak(() -> {
+            // The interrupt ends the first back-off. Giving up there would keep the old token in the file.
+            Path dir = storeDir();
+            createStoreDir(dir);
+            Path tmp = Files.write(dir.resolve("payload.tmp"), "NEW".getBytes(StandardCharsets.UTF_8));
+            Path target = Files.write(dir.resolve("payload.json"), "OLD".getBytes(StandardCharsets.UTF_8));
+            Method replaceTarget = FileTokenStore.class.getDeclaredMethod(
+                    "replaceTarget", Path.class, Path.class, Runnable.class);
+            replaceTarget.setAccessible(true);
+            Runnable clearDenial = () -> {
+                try {
+                    Files.setPosixFilePermissions(dir, OWNER_ONLY_DIR_PERMS);
+                } catch (IOException e) {
+                    throw new AssertionError("could not restore the directory permissions", e);
+                }
+            };
+            Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("r-x------"));
+            Thread.currentThread().interrupt();
+            boolean isInterruptedAtReturn;
+            try {
+                replaceTarget.invoke(null, tmp, target, clearDenial);
+            } finally {
+                isInterruptedAtReturn = Thread.interrupted(); // do not leak the flag into the next test
+                Files.setPosixFilePermissions(dir, OWNER_ONLY_DIR_PERMS);
+            }
+            Assert.assertTrue("the interrupt must be handed back", isInterruptedAtReturn);
+            Assert.assertEquals("NEW", new String(Files.readAllBytes(target), StandardCharsets.UTF_8));
+            assertFileNames(dir, target);
         });
     }
 
@@ -1706,6 +1745,246 @@ public class FileTokenStoreTest {
             Assert.assertTrue("must steal the stale lock and run", ran.get());
             Assert.assertTrue(result);
             Assert.assertFalse("having acquired the stolen lock, it must be released", Files.exists(lock));
+        });
+    }
+
+    @Test
+    public void testInterruptEndsInLockWaitForADirectoryLockOfAnotherProcess() throws Exception {
+        assertMemoryLeak(() -> {
+            Path dir = storeDir();
+            createStoreDir(dir);
+            Path directoryLock = holdDirectoryLock(dir);
+            FileTokenStore store = new FileTokenStore(dir, 30_000, 600_000);
+            AtomicBoolean ran = new AtomicBoolean();
+            AtomicReference<Boolean> result = new AtomicReference<>();
+            StoreCaller caller = new StoreCaller(() -> result.set(store.inLock(sampleKey(), () -> {
+                ran.set(true);
+                return true;
+            })));
+            awaitWaitingInside(caller.thread, "acquireLock");
+            caller.thread.interrupt();
+            // the lock is still held here, so only the interrupt can end this wait before its 30s budget
+            caller.thread.join(10_000);
+            Assert.assertFalse("the interrupt must end the wait", caller.thread.isAlive());
+            caller.assertReturnedInterrupted();
+            Assert.assertEquals(Boolean.FALSE, result.get());
+            Assert.assertFalse("a cancelled caller must not start its refresh", ran.get());
+            assertFileNames(dir, directoryLock);
+        });
+    }
+
+    @Test
+    public void testInterruptEndsInLockWaitForADirectoryLockOfThisProcess() throws Exception {
+        assumePosix();
+        assertMemoryLeak(() -> {
+            Path dir = storeDir();
+            TokenStoreKey key = sampleKey();
+            CountDownLatch holding = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            StoreCaller holder = holdDirectoryLockInProcess(dir, key, holding, release);
+            try {
+                FileTokenStore store = new FileTokenStore(dir, 30_000, 600_000);
+                AtomicBoolean ran = new AtomicBoolean();
+                AtomicReference<Boolean> result = new AtomicReference<>();
+                StoreCaller caller = new StoreCaller(() -> result.set(store.inLock(key, () -> {
+                    ran.set(true);
+                    return true;
+                })));
+                awaitWaitingInside(caller.thread, "withDirectoryLock");
+                caller.thread.interrupt();
+                caller.thread.join(10_000);
+                Assert.assertFalse("the interrupt must end the wait", caller.thread.isAlive());
+                caller.assertReturnedInterrupted();
+                Assert.assertEquals(Boolean.FALSE, result.get());
+                Assert.assertFalse("a cancelled caller must not start its refresh", ran.get());
+            } finally {
+                release.countDown();
+            }
+            joinOrFail(holder.thread, "the holder");
+            Assert.assertNull(holder.failure.get());
+            assertFileNames(dir, tokenFile(dir, key));
+        });
+    }
+
+    @Test
+    public void testInterruptInTheMiddleOfAnOperationDoesNotHideARealFailure() throws Exception {
+        assumePosix();
+        assertMemoryLeak(() -> {
+            // A directory at the entry's name can be neither read nor replaced, on the first attempt or on any other.
+            Path dir = storeDir();
+            createStoreDir(dir);
+            TokenStoreKey key = sampleKey();
+            Files.createDirectory(tokenFile(dir, key));
+            Files.createFile(tokenFile(dir, key).resolve("blocker"));
+            FileTokenStore store = new FileTokenStore(dir);
+
+            interruptNextOperationInTheMiddle(store, dir);
+            StoreCaller loader = new StoreCaller(() -> store.load(key));
+            joinOrFail(loader.thread, "the load");
+            loader.assertFailedInterrupted("could not read the OIDC token store file");
+            assertFileNames(dir, tokenFile(dir, key));
+
+            interruptNextOperationInTheMiddle(store, dir);
+            StoreCaller saver = new StoreCaller(() -> store.save(key, sampleToken("ACCESS-1", "REFRESH-1")));
+            joinOrFail(saver.thread, "the save");
+            saver.assertFailedInterrupted("could not persist the OIDC token to the token store");
+            assertFileNames(dir, tokenFile(dir, key));
+        });
+    }
+
+    @Test
+    public void testInterruptInTheMiddleOfLoadAndSaveKeepsTheToken() throws Exception {
+        assumePosix();
+        assertMemoryLeak(() -> {
+            // close() interrupts a thread that is fetching a token, and the provider may have replaced the refresh
+            // token just before. A save that gives up leaves the used-up token in the file, and a load that gives up
+            // makes the caller send one that another process has already replaced.
+            Path dir = storeDir();
+            FileTokenStore store = new FileTokenStore(dir);
+            TokenStoreKey key = sampleKey();
+            store.save(key, sampleToken("ACCESS-1", "REFRESH-1"));
+
+            interruptNextOperationInTheMiddle(store, dir);
+            StoreCaller saver = new StoreCaller(() -> store.save(key, sampleToken("ACCESS-2", "REFRESH-2")));
+            joinOrFail(saver.thread, "the save");
+            saver.assertReturnedInterrupted();
+            assertFileNames(dir, tokenFile(dir, key));
+
+            interruptNextOperationInTheMiddle(store, dir);
+            AtomicReference<PersistedToken> loaded = new AtomicReference<>();
+            StoreCaller loader = new StoreCaller(() -> loaded.set(store.load(key)));
+            joinOrFail(loader.thread, "the load");
+            loader.assertReturnedInterrupted();
+            Assert.assertEquals("ACCESS-2", loaded.get().getAccessToken());
+            Assert.assertEquals("REFRESH-2", loaded.get().getRefreshToken());
+            assertFileNames(dir, tokenFile(dir, key));
+        });
+    }
+
+    @Test
+    public void testInterruptWhileALockIsCreatedLeavesNoLockBehind() throws Exception {
+        assumePosix();
+        assertMemoryLeak(() -> {
+            Path dir = storeDir();
+            TokenStoreKey key = sampleKey();
+            // The interrupt hits right after the exclusive create. The budget is shorter than the 2s that an empty
+            // .store.lock blocks everybody, so a caller that meets its own leftover fails.
+            FileTokenStore store = new FileTokenStore(dir, 1_000, 600_000);
+            StoreCaller saver = new StoreCaller(() -> {
+                Thread.currentThread().interrupt();
+                store.save(key, sampleToken("ACCESS-1", "REFRESH-1"));
+            });
+            joinOrFail(saver.thread, "the save");
+            saver.assertReturnedInterrupted();
+            assertFileNames(dir, tokenFile(dir, key));
+
+            // The refresh lock: the interrupt is set before it is created, and inLock then declines.
+            interruptNextOperationInTheMiddle(store, dir);
+            AtomicBoolean ran = new AtomicBoolean();
+            AtomicReference<Boolean> result = new AtomicReference<>();
+            StoreCaller refresher = new StoreCaller(() -> result.set(store.inLock(key, () -> {
+                ran.set(true);
+                return true;
+            })));
+            joinOrFail(refresher.thread, "inLock");
+            refresher.assertReturnedInterrupted();
+            Assert.assertEquals(Boolean.FALSE, result.get());
+            Assert.assertFalse("a cancelled caller must not start its refresh", ran.get());
+            assertFileNames(dir, tokenFile(dir, key));
+        });
+    }
+
+    @Test
+    public void testInterruptsAtRandomMomentsLoseNoToken() throws Exception {
+        assertMemoryLeak(() -> {
+            // The other tests set the interrupt at fixed points. Here it lands inside running reads and writes too.
+            Rnd rnd = TestUtils.generateRandom(null);
+            Path dir = storeDir();
+            FileTokenStore store = new FileTokenStore(dir);
+            TokenStoreKey key = sampleKey();
+            for (int i = 0; i < 60; i++) {
+                String refreshToken = "REFRESH-" + i;
+                AtomicReference<PersistedToken> loaded = new AtomicReference<>();
+                AtomicBoolean isHeartbeatLeft = new AtomicBoolean();
+                StoreCaller caller = new StoreCaller(() -> {
+                    store.save(key, sampleToken("ACCESS", refreshToken));
+                    isHeartbeatLeft.set(isHeartbeatAlive());
+                    loaded.set(store.load(key));
+                });
+                for (int j = 0; j < 3; j++) {
+                    LockSupport.parkNanos(rnd.nextInt(3_000_000));
+                    caller.thread.interrupt();
+                }
+                joinOrFail(caller.thread, "round " + i);
+                Assert.assertNull("round " + i + " failed: " + caller.failure.get(), caller.failure.get());
+                Assert.assertEquals("round " + i, refreshToken, loaded.get().getRefreshToken());
+                Assert.assertFalse("save must end its heartbeat before it returns, round " + i, isHeartbeatLeft.get());
+                assertFileNames(dir, tokenFile(dir, key));
+            }
+        });
+    }
+
+    @Test
+    public void testInterruptsDoNotEndLoadAndSaveWaitingForAnotherProcess() throws Exception {
+        assertMemoryLeak(() -> {
+            Path dir = storeDir();
+            FileTokenStore store = new FileTokenStore(dir, 30_000, 600_000);
+            TokenStoreKey key = sampleKey();
+            store.save(key, sampleToken("ACCESS-1", "REFRESH-1"));
+
+            Path directoryLock = holdDirectoryLock(dir);
+            StoreCaller saver = new StoreCaller(() -> store.save(key, sampleToken("ACCESS-2", "REFRESH-2")));
+            interruptTwiceInside(saver.thread, "acquireLock");
+            Files.delete(directoryLock);
+            joinOrFail(saver.thread, "the save");
+            saver.assertReturnedInterrupted();
+            assertFileNames(dir, tokenFile(dir, key));
+
+            holdDirectoryLock(dir);
+            AtomicReference<PersistedToken> loaded = new AtomicReference<>();
+            StoreCaller loader = new StoreCaller(() -> loaded.set(store.load(key)));
+            interruptTwiceInside(loader.thread, "acquireLock");
+            Files.delete(directoryLock);
+            joinOrFail(loader.thread, "the load");
+            loader.assertReturnedInterrupted();
+            Assert.assertEquals("REFRESH-2", loaded.get().getRefreshToken());
+            assertFileNames(dir, tokenFile(dir, key));
+        });
+    }
+
+    @Test
+    public void testInterruptsDoNotEndLoadAndSaveWaitingForThisProcess() throws Exception {
+        assumePosix();
+        assertMemoryLeak(() -> {
+            Path dir = storeDir();
+            TokenStoreKey key = sampleKey();
+            TokenStoreKey otherKey = new TokenStoreKey("questdb", "https://idp.example.com:443/token",
+                    "https://idp.example.com:443/device", "openid profile", null, false);
+            FileTokenStore store = new FileTokenStore(dir, 30_000, 600_000);
+            store.save(otherKey, sampleToken("ACCESS-OTHER", "REFRESH-OTHER"));
+
+            CountDownLatch holding = new CountDownLatch(1);
+            CountDownLatch release = new CountDownLatch(1);
+            StoreCaller holder = holdDirectoryLockInProcess(dir, key, holding, release);
+            AtomicReference<PersistedToken> loaded = new AtomicReference<>();
+            StoreCaller loader = new StoreCaller(() -> loaded.set(store.load(otherKey)));
+            StoreCaller saver = new StoreCaller(() -> store.save(sampleKey(), sampleToken("ACCESS-2", "REFRESH-2")));
+            try {
+                interruptTwiceInside(loader.thread, "withDirectoryLock");
+                interruptTwiceInside(saver.thread, "withDirectoryLock");
+            } finally {
+                release.countDown();
+            }
+            joinOrFail(holder.thread, "the holder");
+            joinOrFail(loader.thread, "the load");
+            joinOrFail(saver.thread, "the save");
+            Assert.assertNull(holder.failure.get());
+            loader.assertReturnedInterrupted();
+            saver.assertReturnedInterrupted();
+            Assert.assertEquals("REFRESH-OTHER", loaded.get().getRefreshToken());
+            // the holder saved REFRESH-HOLDER under the same key first
+            Assert.assertEquals("REFRESH-2", store.load(key).getRefreshToken());
+            assertFileNames(dir, tokenFile(dir, key), tokenFile(dir, otherKey));
         });
     }
 
@@ -3224,6 +3503,22 @@ public class FileTokenStoreTest {
         void plant(Path lock) throws IOException;
     }
 
+    private static void assertFileNames(Path dir, Path... expected) throws IOException {
+        // the whole directory, so a leftover lock or temp file of any name fails
+        final Set<Path> actual = new HashSet<>();
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir)) {
+            for (Path p : stream) {
+                actual.add(p);
+            }
+        }
+        Assert.assertEquals(new HashSet<>(Arrays.asList(expected)), actual);
+    }
+
+    private static void assumePosix() {
+        Assume.assumeTrue("POSIX permissions are needed to reach the test hook",
+                FileSystems.getDefault().supportedFileAttributeViews().contains("posix"));
+    }
+
     private static void awaitInside(Thread t, String method) throws InterruptedException {
         // poll the thread's own stack for the named FileTokenStore frame: the only evidence that a helper
         // thread has actually ENTERED the call, as opposed to having been scheduled at all
@@ -3290,12 +3585,74 @@ public class FileTokenStoreTest {
                 OWNER_ONLY_DIR_PERMS, Files.getPosixFilePermissions(dir));
     }
 
+    private static Path holdDirectoryLock(Path dir) throws IOException {
+        // the lock of a live process: its time stamp in the future keeps a waiter from ever judging it stale
+        final Path lock = dir.resolve(".store.lock");
+        Files.write(lock, "live-directory-owner".getBytes(StandardCharsets.UTF_8));
+        Files.setLastModifiedTime(lock, FileTime.fromMillis(System.currentTimeMillis() + 3_600_000L));
+        return lock;
+    }
+
+    private static StoreCaller holdDirectoryLockInProcess(
+            Path dir, TokenStoreKey key, CountDownLatch holding, CountDownLatch release
+    ) throws Exception {
+        // a save that stops in the middle, with the directory locks held, until release opens
+        final FileTokenStore store = new FileTokenStore(dir, 30_000, 600_000);
+        runInTheMiddleOfNextOperation(store, dir, () -> {
+            holding.countDown();
+            try {
+                Assert.assertTrue("the holder was never released", release.await(30, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                throw new AssertionError("the holder was interrupted", e);
+            }
+        });
+        final StoreCaller holder = new StoreCaller(() -> store.save(key, sampleToken("ACCESS-HOLDER", "REFRESH-HOLDER")));
+        Assert.assertTrue("the holder must take the directory lock", holding.await(10, TimeUnit.SECONDS));
+        return holder;
+    }
+
+    private static void interruptNextOperationInTheMiddle(FileTokenStore store, Path dir) throws Exception {
+        runInTheMiddleOfNextOperation(store, dir, () -> Thread.currentThread().interrupt());
+    }
+
+    private static void interruptTwiceInside(Thread t, String method) throws InterruptedException {
+        for (int i = 0; i < 2; i++) {
+            awaitWaitingInside(t, method);
+            t.interrupt();
+            // The wait has taken the interrupt once the flag is clear again; only then is the next one a second one.
+            final long deadline = System.nanoTime() + 10_000_000_000L;
+            while (t.isInterrupted() && t.isAlive() && System.nanoTime() - deadline < 0) {
+                Thread.yield();
+            }
+        }
+        awaitWaitingInside(t, method);
+    }
+
+    private static boolean isHeartbeatAlive() {
+        for (Thread t : Thread.getAllStackTraces().keySet()) {
+            if ("questdb-oidc-store-lock-heartbeat".equals(t.getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static void joinOrFail(Thread t, String what) throws InterruptedException {
         // never a bare join(): a contender that wedges on a lock it should have degraded out of would hang
         // the suite until the 20-minute surefire timeout, reported as an opaque stall with no failing
         // assertion. Bounded, then asserted, so the wedge fails as itself.
         t.join(30_000);
         Assert.assertFalse(what + " did not finish within 30s [state=" + t.getState() + ']', t.isAlive());
+    }
+
+    private static void runInTheMiddleOfNextOperation(FileTokenStore store, Path dir, Runnable action) throws Exception {
+        // The store tightens a directory that others can read while it holds the directory lock and before it reads
+        // or writes a token. It still trusts the content, because nobody else could write there.
+        Files.createDirectories(dir);
+        Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("rwxr-xr-x"));
+        final Field hookField = FileTokenStore.class.getDeclaredField("beforeDirectoryTightenHook");
+        hookField.setAccessible(true);
+        hookField.set(store, action);
     }
 
     private Path lockFile(Path dir, TokenStoreKey key) {
@@ -3319,5 +3676,42 @@ public class FileTokenStoreTest {
 
     private Path tokenFile(Path dir, TokenStoreKey key) {
         return dir.resolve(key.hash() + ".json");
+    }
+
+    /**
+     * One store call on a thread of its own, so that an interrupt never reaches the thread that runs the test.
+     */
+    private static class StoreCaller {
+        private final AtomicReference<Throwable> failure = new AtomicReference<>();
+        private final AtomicBoolean isInterruptedAtReturn = new AtomicBoolean();
+        private final Thread thread;
+
+        private StoreCaller(Runnable call) {
+            thread = new Thread(() -> {
+                try {
+                    call.run();
+                } catch (Throwable t) {
+                    failure.set(t);
+                }
+                isInterruptedAtReturn.set(Thread.currentThread().isInterrupted());
+            }, "token-store-caller");
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        private void assertFailedInterrupted(String expectedMessage) {
+            final Throwable t = failure.get();
+            Assert.assertTrue("expected an OidcAuthException, got: " + t, t instanceof OidcAuthException);
+            Assert.assertEquals(expectedMessage, t.getMessage());
+            Assert.assertTrue("the real failure must surface, got: " + t.getCause(), t.getCause() instanceof IOException);
+            Assert.assertFalse("the interrupt must not be reported as the failure",
+                    t.getCause() instanceof ClosedByInterruptException);
+            Assert.assertTrue("the interrupt must be handed back", isInterruptedAtReturn.get());
+        }
+
+        private void assertReturnedInterrupted() {
+            Assert.assertNull("the call failed: " + failure.get(), failure.get());
+            Assert.assertTrue("the interrupt must be handed back", isInterruptedAtReturn.get());
+        }
     }
 }

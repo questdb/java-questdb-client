@@ -27,14 +27,17 @@ package io.questdb.client.test.cutlass.qwp.client;
 import io.questdb.client.cutlass.http.client.HttpClientException;
 import io.questdb.client.cutlass.qwp.client.QwpAuthFailedException;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
+import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.io.IOException;
 import java.io.OutputStream;
-import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class QwpQueryClientUpgradeStatusTest {
@@ -57,9 +60,11 @@ public class QwpQueryClientUpgradeStatusTest {
     }
 
     private static void runOneShotStatus(int statusCode, boolean expectAuthFailed) throws Exception {
-        ServerSocket listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        ServerSocket listener = TestPorts.openEphemeralLoopbackServerSocket();
         int port = listener.getLocalPort();
         AtomicBoolean accepted = new AtomicBoolean();
+        List<Socket> openSockets = new CopyOnWriteArrayList<>();
+        List<Thread> handlerThreads = new CopyOnWriteArrayList<>();
         String response = "HTTP/1.1 " + statusCode + ' ' + reason(statusCode) + "\r\n"
                 + "Content-Length: 0\r\n\r\n";
         byte[] respBytes = response.getBytes(StandardCharsets.US_ASCII);
@@ -67,7 +72,15 @@ public class QwpQueryClientUpgradeStatusTest {
             while (!listener.isClosed()) {
                 try {
                     Socket s = listener.accept();
+                    if (listener.isClosed()) {
+                        try {
+                            s.close();
+                        } catch (IOException ignored) {
+                        }
+                        return;
+                    }
                     accepted.set(true);
+                    openSockets.add(s);
                     Thread t = new Thread(() -> {
                         try (Socket sock = s) {
                             byte[] buf = new byte[8192];
@@ -80,6 +93,7 @@ public class QwpQueryClientUpgradeStatusTest {
                         }
                     }, "fake-status-handler-" + statusCode);
                     t.setDaemon(true);
+                    handlerThreads.add(t);
                     t.start();
                 } catch (Exception ignored) {
                     return;
@@ -106,8 +120,23 @@ public class QwpQueryClientUpgradeStatusTest {
             }
             Assert.assertTrue("server never accepted a connection", accepted.get());
         } finally {
-            listener.close();
-            serverThread.join(500);
+            try {
+                listener.close();
+            } finally {
+                TestWebSocketServer.joinUninterruptibly(serverThread, 5_000L);
+                for (Socket s : openSockets) {
+                    try {
+                        s.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+                for (Thread t : handlerThreads) {
+                    t.interrupt();
+                }
+                for (Thread t : handlerThreads) {
+                    TestWebSocketServer.joinUninterruptibly(t, 5_000L);
+                }
+            }
         }
     }
 

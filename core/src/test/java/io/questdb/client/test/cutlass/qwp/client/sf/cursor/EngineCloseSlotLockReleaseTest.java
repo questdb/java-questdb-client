@@ -32,6 +32,7 @@ import io.questdb.client.cutlass.qwp.client.sf.cursor.SegmentManager;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.SegmentRing;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.SlotLock;
 import io.questdb.client.std.Files;
+import io.questdb.client.test.cutlass.qwp.client.TestPorts;
 import io.questdb.client.test.tools.TestUtils;
 import org.junit.Before;
 import org.junit.Rule;
@@ -39,8 +40,6 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import java.lang.reflect.Field;
-import java.net.InetAddress;
-import java.net.ServerSocket;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -192,19 +191,16 @@ public class EngineCloseSlotLockReleaseTest {
             SlotLock.acquireLogical(slotDir).close();
             assertTrue(Files.exists(logicalLockPath));
 
-            // A free-but-closed loopback port refuses the connect deterministically.
-            int refusedPort;
-            try (ServerSocket s = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
-                refusedPort = s.getLocalPort();
-            }
-
-            // A fresh slot: publishedFsn() < 0, so the rollback close takes the fully-drained arm.
-            CursorSendEngine engine = new CursorSendEngine(slotDir, 4L * 1024 * 1024);
-            try {
-                QwpWebSocketSender.connect("localhost", refusedPort, null, 0, 0, 0L, null, DurableAckTiers.NONE, engine);
-                fail("connect to a refused port must fail and roll back");
-            } catch (LineSenderException expected) {
-                // the connect()-rollback path ran and closed the engine
+            // A reserved IPv4 loopback ClosedPort refuses the connect deterministically without a TOCTOU port race.
+            try (TestPorts.ClosedPort refused = new TestPorts.ClosedPort()) {
+                // A fresh slot: publishedFsn() < 0, so the rollback close takes the fully-drained arm.
+                CursorSendEngine engine = new CursorSendEngine(slotDir, 4L * 1024 * 1024);
+                try {
+                    QwpWebSocketSender.connect("localhost", refused.port(), null, 0, 0, 0L, null, DurableAckTiers.NONE, engine);
+                    fail("connect to a refused port must fail and roll back");
+                } catch (LineSenderException expected) {
+                    // the connect()-rollback path ran and closed the engine
+                }
             }
 
             assertTrue("the connect() rollback must thread close(false) so the logical lock its "

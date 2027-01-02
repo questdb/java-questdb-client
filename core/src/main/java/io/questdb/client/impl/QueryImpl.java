@@ -268,6 +268,10 @@ final class QueryImpl {
         cancelRequested = true;
     }
 
+    boolean isCancelRequested() {
+        return cancelRequested;
+    }
+
     void setTimeout(long gen, long timeout, TimeUnit unit) {
         checkLive(gen);
         if (timeout < 0) {

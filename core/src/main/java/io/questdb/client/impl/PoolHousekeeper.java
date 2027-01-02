@@ -48,6 +48,7 @@ final class PoolHousekeeper {
     static final long STOP_TIMEOUT_MILLIS = 2_000;
 
     private final long intervalMillis;
+    private final Runnable onStopAbortHook;
     private final QueryClientPool queryPool;
     private final SenderPool senderPool;
     private final Object signalLock = new Object();
@@ -55,9 +56,19 @@ final class PoolHousekeeper {
     private volatile boolean stop;
 
     PoolHousekeeper(SenderPool senderPool, QueryClientPool queryPool, long intervalMillis) {
+        this(senderPool, queryPool, intervalMillis, null);
+    }
+
+    PoolHousekeeper(
+            SenderPool senderPool,
+            QueryClientPool queryPool,
+            long intervalMillis,
+            Runnable onStopAbortHook
+    ) {
         this.senderPool = senderPool;
         this.queryPool = queryPool;
         this.intervalMillis = intervalMillis;
+        this.onStopAbortHook = onStopAbortHook;
         this.thread = new Thread(this::runLoop, "questdb-pool-housekeeper");
         this.thread.setDaemon(true);
     }
@@ -66,11 +77,16 @@ final class PoolHousekeeper {
         thread.start();
     }
 
+    Thread thread() {
+        return thread;
+    }
+
     void stop() {
         stop = true;
         synchronized (signalLock) {
             signalLock.notifyAll();
         }
+        invokeAbortHook();
         // Clear the caller's cancellation for the duration and hand it back at the end -- the shape
         // QueryWorker.shutdown() and QwpQueryClient.close() already use. Thread.join(millis) consults the
         // CALLING thread's interrupt flag before it ever looks at whether the target is alive, so a caller
@@ -97,7 +113,8 @@ final class PoolHousekeeper {
                 // recovery builds exist to eliminate.
                 //
                 // Interrupt and re-join. The waits this is aimed at are interruptible: acquireForGetToken
-                // polls a timed tryLock, and FileTokenStore's two lock waits abandon and re-assert the flag.
+                // polls a timed tryLock, and FileTokenStore.inLock()'s waits abandon and re-assert the flag. Its load()
+                // and save() keep waiting for the directory lock, bounded by the lock acquire budget.
                 // The pull then throws, the step's caller swallows it (recovery is best-effort), and the
                 // loop reaches its stop check and releases the flock on its own.
                 //
@@ -113,11 +130,22 @@ final class PoolHousekeeper {
                 // a CARRIED flag makes CountDownLatch.await return instantly and would report a flock still
                 // held that was released fine.
                 thread.interrupt();
+                invokeAbortHook();
                 callerWasInterrupted |= joinIgnoringCallerInterrupts(thread, STOP_TIMEOUT_MILLIS);
             }
         } finally {
             if (callerWasInterrupted) {
                 Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void invokeAbortHook() {
+        if (onStopAbortHook != null) {
+            try {
+                onStopAbortHook.run();
+            } catch (Throwable ignored) {
+                // Best-effort abort of any blocking discovery lookup on the housekeeper thread.
             }
         }
     }

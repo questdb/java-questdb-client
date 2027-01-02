@@ -26,10 +26,10 @@ package io.questdb.client.test.cutlass.qwp.client;
 
 import io.questdb.client.cutlass.http.client.HttpClientException;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
+import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 import org.junit.Assert;
 import org.junit.Test;
 
-import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.ArrayList;
@@ -39,7 +39,7 @@ public class QwpQueryClientAuthTimeoutTest {
 
     @Test(timeout = 10_000)
     public void testAuthTimeoutBoundsConnectAttemptToBlackholeHost() throws Exception {
-        ServerSocket listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        ServerSocket listener = TestPorts.openEphemeralLoopbackServerSocket();
         int port = listener.getLocalPort();
         List<Socket> held = new ArrayList<>();
         Thread acceptor = new Thread(() -> {
@@ -74,6 +74,7 @@ public class QwpQueryClientAuthTimeoutTest {
             }
         } finally {
             listener.close();
+            TestWebSocketServer.joinUninterruptibly(acceptor, 5_000L);
             synchronized (held) {
                 for (Socket s : held) {
                     try {
@@ -82,7 +83,6 @@ public class QwpQueryClientAuthTimeoutTest {
                     }
                 }
             }
-            acceptor.join(500);
         }
     }
 }

@@ -42,6 +42,8 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Paths;
@@ -77,6 +79,35 @@ public class BackgroundDrainerEndToEndTest {
     @After
     public void tearDown() {
         if (sfDir != null) rmDirRec(sfDir);
+    }
+
+    @Test
+    public void testCloseBreaksTheConnectOfADrainer() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            // Accepts connections and never answers the upgrade.
+            try (ServerSocket silent = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))) {
+                String config = "ws::addr=127.0.0.1:" + silent.getLocalPort()
+                        + ";sf_dir=" + sfDir
+                        + ";initial_connect_retry=async"
+                        + ";close_flush_timeout_millis=0;";
+                try (Sender ghost = Sender.fromConfig(config + "sender_id=ghost;")) {
+                    ghost.table("foo").longColumn("v", 1).atNow();
+                    ghost.flush();
+                }
+                Sender sender = Sender.fromConfig(config + "sender_id=primary;drain_orphans=true;");
+                long elapsedMillis;
+                try {
+                    TestUtils.awaitThreadIn("qdb-orphan-drainer", "upgrade");
+                } finally {
+                    long startNanos = System.nanoTime();
+                    sender.close();
+                    elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                }
+                Assert.assertTrue("close() took " + elapsedMillis + "ms", elapsedMillis < 1_500L);
+                Assert.assertEquals("the slot must be left for the next drainer",
+                        1, OrphanScanner.scan(sfDir, "primary").size());
+            }
+        });
     }
 
     @Test

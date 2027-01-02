@@ -40,6 +40,7 @@ import io.questdb.client.std.MemoryTag;
 import io.questdb.client.std.Os;
 import io.questdb.client.std.Unsafe;
 import io.questdb.client.std.str.StringSink;
+import io.questdb.client.test.cutlass.qwp.client.TestPorts;
 import io.questdb.client.test.cutlass.qwp.websocket.TestTls;
 import io.questdb.client.test.tools.NoBrowserLaunch;
 import io.questdb.client.test.tools.TestUtils;
@@ -1376,21 +1377,19 @@ public class OidcDeviceAuthTest {
         // around. The two explicit tag assertions stay because they name the buffer that leaked, which a
         // blanket "total native memory" mismatch does not.
         assertMemoryLeak(() -> {
-            int deadPort;
-            try (ServerSocket probe = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
-                deadPort = probe.getLocalPort();
-            } // closed now - nothing listens on deadPort
-            long parserMemBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TEXT_PARSER_RSS);
-            long clientMemBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
-            try (OidcDeviceAuth ignored = OidcDeviceAuth.fromQuestDB("http://127.0.0.1:" + deadPort, insecure())) {
-                Assert.fail("expected discovery to fail against a dead port");
-            } catch (OidcAuthException e) {
-                Assert.assertTrue(e.getMessage(), e.getMessage().contains("could not reach the QuestDB server"));
+            try (TestPorts.ClosedPort dead = new TestPorts.ClosedPort()) {
+                long parserMemBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TEXT_PARSER_RSS);
+                long clientMemBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                try (OidcDeviceAuth ignored = OidcDeviceAuth.fromQuestDB("http://" + dead.address(), insecure())) {
+                    Assert.fail("expected discovery to fail against a dead port");
+                } catch (OidcAuthException e) {
+                    Assert.assertTrue(e.getMessage(), e.getMessage().contains("could not reach the QuestDB server"));
+                }
+                Assert.assertEquals("the discovery JSON lexer native buffer leaked",
+                        parserMemBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TEXT_PARSER_RSS));
+                Assert.assertEquals("the discovery HTTP client native buffers leaked",
+                        clientMemBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT));
             }
-            Assert.assertEquals("the discovery JSON lexer native buffer leaked",
-                    parserMemBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_TEXT_PARSER_RSS));
-            Assert.assertEquals("the discovery HTTP client native buffers leaked",
-                    clientMemBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT));
         });
     }
 
@@ -4079,17 +4078,14 @@ public class OidcDeviceAuthTest {
         assertMemoryLeak(() -> {
             // a connection failure to the device endpoint must surface as OidcAuthException (signIn's
             // documented failure type), not a raw HttpClientException
-            int deadPort;
-            try (ServerSocket probe = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
-                deadPort = probe.getLocalPort();
-            } // closed now - nothing listens on deadPort
-            try (OidcDeviceAuth auth = OidcDeviceAuth.builder()
-                    .clientId("questdb")
-                    .deviceAuthorizationEndpoint("http://127.0.0.1:" + deadPort + "/device")
-                    .tokenEndpoint("http://127.0.0.1:" + deadPort + "/token")
-                    .allowInsecureTransport(true)
-                    .prompt(noopPrompt())
-                    .build()) {
+            try (TestPorts.ClosedPort dead = new TestPorts.ClosedPort();
+                 OidcDeviceAuth auth = OidcDeviceAuth.builder()
+                         .clientId("questdb")
+                         .deviceAuthorizationEndpoint("http://" + dead.address() + "/device")
+                         .tokenEndpoint("http://" + dead.address() + "/token")
+                         .allowInsecureTransport(true)
+                         .prompt(noopPrompt())
+                         .build()) {
                 auth.signIn();
                 Assert.fail("expected an OidcAuthException");
             } catch (OidcAuthException e) {

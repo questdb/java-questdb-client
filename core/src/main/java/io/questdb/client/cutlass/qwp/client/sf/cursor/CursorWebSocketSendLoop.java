@@ -39,11 +39,15 @@ import io.questdb.client.cutlass.qwp.client.QwpAuthFailedException;
 import io.questdb.client.cutlass.qwp.client.QwpCredentialUnavailableException;
 import io.questdb.client.cutlass.qwp.client.QwpDurableAckMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpIngressRoleRejectedException;
+import io.questdb.client.cutlass.qwp.client.QwpManagedDiscoveryUnavailableException;
+import io.questdb.client.cutlass.qwp.client.QwpManagedHandshakeRefusedException;
 import io.questdb.client.cutlass.qwp.client.QwpOwnedByMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpRoleMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpSchemaMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpVersionMismatchException;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
+import io.questdb.client.cutlass.qwp.client.managed.CoordinatorWatchStateMachine;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedProtocolException;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.cutlass.qwp.protocol.QwpSchemaProtocol;
 import io.questdb.client.cutlass.qwp.protocol.QwpSchemaResponse;
@@ -66,6 +70,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.LongSupplier;
 
 /**
  * The cursor-engine I/O loop. Owns one I/O thread that:
@@ -124,10 +129,11 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * exit path. In the common case the round-2 in-flight connect cancellation
      * (see {@link ConnectCancellation}) makes the I/O thread unwind and count
      * the latch down within milliseconds, so this budget is never reached. It
-     * only fires in the pathological, astronomically-rare TOCTOU window where
-     * {@code cancel()}'s {@code closeTraffic()} lands between the pre-connect
-     * guard and native fd creation, so it is a no-op and the connect blocks the
-     * full OS SYN-retry (~60-130s per endpoint, possibly across several).
+     * fires when the I/O thread sits in a wait that nothing breaks: a host name
+     * lookup, a token provider's request to an identity provider, or, very
+     * rarely, an untimed native connect that starts just after
+     * {@code cancel()}'s {@code closeTraffic()} and blocks for the full OS
+     * SYN-retry (~60-130s).
      * <p>
      * {@code 30_000} ms is comfortably UNDER the sidecar's 120 s shutdown
      * deadline (~4x headroom) yet ~1000x a healthy close's millisecond latch
@@ -357,6 +363,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     private final ReconnectFactory reconnectFactory;
     private final long reconnectInitialBackoffMillis;
     private final long reconnectMaxBackoffMillis;
+    private volatile LongSupplier nanoClock = System::nanoTime;
     private final WebSocketResponse response = new WebSocketResponse();
     private final ResponseHandler responseHandler = new ResponseHandler();
     private final CountDownLatch shutdownLatch = new CountDownLatch(1);
@@ -532,6 +539,11 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     // is why a revoked token surfaced to operators as "sf_max_total_bytes too small".
     private volatile Throwable lastReconnectError;
     private volatile Thread ioThread;
+    // Set on ioLoop() entry and cleared before shutdownLatch.countDown(). Unlike
+    // ioThread (committed by start() only after t.start() returns), this is visible
+    // to the I/O thread from its very first instruction, eliminating any startup
+    // window where connectWalk() could misidentify its own thread as external.
+    private volatile Thread activeIoThread;
     // Run on every ack advance, on a terminal latch and on close(): the Sender
     // installs AckWaiters::signal so threads waiting for acks never poll.
     private volatile Runnable ackProgressListener;
@@ -572,6 +584,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     // Write-once alongside terminalError: the only writer runs on the I/O thread
     // under the same first-writer-wins latch.
     private volatile HttpClientException capabilityGapTerminal;
+    // Typed marker for a coordinator that refused the managed discovery lookup, set before the
+    // terminalError latch like the two above. The orphan drainer then stops without quarantining the slot.
+    private volatile QwpManagedDiscoveryUnavailableException discoveryRefusedTerminal;
     // Failed-stop hand-off callback: set when an owner could not stop the I/O
     // thread and must defer worker-reachable cleanup until the thread exits.
     // Read strictly after shutdownLatch.countDown(); see delegateClose().
@@ -1143,6 +1158,44 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     }
 
     /**
+     * Pure timeout computation for {@link #idleTimeoutMillis()}. Exposed for
+     * deterministic boundary tests (exact ceiling division, {@code <= 0}
+     * expiry, backward {@code nanoTime()} skew, {@code Long.MAX_VALUE}
+     * saturation without sentinel collision, and the empty-pending durable gate).
+     */
+    @TestOnly
+    public static int computeIdleTimeoutMillis(
+            long keepaliveIntervalNanos,
+            boolean isDurableAckMode,
+            long durableAckKeepaliveIntervalNanos,
+            boolean hasPendingDurable,
+            long rawSinceLastNanos
+    ) {
+        boolean hasKeepalive = keepaliveIntervalNanos > 0L;
+        boolean hasDurableKeepalive = isDurableAckMode
+                && durableAckKeepaliveIntervalNanos > 0L
+                && hasPendingDurable;
+        if (!hasKeepalive && !hasDurableKeepalive) {
+            return -1;
+        }
+        long sinceLastNanos = Math.max(0L, rawSinceLastNanos);
+        long intervalNanos;
+        if (hasKeepalive && hasDurableKeepalive) {
+            intervalNanos = Math.min(keepaliveIntervalNanos, durableAckKeepaliveIntervalNanos);
+        } else {
+            intervalNanos = hasKeepalive ? keepaliveIntervalNanos : durableAckKeepaliveIntervalNanos;
+        }
+        long remainingNanos = intervalNanos - sinceLastNanos;
+        if (remainingNanos <= 0L) {
+            return 0;
+        }
+        // Round up without (remainingNanos + 999_999L), which overflows signed
+        // long when an interval saturates to Long.MAX_VALUE and sinceLastNanos < 1 ms.
+        long millis = ((remainingNanos - 1L) / 1_000_000L) + 1L;
+        return (int) Math.min(Integer.MAX_VALUE, millis);
+    }
+
+    /**
      * Same exponential-backoff-with-jitter machinery as the I/O thread's
      * {@code connectLoop}, but reusable from {@code ensureConnected} to
      * implement {@code initial_connect_retry=true}. Unlike {@code connectLoop}
@@ -1164,7 +1217,26 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             long maxBackoffMillis,
             String contextLabel
     ) {
-        long startNanos = System.nanoTime();
+        return connectWithRetry(
+                factory,
+                maxDurationMillis,
+                initialBackoffMillis,
+                maxBackoffMillis,
+                contextLabel,
+                System::nanoTime
+        );
+    }
+
+    @TestOnly
+    public static WebSocketClient connectWithRetry(
+            ReconnectFactory factory,
+            long maxDurationMillis,
+            long initialBackoffMillis,
+            long maxBackoffMillis,
+            String contextLabel,
+            LongSupplier nanoClock
+    ) {
+        long startNanos = nanoClock.getAsLong();
         // Saturating budget, compared against ELAPSED rather than an absolute
         // startNanos+budget deadline. A large reconnect_max_duration_millis (e.g.
         // Long.MAX_VALUE, the natural "retry until the server boots") must not collapse
@@ -1177,14 +1249,18 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         long budgetNanos = TimeUnit.MILLISECONDS.toNanos(maxDurationMillis);
         long backoffMillis = initialBackoffMillis;
         int attempts = 0;
+        boolean hasLogged = false;
         long lastLogNanos = 0L;
+        boolean plannedUpgradeWindowActive = false;
+        long plannedUpgradeWindowStartNanos = 0L;
         Throwable lastError = null;
-        while (System.nanoTime() - startNanos < budgetNanos) {
+        while (nanoClock.getAsLong() - startNanos < budgetNanos) {
             attempts++;
+            boolean attemptPlannedUpgrade = false;
             try {
                 WebSocketClient c = factory.reconnect();
                 if (c != null) {
-                    long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+                    long elapsedMs = (nanoClock.getAsLong() - startNanos) / 1_000_000L;
                     if (attempts > 1) {
                         LOG.info("{} succeeded after {}ms / {} attempts",
                                 contextLabel, elapsedMs, attempts);
@@ -1202,6 +1278,50 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 // reaching here is always non-421.
                 LOG.error("{} hit terminal upgrade error, won't retry: {}",
                         contextLabel, e.getMessage());
+                throw e;
+            } catch (QwpManagedHandshakeRefusedException e) {
+                if (!e.isRetriable() || Thread.currentThread().isInterrupted()) {
+                    LOG.error("{} hit non-retriable managed handshake refusal [status={}, code={}]: {}",
+                            contextLabel, e.getStatusCode(), e.getErrorCode(), e.getMessage());
+                    throw e;
+                }
+                lastError = e;
+                long now = nanoClock.getAsLong();
+                if (!hasLogged || now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                    LOG.warn("{} attempt {}: managed handshake refused [status={}, code={}]; retrying with fresh discovery: {}",
+                            contextLabel, attempts, e.getStatusCode(), e.getErrorCode(), e.getMessage());
+                    lastLogNanos = now;
+                    hasLogged = true;
+                }
+            } catch (QwpManagedDiscoveryUnavailableException e) {
+                if (e.isRefused() || "client_closed".equals(e.getCode()) || Thread.currentThread().isInterrupted()) {
+                    LOG.error("{} managed discovery stopped [reason={}, code={}]: {}",
+                            contextLabel, e.getReason(), e.getCode(), e.getMessage());
+                    throw e;
+                }
+                lastError = e;
+                long now = nanoClock.getAsLong();
+                if (e.isPlannedUpgrade()) {
+                    attemptPlannedUpgrade = true;
+                    if (!plannedUpgradeWindowActive) {
+                        plannedUpgradeWindowActive = true;
+                        plannedUpgradeWindowStartNanos = now;
+                    }
+                    if (!hasLogged || now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                        LOG.info("{} attempt {}: planned primary upgrade in progress [reason={}, code={}]; retrying within connect budget",
+                                contextLabel, attempts, e.getReason(), e.getCode());
+                        lastLogNanos = now;
+                        hasLogged = true;
+                    }
+                } else if (!hasLogged || now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                    LOG.warn("{} attempt {}: managed discovery unavailable [reason={}, code={}]; retrying within connect budget: {}",
+                            contextLabel, attempts, e.getReason(), e.getCode(), e.getMessage());
+                    lastLogNanos = now;
+                    hasLogged = true;
+                }
+            } catch (ManagedProtocolException e) {
+                LOG.error("{} hit managed protocol violation [kind={}]: {}",
+                        contextLabel, e.getKind(), e.getMessage());
                 throw e;
             } catch (QwpCredentialUnavailableException e) {
                 // A credential the client cannot ACQUIRE (the configured token provider threw) is classified by
@@ -1224,11 +1344,12 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                     throw e.providerFailure();
                 }
                 lastError = e;
-                long now = System.nanoTime();
-                if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                long now = nanoClock.getAsLong();
+                if (!hasLogged || now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
                     LOG.warn("{} attempt {}: credential-unavailable (retryable): {}; retrying within connect budget",
                             contextLabel, attempts, e.getMessage());
                     lastLogNanos = now;
+                    hasLogged = true;
                 }
             } catch (Throwable e) {
                 if (e instanceof Error) {
@@ -1238,8 +1359,8 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                     throw (Error) e;
                 }
                 lastError = e;
-                long now = System.nanoTime();
-                if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                long now = nanoClock.getAsLong();
+                if (!hasLogged || now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
                     if (e instanceof QwpVersionMismatchException) {
                         // Reachable but protocol-incompatible: consumes the connect
                         // budget (walks the cluster across a rolling-upgrade window)
@@ -1254,24 +1375,37 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                                 contextLabel, attempts, e.getMessage());
                     }
                     lastLogNanos = now;
+                    hasLogged = true;
                 }
             }
-            // Math.max guards nextLong's bound>0 contract (IAE on <= 0)
-            // against non-builder callers -- builder-validated config keeps
-            // this > 0. Mirrors BackgroundDrainer's sweep-loop jitter guard.
-            long jitter = ThreadLocalRandom.current().nextLong(Math.max(1L, backoffMillis));
-            long sleepMillis = backoffMillis + jitter;
-            long remainingMillis = (budgetNanos - (System.nanoTime() - startNanos)) / 1_000_000L;
-            if (remainingMillis <= 0) {
+            long nowForSleep = nanoClock.getAsLong();
+            boolean usePlannedCadence = attemptPlannedUpgrade
+                    && initialBackoffMillis > 0L
+                    && plannedUpgradeWindowActive
+                    && (nowForSleep - plannedUpgradeWindowStartNanos)
+                            < CoordinatorWatchStateMachine.PLANNED_UPGRADE_RECONNECT_WINDOW_NANOS;
+            long sleepMillis = usePlannedCadence
+                    ? CoordinatorWatchStateMachine.plannedUpgradeReconnectDelayMillis()
+                    : backoffWithJitterMillis(backoffMillis);
+            long elapsedNanos = Math.max(0L, nowForSleep - startNanos);
+            long remainingMillis = elapsedNanos >= budgetNanos
+                    ? 0L
+                    : (budgetNanos - elapsedNanos) / 1_000_000L;
+            if (remainingMillis <= 0L || Thread.currentThread().isInterrupted()) {
                 break;
             }
             if (sleepMillis > remainingMillis) {
                 sleepMillis = remainingMillis;
             }
-            LockSupport.parkNanos(sleepMillis * 1_000_000L);
-            backoffMillis = Math.min(backoffMillis * 2, maxBackoffMillis);
+            parkMillisInterruptibly(sleepMillis);
+            if (Thread.currentThread().isInterrupted()) {
+                break;
+            }
+            backoffMillis = usePlannedCadence
+                    ? initialBackoffMillis
+                    : nextBackoffMillis(backoffMillis, maxBackoffMillis);
         }
-        long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+        long elapsedMs = (nanoClock.getAsLong() - startNanos) / 1_000_000L;
         String lastMsg = lastError == null
                 ? "no attempts made"
                 : lastError instanceof QwpCredentialUnavailableException
@@ -1513,6 +1647,14 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     }
 
     /**
+     * The refusal of the managed discovery lookup that ended this loop, or {@code null}. Non-null only after
+     * {@link #checkError()} started throwing.
+     */
+    QwpManagedDiscoveryUnavailableException discoveryRefusedTerminal() {
+        return discoveryRefusedTerminal;
+    }
+
+    /**
      * Safety-net variant of {@link #checkError()} for
      * {@code QwpWebSocketSender.close()}: rethrows the latched terminal error
      * only when no synchronous caller has owned it yet. A user who already
@@ -1608,10 +1750,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                     // Bounded backstop: never wait forever. The round-2 in-flight
                     // connect cancellation makes the I/O thread unwind and count
                     // the latch down in milliseconds, so this await returns true
-                    // almost always. The timeout branch fires only in the
-                    // pathological uninterruptible-connect TOCTOU window where
-                    // cancel()'s closeTraffic() was a no-op and the connect blocks
-                    // the full OS SYN-retry -- guaranteeing close() still returns
+                    // almost always. The timeout branch fires when that thread sits in
+                    // a wait that nothing breaks (see
+                    // DEFAULT_CLOSE_SHUTDOWN_AWAIT_MILLIS), guaranteeing close() still returns
                     // (bounded, comfortably under the sidecar's 120s deadline)
                     // rather than hanging on an untimed await.
                     if (!shutdownLatch.await(shutdownAwaitTimeoutMillis, TimeUnit.MILLISECONDS)) {
@@ -2036,7 +2177,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * {@code 0} or negative disables it. Set once before {@link #start()}.
      */
     public void setKeepaliveIntervalMillis(long millis) {
-        this.keepaliveIntervalNanos = TimeUnit.MILLISECONDS.toNanos(millis);
+        this.keepaliveIntervalNanos = millis > 0L
+                ? TimeUnit.MILLISECONDS.toNanos(millis)
+                : 0L;
     }
 
     /**
@@ -2268,6 +2411,10 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             if (connectGate == CONNECT_GATE_STOP_CLAIMED) {
                 // close() is running or imminent and unparks this thread.
                 while (running) {
+                    clearStrayIoThreadInterrupt();
+                    if (!running) {
+                        break;
+                    }
                     LockSupport.parkNanos(PARK_NANOS);
                 }
                 return;
@@ -2336,7 +2483,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         // BackgroundDrainer converts it into the durable-ack capability-gap
         // budget. Neither bounds this loop's steady-state reconnect.
         long backoffMillis = reconnectInitialBackoffMillis;
-        if (paceFirstAttemptMillis > 0 && running) {
+        if (paceFirstAttemptMillis > 0L && running) {
             // NACK-initiated recycle against a reachable server: pace the
             // recycle with a backoff+jitter dose (sized by the caller --
             // failPaced escalates it with consecutive same-frame strikes),
@@ -2344,23 +2491,27 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             // hard pacing guarantee, so ride out spurious parkNanos returns
             // and stale unpark permits with a deadline loop; close() flips
             // running=false and unparks, exiting promptly.
-            long jitter = ThreadLocalRandom.current().nextLong(paceFirstAttemptMillis);
-            long deadlineNanos = System.nanoTime()
-                    + (paceFirstAttemptMillis + jitter) * 1_000_000L;
-            long remaining;
-            while (running && (remaining = deadlineNanos - System.nanoTime()) > 0) {
-                LockSupport.parkNanos(remaining);
-            }
+            parkConnectWalkMillis(backoffWithJitterMillis(paceFirstAttemptMillis));
         }
+        final LongSupplier clock = this.nanoClock;
         int attempts = 0;
+        boolean hasLogged = false;
         long lastLogNanos = 0L;
+        boolean plannedUpgradeWindowActive = false;
+        long plannedUpgradeWindowStartNanos = 0L;
         lastReconnectError = initial;
         while (running) {
+            clearStrayIoThreadInterrupt();
+            if (!running) {
+                break;
+            }
             attempts++;
+            boolean attemptPlannedUpgrade = false;
             counters.reconnectAttempts.incrementAndGet();
             try {
                 WebSocketClient newClient = reconnectFactory.reconnect(connectCancellation);
                 if (newClient != null) {
+                    clearStrayIoThreadInterrupt();
                     if (!running) {
                         // close() ran while this connect attempt was in
                         // flight. Its latch await may have been interrupted
@@ -2552,6 +2703,129 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                     lastLogNanos = now;
                 }
                 // fall through to the shared capped-backoff block
+            } catch (QwpManagedHandshakeRefusedException e) {
+                if (!e.isRetriable() && endpointPolicyFailureIsTerminal()) {
+                    LOG.error("non-retriable managed handshake refusal during {} [status={}, code={}]: {}",
+                            phase, e.getStatusCode(), e.getErrorCode(), e.getMessage());
+                    long fromFsn = externalFsnBase + engine.ackedFsn() + 1L;
+                    long toFsn = Math.max(fromFsn, externalFsnBase + engine.publishedFsn());
+                    SenderError err = new SenderError(
+                            SenderError.Category.PROTOCOL_VIOLATION,
+                            SenderError.Policy.TERMINAL,
+                            SenderError.NO_STATUS_BYTE,
+                            "managed-handshake-refused: " + e.getMessage(),
+                            SenderError.NO_MESSAGE_SEQUENCE,
+                            fromFsn,
+                            toFsn,
+                            null,
+                            System.nanoTime()
+                    );
+                    counters.serverErrors.incrementAndGet();
+                    recordFatal(new LineSenderServerException(err));
+                    dispatchError(err);
+                    return;
+                }
+                resetCatchUpCapGapEpisode();
+                lastReconnectError = e;
+                if (!e.isRetriable()) {
+                    dispatchRetriedEndpointPolicyFailure(
+                            SenderError.Category.PROTOCOL_VIOLATION,
+                            "managed-handshake-refused: " + e.getMessage()
+                    );
+                }
+                long now = System.nanoTime();
+                if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                    LOG.warn("{} attempt {}: managed handshake refused [status={}, code={}]; retrying with fresh discovery: {}",
+                            phase, attempts, e.getStatusCode(), e.getErrorCode(), e.getMessage());
+                    lastLogNanos = now;
+                }
+            } catch (QwpManagedDiscoveryUnavailableException e) {
+                SenderError.Category refusalCategory = discoveryRefusalCategory(e);
+                if (e.isRefused() && endpointPolicyFailureIsTerminal()) {
+                    LOG.error("managed discovery refused during {} [code={}]: {}",
+                            phase, e.getCode(), e.getMessage());
+                    long fromFsn = externalFsnBase + engine.ackedFsn() + 1L;
+                    long toFsn = Math.max(fromFsn, externalFsnBase + engine.publishedFsn());
+                    SenderError err = new SenderError(
+                            refusalCategory,
+                            SenderError.Policy.TERMINAL,
+                            SenderError.NO_STATUS_BYTE,
+                            "managed-discovery-refused: " + e.getMessage(),
+                            SenderError.NO_MESSAGE_SEQUENCE,
+                            fromFsn,
+                            toFsn,
+                            null,
+                            System.nanoTime()
+                    );
+                    counters.serverErrors.incrementAndGet();
+                    if (terminalError == null) {
+                        discoveryRefusedTerminal = e;
+                    }
+                    recordFatal(new LineSenderServerException(err));
+                    dispatchError(err);
+                    return;
+                }
+                resetCatchUpCapGapEpisode();
+                lastReconnectError = e;
+                if (e.isRefused()) {
+                    dispatchRetriedEndpointPolicyFailure(
+                            refusalCategory,
+                            "managed-discovery-refused: " + e.getMessage()
+                    );
+                }
+                long now = clock.getAsLong();
+                if (e.isPlannedUpgrade()) {
+                    attemptPlannedUpgrade = true;
+                    if (!plannedUpgradeWindowActive) {
+                        plannedUpgradeWindowActive = true;
+                        plannedUpgradeWindowStartNanos = now;
+                    }
+                    if (!hasLogged || now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                        LOG.info("{} attempt {}: planned primary upgrade in progress [reason={}, code={}]; retaining SF backlog and retrying without cached route",
+                                phase, attempts, e.getReason(), e.getCode());
+                        lastLogNanos = now;
+                        hasLogged = true;
+                    }
+                } else if (!hasLogged || now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                    LOG.warn("{} attempt {}: managed discovery unavailable [reason={}, code={}]; retaining SF backlog and retrying without cached route: {}",
+                            phase, attempts, e.getReason(), e.getCode(), e.getMessage());
+                    lastLogNanos = now;
+                    hasLogged = true;
+                }
+            } catch (ManagedProtocolException e) {
+                if (endpointPolicyFailureIsTerminal()) {
+                    LOG.error("managed protocol violation during {} [kind={}]: {}",
+                            phase, e.getKind(), e.getMessage());
+                    long fromFsn = externalFsnBase + engine.ackedFsn() + 1L;
+                    long toFsn = Math.max(fromFsn, externalFsnBase + engine.publishedFsn());
+                    SenderError err = new SenderError(
+                            SenderError.Category.PROTOCOL_VIOLATION,
+                            SenderError.Policy.TERMINAL,
+                            SenderError.NO_STATUS_BYTE,
+                            "managed-protocol-violation: " + e.getMessage(),
+                            SenderError.NO_MESSAGE_SEQUENCE,
+                            fromFsn,
+                            toFsn,
+                            null,
+                            System.nanoTime()
+                    );
+                    counters.serverErrors.incrementAndGet();
+                    recordFatal(new LineSenderServerException(err));
+                    dispatchError(err);
+                    return;
+                }
+                resetCatchUpCapGapEpisode();
+                lastReconnectError = e;
+                dispatchRetriedEndpointPolicyFailure(
+                        SenderError.Category.PROTOCOL_VIOLATION,
+                        "managed-protocol-violation: " + e.getMessage()
+                );
+                long now = System.nanoTime();
+                if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                    LOG.warn("{} attempt {}: managed protocol violation [kind={}]; retaining SF backlog and retrying with fresh discovery: {}",
+                            phase, attempts, e.getKind(), e.getMessage());
+                    lastLogNanos = now;
+                }
             } catch (QwpRoleMismatchException | QwpIngressRoleRejectedException e) {
                 // Role mismatch: every reachable endpoint role-rejected the
                 // upgrade -- right now they are all replicas / primary-catchup.
@@ -2622,16 +2896,18 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 }
             }
             if (running) {
-                // Math.max guards nextLong's bound>0 contract (IAE on <= 0):
-                // an IAE here would climb through fail() into ioLoop's
-                // secondary-failure guard and latch a terminal -- correct but
-                // needlessly fatal for a jitter computation. Builder-validated
-                // config keeps this > 0; the guard covers direct constructor
-                // use. Mirrors BackgroundDrainer's sweep-loop jitter guard.
-                long jitter = ThreadLocalRandom.current().nextLong(Math.max(1L, backoffMillis));
-                long sleepMillis = backoffMillis + jitter;
-                LockSupport.parkNanos(sleepMillis * 1_000_000L);
-                backoffMillis = Math.min(backoffMillis * 2, reconnectMaxBackoffMillis);
+                long nowForSleep = clock.getAsLong();
+                if (attemptPlannedUpgrade
+                        && reconnectInitialBackoffMillis > 0L
+                        && plannedUpgradeWindowActive
+                        && (nowForSleep - plannedUpgradeWindowStartNanos)
+                                < CoordinatorWatchStateMachine.PLANNED_UPGRADE_RECONNECT_WINDOW_NANOS) {
+                    parkConnectWalkMillis(CoordinatorWatchStateMachine.plannedUpgradeReconnectDelayMillis());
+                    backoffMillis = reconnectInitialBackoffMillis;
+                } else {
+                    parkConnectWalkMillis(backoffWithJitterMillis(backoffMillis));
+                    backoffMillis = nextBackoffMillis(backoffMillis, reconnectMaxBackoffMillis);
+                }
             }
         }
         // The loop exits ONLY because running == false, i.e. the sender is
@@ -2644,6 +2920,132 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         LOG.info("cursor I/O loop {} stopped after {}ms, {} attempts (sender closing); "
                         + "un-acked rows remain in SF for retry; last error: {}",
                 phase, elapsedMs, attempts, lastMsg);
+    }
+
+    static SenderError.Category discoveryRefusalCategory(QwpManagedDiscoveryUnavailableException e) {
+        return "unauthenticated".equals(e.getCode()) || "not_authorized".equals(e.getCode())
+                ? SenderError.Category.SECURITY_ERROR
+                : SenderError.Category.PROTOCOL_VIOLATION;
+    }
+
+    /**
+     * Computes {@code baseMillis + random[0, baseMillis)} with saturation at
+     * {@link Long#MAX_VALUE}. Non-positive inputs yield {@code 0L} without
+     * calling {@link ThreadLocalRandom#nextLong(long)} (which throws IAE on
+     * {@code <= 0}).
+     */
+    static long backoffWithJitterMillis(long baseMillis) {
+        if (baseMillis <= 0L) {
+            return 0L;
+        }
+        long jitter = ThreadLocalRandom.current().nextLong(baseMillis);
+        return baseMillis > Long.MAX_VALUE - jitter ? Long.MAX_VALUE : baseMillis + jitter;
+    }
+
+    /**
+     * Computes {@code initialBackoffMillis << clamp(shift, 0, 6)} with
+     * saturation at {@link Long#MAX_VALUE}, capped at {@code maxBackoffMillis}
+     * when positive. Non-positive {@code initialBackoffMillis} yields {@code 0L}.
+     */
+    static long escalatedPacingDoseMillis(long initialBackoffMillis, long maxBackoffMillis, int shift) {
+        if (initialBackoffMillis <= 0L) {
+            return 0L;
+        }
+        int clampedShift = Math.max(0, Math.min(shift, 6));
+        long dose = initialBackoffMillis > (Long.MAX_VALUE >>> clampedShift)
+                ? Long.MAX_VALUE
+                : initialBackoffMillis << clampedShift;
+        if (maxBackoffMillis > 0L && dose > maxBackoffMillis) {
+            dose = maxBackoffMillis;
+        }
+        return dose;
+    }
+
+    /**
+     * Doubles {@code currentMillis} with saturation at {@link Long#MAX_VALUE}
+     * and caps the result at {@code maxMillis}. Non-positive {@code currentMillis}
+     * is returned unchanged (preserving the disabled/zero-backoff contract for
+     * direct constructor callers).
+     */
+    static long nextBackoffMillis(long currentMillis, long maxMillis) {
+        if (currentMillis <= 0L) {
+            return currentMillis;
+        }
+        long doubled = currentMillis > (Long.MAX_VALUE >>> 1)
+                ? Long.MAX_VALUE
+                : currentMillis << 1;
+        return Math.min(doubled, maxMillis);
+    }
+
+    private static void parkMillisInterruptibly(long sleepMillis) {
+        if (sleepMillis <= 0L) {
+            return;
+        }
+        // Ride out stale unpark permits (including JDK 8's recycled Parker
+        // free-list entries) and spurious parkNanos returns with a deadline
+        // loop so a single backoff does not collapse to zero. Guarding > 0
+        // and clamping elapsed >= 0 prevents signed overflow/underflow at
+        // TimeUnit.MILLISECONDS.toNanos saturation.
+        long sleepNanos = TimeUnit.MILLISECONDS.toNanos(sleepMillis);
+        long parkStartNanos = System.nanoTime();
+        long parkRemainingNanos;
+        while (!Thread.currentThread().isInterrupted()
+                && (parkRemainingNanos = sleepNanos - Math.max(0L, System.nanoTime() - parkStartNanos)) > 0L) {
+            LockSupport.parkNanos(parkRemainingNanos);
+        }
+    }
+
+    /**
+     * Clears any stray interrupt status on this loop's private I/O thread while
+     * {@code running} is true.
+     * <p>
+     * {@link #close()} always writes volatile {@code running = false} before
+     * {@link ConnectCancellation#cancel()} interrupts the I/O thread, so by
+     * JMM happens-before any interrupt cleared here that came from shutdown is
+     * immediately observed as {@code running == false} on the caller's next
+     * volatile read. An interrupt observed while {@code running} stays true
+     * came from a collaborator (e.g. {@code OidcDeviceAuth.close()} interrupting
+     * {@code FileTokenStore.inLock()}, or a custom {@code HttpTokenProvider}
+     * restoring interrupt status on a retriable throw) and must be cleared so
+     * subsequent parks do not busy-spin and managed discovery lookups do not
+     * abort with {@code "request_cancelled"} once the provider recovers.
+     * <p>
+     * Never clears the interrupt flag of a non-I/O caller (such as
+     * {@link #connectLoopForTest}), which owns its own interrupt status.
+     */
+    private void clearStrayIoThreadInterrupt() {
+        if (running && Thread.currentThread() == activeIoThread && Thread.interrupted()) {
+            LOG.debug("cleared stray interrupt status on cursor I/O thread while running");
+        }
+    }
+
+    private void parkConnectWalkMillis(long sleepMillis) {
+        if (sleepMillis <= 0L) {
+            return;
+        }
+        final boolean onIoThread = Thread.currentThread() == activeIoThread;
+        // Ride out stale unpark permits and spurious parkNanos returns while
+        // still waking promptly when close() clears running and unparks the
+        // I/O thread. Uses saturating toNanos and elapsed-time subtraction so
+        // extreme backoff values never wrap signed long nanos.
+        long sleepNanos = TimeUnit.MILLISECONDS.toNanos(sleepMillis);
+        long parkStartNanos = System.nanoTime();
+        long parkRemainingNanos;
+        while (running) {
+            if (onIoThread) {
+                clearStrayIoThreadInterrupt();
+                if (!running) {
+                    return;
+                }
+            } else if (Thread.currentThread().isInterrupted()) {
+                return;
+            }
+            parkRemainingNanos = sleepNanos - Math.max(0L, System.nanoTime() - parkStartNanos);
+            if (parkRemainingNanos <= 0L) {
+                return;
+            }
+            LockSupport.parkNanos(parkRemainingNanos);
+        }
     }
 
     /**
@@ -2913,14 +3315,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * 1 and keeps the dose at the initial backoff.
      */
     private void failPaced(Throwable initial) {
-        long dose = reconnectInitialBackoffMillis;
-        if (dose > 0) {
-            int strikes = Math.max(poisonStrikes, 1);
-            dose <<= Math.min(strikes - 1, 6);
-            if (reconnectMaxBackoffMillis > 0 && dose > reconnectMaxBackoffMillis) {
-                dose = reconnectMaxBackoffMillis;
-            }
-        }
+        int strikes = Math.max(poisonStrikes, 1);
+        long dose = escalatedPacingDoseMillis(
+                reconnectInitialBackoffMillis, reconnectMaxBackoffMillis, strikes - 1);
         connectLoop(initial, "reconnect", dose);
     }
 
@@ -2959,13 +3356,8 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             fail(cause);
             return;
         }
-        long dose = reconnectInitialBackoffMillis;
-        if (dose > 0) {
-            dose <<= Math.min(level - 1, 6);
-            if (reconnectMaxBackoffMillis > 0 && dose > reconnectMaxBackoffMillis) {
-                dose = reconnectMaxBackoffMillis;
-            }
-        }
+        long dose = escalatedPacingDoseMillis(
+                reconnectInitialBackoffMillis, reconnectMaxBackoffMillis, level - 1);
         connectLoop(cause, "reconnect", dose);
     }
 
@@ -2982,6 +3374,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     }
 
     private void ioLoop() {
+        activeIoThread = Thread.currentThread();
         try {
             // Async-initial-connect path: ctor accepted a null client because
             // a reconnect factory is wired. Drive the very first connect on
@@ -3116,6 +3509,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 releaseSentDictBytes();
             }
             freeCatchUpFrameBuffer();
+            activeIoThread = null;
             shutdownLatch.countDown();
             Runnable closeCallback = delegatedClose;
             if (closeCallback != null) {
@@ -3296,23 +3690,20 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * configured (or none is pending), i.e. wait without a timeout.
      */
     private int idleTimeoutMillis() {
-        long sinceLastNanos = System.nanoTime() - lastFrameOrPingNanos;
-        long remainingNanos = Long.MAX_VALUE;
-        if (keepaliveIntervalNanos > 0L) {
-            remainingNanos = keepaliveIntervalNanos - sinceLastNanos;
-        }
-        if (durableAckMode && durableAckKeepaliveIntervalNanos > 0L && !pendingDurable.isEmpty()) {
-            remainingNanos = Math.min(remainingNanos, durableAckKeepaliveIntervalNanos - sinceLastNanos);
-        }
-        if (remainingNanos == Long.MAX_VALUE) {
+        boolean hasKeepalive = keepaliveIntervalNanos > 0L;
+        boolean hasDurableKeepalive = durableAckMode
+                && durableAckKeepaliveIntervalNanos > 0L
+                && !pendingDurable.isEmpty();
+        if (!hasKeepalive && !hasDurableKeepalive) {
             return -1;
         }
-        if (remainingNanos <= 0L) {
-            return 0;
-        }
-        // Round up so a due PING is never missed by a sub-millisecond early wake.
-        long millis = (remainingNanos + 999_999L) / 1_000_000L;
-        return (int) Math.min(Integer.MAX_VALUE, millis);
+        return computeIdleTimeoutMillis(
+                keepaliveIntervalNanos,
+                durableAckMode,
+                durableAckKeepaliveIntervalNanos,
+                hasDurableKeepalive,
+                System.nanoTime() - lastFrameOrPingNanos
+        );
     }
 
     /**
@@ -4040,6 +4431,11 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     }
 
     @TestOnly
+    public void setNanoClockForTest(LongSupplier clock) {
+        this.nanoClock = clock == null ? System::nanoTime : clock;
+    }
+
+    @TestOnly
     public void connectLoopForTest(Throwable initial, String phase, long paceFirstAttemptMillis) {
         connectLoop(initial, phase, paceFirstAttemptMillis);
     }
@@ -4584,12 +4980,21 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
      * break the in-flight client's traffic path so a black-holed native
      * connect unwinds and the I/O thread counts down the shutdown latch.
      * <p>
-     * Java 8: two volatiles, no locks. Visibility/ordering:
+     * A {@link BackgroundDrainer} owns one too, for the connects it makes on
+     * its own thread outside a loop. {@link BackgroundDrainer#requestStop()}
+     * cancels it.
+     * <p>
+     * Java 8: volatiles, and this object's monitor for the interrupt and the
+     * cancel action. Visibility/ordering:
      * <ul>
      *   <li>{@code inFlight} is written by the I/O thread (publish/clear) and
      *       read by the owner thread (cancel).</li>
      *   <li>{@code cancelled} is written by the owner thread (cancel) and read
      *       by the I/O thread (the pre-connect guard).</li>
+     *   <li>{@link #cancel()} interrupts the thread and runs the action under
+     *       the monitor that {@link #clearCredentialPull()} and
+     *       {@link #clearCancelAction()} take, so neither reaches the thread
+     *       after the clear: a drainer's thread goes on to other work.</li>
      * </ul>
      * The publish (write inFlight, then read cancelled) / cancel (write
      * cancelled, then read inFlight) handshake covers the close-vs-connect
@@ -4606,6 +5011,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         // Latched once close() requested cancellation. Written by the owner
         // thread (cancel); read by the I/O thread's pre-connect guard.
         private volatile boolean cancelled;
+        // Optional per-call cancellation callback (e.g., aborting an in-flight
+        // CoordinatorDiscoveryClient lookupFresh SSLSocket during close()).
+        private volatile Runnable cancelAction;
         // The I/O thread while it is inside a credential pull -- the one
         // blocking call in the connect walk that closeTraffic() cannot reach,
         // because it runs caller-supplied HttpTokenProvider code. Written by
@@ -4613,12 +5021,20 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         // read by the owner thread (cancel). null when no pull is in flight.
         private volatile Thread credentialPullThread;
 
-        public void clearCredentialPull() {
+        public synchronized void clearCancelAction() {
+            cancelAction = null;
+        }
+
+        public synchronized void clearCredentialPull() {
             credentialPullThread = null;
         }
 
         public boolean isCancelled() {
             return cancelled;
+        }
+
+        public void publishCancelAction(Runnable action) {
+            cancelAction = action;
         }
 
         /**
@@ -4656,13 +5072,14 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         }
 
         /**
-         * Owner-thread hook from {@link #close()}: request cancellation, then
-         * break the traffic path of any in-flight connect so the I/O thread's
-         * connect walk unwinds. {@code cancelled} is written before reading
-         * {@code inFlight} to pair with {@link #publish(WebSocketClient)}. May
-         * throw when the transport cannot safely shut down traffic --
-         * {@code close()} maps that to its existing loud-fail, exactly as it
-         * does for the field client's {@code closeTraffic()}.
+         * Owner-thread hook from {@link #close()} and
+         * {@link BackgroundDrainer#requestStop()}: request cancellation, then
+         * break the traffic path of any in-flight connect so the connect walk
+         * unwinds. {@code cancelled} is written before reading {@code inFlight}
+         * to pair with {@link #publish(WebSocketClient)}. May throw when the
+         * transport cannot safely shut down traffic -- {@code close()} maps
+         * that to its existing loud-fail, exactly as it does for the field
+         * client's {@code closeTraffic()}; {@code requestStop()} logs it.
          */
         void cancel() {
             cancelled = true;
@@ -4680,13 +5097,32 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             // abort. Fires while the connect walk is inside its credential-pull window, which the walk enters
             // whenever it carries a cancellation -- including with no token provider configured, since it
             // publishes the marker before it looks at the supplier. That costs nothing: close() sets
-            // running=false before cancel(), so every path a late interrupt can reach is already winding down,
-            // and the I/O thread's exit is native frees plus a latch countdown, none of it interruptible.
-            // It does NOT cover a provider stalled in an OS-level TCP connect, which ignores interrupts --
-            // close() still loud-fails on its budget there, as it did before.
-            Thread t = credentialPullThread;
-            if (t != null) {
-                t.interrupt();
+            // running=false before cancel(), and requestStop() its stop flag, so every path a late interrupt can
+            // reach is already winding down. The I/O thread's exit is native frees plus a latch countdown, none of
+            // it interruptible. A stopped drainer starts no loop, but its thread still joins the worker of its
+            // engine on the way out: SegmentManager.close() sets the interrupt aside for that.
+            // It does NOT cover a provider in an OS-level wait, which ignores interrupts: a TCP connect, or
+            // OidcDeviceAuth waiting for the identity provider's answer. close() still loud-fails on its budget
+            // there, and the drainer pool abandons the drainer.
+            // Interrupt BEFORE invoking cancelAction so Dekker pairing with
+            // CoordinatorDiscoveryClient.connectAndUpgrade() holds strictly:
+            //   lookup thread: activeLookupSocketsByThread.put(t, sock) -> t.isInterrupted()
+            //   cancel thread: t.interrupt()                            -> abortInFlightLookup(t)
+            // Either cancelAction sees and closes the socket, or the lookup thread
+            // observes the interrupt immediately after publishing it.
+            synchronized (this) {
+                Thread t = credentialPullThread;
+                if (t != null) {
+                    t.interrupt();
+                }
+                Runnable action = cancelAction;
+                if (action != null) {
+                    try {
+                        action.run();
+                    } catch (Throwable ignored) {
+                        // Best-effort abort of in-flight discovery socket.
+                    }
+                }
             }
         }
 
@@ -4697,7 +5133,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
          * connection to close gracefully then, so close() cancels at once.
          */
         boolean isConnectInFlight() {
-            return inFlight != null || credentialPullThread != null;
+            return inFlight != null || credentialPullThread != null || cancelAction != null;
         }
     }
 

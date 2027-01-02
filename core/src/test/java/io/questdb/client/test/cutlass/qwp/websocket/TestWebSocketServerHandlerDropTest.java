@@ -32,7 +32,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -103,7 +102,7 @@ public class TestWebSocketServerHandlerDropTest {
                 try (Socket socket = new Socket()) {
                     socket.setReceiveBufferSize(CLIENT_RECEIVE_BUFFER_BYTES);
                     socket.setSoTimeout(10_000);
-                    socket.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), server.getPort()), 5_000);
+                    socket.connect(new InetSocketAddress(server.getBindAddress(), server.getPort()), 5_000);
                     OutputStream out = socket.getOutputStream();
                     DataInputStream in = new DataInputStream(socket.getInputStream());
                     upgrade(out, in);

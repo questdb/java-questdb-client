@@ -1,0 +1,699 @@
+{
+  "schema_version": 1,
+  "limits": {
+    "max_discovery_only_bytes": 4096,
+    "max_unified_bytes": 16384,
+    "max_coordinator_addrs": 16,
+    "max_file_path_bytes": 1024,
+    "max_cluster_bytes": 256,
+    "max_identity_bytes": 1028,
+    "max_zone_bytes": 64,
+    "max_stale_after_ms": 3600000,
+    "max_shown_key_name_length": 45
+  },
+  "discovery_keys": [
+    "discovery",
+    "discovery_authority",
+    "discovery_cluster",
+    "discovery_identity",
+    "discovery_stale_after_ms",
+    "discovery_tls_cert",
+    "discovery_tls_key",
+    "discovery_tls_roots",
+    "target",
+    "tls_roots",
+    "tls_verify",
+    "zone",
+    "zone_policy"
+  ],
+  "secret_value_keys": [
+    "pass",
+    "password",
+    "tls_roots_password",
+    "token"
+  ],
+  "swallowed_secret_options": [
+    "discovery_tls_key",
+    "pass",
+    "password",
+    "tls_key",
+    "tls_roots_password",
+    "token"
+  ],
+  "relocated_legacy_keys": {
+    "init_buf_size": "(applies to legacy http/tcp/udp transports only)",
+    "max_buf_size": "(applies to legacy http/tcp/udp transports only)",
+    "max_datagram_size": "(applies to legacy http/tcp/udp transports only)",
+    "multicast_ttl": "(applies to legacy http/tcp/udp transports only)",
+    "protocol_version": "(QWP negotiates the protocol version during the WebSocket upgrade)",
+    "request_min_throughput": "(applies to legacy http/tcp/udp transports only)",
+    "request_timeout": "(applies to legacy http/tcp/udp transports only)",
+    "retry_timeout": "(use reconnect_max_duration_millis on ws/wss)"
+  },
+  "keys": [
+    { "name": "acquire_timeout_ms", "canonical": "acquire_timeout_ms", "side": "pool", "category": "data_plane", "secret": false },
+    { "name": "addr", "canonical": "addr", "side": "common", "category": "direct_addr", "secret": false },
+    { "name": "auth_timeout_ms", "canonical": "auth_timeout_ms", "side": "common", "category": "data_plane", "secret": false },
+    { "name": "auto_flush", "canonical": "auto_flush", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "auto_flush_bytes", "canonical": "auto_flush_bytes", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "auto_flush_interval", "canonical": "auto_flush_interval", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "auto_flush_rows", "canonical": "auto_flush_rows", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "azure_client_id", "canonical": "azure_client_id", "side": "common", "category": "data_plane", "secret": false },
+    { "name": "azure_credential", "canonical": "azure_credential", "side": "common", "category": "data_plane", "secret": false },
+    { "name": "azure_resource", "canonical": "azure_resource", "side": "common", "category": "data_plane", "secret": false },
+    { "name": "buffer_pool_size", "canonical": "buffer_pool_size", "side": "egress", "category": "data_plane", "secret": false },
+    { "name": "catch_up_cap_gap_min_escalation_window_millis", "canonical": "catch_up_cap_gap_min_escalation_window_millis", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "client_id", "canonical": "client_id", "side": "egress", "category": "data_plane", "secret": false },
+    { "name": "close_flush_timeout_millis", "canonical": "close_flush_timeout_millis", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "compression", "canonical": "compression", "side": "egress", "category": "data_plane", "secret": false },
+    { "name": "compression_level", "canonical": "compression_level", "side": "egress", "category": "data_plane", "secret": false },
+    { "name": "connect_timeout", "canonical": "connect_timeout", "side": "common", "category": "data_plane", "secret": false },
+    { "name": "connection_listener_inbox_capacity", "canonical": "connection_listener_inbox_capacity", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "discovery", "canonical": "discovery", "side": "common", "category": "discovery", "secret": false },
+    { "name": "discovery_authority", "canonical": "discovery_authority", "side": "common", "category": "discovery", "secret": false },
+    { "name": "discovery_cluster", "canonical": "discovery_cluster", "side": "common", "category": "discovery", "secret": false },
+    { "name": "discovery_identity", "canonical": "discovery_identity", "side": "common", "category": "discovery", "secret": false },
+    { "name": "discovery_stale_after_ms", "canonical": "discovery_stale_after_ms", "side": "common", "category": "discovery", "secret": false },
+    { "name": "discovery_tls_cert", "canonical": "discovery_tls_cert", "side": "common", "category": "discovery", "secret": false },
+    { "name": "discovery_tls_key", "canonical": "discovery_tls_key", "side": "common", "category": "discovery", "secret": false },
+    { "name": "discovery_tls_roots", "canonical": "discovery_tls_roots", "side": "common", "category": "discovery", "secret": false },
+    { "name": "drain_orphans", "canonical": "drain_orphans", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "durable_ack_keepalive_interval_millis", "canonical": "durable_ack_keepalive_interval_millis", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "error_inbox_capacity", "canonical": "error_inbox_capacity", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "failover", "canonical": "failover", "side": "egress", "category": "data_plane", "secret": false },
+    { "name": "failover_backoff_initial_ms", "canonical": "failover_backoff_initial_ms", "side": "egress", "category": "data_plane", "secret": false },
+    { "name": "failover_backoff_max_ms", "canonical": "failover_backoff_max_ms", "side": "egress", "category": "data_plane", "secret": false },
+    { "name": "failover_max_attempts", "canonical": "failover_max_attempts", "side": "egress", "category": "data_plane", "secret": false },
+    { "name": "failover_max_duration_ms", "canonical": "failover_max_duration_ms", "side": "egress", "category": "data_plane", "secret": false },
+    { "name": "housekeeper_interval_ms", "canonical": "housekeeper_interval_ms", "side": "pool", "category": "data_plane", "secret": false },
+    { "name": "idle_timeout_ms", "canonical": "idle_timeout_ms", "side": "pool", "category": "data_plane", "secret": false },
+    { "name": "initial_connect_retry", "canonical": "initial_connect_retry", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "initial_credit", "canonical": "initial_credit", "side": "egress", "category": "data_plane", "secret": false },
+    { "name": "keepalive_interval_millis", "canonical": "keepalive_interval_millis", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "lazy_connect", "canonical": "lazy_connect", "side": "pool", "category": "data_plane", "secret": false },
+    { "name": "max_background_drainers", "canonical": "max_background_drainers", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "max_batch_rows", "canonical": "max_batch_rows", "side": "egress", "category": "data_plane", "secret": false },
+    { "name": "max_frame_rejections", "canonical": "max_frame_rejections", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "max_lifetime_ms", "canonical": "max_lifetime_ms", "side": "pool", "category": "data_plane", "secret": false },
+    { "name": "max_name_len", "canonical": "max_name_len", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "on_internal_error", "canonical": "on_internal_error", "side": "reserved", "category": "data_plane", "secret": false },
+    { "name": "on_parse_error", "canonical": "on_parse_error", "side": "reserved", "category": "data_plane", "secret": false },
+    { "name": "on_schema_error", "canonical": "on_schema_error", "side": "reserved", "category": "data_plane", "secret": false },
+    { "name": "on_security_error", "canonical": "on_security_error", "side": "reserved", "category": "data_plane", "secret": false },
+    { "name": "on_server_error", "canonical": "on_server_error", "side": "reserved", "category": "data_plane", "secret": false },
+    { "name": "on_write_error", "canonical": "on_write_error", "side": "reserved", "category": "data_plane", "secret": false },
+    { "name": "owned_by", "canonical": "owned_by", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "pass", "canonical": "password", "side": "common", "category": "data_plane", "secret": true },
+    { "name": "password", "canonical": "password", "side": "common", "category": "data_plane", "secret": true },
+    { "name": "poison_min_escalation_window_millis", "canonical": "poison_min_escalation_window_millis", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "query_close_timeout_ms", "canonical": "query_close_timeout_ms", "side": "pool", "category": "data_plane", "secret": false },
+    { "name": "query_pool_max", "canonical": "query_pool_max", "side": "pool", "category": "data_plane", "secret": false },
+    { "name": "query_pool_min", "canonical": "query_pool_min", "side": "pool", "category": "data_plane", "secret": false },
+    { "name": "query_timeout_ms", "canonical": "query_timeout_ms", "side": "egress", "category": "data_plane", "secret": false },
+    { "name": "reconnect_initial_backoff_millis", "canonical": "reconnect_initial_backoff_millis", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "reconnect_max_backoff_millis", "canonical": "reconnect_max_backoff_millis", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "reconnect_max_duration_millis", "canonical": "reconnect_max_duration_millis", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "request_durable_ack", "canonical": "request_durable_ack", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "schema_mode", "canonical": "schema_mode", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "schema_ttl_millis", "canonical": "schema_ttl_millis", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "schema_wait_millis", "canonical": "schema_wait_millis", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "sender_id", "canonical": "sender_id", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "sender_pool_max", "canonical": "sender_pool_max", "side": "pool", "category": "data_plane", "secret": false },
+    { "name": "sender_pool_min", "canonical": "sender_pool_min", "side": "pool", "category": "data_plane", "secret": false },
+    { "name": "sf_append_deadline_millis", "canonical": "sf_append_deadline_millis", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "sf_dir", "canonical": "sf_dir", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "sf_durability", "canonical": "sf_durability", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "sf_max_segment_bytes", "canonical": "sf_max_segment_bytes", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "sf_max_total_bytes", "canonical": "sf_max_total_bytes", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "sf_sync_interval_millis", "canonical": "sf_sync_interval_millis", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "symbol_dict_reset", "canonical": "symbol_dict_reset", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "symbol_dict_reset_max_wait_millis", "canonical": "symbol_dict_reset_max_wait_millis", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "symbol_dict_reset_threshold", "canonical": "symbol_dict_reset_threshold", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "target", "canonical": "target", "side": "egress", "category": "discovery", "secret": false },
+    { "name": "tls_roots", "canonical": "tls_roots", "side": "common", "category": "discovery", "secret": false },
+    { "name": "tls_roots_password", "canonical": "tls_roots_password", "side": "common", "category": "data_plane", "secret": true },
+    { "name": "tls_verify", "canonical": "tls_verify", "side": "common", "category": "discovery", "secret": false },
+    { "name": "token", "canonical": "token", "side": "common", "category": "data_plane", "secret": true },
+    { "name": "token_provider", "canonical": "token_provider", "side": "common", "category": "data_plane", "secret": false },
+    { "name": "transaction", "canonical": "transaction", "side": "ingress", "category": "data_plane", "secret": false },
+    { "name": "user", "canonical": "username", "side": "common", "category": "data_plane", "secret": false },
+    { "name": "username", "canonical": "username", "side": "common", "category": "data_plane", "secret": false },
+    { "name": "zone", "canonical": "zone", "side": "egress", "category": "discovery", "secret": false },
+    { "name": "zone_policy", "canonical": "zone_policy", "side": "egress", "category": "discovery", "secret": false }
+  ],
+  "golden_vectors": [
+    {
+      "id": "valid_minimal_discovery_only",
+      "input": "wss::discovery=coord-1.prod.internal:9093;",
+      "discovery_only": "ok",
+      "unified": "ok"
+    },
+    {
+      "id": "valid_full_discovery_only",
+      "input": "wss::discovery=coord-1.prod:9093,[::1]:9093;discovery_cluster=prod;discovery_authority=11111111-1111-4111-8111-111111111111;discovery_tls_roots=/etc/qdb/ca;;1.pem;discovery_tls_cert=/etc/qdb/client.pem;discovery_tls_key=/etc/qdb/client.key;discovery_identity=spiffe://prod/client;discovery_stale_after_ms=30000;tls_roots=/etc/qdb/qdb-ca.pem;tls_verify=on;target=replica;zone=eu-west-1a;zone_policy=strict;",
+      "discovery_only": "ok",
+      "unified": "ok"
+    },
+    {
+      "id": "valid_unified_non_secret_data_plane",
+      "input": "wss::discovery=coord-1.prod:9093,coord-2.prod:9093;discovery_tls_roots=/etc/qdb/disc-ca.pem;tls_roots=/etc/qdb/qdb-ca.pem;target=any;zone=eu-west-1a;zone_policy=prefer;failover=on;failover_max_attempts=5;request_durable_ack=on;sf_dir=/var/lib/app/sf;sf_max_segment_bytes=64m;initial_connect_retry=async;lazy_connect=true;compression=zstd;compression_level=3;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "ok"
+    },
+    {
+      "id": "valid_unified_with_basic_auth_and_jks_explicit_disc_ca",
+      "input": "wss::discovery=coord-1.prod:9093;discovery_tls_roots=/etc/qdb/disc-ca.pem;tls_roots=/etc/qdb/truststore.jks;tls_roots_password=changeit;username=alice;password=s3cr3t;failover=on;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "ok"
+    },
+    {
+      "id": "valid_unified_with_aliases_user_pass",
+      "input": "wss::discovery=coord-1.prod:9093;user=alice;pass=s3cr3t;request_durable_ack=on;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "ok"
+    },
+    {
+      "id": "valid_unified_with_token",
+      "input": "wss::discovery=coord-1.prod:9093;token=eyJhbGciOiJIUzI1NiJ9.payload.sig;query_timeout_ms=15000;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "ok"
+    },
+    {
+      "id": "valid_unified_with_azure_token_provider",
+      "input": "wss::discovery=coord-1.prod:9093;token_provider=azure;azure_resource=api://11111111-2222-3333-4444-555555555555;azure_credential=managed_identity;azure_client_id=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "ok",
+      "offline_only": true
+    },
+    {
+      "id": "valid_unified_repeated_data_plane_last_write_wins",
+      "input": "wss::discovery=coord-1.prod:9093;failover=off;failover=on;client_id=a;client_id=b;",
+      "discovery_only": "duplicate_key",
+      "unified": "ok"
+    },
+    {
+      "id": "reject_ws_scheme",
+      "input": "ws::discovery=coord-1.prod:9093;",
+      "discovery_only": "unsupported_scheme",
+      "unified": "unsupported_scheme"
+    },
+    {
+      "id": "reject_addr_and_discovery_conflict",
+      "input": "wss::discovery=coord-1.prod:9093;addr=db-1.prod:9000;",
+      "discovery_only": "conflicting_keys",
+      "unified": "conflicting_keys"
+    },
+    {
+      "id": "reject_tls_verify_unsafe_off",
+      "input": "wss::discovery=coord-1.prod:9093;tls_verify=unsafe_off;",
+      "discovery_only": "insecure_tls_forbidden",
+      "unified": "insecure_tls_forbidden"
+    },
+    {
+      "id": "reject_duplicate_tls_verify_bypass",
+      "input": "wss::discovery=coord-1.prod:9093;tls_verify=unsafe_off;tls_verify=on;",
+      "discovery_only": "duplicate_key",
+      "unified": "duplicate_key"
+    },
+    {
+      "id": "reject_duplicate_zone",
+      "input": "wss::discovery=coord-1.prod:9093;zone=eu-west-1a;zone=eu-west-1b;",
+      "discovery_only": "duplicate_key",
+      "unified": "duplicate_key"
+    },
+    {
+      "id": "reject_duplicate_target",
+      "input": "wss::discovery=coord-1.prod:9093;target=primary;target=replica;",
+      "discovery_only": "duplicate_key",
+      "unified": "duplicate_key"
+    },
+    {
+      "id": "reject_duplicate_zone_policy",
+      "input": "wss::discovery=coord-1.prod:9093;zone=eu-west-1a;zone_policy=prefer;zone_policy=strict;",
+      "discovery_only": "duplicate_key",
+      "unified": "duplicate_key"
+    },
+    {
+      "id": "reject_duplicate_tls_roots",
+      "input": "wss::discovery=coord-1.prod:9093;tls_roots=/a.pem;tls_roots=/b.pem;",
+      "discovery_only": "duplicate_key",
+      "unified": "duplicate_key"
+    },
+    {
+      "id": "reject_uppercase_zone",
+      "input": "wss::discovery=coord-1.prod:9093;zone=EU-WEST-1A;",
+      "discovery_only": "invalid_zone",
+      "unified": "invalid_zone"
+    },
+    {
+      "id": "reject_strict_zone_policy_without_zone",
+      "input": "wss::discovery=coord-1.prod:9093;zone_policy=strict;",
+      "discovery_only": "strict_zone_policy_without_zone",
+      "unified": "strict_zone_policy_without_zone"
+    },
+    {
+      "id": "reject_unpaired_mtls_cert",
+      "input": "wss::discovery=coord-1.prod:9093;discovery_tls_cert=/c.pem;",
+      "discovery_only": "unpaired_mtls_key",
+      "unified": "unpaired_mtls_key"
+    },
+    {
+      "id": "reject_identity_without_mtls_cert",
+      "input": "wss::discovery=coord-1.prod:9093;discovery_identity=spiffe://prod/client;",
+      "discovery_only": "identity_without_mtls_cert",
+      "unified": "identity_without_mtls_cert"
+    },
+    {
+      "id": "reject_inline_pem_in_discovery_key",
+      "input": "wss::discovery=coord-1.prod:9093;discovery_tls_cert=/c.pem;discovery_tls_key=-----BEGIN PRIVATE KEY-----;",
+      "discovery_only": "inline_secret_forbidden",
+      "unified": "inline_secret_forbidden"
+    },
+    {
+      "id": "reject_inline_pem_in_data_plane_key",
+      "input": "wss::discovery=coord-1.prod:9093;sf_dir=-----BEGIN PRIVATE KEY-----;",
+      "discovery_only": "inline_secret_forbidden",
+      "unified": "inline_secret_forbidden"
+    },
+    {
+      "id": "reject_swallowed_secret_in_tls_roots",
+      "input": "wss::discovery=coord-1.prod:9093;discovery_tls_roots=/ca.pem token=SECRET_DO_NOT_ECHO;",
+      "discovery_only": "invalid_path",
+      "unified": "invalid_path"
+    },
+    {
+      "id": "reject_ipv4_mapped_ipv6_discovery_addr",
+      "input": "wss::discovery=[::ffff:10.0.0.1]:9093;",
+      "discovery_only": "invalid_addr",
+      "unified": "invalid_addr"
+    },
+    {
+      "id": "reject_hex_ipv4_discovery_addr",
+      "input": "wss::discovery=0x7f000001:9093;",
+      "discovery_only": "invalid_addr",
+      "unified": "invalid_addr"
+    },
+    {
+      "id": "reject_c1_control_char",
+      "input": "wss::discovery=coord-1.prod:9093;discovery_cluster=prod\u0085;",
+      "discovery_only": "control_character",
+      "unified": "control_character"
+    },
+    {
+      "id": "reject_unknown_typo_key",
+      "input": "wss::discovery=coord-1.prod:9093;failovr=on;",
+      "discovery_only": "unknown_key",
+      "unified": "unknown_key"
+    },
+    {
+      "id": "reject_relocated_legacy_key",
+      "input": "wss::discovery=coord-1.prod:9093;retry_timeout=5000;",
+      "discovery_only": "relocated_legacy_key",
+      "unified": "relocated_legacy_key"
+    },
+    {
+      "id": "reject_tls_roots_password_without_discovery_tls_roots",
+      "input": "wss::discovery=coord-1.prod:9093;tls_roots=/store.jks;tls_roots_password=changeit;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "conflicting_keys"
+    },
+    {
+      "id": "reject_tls_roots_password_without_tls_roots",
+      "input": "wss::discovery=coord-1.prod:9093;discovery_tls_roots=/ca.pem;tls_roots_password=changeit;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "conflicting_keys"
+    },
+    {
+      "id": "valid_idna2008_punycode_sharp_s",
+      "input": "wss::discovery=xn--strae-oqa.de:9093;",
+      "discovery_only": "ok",
+      "unified": "ok"
+    },
+    {
+      "id": "valid_idna2008_punycode_unicode5",
+      "input": "wss::discovery=xn--7idjb0f4ck.example:9093;",
+      "discovery_only": "ok",
+      "unified": "ok"
+    },
+    {
+      "id": "reject_invalid_punycode",
+      "input": "wss::discovery=xn--zzzzzz.example:9093;",
+      "discovery_only": "invalid_addr",
+      "unified": "invalid_addr"
+    },
+    {
+      "id": "valid_java_numeric_literals_l_and_plus",
+      "input": "wss::discovery=coord-1.prod:9093;connect_timeout=5000L;max_batch_rows=1000l;auto_flush_rows=+1000;auto_flush_interval=+500;auto_flush_bytes=+1024;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "ok"
+    },
+    {
+      "id": "reject_managed_durable_ack_off",
+      "input": "wss::discovery=coord-1.prod:9093;request_durable_ack=off;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "invalid_data_plane_value"
+    },
+    {
+      "id": "reject_managed_durable_ack_local",
+      "input": "wss::discovery=coord-1.prod:9093;request_durable_ack=local;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "invalid_data_plane_value"
+    },
+    {
+      "id": "reject_managed_durable_ack_replicated",
+      "input": "wss::discovery=coord-1.prod:9093;request_durable_ack=replicated;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "invalid_data_plane_value"
+    },
+    {
+      "id": "reject_managed_durable_ack_local_replicated",
+      "input": "wss::discovery=coord-1.prod:9093;request_durable_ack=local,replicated;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "invalid_data_plane_value"
+    },
+    {
+      "id": "reject_ws_auto_flush_off",
+      "input": "wss::discovery=coord-1.prod:9093;auto_flush=off;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "invalid_data_plane_value"
+    },
+    {
+      "id": "reject_ws_sf_durability_flush",
+      "input": "wss::discovery=coord-1.prod:9093;sf_dir=/var/sf;sf_durability=flush;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "invalid_data_plane_value"
+    },
+    {
+      "id": "reject_ws_sf_durability_periodic_without_sf_dir",
+      "input": "wss::discovery=coord-1.prod:9093;sf_durability=periodic;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "invalid_data_plane_value"
+    },
+    {
+      "id": "reject_ws_sf_sync_without_periodic",
+      "input": "wss::discovery=coord-1.prod:9093;sf_sync_interval_millis=5000;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "invalid_data_plane_value"
+    },
+    {
+      "id": "reject_unpaired_username",
+      "input": "wss::discovery=coord-1.prod:9093;username=alice;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "conflicting_keys"
+    },
+    {
+      "id": "reject_invalid_failover_enum",
+      "input": "wss::discovery=coord-1.prod:9093;failover=bogus;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "invalid_data_plane_value"
+    },
+    {
+      "id": "reject_invalid_sender_id_traversal",
+      "input": "wss::discovery=coord-1.prod:9093;sender_id=../bad;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "invalid_data_plane_value"
+    },
+    {
+      "id": "reject_swallowed_secret_in_sf_dir",
+      "input": "wss::discovery=coord-1.prod:9093;sf_dir=/var/sf token=SECRET_DO_NOT_ECHO;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "swallowed_secret_option"
+    },
+    {
+      "id": "reject_swallowed_secret_in_sender_id",
+      "input": "wss::discovery=coord-1.prod:9093;sender_id=app token=SECRET_DO_NOT_ECHO;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "swallowed_secret_option"
+    },
+    {
+      "id": "reject_housekeeper_interval_too_small",
+      "input": "wss::discovery=coord-1.prod:9093;housekeeper_interval_ms=99;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "invalid_data_plane_value"
+    },
+    {
+      "id": "reject_sender_pool_min_exceeds_default_max",
+      "input": "wss::discovery=coord-1.prod:9093;sender_pool_min=5;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "conflicting_keys"
+    },
+    {
+      "id": "reject_query_pool_min_exceeds_default_max",
+      "input": "wss::discovery=coord-1.prod:9093;query_pool_min=5;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "conflicting_keys"
+    },
+    {
+      "id": "reject_lazy_connect_with_sync_retry",
+      "input": "wss::discovery=coord-1.prod:9093;lazy_connect=true;initial_connect_retry=sync;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "conflicting_keys"
+    },
+    {
+      "id": "reject_lazy_connect_with_query_pool_min",
+      "input": "wss::discovery=coord-1.prod:9093;lazy_connect=true;query_pool_min=1;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "conflicting_keys"
+    },
+    {
+      "id": "reject_token_provider_azure_missing_resource",
+      "input": "wss::discovery=coord-1.prod:9093;token_provider=azure;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "missing_required_key"
+    },
+    {
+      "id": "reject_token_provider_azure_imds",
+      "input": "wss::discovery=coord-1.prod:9093;token_provider=azure_imds;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "invalid_data_plane_value"
+    },
+    {
+      "id": "reject_token_provider_with_static_token",
+      "input": "wss::discovery=coord-1.prod:9093;token_provider=azure;azure_resource=api://app;token=SECRET_DO_NOT_ECHO;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "conflicting_keys"
+    },
+    {
+      "id": "reject_orphan_azure_resource",
+      "input": "wss::discovery=coord-1.prod:9093;azure_resource=api://app;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "conflicting_keys"
+    },
+    {
+      "id": "reject_invalid_azure_client_id",
+      "input": "wss::discovery=coord-1.prod:9093;token_provider=azure;azure_resource=api://app;azure_client_id=not-a-guid;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "invalid_data_plane_value"
+    },
+    {
+      "id": "reject_blank_sf_dir",
+      "input": "wss::discovery=coord-1.prod:9093;sf_dir=   ;",
+      "discovery_only": "invalid_syntax",
+      "unified": "invalid_data_plane_value"
+    },
+    {
+      "id": "reject_punycode_nbsp",
+      "input": "wss::discovery=xn--6a.example:9093;",
+      "discovery_only": "invalid_addr",
+      "unified": "invalid_addr"
+    },
+    {
+      "id": "reject_punycode_uppercase_non_ascii",
+      "input": "wss::discovery=xn--7ba.example:9093;",
+      "discovery_only": "invalid_addr",
+      "unified": "invalid_addr"
+    },
+    {
+      "id": "reject_punycode_lone_zwnj",
+      "input": "wss::discovery=xn--0ug.example:9093;",
+      "discovery_only": "invalid_addr",
+      "unified": "invalid_addr"
+    },
+    {
+      "id": "reject_punycode_zwsp",
+      "input": "wss::discovery=xn--zug.example:9093;",
+      "discovery_only": "invalid_addr",
+      "unified": "invalid_addr"
+    },
+    {
+      "id": "reject_punycode_non_nfc",
+      "input": "wss::discovery=xn--e-xbb.example:9093;",
+      "discovery_only": "invalid_addr",
+      "unified": "invalid_addr"
+    },
+    {
+      "id": "reject_swallowed_secret_in_discovery",
+      "input": "wss::discovery=coord-1.prod:9093 token=SECRET_DO_NOT_ECHO;",
+      "discovery_only": "swallowed_secret_option",
+      "unified": "swallowed_secret_option"
+    },
+    {
+      "id": "reject_swallowed_secret_in_discovery_cluster",
+      "input": "wss::discovery=coord-1.prod:9093;discovery_cluster=prod;;token=SECRET_DO_NOT_ECHO;",
+      "discovery_only": "swallowed_secret_option",
+      "unified": "swallowed_secret_option"
+    },
+    {
+      "id": "reject_negative_size_overflow",
+      "input": "wss::discovery=coord-1.prod:9093;sf_max_segment_bytes=-9007199254740993k;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "invalid_data_plane_value"
+    },
+    {
+      "id": "reject_long_wraparound_overflow",
+      "input": "wss::discovery=coord-1.prod:9093;query_timeout_ms=25000000000000000000;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "invalid_data_plane_value"
+    },
+    {
+      "id": "reject_unicode_ws_durable_ack",
+      "input": "wss::discovery=coord-1.prod:9093;request_durable_ack=\u2000on;",
+      "discovery_only": "invalid_syntax",
+      "unified": "invalid_data_plane_value"
+    },
+    {
+      "id": "reject_unicode_nbsp_tls_roots",
+      "input": "wss::discovery=coord-1.prod:9093;tls_roots=\u00a0/ca.pem;",
+      "discovery_only": "invalid_syntax",
+      "unified": "invalid_syntax"
+    },
+    {
+      "id": "reject_unicode_blank_token_provider",
+      "input": "wss::discovery=coord-1.prod:9093;token_provider=\u3000;",
+      "discovery_only": "invalid_syntax",
+      "unified": "invalid_data_plane_value"
+    },
+    {
+      "id": "reject_swallowed_secret_in_discovery_identity",
+      "input": "wss::discovery=coord-1.prod:9093;discovery_tls_cert=/c.pem;discovery_tls_key=/k.pem;discovery_identity=spiffe://prod/client;;token=SECRET_DO_NOT_ECHO;",
+      "discovery_only": "swallowed_secret_option",
+      "unified": "swallowed_secret_option"
+    },
+    {
+      "id": "reject_swallowed_secret_in_token_provider",
+      "input": "wss::discovery=coord-1.prod:9093;token_provider=azure;;token=SECRET_DO_NOT_ECHO;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "swallowed_secret_option"
+    },
+    {
+      "id": "reject_whitespace_in_token_provider",
+      "input": "wss::discovery=coord-1.prod:9093;token_provider=azure custom;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "invalid_data_plane_value"
+    },
+    {
+      "id": "reject_swallowed_secret_in_azure_resource",
+      "input": "wss::discovery=coord-1.prod:9093;token_provider=azure;azure_resource=api://app;;token=SECRET_DO_NOT_ECHO;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "swallowed_secret_option"
+    },
+    {
+      "id": "reject_swallowed_secret_in_client_id",
+      "input": "wss::discovery=coord-1.prod:9093;client_id=app;;token=SECRET_DO_NOT_ECHO;",
+      "discovery_only": "data_plane_key_not_allowed",
+      "unified": "swallowed_secret_option"
+    },
+    {
+      "id": "reject_url_userinfo_in_discovery",
+      "input": "wss::discovery=https://alice:SECRET_DO_NOT_ECHO@coord-1.prod:9093;",
+      "discovery_only": "invalid_addr",
+      "unified": "invalid_addr"
+    },
+    {
+      "id": "valid_idna2008_punycode_cherokee",
+      "input": "wss::discovery=xn--58d.example:9093;",
+      "discovery_only": "ok",
+      "unified": "ok"
+    },
+    {
+      "id": "reject_punycode_mapped_cherokee_lower",
+      "input": "wss::discovery=xn--kz9a.example:9093;",
+      "discovery_only": "invalid_addr",
+      "unified": "invalid_addr"
+    },
+    {
+      "id": "reject_punycode_compat_micro",
+      "input": "wss::discovery=xn--sba.example:9093;",
+      "discovery_only": "invalid_addr",
+      "unified": "invalid_addr"
+    },
+    {
+      "id": "reject_punycode_compat_superscript",
+      "input": "wss::discovery=xn--pba.example:9093;",
+      "discovery_only": "invalid_addr",
+      "unified": "invalid_addr"
+    },
+    {
+      "id": "reject_punycode_compat_long_s",
+      "input": "wss::discovery=xn--kha.example:9093;",
+      "discovery_only": "invalid_addr",
+      "unified": "invalid_addr"
+    },
+    {
+      "id": "reject_punycode_interior_ascii_zwnj",
+      "input": "wss::discovery=xn--ab-j1t.example:9093;",
+      "discovery_only": "invalid_addr",
+      "unified": "invalid_addr"
+    },
+    {
+      "id": "reject_empty_discovery_cluster",
+      "input": "wss::discovery=coord-1.prod:9093;discovery_cluster=;",
+      "discovery_only": "empty_value",
+      "unified": "empty_value"
+    },
+    {
+      "id": "valid_nbsp_non_blank_token",
+      "input": "wss::discovery=coord-1.prod:9093;token=\u00a0;",
+      "discovery_only": "invalid_syntax",
+      "unified": "ok"
+    },
+    {
+      "id": "valid_idna2008_punycode_virama_zwj_end",
+      "input": "wss::discovery=xn--bwc6iy31d.example:9093;",
+      "discovery_only": "ok",
+      "unified": "ok"
+    },
+    {
+      "id": "valid_idna2008_punycode_virama_zwj_ascii",
+      "input": "wss::discovery=xn--1-cjf2om25e.example:9093;",
+      "discovery_only": "ok",
+      "unified": "ok"
+    },
+    {
+      "id": "reject_punycode_unassigned_0378",
+      "input": "wss::discovery=xn--zva.example:9093;",
+      "discovery_only": "invalid_addr",
+      "unified": "invalid_addr"
+    },
+    {
+      "id": "reject_punycode_casefold_1fb3",
+      "input": "wss::discovery=xn--hsg.example:9093;",
+      "discovery_only": "invalid_addr",
+      "unified": "invalid_addr"
+    },
+    {
+      "id": "reject_punycode_non_joining_zwnj",
+      "input": "wss::discovery=xn--tdaa969u.example:9093;",
+      "discovery_only": "invalid_addr",
+      "unified": "invalid_addr"
+    },
+    {
+      "id": "reject_punycode_bidi_mixed_ltr_rtl",
+      "input": "wss::discovery=xn--a-qhb.example:9093;",
+      "discovery_only": "invalid_addr",
+      "unified": "invalid_addr"
+    },
+    {
+      "id": "valid_idna2008_punycode_u16_arabic_al",
+      "input": "wss::discovery=xn--mgb2956k.example:9093;",
+      "discovery_only": "ok",
+      "unified": "ok"
+    },
+    {
+      "id": "reject_punycode_u16_mixed_ltr_rtl",
+      "input": "wss::discovery=xn--a-s76i.example:9093;",
+      "discovery_only": "invalid_addr",
+      "unified": "invalid_addr"
+    }
+  ]
+}

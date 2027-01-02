@@ -24,17 +24,22 @@
 
 package io.questdb.client.test.cutlass.qwp.client.sf.cursor;
 
+import io.questdb.client.DefaultHttpClientConfiguration;
+import io.questdb.client.cutlass.http.client.WebSocketClient;
 import io.questdb.client.cutlass.qwp.client.DurableAckTiers;
 import io.questdb.client.cutlass.line.LineSenderException;
+import io.questdb.client.cutlass.qwp.client.QwpAuthFailedException;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainer;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.BackgroundDrainerPool;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorWebSocketSendLoop;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.OrphanScanner;
+import io.questdb.client.network.PlainSocketFactory;
 import io.questdb.client.std.Files;
 import io.questdb.client.std.MemoryTag;
 import io.questdb.client.std.Unsafe;
 import io.questdb.client.test.tools.TestUtils;
+import io.questdb.client.test.tools.TestWebSocketClient;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -43,7 +48,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Paths;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -91,6 +98,117 @@ public class BackgroundDrainerPoolConnectPhaseCloseTest {
         rmDirRec(slotPath);
     }
 
+    /**
+     * What breaks a blocked connect reaches the drainer's thread before the
+     * connect takes its marker back, or not at all: the thread goes on to
+     * other work.
+     */
+    @Test
+    public void testCancelledConnectReceivesNothingAfterItEnded() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            for (boolean isAction : new boolean[]{false, true}) {
+                final CountDownLatch cancelling = new CountDownLatch(1);
+                final CountDownLatch connecting = new CountDownLatch(1);
+                final AtomicBoolean isDelivered = new AtomicBoolean();
+                final AtomicBoolean isDeliveredAtTheEnd = new AtomicBoolean();
+                final AtomicBoolean isEnded = new AtomicBoolean();
+                final AtomicReference<Thread> runnerRef = new AtomicReference<>();
+                // Holds the canceller until the connect has ended, or waits for the canceller.
+                final Runnable deliverLate = () -> {
+                    cancelling.countDown();
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                    while (!isEnded.get() && runnerRef.get().getState() != Thread.State.BLOCKED
+                            && System.nanoTime() < deadline) {
+                        Thread.yield();
+                    }
+                    isDelivered.set(true);
+                };
+                final BackgroundDrainer drainer = newDrainer(1L, new CancellableFactory() {
+                    @Override
+                    public WebSocketClient reconnect(CursorWebSocketSendLoop.ConnectCancellation cancellation) throws Exception {
+                        if (isAction) {
+                            cancellation.publishCancelAction(deliverLate);
+                        } else {
+                            cancellation.publishCredentialPull(Thread.currentThread());
+                        }
+                        connecting.countDown();
+                        cancelling.await(10, TimeUnit.SECONDS);
+                        if (isAction) {
+                            cancellation.clearCancelAction();
+                        } else {
+                            cancellation.clearCredentialPull();
+                        }
+                        isDeliveredAtTheEnd.set(isDelivered.get());
+                        isEnded.set(true);
+                        throw new LineSenderException("cancelled");
+                    }
+                });
+                final Thread runner = new Thread(drainer::connectWithDurableAckRetry, "drainer-runner") {
+                    @Override
+                    public void interrupt() {
+                        if (!isAction) {
+                            deliverLate.run();
+                        }
+                        super.interrupt();
+                    }
+                };
+                runnerRef.set(runner);
+                runner.setDaemon(true);
+                runner.start();
+                assertTrue(connecting.await(10, TimeUnit.SECONDS));
+                drainer.requestStop();
+                runner.join(10_000L);
+                assertFalse(runner.isAlive());
+                assertTrue(isDelivered.get());
+                assertTrue((isAction ? "the cancel action" : "the interrupt") + " came after the connect had ended",
+                        isDeliveredAtTheEnd.get());
+                assertEquals(BackgroundDrainer.DrainOutcome.STOPPED, drainer.outcome());
+            }
+        });
+    }
+
+    /**
+     * A drainer that blocks in a connect takes no notice of a flag. close()
+     * breaks the connect, and whatever the broken connect fails with, here an
+     * error that quarantines the slot otherwise, says nothing about the slot.
+     */
+    @Test
+    public void testCloseBreaksABlockedConnectAndKeepsTheSlot() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            seedSlot(3);
+            final CountDownLatch connecting = new CountDownLatch(1);
+            final AtomicInteger attempts = new AtomicInteger();
+            final CountDownLatch trafficClosed = new CountDownLatch(1);
+            final BackgroundDrainer drainer = newDrainer(1L, new CancellableFactory() {
+                @Override
+                public WebSocketClient reconnect(CursorWebSocketSendLoop.ConnectCancellation cancellation) throws Exception {
+                    attempts.incrementAndGet();
+                    try (WebSocketClient client = new BlockedClient(trafficClosed::countDown)) {
+                        cancellation.publish(client);
+                        connecting.countDown();
+                        trafficClosed.await(10, TimeUnit.SECONDS);
+                        cancellation.clear();
+                    }
+                    throw new QwpAuthFailedException(401, "localhost", 9000);
+                }
+            });
+            final BackgroundDrainerPool pool = new BackgroundDrainerPool(1);
+            pool.submit(drainer);
+            assertTrue(connecting.await(10, TimeUnit.SECONDS));
+
+            final long startNanos = System.nanoTime();
+            pool.close();
+            final long elapsedMillis = (System.nanoTime() - startNanos) / 1_000_000L;
+
+            assertTrue("close() took " + elapsedMillis + "ms", elapsedMillis < CLOSE_BUDGET_MILLIS);
+            assertEquals(BackgroundDrainer.DrainOutcome.STOPPED, drainer.outcome());
+            assertEquals(1, attempts.get());
+            assertEquals(0L, pool.getTotalFailed());
+            assertFalse(Files.exists(slotPath + "/" + OrphanScanner.FAILED_SENTINEL_NAME));
+            assertTrue("the next scan must find the slot", OrphanScanner.isCandidateOrphan(slotPath));
+        });
+    }
+
     @Test
     public void testCloseStopsConnectPhaseDrainerWithoutBurningGracefulWindow() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
@@ -108,16 +226,7 @@ public class BackgroundDrainerPoolConnectPhaseCloseTest {
                 throw new LineSenderException(
                         "Failed to connect: all endpoints unreachable (simulated outage)");
             };
-            final BackgroundDrainer drainer = new BackgroundDrainer(
-                    slotPath,
-                    SEGMENT_SIZE_BYTES,
-                    SF_MAX_TOTAL_BYTES,
-                    factory,
-                    /* reconnectMaxDurationMillis */ 60_000L,
-                    /* reconnectInitialBackoffMillis */ LONG_BACKOFF_MILLIS,
-                    /* reconnectMaxBackoffMillis */ LONG_BACKOFF_MILLIS,
-                    /* durableAckTiers */ DurableAckTiers.NONE,
-                    /* durableAckKeepaliveIntervalMillis */ 0L);
+            final BackgroundDrainer drainer = newDrainer(LONG_BACKOFF_MILLIS, factory);
             final BackgroundDrainerPool pool = new BackgroundDrainerPool(1);
             pool.submit(drainer);
             assertTrue("drainer must enter its connect-retry loop",
@@ -143,6 +252,73 @@ public class BackgroundDrainerPoolConnectPhaseCloseTest {
                             + "(.failed sentinel)",
                     Files.exists(slotPath + "/" + OrphanScanner.FAILED_SENTINEL_NAME));
         });
+    }
+
+    /**
+     * What breaks the connect may fail: a custom transport need not support
+     * shutting down its traffic. The stop then still counts.
+     */
+    @Test
+    public void testStopThatCannotBreakTheConnectStillStopsTheDrainer() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            for (boolean isAction : new boolean[]{false, true}) {
+                final CountDownLatch connecting = new CountDownLatch(1);
+                final AtomicInteger attempts = new AtomicInteger();
+                final AtomicInteger breaks = new AtomicInteger();
+                final CountDownLatch release = new CountDownLatch(1);
+                final BackgroundDrainer drainer = newDrainer(LONG_BACKOFF_MILLIS, new CancellableFactory() {
+                    @Override
+                    public WebSocketClient reconnect(CursorWebSocketSendLoop.ConnectCancellation cancellation) throws Exception {
+                        attempts.incrementAndGet();
+                        try (WebSocketClient client = new BlockedClient(() -> {
+                            breaks.incrementAndGet();
+                            throw new IllegalStateException("could not shut down socket traffic");
+                        })) {
+                            if (isAction) {
+                                cancellation.publishCancelAction(() -> {
+                                    breaks.incrementAndGet();
+                                    throw new StackOverflowError();
+                                });
+                            } else {
+                                cancellation.publish(client);
+                            }
+                            connecting.countDown();
+                            release.await(10, TimeUnit.SECONDS);
+                            cancellation.clearCancelAction();
+                            cancellation.clear();
+                        }
+                        throw new LineSenderException("connect timed out");
+                    }
+                });
+                final Thread runner = new Thread(drainer::connectWithDurableAckRetry, "drainer-runner");
+                runner.setDaemon(true);
+                runner.start();
+                try {
+                    assertTrue(connecting.await(10, TimeUnit.SECONDS));
+                    drainer.requestStop();
+                } finally {
+                    release.countDown();
+                }
+                runner.join(10_000L);
+                assertFalse(runner.isAlive());
+                assertEquals(1, breaks.get());
+                assertEquals(BackgroundDrainer.DrainOutcome.STOPPED, drainer.outcome());
+                assertEquals(1, attempts.get());
+            }
+        });
+    }
+
+    private BackgroundDrainer newDrainer(long backoffMillis, CursorWebSocketSendLoop.ReconnectFactory factory) {
+        return new BackgroundDrainer(
+                slotPath,
+                SEGMENT_SIZE_BYTES,
+                SF_MAX_TOTAL_BYTES,
+                factory,
+                /* reconnectMaxDurationMillis */ 60_000L,
+                /* reconnectInitialBackoffMillis */ backoffMillis,
+                /* reconnectMaxBackoffMillis */ backoffMillis,
+                /* durableAckTiers */ DurableAckTiers.NONE,
+                /* durableAckKeepaliveIntervalMillis */ 0L);
     }
 
     /**
@@ -186,5 +362,35 @@ public class BackgroundDrainerPoolConnectPhaseCloseTest {
             }
         }
         Files.remove(dir);
+    }
+
+    private static final class BlockedClient extends TestWebSocketClient {
+        private final Runnable onCloseTraffic;
+
+        private BlockedClient(Runnable onCloseTraffic) {
+            super(DefaultHttpClientConfiguration.INSTANCE, PlainSocketFactory.INSTANCE);
+            this.onCloseTraffic = onCloseTraffic;
+        }
+
+        @Override
+        public void closeTraffic() {
+            onCloseTraffic.run();
+        }
+
+        @Override
+        protected void ioWait(int timeout, int op) {
+            throw new UnsupportedOperationException("stub: no socket");
+        }
+
+        @Override
+        protected void setupIoWait() {
+        }
+    }
+
+    private abstract static class CancellableFactory implements CursorWebSocketSendLoop.ReconnectFactory {
+        @Override
+        public WebSocketClient reconnect() {
+            throw new AssertionError("the drainer must pass a cancellation handle");
+        }
     }
 }

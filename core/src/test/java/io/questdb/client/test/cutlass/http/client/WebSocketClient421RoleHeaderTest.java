@@ -80,7 +80,7 @@ public class WebSocketClient421RoleHeaderTest {
         // "X-QuestDB-Role:" must NOT be picked up by the parser. The custom
         // header line below appears as a non-header value -- only headers at
         // CRLF boundaries should match.
-        ServerSocket listener = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+        ServerSocket listener = new ServerSocket(0, 1, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
         int port = listener.getLocalPort();
         Thread serverThread = new Thread(() -> {
             try (Socket s = listener.accept()) {
@@ -114,7 +114,7 @@ public class WebSocketClient421RoleHeaderTest {
     }
 
     private static void assertCapturedRole(String expected, String roleHeaderLine) throws Exception {
-        ServerSocket listener = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+        ServerSocket listener = new ServerSocket(0, 1, InetAddress.getByAddress(new byte[]{127, 0, 0, 1}));
         int port = listener.getLocalPort();
         Thread serverThread = new Thread(() -> {
             try (Socket s = listener.accept()) {

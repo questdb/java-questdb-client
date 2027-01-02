@@ -679,17 +679,18 @@ public class InitialConnectAsyncTest {
      * the producer.
      */
     private static class Always401Fixture implements AutoCloseable {
+        private final java.util.List<Thread> handlerThreads = new java.util.concurrent.CopyOnWriteArrayList<>();
         private final java.util.List<Socket> openSockets = new java.util.concurrent.CopyOnWriteArrayList<>();
         private final ServerSocket serverSocket;
-        private Thread acceptThread;
+        private volatile Thread acceptThread;
         private volatile boolean running;
 
         Always401Fixture() throws IOException {
-            // Bind the listener up front on an OS-assigned loopback port and
+            // Bind the listener up front on an OS-assigned IPv4 loopback port and
             // hold it for the fixture's lifetime; read it back via getPort().
             // Owning the port from allocation to teardown avoids the bind race
             // a pre-selected port would carry.
-            this.serverSocket = new ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress());
+            this.serverSocket = TestPorts.openEphemeralLoopbackServerSocket();
         }
 
         int getPort() {
@@ -704,6 +705,7 @@ public class InitialConnectAsyncTest {
             } catch (IOException ignored) {
                 // best-effort
             }
+            TestWebSocketServer.joinUninterruptibly(acceptThread, 5_000L);
             for (Socket s : openSockets) {
                 try {
                     s.close();
@@ -711,12 +713,11 @@ public class InitialConnectAsyncTest {
                     // best-effort
                 }
             }
-            if (acceptThread != null) {
-                try {
-                    acceptThread.join(1_000);
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                }
+            for (Thread t : handlerThreads) {
+                t.interrupt();
+            }
+            for (Thread t : handlerThreads) {
+                TestWebSocketServer.joinUninterruptibly(t, 5_000L);
             }
         }
 
@@ -730,10 +731,18 @@ public class InitialConnectAsyncTest {
                         if (!running) return;
                         throw e;
                     }
+                    if (!running) {
+                        try {
+                            s.close();
+                        } catch (IOException ignored) {
+                        }
+                        return;
+                    }
                     openSockets.add(s);
                     Thread t = new Thread(() -> handleClient(s),
                             "always401-fixture-client");
                     t.setDaemon(true);
+                    handlerThreads.add(t);
                     t.start();
                 }
             } catch (Throwable ignored) {

@@ -41,6 +41,7 @@ public final class ConnectionHealth {
      * Value of the timestamp getters when there is nothing to report.
      */
     public static final long NONE = -1L;
+    private final boolean discoveryDegraded;
     private final long failedRounds;
     private final long lastConnectedAtEpochMillis;
     private final Failure lastFailure;
@@ -54,11 +55,23 @@ public final class ConnectionHealth {
             long failedRounds,
             Failure lastFailure
     ) {
+        this(state, lastConnectedAtEpochMillis, outageSinceEpochMillis, failedRounds, lastFailure, false);
+    }
+
+    public ConnectionHealth(
+            State state,
+            long lastConnectedAtEpochMillis,
+            long outageSinceEpochMillis,
+            long failedRounds,
+            Failure lastFailure,
+            boolean discoveryDegraded
+    ) {
         this.state = state;
         this.lastConnectedAtEpochMillis = lastConnectedAtEpochMillis;
         this.outageSinceEpochMillis = outageSinceEpochMillis;
         this.failedRounds = failedRounds;
         this.lastFailure = lastFailure;
+        this.discoveryDegraded = discoveryDegraded;
     }
 
     private static String instant(long epochMillis) {
@@ -99,12 +112,21 @@ public final class ConnectionHealth {
         return state;
     }
 
+    /**
+     * {@code true} when a discovery-backed read client is operating on its last-known topology
+     * snapshot because coordinator discovery is temporarily unavailable (quorum loss) or stale.
+     */
+    public boolean isDiscoveryDegraded() {
+        return discoveryDegraded;
+    }
+
     @Override
     public String toString() {
         return "ConnectionHealth{state=" + state
                 + ", lastConnectedAt=" + instant(lastConnectedAtEpochMillis)
                 + ", outageSince=" + instant(outageSinceEpochMillis)
                 + ", failedRounds=" + failedRounds
+                + (discoveryDegraded ? ", discoveryDegraded=true" : "")
                 + ", lastFailure=" + lastFailure + '}';
     }
 
@@ -167,13 +189,15 @@ public final class ConnectionHealth {
      */
     public static final class Aggregate {
         private final int[] counts;
+        private final int degradedDiscoveryCount;
         private final Failure lastFailure;
         private final long oldestOutageSinceEpochMillis;
 
-        private Aggregate(int[] counts, long oldestOutageSinceEpochMillis, Failure lastFailure) {
+        private Aggregate(int[] counts, long oldestOutageSinceEpochMillis, Failure lastFailure, int degradedDiscoveryCount) {
             this.counts = counts;
             this.oldestOutageSinceEpochMillis = oldestOutageSinceEpochMillis;
             this.lastFailure = lastFailure;
+            this.degradedDiscoveryCount = degradedDiscoveryCount;
         }
 
         /**
@@ -183,8 +207,12 @@ public final class ConnectionHealth {
             int[] counts = new int[State.values().length];
             long oldest = NONE;
             Failure last = null;
+            int degraded = 0;
             for (ConnectionHealth h : healths) {
                 counts[h.state.ordinal()]++;
+                if (h.discoveryDegraded) {
+                    degraded++;
+                }
                 if (h.outageSinceEpochMillis != NONE && (oldest == NONE || h.outageSinceEpochMillis < oldest)) {
                     oldest = h.outageSinceEpochMillis;
                 }
@@ -192,7 +220,7 @@ public final class ConnectionHealth {
                     last = h.lastFailure;
                 }
             }
-            return new Aggregate(counts, oldest, last);
+            return new Aggregate(counts, oldest, last, degraded);
         }
 
         /**
@@ -200,6 +228,17 @@ public final class ConnectionHealth {
          */
         public int count(State state) {
             return counts[state.ordinal()];
+        }
+
+        /**
+         * Number of connections currently operating with degraded coordinator discovery.
+         */
+        public int degradedDiscoveryCount() {
+            return degradedDiscoveryCount;
+        }
+
+        public boolean isAnyDiscoveryDegraded() {
+            return degradedDiscoveryCount > 0;
         }
 
         /**

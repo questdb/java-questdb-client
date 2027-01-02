@@ -48,6 +48,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -182,8 +183,8 @@ public class WebSocketCredentialCancellationTest {
     public void testCloseStopsAnOrphanDrainerBlockedInTheBuiltInCredentialPull() throws Exception {
         assertMemoryLeak(() -> {
             // The orphan drainer's INITIAL connect -- the one it makes before any CursorWebSocketSendLoop
-            // exists, so before the loop's ConnectCancellation is in play. Its lever is a different one:
-            // BackgroundDrainerPool.close() ends its stop grace with executor.shutdownNow(), which
+            // exists, so before the loop's ConnectCancellation is in play. Its lever is one of its own:
+            // BackgroundDrainerPool.close() calls BackgroundDrainer.requestStop(), whose ConnectCancellation
             // interrupts the drainer thread. That interrupt only accomplishes anything if what the thread
             // is blocked in honours it, and a credential pull sat in the token store's uninterruptible
             // waits -- so the drainer sat out the store's whole 30s lock-acquire budget while close() gave
@@ -213,10 +214,10 @@ public class WebSocketCredentialCancellationTest {
                 Files.createDirectories(dir);
                 FileTokenStore store = new FileTokenStore(dir, 30_000, 600_000);
                 TokenStoreKey key = keyFor(idp);
-                // No access token, only a refresh token: adopt() keeps the refresh token and leaves the cache
-                // empty, so EVERY pull -- the foreground's and the drainer's initial one alike -- goes into
-                // inLock rather than hitting a cache.
-                store.save(key, new PersistedToken(null, null, "REFRESH-SEED", 0L, 0L));
+                // The access token has expired, so the drainer's initial pull has to refresh, which needs the
+                // store's lock. adopt() refuses an entry that holds only a refresh token, and the pull then
+                // fails at once.
+                store.save(key, new PersistedToken("ACCESS-EXPIRED", null, "REFRESH-SEED", 1L, SEED_TTL_MILLIS));
                 // the peer's live lock is in place BEFORE the sender is built, so the drainer's very first
                 // connect blocks
                 Files.write(dir.resolve(key.hash() + ".lock"), "live-peer-nonce".getBytes(StandardCharsets.UTF_8));
@@ -226,9 +227,8 @@ public class WebSocketCredentialCancellationTest {
                     Assert.assertTrue(server.awaitStart(5, TimeUnit.SECONDS));
 
                     CountDownLatch drainerPullStarted = new CountDownLatch(1);
+                    AtomicInteger drainerPulls = new AtomicInteger();
                     try (OidcDeviceAuth auth = authFor(idp, store)) {
-                        // ASYNC so build() itself does not sit in the blocked foreground pull and never hand
-                        // back a sender to close; the orphan drainers still start inside build().
                         Sender sender = Sender.builder(Sender.Transport.WEBSOCKET)
                                 .address("localhost:" + server.getPort())
                                 .storeAndForwardDir(sfDir)
@@ -238,12 +238,13 @@ public class WebSocketCredentialCancellationTest {
                                 .reconnectInitialBackoffMillis(20)
                                 .reconnectMaxBackoffMillis(20)
                                 .httpTokenProvider(() -> {
-                                    // positively confirm the DRAINER (not just the foreground loop) reaches
-                                    // the pull; without this the test could pass on a drainer that never
-                                    // started and prove nothing about the initial-connect path
-                                    if (Thread.currentThread().getName().contains("orphan-drainer")) {
-                                        drainerPullStarted.countDown();
+                                    // Only the drainer pulls from the store: behind a foreground pull it
+                                    // would wait for that one, which close() ends first.
+                                    if (!Thread.currentThread().getName().contains("orphan-drainer")) {
+                                        return "FOREGROUND";
                                     }
+                                    drainerPulls.incrementAndGet();
+                                    drainerPullStarted.countDown();
                                     return auth.getToken();
                                 })
                                 .build();
@@ -251,16 +252,17 @@ public class WebSocketCredentialCancellationTest {
                         try {
                             Assert.assertTrue("the orphan drainer must reach its initial credential pull",
                                     drainerPullStarted.await(30, TimeUnit.SECONDS));
-                            // let it settle into the store's lock wait
-                            Thread.sleep(500L);
+                            awaitBlockedOnTheRefreshLock("qdb-orphan-drainer");
 
                             long startNanos = System.nanoTime();
                             sender.close();
                             closed = true;
                             long elapsedMillis = (System.nanoTime() - startNanos) / 1_000_000L;
+                            // without the interrupt, the drainer pool gives up on the drainer only after 3s
                             Assert.assertTrue("close() must stop a drainer blocked in the built-in credential "
-                                    + "pull, not leave it to the store's 30s budget; took " + elapsedMillis
-                                    + "ms", elapsedMillis < 15_000);
+                                    + "pull, not abandon it; took " + elapsedMillis + "ms", elapsedMillis < 2_000);
+                            Assert.assertEquals("the drainer's first pull must block until close()",
+                                    1, drainerPulls.get());
                         } finally {
                             if (!closed) {
                                 sender.close();
@@ -277,6 +279,30 @@ public class WebSocketCredentialCancellationTest {
                 }
             }
         });
+    }
+
+    /**
+     * Waits until the thread polls for the refresh lock of the token store. A pull that fails at once never gets there.
+     * Any other wait in the pull is no proof: reading the store waits for a moment too.
+     */
+    private static void awaitBlockedOnTheRefreshLock(String threadName) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadline) {
+            for (Map.Entry<Thread, StackTraceElement[]> thread : Thread.getAllStackTraces().entrySet()) {
+                if (threadName.equals(thread.getKey().getName()) && thread.getKey().getState() == Thread.State.TIMED_WAITING) {
+                    StackTraceElement[] frames = thread.getValue();
+                    for (int i = 1; i < frames.length; i++) {
+                        if (FileTokenStore.class.getName().equals(frames[i].getClassName())
+                                && "inLock".equals(frames[i].getMethodName())
+                                && "acquireLock".equals(frames[i - 1].getMethodName())) {
+                            return;
+                        }
+                    }
+                }
+            }
+            Thread.sleep(5L);
+        }
+        throw new AssertionError(threadName + " never waited for the refresh lock");
     }
 
     private static OidcDeviceAuth authFor(MockOidcServer idp, FileTokenStore store) {

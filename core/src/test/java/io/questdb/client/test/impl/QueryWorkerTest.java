@@ -398,6 +398,46 @@ public class QueryWorkerTest {
         });
     }
 
+    @Test(timeout = 30_000)
+    public void testQueryWorkerWiresExternalCancelCheckToQueryImpl() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Class<?> queryImplClass = Class.forName("io.questdb.client.impl.QueryImpl");
+            Field queryF = QueryWorker.class.getDeclaredField("query");
+            queryF.setAccessible(true);
+            Method requestCancel = queryImplClass.getDeclaredMethod("requestCancel");
+            requestCancel.setAccessible(true);
+            Method resetForBorrow = queryImplClass.getDeclaredMethod("resetForBorrow");
+            resetForBorrow.setAccessible(true);
+            Method isCancelled = QwpQueryClient.class.getDeclaredMethod("isCancelled");
+            isCancelled.setAccessible(true);
+
+            QueryClientPool pool = new QueryClientPool(
+                    "ws::addr=localhost:9000;",
+                    /*minSize*/ 0, /*maxSize*/ 2,
+                    /*acquireTimeoutMillis*/ 1_000L,
+                    /*idleTimeoutMillis*/ Long.MAX_VALUE,
+                    /*maxLifetimeMillis*/ Long.MAX_VALUE);
+            QwpQueryClient client = QwpQueryClient.newPlainText("localhost", 9000);
+            try {
+                QueryWorker w = new QueryWorker(client, pool, 0);
+                Object impl = queryF.get(w);
+                Assert.assertFalse("isCancelled must be false initially",
+                        ((Boolean) isCancelled.invoke(client)).booleanValue());
+                // Simulate dispatch-window cancel on QueryImpl (without touching client.pendingCancel).
+                requestCancel.invoke(impl);
+                Assert.assertTrue("QueryWorker externalCancelCheck must observe QueryImpl.isCancelRequested()",
+                        ((Boolean) isCancelled.invoke(client)).booleanValue());
+                // Borrowing/resetting clears cancelRequested cleanly.
+                resetForBorrow.invoke(impl);
+                Assert.assertFalse("isCancelled must reset to false after resetForBorrow",
+                        ((Boolean) isCancelled.invoke(client)).booleanValue());
+            } finally {
+                client.close();
+                pool.close();
+            }
+        });
+    }
+
     private static void assertThrowsHandlerReentry(String op, ReflectiveCall call) throws Exception {
         try {
             call.run();

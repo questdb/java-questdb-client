@@ -39,6 +39,7 @@ import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.impl.QueryClientPool;
 import io.questdb.client.impl.QueryWorker;
 import io.questdb.client.impl.QuestDBImpl;
+import io.questdb.client.test.cutlass.qwp.client.TestPorts;
 import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
 import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
@@ -47,18 +48,21 @@ import org.junit.Test;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 /**
  * A pool shutdown whose bounded join expires while the worker's dispatch thread is still inside
@@ -198,6 +202,119 @@ public class QueryWorkerBusyShutdownTest {
     @Test(timeout = 60_000)
     public void testShutdownStopsWorkerAfterConsumedInterruptAndConnectionLoss() throws Exception {
         assertShutdownAfterConsumedInterrupt(false, true);
+    }
+
+    @Test(timeout = 60_000)
+    public void testStallingEndpointBindsIpv4LoopbackUnderPreferIpv6Addresses() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            verifyStallingEndpointInCurrentJvm();
+
+            // Also run inside a child JVM with -Djava.net.preferIPv6Addresses=true so this test
+            // catches any regression back to InetAddress.getLoopbackAddress() under default mvn test flags.
+            TestPorts.runForkedIpv6PreferredProbe(StallingEndpointIpv4BindProbe.class, 30L);
+        });
+    }
+
+    private static boolean awaitThreadTimedWaitingUninterrupted(Thread target, AtomicBoolean stop, long timeoutMillis) {
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        while (!stop.get()) {
+            if (target.getState() == Thread.State.TIMED_WAITING && !target.isInterrupted()) {
+                return true;
+            }
+            if (deadlineNanos - System.nanoTime() <= 0L) {
+                return false;
+            }
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1L));
+        }
+        return false;
+    }
+
+    private static void verifyStallingEndpointInCurrentJvm() throws Exception {
+        TestPorts.assertPreferIpv6LoopbackActiveIfHostSupportsIpv6();
+        InetAddress ipv4Loopback = TestPorts.ipv4Loopback();
+        CountDownLatch acceptExitEntered = new CountDownLatch(1);
+        CountDownLatch releaseAcceptExit = new CountDownLatch(1);
+        AtomicBoolean stopCoordinator = new AtomicBoolean(false);
+        AtomicBoolean acceptExitCompleted = new AtomicBoolean(false);
+        StallingEndpoint stalling = new StallingEndpoint(() -> {
+            acceptExitEntered.countDown();
+            awaitUninterruptibly(releaseAcceptExit);
+            acceptExitCompleted.set(true);
+        });
+        Socket client = new Socket();
+        final Thread closingThread = Thread.currentThread();
+        Thread coordinator = new Thread(() -> {
+            try {
+                if (acceptExitEntered.await(5, TimeUnit.SECONDS)
+                        && awaitThreadTimedWaitingUninterrupted(closingThread, stopCoordinator, 5_000L)) {
+                    // Deliver a mid-join interrupt while close() is joining acceptor, then release acceptor.
+                    closingThread.interrupt();
+                    if (awaitThreadTimedWaitingUninterrupted(closingThread, stopCoordinator, 5_000L)) {
+                        releaseAcceptExit.countDown();
+                    }
+                }
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }, "stalling-close-coordinator");
+        coordinator.setDaemon(true);
+        boolean closedInterrupted = false;
+        boolean acceptCompletedAtReturn;
+        boolean acceptorAliveAtReturn;
+        try {
+            Assert.assertEquals("StallingEndpoint must bind explicit IPv4 loopback 127.0.0.1",
+                    ipv4Loopback, stalling.bindAddress());
+            client.setSoTimeout(5_000);
+            client.connect(new InetSocketAddress(ipv4Loopback, stalling.port()), 5_000);
+            Assert.assertTrue("StallingEndpoint must accept connections dialed on 127.0.0.1",
+                    stalling.awaitAccept(5, TimeUnit.SECONDS));
+
+            // Close on a pre-interrupted thread with a deterministic exit gate on acceptor so this
+            // test fails if close() skips or short-circuits joinUninterruptibly(acceptor, ...).
+            coordinator.start();
+            Thread.currentThread().interrupt();
+            try {
+                stalling.close();
+                closedInterrupted = Thread.currentThread().isInterrupted();
+                acceptCompletedAtReturn = acceptExitCompleted.get();
+                acceptorAliveAtReturn = stalling.isAcceptorAlive();
+            } finally {
+                stopCoordinator.set(true);
+                releaseAcceptExit.countDown();
+                TestWebSocketServer.joinUninterruptibly(coordinator, 5_000L);
+                Thread.interrupted();
+            }
+            Assert.assertTrue("StallingEndpoint.close() must preserve caller interrupt flag", closedInterrupted);
+            Assert.assertTrue("StallingEndpoint.close() returned before acceptor finished exiting",
+                    acceptCompletedAtReturn);
+            Assert.assertFalse("StallingEndpoint acceptor thread must stop before close() returns",
+                    acceptorAliveAtReturn);
+            try {
+                int r = client.getInputStream().read();
+                Assert.assertEquals("StallingEndpoint.close() must close accepted sockets", -1, r);
+            } catch (SocketTimeoutException e) {
+                Assert.fail("StallingEndpoint.close() left accepted socket open (timed out waiting for EOF)");
+            } catch (IOException expected) {
+                // TCP RST also confirms the server closed the accepted socket promptly.
+            }
+        } finally {
+            stopCoordinator.set(true);
+            releaseAcceptExit.countDown();
+            try {
+                client.close();
+            } catch (IOException ignored) {
+            }
+            stalling.close();
+            TestWebSocketServer.joinUninterruptibly(coordinator, 5_000L);
+        }
+    }
+
+    public static final class StallingEndpointIpv4BindProbe {
+        public static void main(String[] args) throws Exception {
+            Assert.assertTrue("child probe must run with -Djava.net.preferIPv6Addresses=true",
+                    Boolean.parseBoolean(System.getProperty("java.net.preferIPv6Addresses")));
+            verifyStallingEndpointInCurrentJvm();
+        }
     }
 
     private static void assertShutdownAfterConsumedInterrupt(boolean isHandlerHeld, boolean isConnectionDropped)
@@ -487,19 +604,46 @@ public class QueryWorkerBusyShutdownTest {
      */
     private static final class StallingEndpoint implements AutoCloseable {
         private final CountDownLatch accepted = new CountDownLatch(1);
-        private final List<Socket> held = new CopyOnWriteArrayList<>();
+        private final Thread acceptor;
+        private final List<Socket> held = new ArrayList<>();
+        private final Object lock = new Object();
         private final ServerSocket serverSocket;
+        private boolean closed;
 
         StallingEndpoint() throws IOException {
-            serverSocket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
-            Thread acceptor = new Thread(() -> {
+            this(null);
+        }
+
+        StallingEndpoint(Runnable acceptExitHook) throws IOException {
+            // Pin explicitly to IPv4 loopback (127.0.0.1) to match the AF_INET native Net transport
+            // even under -Djava.net.preferIPv6Addresses=true.
+            serverSocket = TestPorts.openEphemeralLoopbackServerSocket();
+            acceptor = new Thread(() -> {
                 try {
                     while (true) {
-                        held.add(serverSocket.accept());
+                        Socket s = serverSocket.accept();
+                        boolean closeImmediately;
+                        synchronized (lock) {
+                            closeImmediately = closed;
+                            if (!closeImmediately) {
+                                held.add(s);
+                            }
+                        }
+                        if (closeImmediately) {
+                            try {
+                                s.close();
+                            } catch (IOException ignored) {
+                            }
+                            break;
+                        }
                         accepted.countDown();
                     }
                 } catch (IOException ignored) {
                     // closed
+                } finally {
+                    if (acceptExitHook != null) {
+                        acceptExitHook.run();
+                    }
                 }
             }, "stalling-endpoint");
             acceptor.setDaemon(true);
@@ -508,14 +652,45 @@ public class QueryWorkerBusyShutdownTest {
 
         @Override
         public void close() throws IOException {
-            serverSocket.close();
-            for (Socket s : held) {
-                s.close();
+            List<Socket> toClose;
+            synchronized (lock) {
+                closed = true;
+                toClose = new ArrayList<>(held);
+                held.clear();
+            }
+            IOException first = null;
+            try {
+                serverSocket.close();
+            } catch (IOException e) {
+                first = e;
+            }
+            for (Socket s : toClose) {
+                try {
+                    s.close();
+                } catch (IOException e) {
+                    if (first == null) {
+                        first = e;
+                    } else {
+                        first.addSuppressed(e);
+                    }
+                }
+            }
+            TestWebSocketServer.joinUninterruptibly(acceptor, 5_000L);
+            if (first != null) {
+                throw first;
             }
         }
 
         boolean awaitAccept(long timeout, TimeUnit unit) throws InterruptedException {
             return accepted.await(timeout, unit);
+        }
+
+        InetAddress bindAddress() {
+            return serverSocket.getInetAddress();
+        }
+
+        boolean isAcceptorAlive() {
+            return acceptor.isAlive();
         }
 
         int port() {

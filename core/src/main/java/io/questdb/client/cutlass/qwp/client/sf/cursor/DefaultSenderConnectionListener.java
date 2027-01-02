@@ -26,6 +26,7 @@ package io.questdb.client.cutlass.qwp.client.sf.cursor;
 
 import io.questdb.client.SenderConnectionEvent;
 import io.questdb.client.SenderConnectionListener;
+import io.questdb.client.cutlass.qwp.client.QwpManagedDiscoveryUnavailableException;
 import org.jetbrains.annotations.NotNull;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -51,8 +52,15 @@ public final class DefaultSenderConnectionListener implements SenderConnectionLi
     public void onEvent(@NotNull SenderConnectionEvent e) {
         switch (e.getKind()) {
             case AUTH_FAILED:
-            case ALL_ENDPOINTS_UNREACHABLE:
                 LOG.warn("connection event {}", e);
+                break;
+            case ALL_ENDPOINTS_UNREACHABLE:
+                if (e.getCause() instanceof QwpManagedDiscoveryUnavailableException
+                        && ((QwpManagedDiscoveryUnavailableException) e.getCause()).isPlannedUpgrade()) {
+                    LOG.info("connection event {}", e);
+                } else {
+                    LOG.warn("connection event {}", e);
+                }
                 break;
             default:
                 LOG.info("connection event {}", e);

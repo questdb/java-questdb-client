@@ -367,6 +367,9 @@ public final class CursorSendEngine implements QuietCloseable {
         //                  under sfDir, recoverable across sender restarts.
         boolean memoryMode = sfDir == null;
         // Validate before acquiring the slot lock or allocating segments.
+        if (appendDeadlineNanos < 0L) {
+            throw new IllegalArgumentException("appendDeadlineNanos must not be negative");
+        }
         if (syncIntervalNanos < 0L) {
             throw new IllegalArgumentException("syncIntervalNanos must not be negative");
         }
@@ -956,10 +959,10 @@ public final class CursorSendEngine implements QuietCloseable {
         // First miss → record one stall (not one per spin) and start the
         // deadline clock.
         counters.backpressureStalls.incrementAndGet();
-        long deadlineNs = System.nanoTime() + appendDeadlineNanos;
+        long startNs = System.nanoTime();
+        long now = startNs;
         while (true) {
-            long now = System.nanoTime();
-            if (now >= deadlineNs) {
+            if (Math.max(0L, now - startNs) >= appendDeadlineNanos) {
                 throw new io.questdb.client.cutlass.line.LineSenderException(
                         "cursor ring backpressured for ").put(appendDeadlineNanos / 1_000_000L)
                         .put(" ms - wire path is not draining (server slow / disconnected, "
@@ -977,6 +980,7 @@ public final class CursorSendEngine implements QuietCloseable {
             if (fsn == SegmentRing.PAYLOAD_TOO_LARGE) {
                 throw new MmapSegmentException("payload too large for segment");
             }
+            now = System.nanoTime();
         }
     }
 
