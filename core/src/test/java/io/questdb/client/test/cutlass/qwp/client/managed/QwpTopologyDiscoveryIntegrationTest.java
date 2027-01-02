@@ -2399,15 +2399,40 @@ public class QwpTopologyDiscoveryIntegrationTest {
                 try (QwpQueryClient unrelatedWatchClient = QwpQueryClient.fromConfig(primaryCfg)) {
                     unrelatedWatchClient.connect();
                     Assert.assertEquals(100L, executeSingleLong(unrelatedWatchClient, "SELECT 1"));
+                    java.lang.reflect.Field routerFieldUnrel = QwpQueryClient.class.getDeclaredField("topologyRouter");
+                    routerFieldUnrel.setAccessible(true);
+                    final io.questdb.client.cutlass.qwp.client.TopologyEndpointRouter unrelRouter =
+                            (io.questdb.client.cutlass.qwp.client.TopologyEndpointRouter) routerFieldUnrel.get(unrelatedWatchClient);
+                    long watchAttachEnd = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (c5.activeWatchCount() < 1 && System.nanoTime() < watchAttachEnd) {
+                        Thread.sleep(10L);
+                    }
+                    Assert.assertTrue("unrelatedWatchClient watch must attach before cursor 38 test", c5.activeWatchCount() >= 1);
                     int lookupsBeforeUnrelated = c5.lookupCount();
                     final AtomicBoolean sawUnrelatedHook = new AtomicBoolean(false);
+                    final AtomicBoolean sawCursor38OnWatch = new AtomicBoolean(false);
                     final AtomicBoolean triggeredUnrelated = new AtomicBoolean(false);
                     p1.setOnRejectConnectionHook(() -> {
                         if (sawUnrelatedHook.compareAndSet(false, true)) {
-                            // Broadcast an unrelated replica readiness update (cursor 38, same P1) over watch,
-                            // then advance coordinator to watchless cursor 39 (planned_upgrade).
+                            // Broadcast an unrelated replica readiness update (cursor 38, same P1) over watch
+                            // and wait until unrelatedWatchClient's topologyRouter commits cursor 38 BEFORE
+                            // closing the rejected socket, then advance coordinator to watchless cursor 39!
                             c5.setState(cursor(AUTH_ID, 38L), new DiscoverySnapshot(
                                     PrimaryProjection.active(b1), Arrays.asList(sP1, sR1)));
+                            long waitC38End = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                            while (System.nanoTime() < waitC38End) {
+                                ManagedCursor cur = unrelRouter.currentCursor();
+                                if (cur != null && cur.index() >= 38L) {
+                                    sawCursor38OnWatch.set(true);
+                                    break;
+                                }
+                                try {
+                                    Thread.sleep(5L);
+                                } catch (InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                    break;
+                                }
+                            }
                             c5.setStateWithoutWatchBroadcast(cursor(AUTH_ID, 39L), DiscoverySnapshot.noActive(
                                     PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1)));
                             Thread switcher = new Thread(() -> {
@@ -2432,6 +2457,8 @@ public class QwpTopologyDiscoveryIntegrationTest {
                     long val = executeSingleLong(unrelatedWatchClient, "SELECT 1");
                     Assert.assertEquals("unrelated replica watch commit must not skip post-exhaustion planned_upgrade refresh",
                             200L, val);
+                    Assert.assertTrue("P1 reject hook must have fired", sawUnrelatedHook.get());
+                    Assert.assertTrue("watch must have committed cursor 38 before socket close", sawCursor38OnWatch.get());
                     Assert.assertTrue("post-exhaustion refresh must have queried coordinator after cursor 38",
                             c5.lookupCount() >= lookupsBeforeUnrelated + 2);
                 } finally {
@@ -2481,6 +2508,70 @@ public class QwpTopologyDiscoveryIntegrationTest {
                             + elapsedMs + "ms)", elapsedMs < 2_000L);
                     Assert.assertEquals("target=replica with 0 replicas must not retry past 1 round",
                             1L, zeroReplicaClient.health().getFailedRounds());
+                }
+
+                // (iii) Pass 10: STALE_IGNORED historical-prefix planned_upgrade lookup against a router already
+                //       at Active(P2) MUST NOT return true from refreshDiscoveryTopologyForRead() or spin!
+                final DiscoverySnapshot plannedSnap43 = DiscoverySnapshot.noActive(
+                        PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1));
+                final DiscoverySnapshot activeSnap44 = new DiscoverySnapshot(
+                        PrimaryProjection.active(b2), Arrays.asList(sP2, sR1));
+                final ManagedCursor c43 = cursor(AUTH_ID, 43L);
+                final ManagedCursor c44 = cursor(AUTH_ID, 44L);
+                final AtomicInteger staleLookupCalls = new AtomicInteger();
+                ManagedDiscoveryClient staleReturningDiscovery = new ManagedDiscoveryClient() {
+                    @Override
+                    public LookupResult lookupFresh(long timeoutMillis) {
+                        int n = staleLookupCalls.incrementAndGet();
+                        // First lookup installs Active(P2) at cursor 44; subsequent lookups return stale
+                        // historical-prefix cursor 43 (NoActive planned_upgrade) -> STALE_IGNORED!
+                        return n == 1 ? LookupResult.ok(activeSnap44, c44) : LookupResult.ok(plannedSnap43, c43);
+                    }
+
+                    @Override
+                    public WatchHandle watch(ManagedCursor afterCursor, WatchListener listener) {
+                        return () -> {
+                        };
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+                };
+                String primaryUnboundedCfg = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_tls_roots=" + caPath
+                        + ";zone=eu-west-1a;target=primary;failover=on;failover_max_duration_ms=0;";
+                try (QwpQueryClient staleClient = QwpQueryClient.fromConfig(primaryUnboundedCfg)) {
+                    staleClient.useSharedManagedDiscovery(staleReturningDiscovery);
+                    staleClient.connect();
+                    Assert.assertEquals(200L, executeSingleLong(staleClient, "SELECT 1"));
+                    final AtomicBoolean droppedP2 = new AtomicBoolean(false);
+                    p2.setBeforeQueryReplyHook(() -> {
+                        if (droppedP2.compareAndSet(false, true)) {
+                            p2.setRejectConnections(true);
+                        }
+                    });
+                    final AtomicReference<String> staleErr = new AtomicReference<>();
+                    staleClient.execute("SELECT 1", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                        }
+
+                        @Override
+                        public void onError(byte status, String message) {
+                            staleErr.set(message);
+                        }
+                    });
+                    Assert.assertNotNull("unreachable P2 with STALE_IGNORED planned_upgrade lookup must fail cleanly", staleErr.get());
+                    Assert.assertEquals("STALE_IGNORED planned_upgrade lookup must not spin (1 failed round only)",
+                            1L, staleClient.health().getFailedRounds());
+                } finally {
+                    p2.setRejectConnections(false);
+                    p2.setBeforeQueryReplyHook(null);
                 }
             }
         });

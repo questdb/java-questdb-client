@@ -2579,10 +2579,13 @@ public class QwpQueryClient implements QuietCloseable {
             lastDiscoveryRefreshFresh = true;
             TopologyEndpointRouter router = topologyRouter;
             DiscoverySnapshot lookupSnapshot = lookup.snapshot();
-            boolean lookupZeroEligiblePlannedUpgrade = !TARGET_REPLICA.equals(target)
-                    && lookupSnapshot.isPlannedUpgrade()
-                    && router.countEligibleInSnapshot(lookupSnapshot) == 0;
-            router.updateTopology(lookup.cursor(), lookupSnapshot);
+            TopologyEndpointRouter.UpdateOutcome outcome =
+                    router.updateTopologyWithOutcome(lookup.cursor(), lookupSnapshot);
+            boolean lookupZeroEligiblePlannedUpgrade =
+                    outcome != TopologyEndpointRouter.UpdateOutcome.STALE_IGNORED
+                            && !TARGET_REPLICA.equals(target)
+                            && lookupSnapshot.isPlannedUpgrade()
+                            && router.countEligibleInSnapshot(lookupSnapshot) == 0;
             int plannedUpgradeTransition = 0;
             synchronized (discoveryStateLock) {
                 if (!closedFlag.get() && !isShutdownRequested && topologyRouter == router) {
@@ -2653,6 +2656,9 @@ public class QwpQueryClient implements QuietCloseable {
             );
         }
 
+        // Entering the walk with eligible > 0 means any pre-walk zero-eligible planned_upgrade lookup
+        // has already been superseded by an active eligible topology that we are about to walk.
+        sawZeroEligiblePlannedUpgrade = false;
         topologyRouter.beginRound(false);
         QwpServerInfo lastObservedMismatch = null;
         QwpIngressRoleRejectedException lastUpgradeRoleReject = null;
@@ -2713,6 +2719,7 @@ public class QwpQueryClient implements QuietCloseable {
                     } else if (afterRefresh.cursor != null
                             && (initial.cursor == null || !afterRefresh.cursor.equals(initial.cursor))
                             && afterRefresh.summary.eligible > 0) {
+                        sawZeroEligiblePlannedUpgrade = false;
                         topologyRouter.beginRound(false);
                         continue;
                     }
