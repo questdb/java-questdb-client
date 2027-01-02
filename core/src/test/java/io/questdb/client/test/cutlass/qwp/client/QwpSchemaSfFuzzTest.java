@@ -57,6 +57,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static io.questdb.client.test.tools.TestUtils.assertMemoryLeak;
@@ -121,21 +122,28 @@ public class QwpSchemaSfFuzzTest {
 
     private void runSingleFuzzIteration(Rnd rnd, int run) throws Exception {
         String mode = rnd.nextBoolean() ? "auto" : "strict";
-        boolean isTransactional = rnd.nextBoolean();
+        String[] txModes = {"off", "on", "strict"};
+        String txMode = txModes[rnd.nextInt(txModes.length)];
+        boolean isStrictTx = "strict".equals(txMode);
+        boolean isTransactional = !"off".equals(txMode);
+        boolean isRollbackSupported = rnd.nextBoolean();
         long ttlMillis = TTL_CHOICES[rnd.nextInt(TTL_CHOICES.length)];
         boolean isSfEnabled = rnd.nextInt(4) != 0;
         int autoFlushRows = AUTO_FLUSH_CHOICES[rnd.nextInt(AUTO_FLUSH_CHOICES.length)];
         boolean isT1InitiallyMissing = rnd.nextBoolean();
         int dictResetThreshold = rnd.nextInt(3) == 0 ? 8 : 100_000;
         int steps = 35 + rnd.nextInt(35);
-        String runDesc = "run=" + run + " mode=" + mode + " tx=" + isTransactional
+        String runDesc = "run=" + run + " mode=" + mode + " tx=" + txMode
+                + " rollbackSupported=" + isRollbackSupported
                 + " ttl=" + ttlMillis + " sf=" + isSfEnabled + " autoFlush=" + autoFlushRows
                 + " t1Missing=" + isT1InitiallyMissing + " dictReset=" + dictResetThreshold;
 
         File sfDir = isSfEnabled ? temporaryFolder.newFolder("qwp-schema-sf-fuzz-" + run) : null;
-        FuzzSchemaHandler handler = new FuzzSchemaHandler(isT1InitiallyMissing, rnd.nextBoolean());
+        FuzzSchemaHandler handler = new FuzzSchemaHandler(isT1InitiallyMissing, rnd.nextBoolean(), isRollbackSupported);
         try (TestWebSocketServer server = new TestWebSocketServer(handler)) {
             server.setAdvertiseSchema(true);
+            server.setRollbackSupported(isRollbackSupported);
+            server.setAdvertisedMaxUncommittedRows(10_000);
             server.start();
             Assert.assertTrue(runDesc + " server failed to start", server.awaitStart(5, TimeUnit.SECONDS));
 
@@ -147,12 +155,12 @@ public class QwpSchemaSfFuzzTest {
             AtomicLong clock = new AtomicLong(0L);
 
             Sender sender = openSender(
-                    server.getPort(), sfDir, mode, isTransactional, ttlMillis, autoFlushRows, dictResetThreshold, clock
+                    server.getPort(), sfDir, mode, txMode, ttlMillis, autoFlushRows, dictResetThreshold, clock
             );
             try {
                 for (int step = 0; step < steps; step++) {
                     int op = rnd.nextInt(100);
-                    if (op < 44) {
+                    if (op < 42) {
                         String table = rnd.nextBoolean() ? "t0" : "t1";
                         int serverStage = handler.getStage(table);
                         boolean isMissing = handler.isMissing(table);
@@ -162,7 +170,7 @@ public class QwpSchemaSfFuzzTest {
                                 sender, table, rowId, sym, serverStage, isMissing, isT1InitiallyMissing,
                                 mode, isTransactional, rnd, bufferedRows, deferredRows, committedRows, mustNotAppear
                         );
-                    } else if (op < 56) {
+                    } else if (op < 54) {
                         String table = rnd.nextBoolean() ? "t0" : "t1";
                         long rowId = nextRowId.getAndIncrement();
                         String sym = "sym_" + rnd.nextInt(40);
@@ -172,7 +180,7 @@ public class QwpSchemaSfFuzzTest {
                                 sender, table, rowId, sym, stageBefore, isMissingBefore, isT1InitiallyMissing,
                                 mode, isTransactional, runDesc, bufferedRows, deferredRows, committedRows, mustNotAppear
                         );
-                    } else if (op < 64) {
+                    } else if (op < 62) {
                         String table = rnd.nextBoolean() ? "t0" : "t1";
                         long rowId = nextRowId.getAndIncrement();
                         mustNotAppear.add(rowId);
@@ -188,17 +196,25 @@ public class QwpSchemaSfFuzzTest {
                         if (globalPublishedFsn(sender) > fsnBefore) {
                             onSenderPublished(sender, isTransactional, bufferedRows, deferredRows, committedRows);
                         }
-                    } else if (op < 76) {
+                    } else if (op < 74) {
                         sender.flush();
                         commitPending(bufferedRows, deferredRows, committedRows);
-                    } else if (op < 82) {
-                        // Exact oracle: every row still in bufferedRows is guaranteed unflushed.
-                        for (int i = 0, n = bufferedRows.size(); i < n; i++) {
-                            mustNotAppear.add(bufferedRows.get(i).rowId);
+                    } else if (op < 79) {
+                        // rollback() discards buffered rows and, in transactional mode, deferred rows too.
+                        discardRows(bufferedRows, mustNotAppear);
+                        if (isTransactional) {
+                            discardRows(deferredRows, mustNotAppear);
                         }
-                        bufferedRows.clear();
+                        sender.rollback();
+                    } else if (op < 84) {
+                        // reset() discards buffered rows, and in strict mode (or transaction=on with
+                        // server rollback support) also discards deferred rows already sent.
+                        discardRows(bufferedRows, mustNotAppear);
+                        if (isStrictTx || (isTransactional && isRollbackSupported)) {
+                            discardRows(deferredRows, mustNotAppear);
+                        }
                         sender.reset();
-                    } else if (op < 88) {
+                    } else if (op < 89) {
                         int jump = rnd.nextInt(3);
                         if (jump == 0) {
                             clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(50L));
@@ -209,7 +225,7 @@ public class QwpSchemaSfFuzzTest {
                         } else {
                             clock.addAndGet(TimeUnit.DAYS.toNanos(1));
                         }
-                    } else if (op < 93) {
+                    } else if (op < 94) {
                         if (rnd.nextInt(4) == 0) {
                             handler.scheduleInvalidateAll();
                         } else {
@@ -255,13 +271,20 @@ public class QwpSchemaSfFuzzTest {
                                 handler.getStage("t0"), false, isT1InitiallyMissing,
                                 mode, isTransactional, rnd, bufferedRows, deferredRows, committedRows, mustNotAppear
                         );
-                        sender.flush();
-                        commitPending(bufferedRows, deferredRows, committedRows);
+                        if (isStrictTx && rnd.nextBoolean()) {
+                            // Uncommitted strict close discards pending & deferred rows (writing
+                            // a rollback barrier / VERSION_ROLLBACK segment when needed).
+                            discardRows(bufferedRows, mustNotAppear);
+                            discardRows(deferredRows, mustNotAppear);
+                        } else {
+                            sender.flush();
+                            commitPending(bufferedRows, deferredRows, committedRows);
+                        }
                         sender.close();
                         handler.setHoldAcks(false);
                         handler.setUnavailableDescribeRemaining(0);
                         sender = openSender(
-                                server.getPort(), sfDir, mode, isTransactional, ttlMillis, autoFlushRows,
+                                server.getPort(), sfDir, mode, txMode, ttlMillis, autoFlushRows,
                                 dictResetThreshold, clock
                         );
                     }
@@ -283,6 +306,13 @@ public class QwpSchemaSfFuzzTest {
                 }
             }
         }
+    }
+
+    private static void discardRows(List<ExpectedRow> rows, Set<Long> mustNotAppear) {
+        for (int i = 0, n = rows.size(); i < n; i++) {
+            mustNotAppear.add(rows.get(i).rowId);
+        }
+        rows.clear();
     }
 
     private static long globalPublishedFsn(Sender sender) {
@@ -327,7 +357,7 @@ public class QwpSchemaSfFuzzTest {
             int port,
             File sfDir,
             String mode,
-            boolean isTransactional,
+            String txMode,
             long ttlMillis,
             int autoFlushRows,
             int dictResetThreshold,
@@ -338,7 +368,7 @@ public class QwpSchemaSfFuzzTest {
                 .append(";schema_mode=").append(mode)
                 .append(";schema_ttl_millis=").append(ttlMillis)
                 .append(";schema_wait_millis=150")
-                .append(";transaction=").append(isTransactional ? "on" : "off")
+                .append(";transaction=").append(txMode)
                 .append(";auto_flush_rows=").append(autoFlushRows)
                 .append(";auto_flush_bytes=0;auto_flush_interval=off")
                 .append(";symbol_dict_reset_threshold=").append(dictResetThreshold)
@@ -699,6 +729,8 @@ public class QwpSchemaSfFuzzTest {
         // Every data frame in arrival order per connection (for strict delta-dict verification).
         private final List<RecordedFrame> receivedFrames = new ArrayList<>();
         private final Map<TestWebSocketServer.ClientHandler, List<RecordedFrame>> pendingDeferredRecorded = new HashMap<>();
+        private final boolean isRollbackSupported;
+        private final AtomicInteger unexpectedRollbackFrames = new AtomicInteger();
         private int t0Stage;
         private int t1Stage;
         private boolean isT1Missing;
@@ -709,9 +741,10 @@ public class QwpSchemaSfFuzzTest {
         private boolean isInvalidateAllPending;
         private int unavailableDescribeRemaining;
 
-        FuzzSchemaHandler(boolean isT1Missing, boolean isFeedbackEnabled) {
+        FuzzSchemaHandler(boolean isT1Missing, boolean isFeedbackEnabled, boolean isRollbackSupported) {
             this.isT1Missing = isT1Missing;
             this.isFeedbackEnabled = isFeedbackEnabled;
+            this.isRollbackSupported = isRollbackSupported;
         }
 
         synchronized int getStage(String table) {
@@ -812,6 +845,27 @@ public class QwpSchemaSfFuzzTest {
                 byte[] payload = schemaPayloadFor(tableName, requestId);
                 state.deliveredVersion.put(tableName, currentVersionFor(tableName));
                 trySend(client, schemaControlFrame(payload));
+                return;
+            }
+
+            // Handle the bare 12-byte rollback control frame: discard uncommitted deferred
+            // frames on this connection and ACK (must never arrive unless server confirmed rollback).
+            if (data.length == QwpConstants.HEADER_SIZE
+                    && data[QwpConstants.HEADER_OFFSET_FLAGS] == QwpConstants.ROLLBACK_FRAME_FLAGS) {
+                if (!isRollbackSupported) {
+                    unexpectedRollbackFrames.incrementAndGet();
+                }
+                List<RecordedFrame> deferredList = pendingDeferredRecorded.get(client);
+                if (deferredList != null) {
+                    deferredList.clear();
+                }
+                byte[] ack = buildAckFor(state);
+                if (isHoldingAcks) {
+                    state.heldAcks.add(ack);
+                } else if (!trySend(client, ack)) {
+                    connections.remove(client);
+                    pendingDeferredRecorded.remove(client);
+                }
                 return;
             }
 
@@ -963,6 +1017,11 @@ public class QwpSchemaSfFuzzTest {
                 Map<Long, ExpectedRow> committedRows,
                 Set<Long> mustNotAppear
         ) {
+            Assert.assertEquals(
+                    runDesc + " rollback frame sent to server without rollback support",
+                    0,
+                    unexpectedRollbackFrames.get()
+            );
             Map<TestWebSocketServer.ClientHandler, List<String>> dictsByConn = new HashMap<>();
             Set<Long> seenCommittedRowIds = new HashSet<>();
 

@@ -24,7 +24,6 @@
 
 package io.questdb.client.cutlass.qwp.client;
 
-import io.questdb.client.cutlass.http.client.HttpClientException;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -42,9 +41,7 @@ import org.jetbrains.annotations.Nullable;
  * requested set and what the server echoed, or that it sent no header.
  * {@link #getRole()} is {@code null} for this denial.
  */
-public final class QwpDurableAckMismatchException extends HttpClientException {
-    private final String host;
-    private final int port;
+public final class QwpDurableAckMismatchException extends QwpCapabilityMismatchException {
     private final String role;
 
     /**
@@ -53,7 +50,7 @@ public final class QwpDurableAckMismatchException extends HttpClientException {
      * value, or {@code null} when the server sent no such header.
      */
     public QwpDurableAckMismatchException(String host, int port, int requestedTiers, @Nullable String serverEcho) {
-        super("WebSocket upgrade failed: server does not support durable ack [host=");
+        super(host, port, "WebSocket upgrade failed: server does not support durable ack [host=");
         put(host).put(", port=").put(port)
                 .put(", requested=").put(DurableAckTiers.configValue(requestedTiers))
                 .put(", echoed=");
@@ -63,29 +60,27 @@ public final class QwpDurableAckMismatchException extends HttpClientException {
             put("<no X-QWP-Durable-Ack header>");
         }
         put(']');
-        this.host = host;
-        this.port = port;
         this.role = null;
     }
 
     public QwpDurableAckMismatchException(String host, int port, String role) {
-        super("WebSocket upgrade failed: server does not support durable ack [host=");
+        super(host, port, "WebSocket upgrade failed: server does not support durable ack [host=");
         put(host).put(", port=").put(port);
         if (role != null) {
             put(", role=").put(role);
         }
         put(']');
-        this.host = host;
-        this.port = port;
         this.role = role;
     }
 
-    public String getHost() {
-        return host;
+    @Override
+    public String getCapabilityName() {
+        return "durable-ack";
     }
 
-    public int getPort() {
-        return port;
+    @Override
+    public String getErrorPrefix() {
+        return "durable-ack-mismatch";
     }
 
     /**

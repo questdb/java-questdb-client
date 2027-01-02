@@ -25,6 +25,7 @@
 package io.questdb.client.test.cutlass.qwp.protocol;
 
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
+import io.questdb.client.cutlass.qwp.protocol.QwpSchemaProtocol;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -37,6 +38,20 @@ public class QwpConstantsTest {
         // Verify flag bits are at correct positions
         Assert.assertEquals(0x04, FLAG_GORILLA);
         Assert.assertEquals(0x08, FLAG_DELTA_SYMBOL_DICT);
+        // Wire constants shared with the server: every bit of a frame's flags means one
+        // thing. The server routes a frame that carries FLAG_CONTROL to its schema control
+        // handler, so the rollback frame must not carry it.
+        Assert.assertEquals((byte) 0x80, FLAG_ROLLBACK);
+        Assert.assertEquals((byte) 0x81, ROLLBACK_FRAME_FLAGS);
+        final byte[] bits = {FLAG_DEFER_COMMIT, FLAG_GORILLA, FLAG_DELTA_SYMBOL_DICT, FLAG_ZSTD,
+                QwpSchemaProtocol.FLAG_CONTROL, FLAG_STRICT, FLAG_ROLLBACK};
+        int seen = 0;
+        for (byte bit : bits) {
+            Assert.assertEquals("one bit per flag: " + bit, 1, Integer.bitCount(bit & 0xFF));
+            Assert.assertEquals("flag bit taken twice: " + bit, 0, seen & bit & 0xFF);
+            seen |= bit & 0xFF;
+        }
+        Assert.assertEquals(0, ROLLBACK_FRAME_FLAGS & QwpSchemaProtocol.FLAG_CONTROL);
     }
 
     @Test

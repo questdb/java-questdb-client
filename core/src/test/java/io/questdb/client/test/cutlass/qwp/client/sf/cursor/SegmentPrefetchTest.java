@@ -112,13 +112,19 @@ public class SegmentPrefetchTest {
                     appendFrames(engine, 3);
                     Assert.assertEquals(2 * SEG, budget.getSegmentBytes());
                     AtomicInteger filesInWindow = new AtomicInteger();
+                    AtomicBoolean inFlightInWindow = new AtomicBoolean();
                     manager.setBeforePrefetchInstallHook(() -> {
                         filesInWindow.set(segmentFiles().size());
+                        inFlightInWindow.set(ring.getSegmentSourceForTesting().isProvisionInFlight());
                         manager.deregister(ring);
                     });
                     manager.serviceRingForTesting(ring);
                     manager.setBeforePrefetchInstallHook(null);
                     Assert.assertEquals("the prefetch had created its file", 3, filesInWindow.get());
+                    Assert.assertTrue("provision must report in flight while prefetch is pending install",
+                            inFlightInWindow.get());
+                    Assert.assertFalse("abandonPrefetch must clear provision in flight",
+                            ring.getSegmentSourceForTesting().isProvisionInFlight());
                     Assert.assertEquals("deregister released the ring, the abandon its prefetch",
                             0L, budget.getSegmentBytes());
                     Assert.assertEquals(2, segmentFiles().size());
@@ -157,6 +163,8 @@ public class SegmentPrefetchTest {
                     Assert.assertTrue(engine.acknowledge(1L));
                     Thread.sleep(300);
                     Assert.assertEquals(1, workerAttempts.get());
+                    Assert.assertFalse("failed createPrefetch must clear provision in flight",
+                            engine.getRingForTesting().getSegmentSourceForTesting().isProvisionInFlight());
 
                     appendFrames(engine, 2); // rotation 2: the producer creates the segment itself
                     Assert.assertEquals(4L, engine.activeSegment().baseSeq());
@@ -184,6 +192,8 @@ public class SegmentPrefetchTest {
                     appendFrames(engine, 3); // rotation: active + sealed fill the budget
                     manager.serviceRingForTesting(ring);
                     Assert.assertEquals("no room: nothing pre-created", 2 * SEG, ring.totalSegmentBytes());
+                    Assert.assertFalse("refused prefetch must clear provision in flight",
+                            ring.getSegmentSourceForTesting().isProvisionInFlight());
                     Assert.assertEquals(2 * SEG, budget.getSegmentBytes());
                     Assert.assertEquals(2, segmentFiles().size());
 
@@ -191,10 +201,14 @@ public class SegmentPrefetchTest {
                     Assert.assertTrue(engine.acknowledge(1L));
                     manager.serviceRingForTesting(ring);
                     Assert.assertEquals("active + pre-created", 2 * SEG, ring.totalSegmentBytes());
+                    Assert.assertTrue("installed prefetch must report provision in flight",
+                            ring.getSegmentSourceForTesting().isProvisionInFlight());
                     Assert.assertEquals(2 * SEG, budget.getSegmentBytes());
 
                     appendFrames(engine, 2); // rotates into the pre-created segment: no new charge
                     Assert.assertEquals(4L, engine.activeSegment().baseSeq());
+                    Assert.assertFalse("consuming installed prefetch must clear provision in flight",
+                            ring.getSegmentSourceForTesting().isProvisionInFlight());
                     Assert.assertEquals(2 * SEG, budget.getSegmentBytes());
                 }
                 Assert.assertEquals(0L, budget.getSegmentBytes());
@@ -287,6 +301,35 @@ public class SegmentPrefetchTest {
                     manager.setBeforePrefetchInstallHook(source::close);
                     manager.serviceRingForTesting(ring);
                     manager.setBeforePrefetchInstallHook(null);
+                    Assert.assertEquals(2 * SEG, budget.getSegmentBytes());
+                    Assert.assertEquals(2, segmentFiles().size());
+                    Assert.assertEquals(2 * SEG, ring.totalSegmentBytes());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testThrowingBeforePrefetchInstallHookAbandonsPrefetchAndClearsInFlight() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            SegmentBudget budget = new SegmentBudget(100 * SEG);
+            try (SegmentManager manager = new SegmentManager(SEG, budget, new DelegatingFilesFacade(), System::nanoTime)) {
+                try (CursorSendEngine engine = new CursorSendEngine(dir, SEG, manager)) {
+                    SegmentRing ring = engine.getRingForTesting();
+                    appendFrames(engine, 3);
+                    manager.setBeforePrefetchInstallHook(() -> {
+                        throw new RuntimeException("injected prefetch install hook failure");
+                    });
+                    try {
+                        manager.serviceRingForTesting(ring);
+                        Assert.fail("expected hook exception");
+                    } catch (RuntimeException expected) {
+                        Assert.assertEquals("injected prefetch install hook failure", expected.getMessage());
+                    } finally {
+                        manager.setBeforePrefetchInstallHook(null);
+                    }
+                    Assert.assertFalse("throwing install hook must clear provision in flight",
+                            ring.getSegmentSourceForTesting().isProvisionInFlight());
                     Assert.assertEquals(2 * SEG, budget.getSegmentBytes());
                     Assert.assertEquals(2, segmentFiles().size());
                     Assert.assertEquals(2 * SEG, ring.totalSegmentBytes());

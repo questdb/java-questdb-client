@@ -25,12 +25,14 @@
 package io.questdb.client.test.cutlass.qwp.client;
 
 import io.questdb.client.ConnectionHealth;
+import io.questdb.client.QuestDB;
 import io.questdb.client.Sender;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.AckWatermark;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.SegmentManager;
+import io.questdb.client.impl.PooledSender;
 import io.questdb.client.std.Files;
 import io.questdb.client.std.MemoryTag;
 import io.questdb.client.std.Unsafe;
@@ -403,6 +405,64 @@ public class SymbolDictRecycleSlotHealTest {
         });
     }
 
+    @Test(timeout = 60_000L)
+    public void testRecoveredUnackedFramesEvictsStrictPooledSlot() throws Exception {
+        assertMemoryLeak(() -> {
+            String doctoredSlot = temporaryFolder.getRoot().toPath()
+                    .resolve("breach-pool-slot").toString();
+            prepareUnackedLeftoverSlot(doctoredSlot);
+
+            String sfDir = temporaryFolder.getRoot().toPath().resolve("breach-pool-sf").toString();
+            try (TestWebSocketServer server = ackingServer()) {
+                server.setAdvertisedMaxUncommittedRows(10_000);
+                try (QuestDB db = QuestDB.connect(config(server, sfDir)
+                        + "transaction=strict;sender_pool_max=1;query_pool_min=0;")) {
+                    Sender lease = db.borrowSender();
+                    QwpWebSocketSender ws;
+                    try {
+                        ws = (QwpWebSocketSender) ((PooledSender) lease).getDelegateForTesting();
+                        lease.table("t").symbol("s", "a").longColumn("v", 1L).atNow();
+                        long fsn1 = lease.flushAndGetSequence();
+                        Assert.assertTrue(lease.awaitAckedFsn(fsn1, 5_000));
+
+                        ws.setEngineRebuildFactory(() -> new CursorSendEngine(doctoredSlot, SEGMENT_BYTES));
+                        lease.resetSymbolDictionary();
+                        try {
+                            lease.table("t").symbol("s", "b").longColumn("v", 2L).atNow();
+                            Assert.fail("a breached slot must latch terminal");
+                        } catch (LineSenderException expected) {
+                            TestUtils.assertContains(expected.getMessage(), "unacknowledged");
+                        }
+                        try {
+                            lease.close();
+                            Assert.fail("returning a latched strict lease must throw so the pool evicts it");
+                        } catch (LineSenderException expected) {
+                            TestUtils.assertContains(expected.getMessage(),
+                                    "sender is terminal: symbol dictionary recycle failed");
+                        }
+                    } finally {
+                        try {
+                            lease.close();
+                        } catch (LineSenderException ignored) {
+                            // Evicted lease; PooledSender.close() is idempotent once discarded.
+                        }
+                    }
+
+                    Sender replacement = db.borrowSender();
+                    try {
+                        Assert.assertNotSame("pool must replace the evicted broken delegate",
+                                ws, ((PooledSender) replacement).getDelegateForTesting());
+                        replacement.table("t").symbol("s", "c").longColumn("v", 3L).atNow();
+                        replacement.flush();
+                        Assert.assertTrue(replacement.drain(5_000));
+                    } finally {
+                        replacement.close();
+                    }
+                }
+            }
+        });
+    }
+
     /**
      * The terminal latch's one surviving case. A rebuild that
      * recovers UNACKED frames proves the fully-drained-close contract was
@@ -447,6 +507,27 @@ public class SymbolDictRecycleSlotHealTest {
                     try {
                         sender.table("t");
                         Assert.fail("the latch must gate every later call");
+                    } catch (LineSenderException expected) {
+                        TestUtils.assertContains(expected.getMessage(),
+                                "sender is terminal: symbol dictionary recycle failed");
+                    }
+                    try {
+                        sender.reset();
+                        Assert.fail("the latch must gate reset()");
+                    } catch (LineSenderException expected) {
+                        TestUtils.assertContains(expected.getMessage(),
+                                "sender is terminal: symbol dictionary recycle failed");
+                    }
+                    try {
+                        sender.rollback();
+                        Assert.fail("the latch must gate rollback()");
+                    } catch (LineSenderException expected) {
+                        TestUtils.assertContains(expected.getMessage(),
+                                "sender is terminal: symbol dictionary recycle failed");
+                    }
+                    try {
+                        ws.discardTransactionForReuse();
+                        Assert.fail("the latch must gate discardTransactionForReuse()");
                     } catch (LineSenderException expected) {
                         TestUtils.assertContains(expected.getMessage(),
                                 "sender is terminal: symbol dictionary recycle failed");

@@ -32,6 +32,7 @@ import io.questdb.client.cutlass.http.client.WebSocketClientFactory;
 import io.questdb.client.cutlass.qwp.client.QwpAuthFailedException;
 import io.questdb.client.cutlass.qwp.client.QwpDurableAckMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpOwnedByMismatchException;
+import io.questdb.client.cutlass.qwp.client.QwpStrictTransactionMismatchException;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorSendEngine;
 import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorWebSocketSendLoop;
 import io.questdb.client.network.PlainSocketFactory;
@@ -83,6 +84,13 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
         assertAsyncInitialForegroundSurfacesTerminal(false,
                 () -> new QwpOwnedByMismatchException("localhost", 1, "team_a", null),
                 "ws-upgrade-failed: WebSocket upgrade failed: server did not confirm owned_by");
+    }
+
+    @Test
+    public void testAsyncInitialStrictTransactionMismatchSurfacesTerminalToTheCaller() throws Exception {
+        assertAsyncInitialForegroundSurfacesTerminal(false,
+                () -> new QwpStrictTransactionMismatchException("localhost", 1),
+                "strict-transaction-mismatch");
     }
 
     @Test
@@ -148,6 +156,12 @@ public class CursorWebSocketSendLoopForegroundReconnectPolicyTest {
     public void testPostStartOwnedByMismatchRetriesUntilCapabilityRecovers() throws Exception {
         assertForegroundRecovers(false,
                 () -> new QwpOwnedByMismatchException("localhost", 1, "team_a", null));
+    }
+
+    @Test
+    public void testPostStartStrictTransactionMismatchRetriesUntilCapabilityRecovers() throws Exception {
+        assertForegroundRecovers(false,
+                () -> new QwpStrictTransactionMismatchException("localhost", 1));
     }
 
     /**

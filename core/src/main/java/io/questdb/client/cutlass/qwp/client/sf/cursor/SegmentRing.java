@@ -113,6 +113,12 @@ public final class SegmentRing implements QuietCloseable {
     // coordinate space as sealedHead (shifted by compaction, reset on clear).
     private int firstNonDurableSealed;
     private volatile long ackedFsn = -1L;
+    // When >= 0, blocks background trimming of any sealed segment whose lastSeq
+    // reaches or crosses this FSN (inclusive). Set during recovery when an
+    // unretired deferred tail holds symbol definitions that foreground seeding
+    // has not read yet, and cleared as soon as seeding reads them or the orphan
+    // tail retires. Guarded by the ring monitor.
+    private long recoveryTailTrimFloorFsn = -1L;
     // Last FSN of the oldest sealed segment that is not I/O-pinned, or
     // Long.MAX_VALUE when there is none: the ACK at or past it completes a
     // trimmable segment. Re-derived under the monitor by every writer of the
@@ -1032,6 +1038,13 @@ public final class SegmentRing implements QuietCloseable {
         checkDurability();
         MmapSegment target = active;
         boolean rotated = false;
+        boolean isRollback = CursorWebSocketSendLoop.isRollbackFrame(payloadAddr, payloadLen);
+        if (isRollback && target.capacityRemaining() >= payloadLen) {
+            // Bump and durably sync header version to VERSION_ROLLBACK before writing the
+            // rollback frame so a crash or failed barrier can never leave a rollback frame
+            // inside a v1 segment that an older client build would accept and replay.
+            target.markRollbackVersion();
+        }
         if (target.tryWrite(payloadAddr, payloadLen) == -1L) {
             // Active is full. Reject an oversized payload before rotating: a
             // fresh segment would make exactly this check, and rotating first
@@ -1076,7 +1089,10 @@ public final class SegmentRing implements QuietCloseable {
                 if (spare.baseSeq() != actualBase) {
                     spare.rebaseSeq(actualBase);
                 }
-                if (manifest != null && !spare.isHeaderDurable()) {
+                if (isRollback) {
+                    spare.setRollbackVersion();
+                }
+                if ((manifest != null || isRollback) && !spare.isHeaderDurable()) {
                     spare.syncHeader();
                 }
             } catch (Throwable t) {
@@ -1238,6 +1254,16 @@ public final class SegmentRing implements QuietCloseable {
         syncRequested = true;
     }
 
+    boolean isActiveSyncPending() {
+        MmapSegment current = active;
+        return periodicSyncEnabled && current != null && !current.isPublishedDurable();
+    }
+
+    boolean isSpareProvisionInFlight() {
+        SegmentSource source = segmentSource;
+        return source != null && source.isProvisionInFlight();
+    }
+
     boolean isSyncRequested() {
         return syncRequested;
     }
@@ -1306,7 +1332,7 @@ public final class SegmentRing implements QuietCloseable {
                 break;
             }
             long lastSeq = s.baseSeq() + s.frameCount() - 1;
-            if (lastSeq > acked) {
+            if (lastSeq > acked || isBlockedByRecoveryTailTrimFloor(lastSeq)) {
                 break;
             }
             if (out == null) {
@@ -1371,6 +1397,9 @@ public final class SegmentRing implements QuietCloseable {
             return null;
         }
         long lastSeq = segment.baseSeq() + segment.frameCount() - 1;
+        if (isBlockedByRecoveryTailTrimFloor(lastSeq)) {
+            return null;
+        }
         return lastSeq <= ackedFsn ? segment : null;
     }
 
@@ -1391,6 +1420,45 @@ public final class SegmentRing implements QuietCloseable {
                 sealedSegments.get(i).scanRecovery(analysis);
             }
             active.scanRecovery(analysis);
+            analysis.finish();
+            return analysis;
+        } catch (Throwable t) {
+            analysis.close();
+            throw t;
+        }
+    }
+
+    /**
+     * Folds symbol dictionary entries from recovered tail frames in
+     * {@code [fromFsn, toFsn]} above {@code symbolBaseline}. Caller owns and
+     * must close the returned analysis.
+     */
+    synchronized RecoveredFrameAnalysis analyzeTailRecovery(int symbolBaseline, long fromFsn, long toFsn) {
+        // Every frame in [fromFsn, toFsn] belongs to the uncommitted deferred tail,
+        // so passing toFsn as the ack ceiling allows a full-dict deferred frame
+        // (deltaStart == 0) to repair a gap from an earlier delta deferred frame
+        // in the same tail, matching analyzeRecovery's tail detection.
+        RecoveredFrameAnalysis analysis = new RecoveredFrameAnalysis(symbolBaseline, toFsn, true);
+        try {
+            int n = sealedSegments.size();
+            int lo = sealedHead;
+            int hi = n - 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) >>> 1;
+                if (Long.compareUnsigned(sealedSegments.get(mid).baseSeq(), fromFsn) <= 0) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            for (int i = Math.max(sealedHead, hi); i < n; i++) {
+                MmapSegment segment = sealedSegments.get(i);
+                if (segment.baseSeq() > toFsn) {
+                    break;
+                }
+                segment.scanRecoveryRange(analysis, fromFsn, toFsn);
+            }
+            active.scanRecoveryRange(analysis, fromFsn, toFsn);
             analysis.finish();
             return analysis;
         } catch (Throwable t) {
@@ -1612,7 +1680,7 @@ public final class SegmentRing implements QuietCloseable {
             return false;
         }
         long lastSeq = segment.baseSeq() + segment.frameCount() - 1;
-        if (lastSeq > ackedFsn) {
+        if (lastSeq > ackedFsn || isBlockedByRecoveryTailTrimFloor(lastSeq)) {
             return false;
         }
         removeSealedHead();
@@ -1635,7 +1703,9 @@ public final class SegmentRing implements QuietCloseable {
         for (int i = sealedHead, n = sealedSegments.size(); i < n && count < maxCount; i++) {
             MmapSegment segment = sealedSegments.get(i);
             long lastSeq = segment.baseSeq() + segment.frameCount() - 1L;
-            if (segment == ioPinnedSegment || lastSeq > coveredAck) {
+            if (segment == ioPinnedSegment
+                    || lastSeq > coveredAck
+                    || isBlockedByRecoveryTailTrimFloor(lastSeq)) {
                 break;
             }
             target[count++] = segment;
@@ -1658,6 +1728,20 @@ public final class SegmentRing implements QuietCloseable {
             removeSealedHead();
         }
         return count;
+    }
+
+    synchronized void clearRecoveryTailTrimFloor() {
+        if (recoveryTailTrimFloorFsn < 0L) {
+            return;
+        }
+        recoveryTailTrimFloorFsn = -1L;
+        refreshOldestTrimmable();
+        wakeManager();
+    }
+
+    synchronized void setRecoveryTailTrimFloor(long fromFsn) {
+        recoveryTailTrimFloorFsn = fromFsn;
+        refreshOldestTrimmable();
     }
 
     /**
@@ -1806,6 +1890,10 @@ public final class SegmentRing implements QuietCloseable {
         }
     }
 
+    private boolean isBlockedByRecoveryTailTrimFloor(long lastSeq) {
+        return recoveryTailTrimFloorFsn >= 0L && lastSeq >= recoveryTailTrimFloorFsn;
+    }
+
     private void removeSealedHead() {
         sealedSegments.setQuick(sealedHead++, null);
         // If the removed head WAS the frontier (a non-durable but already-ACKed
@@ -1827,9 +1915,14 @@ public final class SegmentRing implements QuietCloseable {
 
     private void refreshOldestTrimmable() {
         MmapSegment head = sealedHead < sealedSegments.size() ? sealedSegments.get(sealedHead) : null;
-        oldestTrimmableLastSeq = head == null || head == ioPinnedSegment
+        if (head == null || head == ioPinnedSegment) {
+            oldestTrimmableLastSeq = Long.MAX_VALUE;
+            return;
+        }
+        long lastSeq = head.baseSeq() + head.frameCount() - 1;
+        oldestTrimmableLastSeq = isBlockedByRecoveryTailTrimFloor(lastSeq)
                 ? Long.MAX_VALUE
-                : head.baseSeq() + head.frameCount() - 1;
+                : lastSeq;
     }
 
     private void switchIoPin(MmapSegment segment) {

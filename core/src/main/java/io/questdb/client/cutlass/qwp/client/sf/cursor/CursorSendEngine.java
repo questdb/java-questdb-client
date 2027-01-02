@@ -120,13 +120,17 @@ public final class CursorSendEngine implements QuietCloseable {
     // on recovery is not required (the symbol dictionary, which delta frames do
     // NOT carry in full, is re-registered by an I/O-thread catch-up instead).
     private final boolean wasRecoveredFromDisk;
-    // FSN of the last commit-bearing (non-FLAG_DEFER_COMMIT) frame found in a
-    // ring recovered from disk, or -1 for fresh/memory rings and recovered
-    // rings whose every frame is deferred. Frames above this FSN in the
-    // recovered ring belong to a transaction whose commit frame was never
-    // published; the server will never ack them until some later commit
-    // covers them. Read by the sender's close-time drain to avoid waiting on
-    // acks that cannot arrive.
+    // True when a recovered orphaned deferred tail has no trailing rollback
+    // frame [R] and has not yet been retired. The producer must publish [R]
+    // before appending any new frame so a subsequent restart after appending a
+    // commit cannot erase the orphan-tail boundary and resurrect the tail.
+    private volatile boolean isRecoveredOrphanTailBarrierPending;
+    // FSN of the last commit-bearing frame in a disk-recovered ring, or -1 for
+    // fresh/memory rings and recovered rings whose every frame is deferred.
+    // Frames above this FSN in the recovered ring belong to a transaction whose
+    // commit frame was never published; the server will never ack them until
+    // some later commit covers them. Read by the sender's close-time drain to
+    // avoid waiting on acks that cannot arrive.
     private long recoveredCommitBoundaryFsn = -1L;
     // Highest symbol id any recovered delta frame references, or -1 for
     // fresh/memory rings (and recovered rings with no symbol-bearing frame). A
@@ -156,7 +160,7 @@ public final class CursorSendEngine implements QuietCloseable {
     // transaction. The send loop must never transmit them; it retires the
     // range with a cumulative self-acknowledge once everything below is
     // server-acked (CursorWebSocketSendLoop.tryRetireOrphanTail).
-    private long recoveredOrphanTipFsn = -1L;
+    private volatile long recoveredOrphanTipFsn = -1L;
     // Engine-owned mmap'd watermark file. {@code null} only in memory mode;
     // disk mode fails construction unless the watermark is usable because
     // segment-derived recovery cannot distinguish acknowledged residue from
@@ -599,6 +603,7 @@ public final class CursorSendEngine implements QuietCloseable {
                 this.recoveredCommitBoundaryFsn = recoveredFrameAnalysisInProgress.commitBoundaryFsn();
                 if (publishedFsn >= 0 && recoveredCommitBoundaryFsn < publishedFsn) {
                     this.recoveredOrphanTipFsn = publishedFsn;
+                    this.isRecoveredOrphanTailBarrierPending = !recoveredFrameAnalysisInProgress.isLastFrameRollback();
                     LOG.warn("recovered SF log ends with {} deferred frame(s) whose transaction was never "
                                     + "committed [commitBoundaryFsn={}, publishedFsn={}]. The tail belongs to an "
                                     + "aborted transaction: it will never be transmitted and its slots are "
@@ -815,6 +820,15 @@ public final class CursorSendEngine implements QuietCloseable {
                     ringInProgress.syncAllLiveSegments();
                 }
             }
+            if (recoveredFrameAnalysisInProgress != null
+                    && recoveredFrameAnalysisInProgress.hasUncommittedTailSymbols()
+                    && this.recoveredOrphanTipFsn >= 0L) {
+                // Hold already-acked sealed tail segments from background trimming
+                // until seedGlobalDictionaryFromPersisted() reads the tail symbols
+                // (or retireRecoveredOrphanTailIfReady() retires the tail).
+                ringInProgress.setRecoveryTailTrimFloor(
+                        Math.max(0L, this.recoveredCommitBoundaryFsn + 1L));
+            }
             if (ownsManager) {
                 manager.start();
             }
@@ -981,6 +995,61 @@ public final class CursorSendEngine implements QuietCloseable {
     }
 
     /**
+     * Appends the payload without waiting for ACK-driven trim.
+     * <p>
+     * Used when closing a sender whose I/O loop is already halted or absent, or
+     * when writing a best-effort on-disk rollback barrier on a server without
+     * rollback support: waiting for ACK-driven budget trim would stall for
+     * {@link #appendDeadlineNanos}. When rotation needs only the segment
+     * manager's periodic durability barrier or an in-flight spare segment
+     * prefetch (both of which run independently of the I/O loop), this waits up
+     * to {@link #appendDeadlineNanos} before retrying; once the ring itself
+     * reports no spare segment, it returns {@link SegmentRing#BACKPRESSURE_NO_SPARE}
+     * immediately.
+     *
+     * @return the assigned FSN ({@code >= 0}), or {@link SegmentRing#BACKPRESSURE_NO_SPARE}
+     *         if the ring is at its segment cap or a pending periodic durability barrier /
+     *         in-flight prefetch did not complete within {@link #appendDeadlineNanos}
+     * @throws MmapSegmentException if the payload exceeds segment capacity or periodic
+     *                              durability previously failed
+     */
+    public long appendIfSpaceAvailable(long payloadAddr, int payloadLen) {
+        boolean hasDeadline = false;
+        long deadlineNs = 0L;
+        boolean wasInterrupted = false;
+        try {
+            while (true) {
+                boolean isWaitableBefore = ring.isActiveSyncPending() || ring.isSpareProvisionInFlight();
+                long fsn = ring.appendOrFsn(payloadAddr, payloadLen);
+                if (fsn >= 0) {
+                    return published(fsn);
+                }
+                if (fsn == SegmentRing.PAYLOAD_TOO_LARGE) {
+                    throw new MmapSegmentException("payload too large for segment");
+                }
+                if (!isWaitableBefore && !ring.isSpareProvisionInFlight()) {
+                    return SegmentRing.BACKPRESSURE_NO_SPARE;
+                }
+                long now = System.nanoTime();
+                if (!hasDeadline) {
+                    deadlineNs = now + appendDeadlineNanos;
+                    hasDeadline = true;
+                } else if (now - deadlineNs >= 0L) {
+                    return SegmentRing.BACKPRESSURE_NO_SPARE;
+                }
+                if (Thread.interrupted()) {
+                    wasInterrupted = true;
+                }
+                LockSupport.parkNanos(50_000L); // 50 µs
+            }
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /**
      * User-thread append path. Spins briefly while backpressured (budget
      * exhausted, periodic-sync barrier pending); if backpressure persists past
      * {@code spinDeadlineNanos}, returns {@link SegmentRing#BACKPRESSURE_NO_SPARE}
@@ -1031,6 +1100,14 @@ public final class CursorSendEngine implements QuietCloseable {
 
     public void checkDurability() {
         ring.checkDurability();
+    }
+
+    /**
+     * Marks that the producer has appended a rollback barrier behind the
+     * recovered orphaned deferred tail.
+     */
+    public void clearRecoveredOrphanTailBarrierPending() {
+        isRecoveredOrphanTailBarrierPending = false;
     }
 
     @Override
@@ -1247,6 +1324,13 @@ public final class CursorSendEngine implements QuietCloseable {
         if (!fullyDrained && syncIntervalNanos > 0L) {
             try {
                 ring.syncAllLiveSegments();
+                if (watermark != null && ring.ackedFsn() >= 0) {
+                    watermark.sync();
+                    if (filesFacade.fsyncDir(sfDir) != 0) {
+                        throw new IllegalStateException(
+                                "could not fsync SF slot directory after ack watermark sync");
+                    }
+                }
             } catch (RuntimeException | Error e) {
                 terminalCleanupRetryReady = true;
                 terminalCleanupClaimed.set(false);
@@ -1742,6 +1826,48 @@ public final class CursorSendEngine implements QuietCloseable {
         return coverage;
     }
 
+    /**
+     * Decodes any symbol dictionary entries defined by an unretired recovered
+     * deferred tail (including frames behind a trailing {@code [R]} rollback
+     * barrier) above {@code target.size()}. Keeping these IDs reserved in a
+     * foreground producer prevents a subsequent session from reassigning an ID
+     * that a later restart will replay ahead of the new commit.
+     */
+    public long addRecoveredTailSymbolsTo(GlobalSymbolDictionary target) {
+        int baseline = target.size();
+        try (RecoveredFrameAnalysis tail = analyzeRecoveredTail(baseline)) {
+            if (tail == null) {
+                return baseline;
+            }
+            long coverage = tail.coverage();
+            if (coverage >= 0L) {
+                tail.addDecodedSymbolsTo(target);
+            }
+            return coverage;
+        } finally {
+            ring.clearRecoveryTailTrimFloor();
+            manager.wakeWorker();
+        }
+    }
+
+    /**
+     * True when recovery observed non-gapped symbol definitions in an unretired
+     * deferred tail above the committed recovery coverage.
+     */
+    public boolean hasRecoveredTailSymbols() {
+        return recoveredFrameAnalysis != null
+                && recoveredFrameAnalysis.hasUncommittedTailSymbols()
+                && recoveredOrphanTipFsn >= 0L;
+    }
+
+    /**
+     * Total symbol coverage including any non-gapped uncommitted deferred tail,
+     * or {@code 0} when no recovery analysis exists.
+     */
+    public long recoveredTailCoverage() {
+        return recoveredFrameAnalysis == null ? 0L : recoveredFrameAnalysis.tailCoverage();
+    }
+
     long recoveredSymbolCoverage(int baseline) {
         return checkedRecoveryAnalysis(baseline).coverage();
     }
@@ -1780,6 +1906,17 @@ public final class CursorSendEngine implements QuietCloseable {
     @TestOnly
     public int recoverySymbolNativeCapacity() {
         return recoveredFrameAnalysis == null ? 0 : recoveredFrameAnalysis.rawCapacity();
+    }
+
+    private RecoveredFrameAnalysis analyzeRecoveredTail(int baseline) {
+        long orphanTip = recoveredOrphanTipFsn;
+        if (orphanTip < 0L
+                || recoveredFrameAnalysis == null
+                || !recoveredFrameAnalysis.hasUncommittedTailSymbols()) {
+            return null;
+        }
+        long fromFsn = Math.max(0L, recoveredCommitBoundaryFsn + 1L);
+        return ring.analyzeTailRecovery(baseline, fromFsn, orphanTip);
     }
 
     private RecoveredFrameAnalysis checkedRecoveryAnalysis(int baseline) {
@@ -1852,6 +1989,14 @@ public final class CursorSendEngine implements QuietCloseable {
     }
 
     /**
+     * True when this engine recovered an unretired orphaned deferred tail that
+     * does not already end with a rollback frame {@code [R]}.
+     */
+    public boolean isRecoveredOrphanTailBarrierPending() {
+        return isRecoveredOrphanTailBarrierPending;
+    }
+
+    /**
      * Pass-through to {@link SegmentRing#nextSealedAfter(MmapSegment)}.
      */
     public MmapSegment nextSealedAfter(MmapSegment current) {
@@ -1898,6 +2043,68 @@ public final class CursorSendEngine implements QuietCloseable {
      */
     public int sealedSegmentsSnapshot(MmapSegment[] target) {
         return ring.snapshotSealedSegments(target);
+    }
+
+    /**
+     * Bytes of segments the ring may hold under {@code sf_max_total_bytes}: the
+     * budget's capacity minus the side-file bytes it also charges (disk mode).
+     * In a sender pool the budget is shared, so this bounds the rings of all
+     * pooled senders together, not this ring alone.
+     */
+    public long ringCapacityBytes() {
+        SegmentBudget budget = manager.getBudget();
+        return budget.getCapacityBytes() - budget.getSideFileBytes();
+    }
+
+    /**
+     * Senders that share this ring's budget: the larger of the budget's
+     * declared {@link SegmentBudget#getMaxSharers()} and the rings currently
+     * registered on it. 1 unless the budget is shared, as in a sender pool or
+     * via {@code storeAndForwardSharedBudget}.
+     */
+    public int budgetSharers() {
+        return manager.getBudget().effectiveSharers();
+    }
+
+    /**
+     * Segments of {@code capacityBytes}, the {@link #ringCapacityBytes()} of this
+     * ring, that a strict transaction on it can count on while each other sender
+     * sharing the budget pins as many: an equal share among the budget's sharers,
+     * or all of them when the budget is not shared. In disk mode the share also
+     * pays for the segment the manager creates ahead of the ring's next rotation,
+     * which stays charged to the budget until the ring moves into it.
+     */
+    public long shareSegments(long capacityBytes) {
+        return shareSegments(capacityBytes, budgetSharers());
+    }
+
+    /**
+     * Same as {@link #shareSegments(long)} for a snapshotted {@code sharers}
+     * count from {@link #budgetSharers()}.
+     */
+    public long shareSegments(long capacityBytes, int sharers) {
+        if (sharers <= 1) {
+            return capacityBytes / segmentSizeBytes;
+        }
+        long share = capacityBytes / sharers / segmentSizeBytes;
+        return sfDir == null ? share : share - 1;
+    }
+
+    /**
+     * The smallest {@code sf_max_total_bytes} under which a strict transaction that
+     * needs {@code segments} segments, the room for its commit included, fits: the
+     * inverse of {@link #shareSegments(long, int)} for {@code sharers} senders (the
+     * whole budget for one), plus the side-file bytes the budget charged when the
+     * transaction was checked against {@code capacityBytes}, the
+     * {@link #ringCapacityBytes()} of that check.
+     */
+    public long minTotalBytes(long segments, long capacityBytes, int sharers) {
+        long sideFileBytes = manager.getBudget().getCapacityBytes() - capacityBytes;
+        if (sharers <= 1) {
+            return segments * segmentSizeBytes + sideFileBytes;
+        }
+        long shareSegments = sfDir == null ? segments : segments + 1;
+        return sharers * shareSegments * segmentSizeBytes + sideFileBytes;
     }
 
     /**
@@ -1987,7 +2194,30 @@ public final class CursorSendEngine implements QuietCloseable {
                         + "whose commit was never published; aborting them (never transmitted, slots trimmed)",
                 orphanTip - orphanStart + 1L, orphanStart, orphanTip);
         acknowledge(orphanTip);
+        boolean isBarrierRetired = true;
+        if (watermark != null) {
+            try {
+                // Mirror the retired FSN into both ping-pong watermark slots before
+                // syncing so a later torn write from an ACK advance cannot fall back
+                // to a pre-retirement slot and resurrect the retired orphan tail.
+                watermark.write(ring.ackedFsn());
+                watermark.sync();
+                if (filesFacade.fsyncDir(sfDir) != 0) {
+                    throw new IllegalStateException(
+                            "could not fsync SF slot directory after orphan tail retirement");
+                }
+            } catch (Throwable t) {
+                LOG.warn("could not sync ack watermark after retiring orphaned deferred tail [fsn={}]; "
+                        + "retaining rollback barrier for next append", orphanTip, t);
+                isBarrierRetired = false;
+            }
+        }
         recoveredOrphanTipFsn = -1L;
+        ring.clearRecoveryTailTrimFloor();
+        manager.wakeWorker();
+        if (isBarrierRetired) {
+            isRecoveredOrphanTailBarrierPending = false;
+        }
         return true;
     }
 

@@ -34,6 +34,8 @@ import org.jetbrains.annotations.TestOnly;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 /**
  * Persisted high-water mark for the durably-acknowledged FSN. Lives at
  * {@code <slot>/.ack-watermark} alongside the segment files and the slot
@@ -78,9 +80,11 @@ import org.slf4j.LoggerFactory;
  * <b>Lifecycle:</b> single-writer: the engine's I/O thread
  * ({@link CursorSendEngine#acknowledge}); the engine constructor (recovery
  * seed) and a fully drained close write from the owning thread while no I/O
- * thread runs. {@link #sync()} may run concurrently on the
- * {@link SegmentManager} worker. Read once at engine startup. Close releases
- * the mapping and fd. Not thread-safe for concurrent writers.
+ * thread runs. {@link #sync()} is serialized across the {@link SegmentManager}
+ * worker, orphan-tail retirement, and close so a writeback error cannot be
+ * consumed out from under another barrier (Linux single-shot {@code errseq_t}).
+ * Read once at engine startup. Close releases the mapping and fd. Not
+ * thread-safe for concurrent writers.
  */
 public final class AckWatermark implements QuietCloseable {
 
@@ -100,16 +104,24 @@ public final class AckWatermark implements QuietCloseable {
     private static final int FSN_OFFSET = 16;
     private static final Logger LOG = LoggerFactory.getLogger(AckWatermark.class);
     private static final int MAGIC_OFFSET = 0;
+    // Deduplicates the process-wide "mlock refused" warning, mirroring MmapSegment.
+    private static final AtomicBoolean MLOCK_REFUSAL_WARNED = new AtomicBoolean();
     private static final int RECORD_SIZE = 64;
     private static final int RECORD_SLOT_SIZE = 4 * 1024;
     private static final int VERSION = 1;
     private final int fd;
     private final FilesFacade filesFacade;
     private final long mmapAddress;
-    private boolean closed;
+    // Serializes msync+fsync barriers (and storage teardown) across
+    // SegmentManager.trimAcked(), CursorSendEngine.retireRecoveredOrphanTailIfReady(),
+    // and close() so a concurrent barrier cannot consume a Linux single-shot
+    // errseq_t writeback error out from under another caller.
+    private final Object syncLock = new Object();
+    private volatile boolean closed;
     private long fsn;
     private long generation;
     private boolean isStorageReleased;
+    private volatile long redirtyPasses;
 
     private AckWatermark(FilesFacade filesFacade, int fd, long mmapAddress,
                          long generation, long fsn) {
@@ -122,9 +134,11 @@ public final class AckWatermark implements QuietCloseable {
 
     @Override
     public void close() {
-        if (closed) return;
-        closed = true;
-        releaseStorage();
+        synchronized (syncLock) {
+            if (closed) return;
+            closed = true;
+            releaseStorageLocked();
+        }
     }
 
     /**
@@ -180,13 +194,23 @@ public final class AckWatermark implements QuietCloseable {
     }
 
     /**
+     * Number of failure-arm re-dirty passes performed by {@link #sync()}.
+     */
+    @TestOnly
+    public long redirtyPassesForTest() {
+        return redirtyPasses;
+    }
+
+    /**
      * Releases the native storage while deliberately leaving the logical
      * closed flag clear. Test-only: recreates a stale racing writer without
      * reflective access to descriptor and mapping internals.
      */
     @TestOnly
     public boolean releaseStorageButKeepWritableForTesting() {
-        return releaseStorage();
+        synchronized (syncLock) {
+            return releaseStorageLocked();
+        }
     }
 
     /**
@@ -219,19 +243,42 @@ public final class AckWatermark implements QuietCloseable {
     }
 
     /**
-     * Flushes the mapped bytes and then the backing fd. The caller must sync
-     * the slot directory after this succeeds so a newly-created watermark's
-     * directory entry is durable before segment deletion begins.
+     * Flushes the mapped bytes and then the backing fd. Serialized across
+     * callers under {@link #syncLock} with best-effort {@code mlock} and
+     * failure-arm page re-dirtying (mirroring {@link MmapSegment#syncPublished})
+     * so a failed writeback cannot leave pages marked clean and cause a
+     * subsequent or concurrent barrier to observe a vacuous 0 under Linux's
+     * single-shot {@code errseq_t}. The caller must sync the slot directory
+     * after this succeeds so a newly-created watermark's directory entry is
+     * durable before segment deletion begins.
      */
     public void sync() {
-        if (closed) {
-            throw new IllegalStateException("ack watermark is closed");
-        }
-        if (filesFacade.msync(mmapAddress, FILE_SIZE, false) != 0) {
-            throw new IllegalStateException("could not msync ack watermark");
-        }
-        if (filesFacade.fsync(fd) != 0) {
-            throw new IllegalStateException("could not fsync ack watermark");
+        synchronized (syncLock) {
+            if (closed || isStorageReleased) {
+                throw new IllegalStateException("ack watermark is closed");
+            }
+            boolean locked = filesFacade.mlock(mmapAddress, FILE_SIZE) == 0;
+            if (!locked && MLOCK_REFUSAL_WARNED.compareAndSet(false, true)) {
+                LOG.warn("mlock refused for SF ack watermark barrier (degrading to re-dirty-only retry protection); "
+                        + "raise RLIMIT_MEMLOCK to guarantee retry durability under memory pressure");
+            }
+            boolean durable = false;
+            try {
+                if (filesFacade.msync(mmapAddress, FILE_SIZE, false) != 0) {
+                    throw new IllegalStateException("could not msync ack watermark");
+                }
+                if (filesFacade.fsync(fd) != 0) {
+                    throw new IllegalStateException("could not fsync ack watermark");
+                }
+                durable = true;
+            } finally {
+                if (!durable) {
+                    redirtyBothSlots();
+                }
+                if (locked) {
+                    filesFacade.munlock(mmapAddress, FILE_SIZE);
+                }
+            }
         }
     }
 
@@ -260,7 +307,22 @@ public final class AckWatermark implements QuietCloseable {
         this.fsn = fsn;
     }
 
-    private boolean releaseStorage() {
+    /**
+     * Re-dirties both 4 KiB ping-pong pages after a failed barrier by storing
+     * back an unused padding byte at offset {@link #RECORD_SIZE} within each
+     * slot. Keeping the touch outside {@code [0, RECORD_SIZE)} guarantees zero
+     * race with a concurrent {@link #write(long)} mutating the inactive record,
+     * while forcing the kernel to re-submit both pages on the next {@link #sync()}.
+     */
+    private void redirtyBothSlots() {
+        for (long offset = RECORD_SIZE; offset < FILE_SIZE; offset += RECORD_SLOT_SIZE) {
+            long addr = mmapAddress + offset;
+            Unsafe.getUnsafe().putByte(addr, Unsafe.getUnsafe().getByte(addr));
+        }
+        redirtyPasses++;
+    }
+
+    private boolean releaseStorageLocked() {
         if (isStorageReleased) {
             return false;
         }

@@ -46,6 +46,92 @@ public class QwpSendBacklogTest {
     private static final long UNSENT_FRAMES = QwpSendBacklog.DEFAULT_UNSENT_FRAME_THRESHOLD;
 
     @Test
+    public void testDeferredFramesDoNotTriggerAckAgeBacklogWhenSent() {
+        QwpSendBacklog backlog = new QwpSendBacklog();
+        // Deferred frames leave the client immediately (sentFsn advances) while the
+        // server withholds OK ACKs until commit (okFsn stays -1).
+        backlog.onDeferredFramePublished(0, 0, -1);
+        backlog.onDeferredFramePublished(1, 10 * MS, 0);
+        backlog.onDeferredFramePublished(2, 20 * MS, 1);
+        backlog.onDeferredFramePublished(3, 30 * MS, 2);
+
+        // Even well past AGE_THRESHOLD, an idle healthy wire with sentFsn caught up is never backlogged.
+        Assert.assertFalse(backlog.isBacklogged(10 * AGE_THRESHOLD, -1, 3, 0, EPOCH));
+        Assert.assertFalse(backlog.isBacklogged(10 * AGE_THRESHOLD, -1, 3, UNSENT_FRAMES - 1, EPOCH));
+    }
+
+    @Test
+    public void testDeferredUnsentBurstTriggersAndClearsWhenSent() {
+        QwpSendBacklog backlog = new QwpSendBacklog();
+        backlog.onDeferredFramePublished(0, 0, -1);
+        backlog.onDeferredFramePublished(1, 10 * MS, -1);
+        backlog.onDeferredFramePublished(2, 20 * MS, -1);
+        backlog.onDeferredFramePublished(3, 30 * MS, -1);
+
+        // Below unsent age threshold or frame threshold: not backlogged.
+        Assert.assertFalse(backlog.isBacklogged(UNSENT_AGE - 1, -1, -1, UNSENT_FRAMES, EPOCH));
+        Assert.assertFalse(backlog.isBacklogged(UNSENT_AGE, -1, -1, UNSENT_FRAMES - 1, EPOCH));
+        // Unsent burst past UNSENT_AGE latches deferredUnsentTargetFsn = 3.
+        Assert.assertTrue(backlog.isBacklogged(UNSENT_AGE, -1, -1, UNSENT_FRAMES, EPOCH));
+        // Stays latched while sentFsn < 3 even if unsentFrames drops below threshold.
+        Assert.assertTrue(backlog.isBacklogged(UNSENT_AGE + 10 * MS, -1, 2, 1, EPOCH));
+        // Clears as soon as sentFsn reaches 3, even though okFsn is still -1.
+        Assert.assertFalse(backlog.isBacklogged(10 * AGE_THRESHOLD, -1, 3, 0, EPOCH));
+
+        // Connection epoch change also clears a latched deferred-unsent target.
+        backlog.onDeferredFramePublished(4, 11 * AGE_THRESHOLD, 3);
+        backlog.onDeferredFramePublished(5, 11 * AGE_THRESHOLD + 10 * MS, 3);
+        backlog.onDeferredFramePublished(6, 11 * AGE_THRESHOLD + 20 * MS, 3);
+        backlog.onDeferredFramePublished(7, 11 * AGE_THRESHOLD + 30 * MS, 3);
+        Assert.assertTrue(backlog.isBacklogged(11 * AGE_THRESHOLD + UNSENT_AGE, -1, 3, UNSENT_FRAMES, EPOCH));
+        Assert.assertFalse(backlog.isBacklogged(11 * AGE_THRESHOLD + UNSENT_AGE, -1, 4, 3, EPOCH + 1));
+    }
+
+    @Test
+    public void testDeferredAndCommitFramesTrackIndependently() {
+        QwpSendBacklog backlog = new QwpSendBacklog();
+        backlog.onDeferredFramePublished(0, 0, 0);
+        // A later commit frame still triggers ACK age backlog when the server stalls its OK.
+        backlog.onFramePublished(1, 100 * MS, -1);
+        Assert.assertFalse(backlog.isBacklogged(100 * MS + AGE_THRESHOLD - 1, -1, 1, 0, EPOCH));
+        Assert.assertTrue(backlog.isBacklogged(100 * MS + AGE_THRESHOLD, -1, 1, 0, EPOCH));
+        Assert.assertFalse(backlog.isBacklogged(100 * MS + AGE_THRESHOLD + MS, 1, 1, 0, EPOCH));
+    }
+
+    @Test
+    public void testSmallUnsentDeferredStallTripsAgeThresholdAndClearsWhenSent() {
+        QwpSendBacklog backlog = new QwpSendBacklog();
+        // Fewer than UNSENT_FRAMES (1..3) deferred frames stalled unsent behind a slow I/O loop.
+        backlog.onDeferredFramePublished(0, 0, -1);
+        backlog.onDeferredFramePublished(1, 10 * MS, -1);
+
+        Assert.assertFalse(backlog.isBacklogged(AGE_THRESHOLD - 1, -1, -1, 2, EPOCH));
+        Assert.assertTrue(backlog.isBacklogged(AGE_THRESHOLD, -1, -1, 2, EPOCH));
+        // Clears immediately once sentFsn advances past FSN 1, even though okFsn remains -1.
+        Assert.assertFalse(backlog.isBacklogged(AGE_THRESHOLD + MS, -1, 1, 0, EPOCH));
+    }
+
+    @Test
+    public void testFourArgIsBackloggedPreservesDeferredUnsentState() {
+        QwpSendBacklog backlog = new QwpSendBacklog();
+        backlog.onDeferredFramePublished(0, 0, -1);
+        // 4-arg call checks only ackRing and must not wipe deferredUnsentRing.
+        Assert.assertFalse(backlog.isBacklogged(10 * MS, -1, 1, EPOCH));
+        Assert.assertTrue(backlog.isBacklogged(AGE_THRESHOLD, -1, -1, 1, EPOCH));
+    }
+
+    @Test
+    public void testMinLongSampleTimestampEvictionRecordsLatency() {
+        QwpSendBacklog backlog = new QwpSendBacklog();
+        long t0 = Long.MIN_VALUE;
+        backlog.onFramePublished(0, t0, -1);
+        backlog.onFramePublished(1, t0 + AGE_THRESHOLD + 40 * MS, -1);
+        // Evicting sample 0 (published at exact Long.MIN_VALUE) at t0 + AGE_THRESHOLD + 50 ms
+        // must record lastAckedLatencyNanos = 300 ms and trigger backlog even though sample 1 is only 10 ms old.
+        Assert.assertTrue(backlog.isBacklogged(t0 + AGE_THRESHOLD + 50 * MS, 0, 1, 0, EPOCH));
+    }
+
+    @Test
     public void testEmptyAndFullyAckedAreNeverBacklogged() {
         QwpSendBacklog backlog = new QwpSendBacklog();
         Assert.assertFalse(backlog.isBacklogged(0, -1, 0, EPOCH));

@@ -10,6 +10,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import io.questdb.client.LineSenderSchemaException;
 import io.questdb.client.LineSenderServerException;
+import io.questdb.client.QuestDB;
 import io.questdb.client.Sender;
 import io.questdb.client.SenderConnectionEvent;
 import io.questdb.client.SenderError;
@@ -20,6 +21,7 @@ import io.questdb.client.cutlass.line.array.LongArray;
 import io.questdb.client.cutlass.qwp.client.BatchTooLargeForCapException;
 import io.questdb.client.cutlass.qwp.client.QwpSchemaMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpWebSocketSender;
+import io.questdb.client.cutlass.qwp.client.TransactionTooLargeException;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.cutlass.qwp.protocol.QwpSchemaProtocol;
@@ -29,6 +31,7 @@ import io.questdb.client.std.Decimal128;
 import io.questdb.client.std.Decimal256;
 import io.questdb.client.std.Decimal64;
 import io.questdb.client.test.cutlass.qwp.websocket.TestWebSocketServer;
+import io.questdb.client.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Rule;
 import org.junit.Test;
@@ -1601,6 +1604,692 @@ public class QwpSchemaSenderIntegrationTest {
                 Assert.assertEquals(0,
                         frames.get(1)[QwpConstants.HEADER_OFFSET_FLAGS] & QwpConstants.FLAG_DEFER_COMMIT);
                 new FrameReader(frames).intThenDoubleBlocks("events", 7, 2.5);
+            }
+        });
+    }
+
+    @Test
+    public void testStrictSchemaModeRollbackAndPooledDiscardClearBoundSchemaState() throws Exception {
+        // Under schema_mode=auto and strict, rollback() and pooled strict close()
+        // (discardTransactionForReuse()) must call discardTableRows() -> buf.clear()
+        // on schema-bound buffers so inferred columns and freshness marks do not leak
+        // into the next transaction or borrower.
+        assertMemoryLeak(() -> {
+            for (String mode : new String[]{"auto", "strict"}) {
+                LongTextSchemaHandler handler = new LongTextSchemaHandler(311, 321, ColumnType.INT);
+                TestWebSocketServer server = new TestWebSocketServer(handler);
+                server.setAdvertiseSchema(true);
+                server.setRollbackSupported(true);
+                server.setAdvertisedMaxUncommittedRows(QwpConstants.DEFAULT_SERVER_MAX_UNCOMMITTED_ROWS);
+                try (TestWebSocketServer ignored = start(server);
+                     Sender sender = frozenClock(Sender.fromConfig("ws::addr=localhost:" + server.getPort()
+                             + ";schema_mode=" + mode + ";transaction=strict;"
+                             + "auto_flush_rows=2147483647;auto_flush_bytes=0;"
+                             + "auto_flush_interval=2147483646;close_flush_timeout_millis=0;"))) {
+                    // Add a row introducing an inferred column ("inferred_col") in AUTO mode, or
+                    // a known column ("value") in STRICT mode, then roll back before flushing.
+                    if (mode.equals("auto")) {
+                        sender.table("events").longColumn("value", 1).longColumn("inferred_col", 42).atNow();
+                    } else {
+                        sender.table("events").longColumn("value", 1).atNow();
+                    }
+                    sender.rollback();
+                    Assert.assertEquals(mode, 0, handler.dataFrameCount());
+
+                    // Next transaction omits "inferred_col" (and uses a different type for it in AUTO):
+                    // if discardTableRows() had called buf.reset() instead of buf.clear(), the
+                    // stale inferred column would conflict or appear as NULL on the wire.
+                    if (mode.equals("auto")) {
+                        sender.table("events").longColumn("value", 2).stringColumn("inferred_col", "ok").atNow();
+                    } else {
+                        sender.table("events").longColumn("value", 2).atNow();
+                    }
+                    sender.flush();
+                    Assert.assertTrue(sender.drain(5_000));
+                    Assert.assertEquals(mode, 1, handler.awaitDataFrames(1).size());
+                }
+
+                // Pooled strict lease return (discardTransactionForReuse()) clears inferred columns too.
+                LongTextSchemaHandler poolHandler = new LongTextSchemaHandler(312, 322, ColumnType.INT);
+                TestWebSocketServer poolServer = new TestWebSocketServer(poolHandler);
+                poolServer.setAdvertiseSchema(true);
+                poolServer.setRollbackSupported(true);
+                poolServer.setAdvertisedMaxUncommittedRows(QwpConstants.DEFAULT_SERVER_MAX_UNCOMMITTED_ROWS);
+                poolServer.setSendServerInfo(true);
+                try (TestWebSocketServer ignored = start(poolServer);
+                     QuestDB db = QuestDB.builder()
+                             .fromConfig("ws::addr=localhost:" + poolServer.getPort()
+                                     + ";sender_pool_max=1;schema_mode=" + mode + ";transaction=strict;"
+                                     + "auto_flush_rows=2147483647;auto_flush_bytes=0;"
+                                     + "auto_flush_interval=2147483646;close_flush_timeout_millis=0;")
+                             .build()) {
+                    try (Sender lease1 = db.borrowSender()) {
+                        if (mode.equals("auto")) {
+                            lease1.table("events").longColumn("value", 1).longColumn("inferred_col", 99).atNow();
+                        } else {
+                            lease1.table("events").longColumn("value", 1).atNow();
+                        }
+                        // Close without flush: strict pooled lease discards via discardTransactionForReuse().
+                    }
+                    Assert.assertEquals(mode, 0, poolHandler.dataFrameCount());
+                    try (Sender lease2 = db.borrowSender()) {
+                        if (mode.equals("auto")) {
+                            lease2.table("events").longColumn("value", 2).stringColumn("inferred_col", "next").atNow();
+                        } else {
+                            lease2.table("events").longColumn("value", 2).atNow();
+                        }
+                        lease2.flush();
+                        Assert.assertTrue(lease2.drain(5_000));
+                    }
+                    Assert.assertEquals(mode, 1, poolHandler.awaitDataFrames(1).size());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testStrictSchemaRefreshAtClientBufferLimitThrowsTransactionTooLarge() throws Exception {
+        // When a strict schema-aware sender is at its client SF buffer limit and a
+        // table's column schema changes, retrying after SCHEMA_CHANGED must throw
+        // TransactionTooLargeException instead of looping on SCHEMA_CHANGED, and must
+        // keep the pending v1 rows intact so flush() commits v1 and the next v2 row succeeds.
+        assertMemoryLeak(() -> {
+            for (String mode : new String[]{"auto", "strict"}) {
+                LongTextSchemaHandler handler = new LongTextSchemaHandler(313, 323, ColumnType.INT);
+                handler.isDeferringDeferredFrameAcks = true;
+                TestWebSocketServer server = new TestWebSocketServer(handler);
+                server.setAdvertiseSchema(true);
+                server.setRollbackSupported(true);
+                server.setAdvertisedMaxBatchSize(3_500);
+                server.setAdvertisedMaxUncommittedRows(QwpConstants.DEFAULT_SERVER_MAX_UNCOMMITTED_ROWS);
+                try (TestWebSocketServer ignored = start(server);
+                     Sender sender = frozenClock(Sender.fromConfig("ws::addr=localhost:" + server.getPort()
+                             + ";schema_mode=" + mode + ";transaction=strict;"
+                             + "auto_flush_rows=800;auto_flush_bytes=0;auto_flush_interval=2147483646;"
+                             + "sf_max_segment_bytes=4096;sf_max_total_bytes=16384;"
+                             + "close_flush_timeout_millis=0;"))) {
+                    // Frame 1 (800 INT rows, ~3.2 KiB) leaves ~824 B in segment 1; 1 + 3 reserve
+                    // frames fit in 4 segments (16 KiB). The next 250 pending rows (~1.0 KiB)
+                    // spill to segment 2, so a deferred schema-refresh flush + 3 reserve frames
+                    // needs 5 segments (> 4), while committing the 250 pending rows needs 2 (<= 4).
+                    for (int i = 0; i < 800 + 250; i++) {
+                        sender.table("events").longColumn("value", i).atNow();
+                    }
+                    Assert.assertEquals(mode, 1, handler.awaitDataFrames(1).size());
+
+                    // Alter server schema INT -> VARCHAR.
+                    handler.targetType = ColumnType.VARCHAR;
+                    handler.version = 324;
+
+                    // Attempt 1 discovers the new schema and throws SCHEMA_CHANGED.
+                    LineSenderSchemaException first = Assert.assertThrows(LineSenderSchemaException.class,
+                            () -> sender.table("events").stringColumn("value", "v2-text"));
+                    Assert.assertEquals(mode, LineSenderSchemaException.Reason.SCHEMA_CHANGED, first.getReason());
+
+                    // Attempt 2 throws from flushPendingRows(true, false) ("so the flush was not sent"),
+                    // latching txnBufferFull=true; Attempt 3 hits the pre-latched txnBufferFull guard in
+                    // resolveBindingForEffectiveWrite() ("so the row was not added") directly.
+                    TransactionTooLargeException second = Assert.assertThrows(TransactionTooLargeException.class,
+                            () -> sender.table("events").stringColumn("value", "v2-text").atNow());
+                    Assert.assertTrue(second.getMessage(),
+                            second.getMessage().contains("so the flush was not sent"));
+                    TransactionTooLargeException third = Assert.assertThrows(TransactionTooLargeException.class,
+                            () -> sender.table("events").stringColumn("value", "v2-text").atNow());
+                    Assert.assertTrue(third.getMessage(),
+                            third.getMessage().contains("so the row was not added"));
+                    Assert.assertEquals(mode, 1, handler.dataFrameCount());
+
+                    // Committing the strict transaction publishes the 250 pending v1 rows cleanly;
+                    // the next v2 row rebinds to VARCHAR and commits.
+                    sender.flush();
+                    Assert.assertTrue(sender.drain(5_000));
+                    Assert.assertEquals(mode, 2, handler.awaitDataFrames(2).size());
+
+                    sender.table("events").stringColumn("value", "v2-after-flush").atNow();
+                    sender.flush();
+                    Assert.assertTrue(sender.drain(5_000));
+                    Assert.assertEquals(mode, 3, handler.awaitDataFrames(3).size());
+                }
+
+                // Auto-flush pre-latch subcase: the 2nd auto-flush latches txnBufferFull=true with
+                // isAutoFlush=true while activeSchemaBinding was pinned to v1; invalidateRowContract()
+                // must ensure even Attempt 1 of a schema-changed row throws TransactionTooLargeException
+                // ("so the row was not added") instead of SCHEMA_CHANGED.
+                LongTextSchemaHandler autoHandler = new LongTextSchemaHandler(315, 325, ColumnType.INT);
+                autoHandler.isDeferringDeferredFrameAcks = true;
+                TestWebSocketServer autoServer = new TestWebSocketServer(autoHandler);
+                autoServer.setAdvertiseSchema(true);
+                autoServer.setRollbackSupported(true);
+                autoServer.setAdvertisedMaxBatchSize(3_500);
+                autoServer.setAdvertisedMaxUncommittedRows(QwpConstants.DEFAULT_SERVER_MAX_UNCOMMITTED_ROWS);
+                try (TestWebSocketServer ignored = start(autoServer);
+                     Sender sender = frozenClock(Sender.fromConfig("ws::addr=localhost:" + autoServer.getPort()
+                             + ";schema_mode=" + mode + ";transaction=strict;"
+                             + "auto_flush_rows=800;auto_flush_bytes=0;auto_flush_interval=2147483646;"
+                             + "sf_max_segment_bytes=4096;sf_max_total_bytes=16384;"
+                             + "close_flush_timeout_millis=0;"))) {
+                    // Row 800 publishes frame 1; row 1600 triggers auto-flush #2 which finds no room
+                    // for 2+3=5 segments, keeps rows 801..1600 pending, and latches txnBufferFull=true.
+                    for (int i = 0; i < 1_600; i++) {
+                        sender.table("events").longColumn("value", i).atNow();
+                    }
+                    Assert.assertEquals(mode, 1, autoHandler.awaitDataFrames(1).size());
+
+                    autoHandler.targetType = ColumnType.VARCHAR;
+                    autoHandler.version = 326;
+
+                    TransactionTooLargeException ex = Assert.assertThrows(TransactionTooLargeException.class,
+                            () -> sender.table("events").stringColumn("value", "v2-text").atNow());
+                    Assert.assertTrue(ex.getMessage(), ex.getMessage().contains("so the row was not added"));
+                    Assert.assertEquals(mode, 1, autoHandler.dataFrameCount());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testStrictSchemaRefreshAfterRowLimitRefusalDoesNotPublishRefusedRows() throws Exception {
+        // When a strict transaction already exceeds a lowered server qwp.max.uncommitted.rows
+        // (whether txnRefusal is already latched or learned right before schema refresh),
+        // writing a schema-changed row must throw TransactionTooLargeException and must never
+        // flush the refused transaction's pending rows onto the SF ring or wire.
+        assertMemoryLeak(() -> {
+            for (boolean isRefusalPreLatched : new boolean[]{true, false}) {
+                LongTextSchemaHandler handler = new LongTextSchemaHandler(314, 324, ColumnType.INT);
+                handler.isDeferringDeferredFrameAcks = true;
+                TestWebSocketServer server = new TestWebSocketServer(handler);
+                server.setAdvertiseSchema(true);
+                server.setRollbackSupported(true);
+                server.setAdvertisedMaxUncommittedRows(10);
+                try (TestWebSocketServer ignored = start(server);
+                     QwpWebSocketSender sender = (QwpWebSocketSender) frozenClock(Sender.fromConfig(
+                             "ws::addr=localhost:" + server.getPort()
+                                     + ";schema_mode=auto;transaction=strict;"
+                                     + "auto_flush_rows=2147483647;auto_flush_bytes=0;"
+                                     + "auto_flush_interval=2147483646;close_flush_timeout_millis=0;"))) {
+                    for (int i = 0; i < 5; i++) {
+                        sender.table("events").longColumn("value", i).atNow();
+                    }
+                    Assert.assertEquals(0, handler.dataFrameCount());
+
+                    // Server lowers qwp.max.uncommitted.rows below the 5 buffered rows and alters column type.
+                    sender.applyServerTransactionLimits(3, true);
+                    if (isRefusalPreLatched) {
+                        Assert.assertThrows(TransactionTooLargeException.class, sender::flush);
+                    }
+                    handler.targetType = ColumnType.VARCHAR;
+                    handler.version = 325;
+
+                    if (isRefusalPreLatched) {
+                        // Already refused: even attempt 1 must throw TransactionTooLargeException directly.
+                        Assert.assertThrows(TransactionTooLargeException.class,
+                                () -> sender.table("events").stringColumn("value", "v2").atNow());
+                    } else {
+                        // Not yet refused before attempt 1: attempt 1 hits SCHEMA_CHANGED, then retry's
+                        // schema-refresh flush must check server limit and throw TransactionTooLargeException
+                        // before publishing a single frame.
+                        LineSenderSchemaException changed = Assert.assertThrows(LineSenderSchemaException.class,
+                                () -> sender.table("events").stringColumn("value", "v2"));
+                        Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, changed.getReason());
+                        Assert.assertThrows(TransactionTooLargeException.class,
+                                () -> sender.table("events").stringColumn("value", "v2").atNow());
+                    }
+                    Assert.assertFalse("refused rows must never reach the SF ring",
+                            sender.hasDeferredMessagesForTesting());
+                    Assert.assertEquals("refused rows must never reach the wire", 0, handler.dataFrameCount());
+
+                    sender.rollback();
+                    if (isRefusalPreLatched) {
+                        // Pre-latched refusal failed before DESCRIBE #2 ran, so the first write
+                        // after rollback discovers the altered schema and succeeds on retry.
+                        LineSenderSchemaException changed = Assert.assertThrows(LineSenderSchemaException.class,
+                                () -> sender.table("events").stringColumn("value", "fresh-v2"));
+                        Assert.assertEquals(LineSenderSchemaException.Reason.SCHEMA_CHANGED, changed.getReason());
+                    }
+                    sender.table("events").stringColumn("value", "fresh-v2").atNow();
+                    sender.flush();
+                    Assert.assertTrue(sender.drain(5_000));
+                    Assert.assertEquals(1, handler.awaitDataFrames(1).size());
+                }
+            }
+
+            // Server-NACK refusal subcase: the server answers deferred FSN 0 with
+            // STATUS_TRANSACTION_TOO_LARGE while row 2 is already buffered under pinned v1.
+            // Calling flush() observes the refusal via checkTransactionNotRefused() (without
+            // going through onRowFailure()) and calls invalidateRowContract(), so a subsequent
+            // schema-changed row throws TransactionTooLargeException directly rather than SCHEMA_CHANGED.
+            LongTextSchemaHandler nackHandler = new LongTextSchemaHandler(316, 326, ColumnType.INT);
+            nackHandler.ackStatus = WebSocketResponse.STATUS_TRANSACTION_TOO_LARGE;
+            CountDownLatch releaseNack = new CountDownLatch(1);
+            nackHandler.beforeAck = () -> {
+                try {
+                    if (!releaseNack.await(5, TimeUnit.SECONDS)) {
+                        throw new AssertionError("timed out waiting to release server NACK");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+            TestWebSocketServer nackServer = new TestWebSocketServer(nackHandler);
+            nackServer.setAdvertiseSchema(true);
+            nackServer.setRollbackSupported(true);
+            nackServer.setAdvertisedMaxUncommittedRows(100);
+            try (TestWebSocketServer ignored = start(nackServer);
+                 QwpWebSocketSender sender = (QwpWebSocketSender) frozenClock(Sender.fromConfig(
+                         "ws::addr=localhost:" + nackServer.getPort()
+                                 + ";schema_mode=auto;transaction=strict;"
+                                 + "auto_flush_rows=2;auto_flush_bytes=0;"
+                                 + "auto_flush_interval=2147483646;close_flush_timeout_millis=0;"))) {
+                // Rows 0..1 publish deferred FSN 0 (server holds NACK); row 2 buffers under pinned v1.
+                sender.table("events").longColumn("value", 0).atNow();
+                sender.table("events").longColumn("value", 1).atNow();
+                Assert.assertEquals(1, nackHandler.awaitDataFrames(1).size());
+                sender.table("events").longColumn("value", 2).atNow();
+
+                // Release server NACK and wait until the I/O loop records the refusal.
+                releaseNack.countDown();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (sender.cursorSendLoopForTest().getRefusedTransactionFsn() != 0L) {
+                    if (System.nanoTime() > deadline) {
+                        Assert.fail("timed out waiting for server refusal to reach loop");
+                    }
+                    LockSupport.parkNanos(1_000_000L);
+                }
+
+                // flush() hits checkTransactionNotRefused(), latches txnRefusal, and invalidates
+                // the pinned v1 activeSchemaBinding without touching onRowFailure().
+                Assert.assertThrows(TransactionTooLargeException.class, sender::flush);
+                nackHandler.targetType = ColumnType.VARCHAR;
+                nackHandler.version = 327;
+                Assert.assertThrows(TransactionTooLargeException.class,
+                        () -> sender.table("events").stringColumn("value", "v2-after-nack").atNow());
+                Assert.assertEquals(1, nackHandler.dataFrameCount());
+                sender.rollback();
+            } finally {
+                releaseNack.countDown();
+            }
+        });
+    }
+
+    @Test
+    public void testDeferredFramesDoNotTriggerFalseSendBacklogDuringOpenTransaction() throws Exception {
+        assertMemoryLeak(() -> {
+            String[] configs = {
+                    "auto_flush_rows=off;auto_flush_interval=off;",
+                    "auto_flush=off;",
+                    "transaction=strict;auto_flush_rows=2;auto_flush_bytes=0;auto_flush_interval=off;"
+            };
+            String[] modes = {"auto", "strict"};
+            for (String cfg : configs) {
+                for (String mode : modes) {
+                    String run = cfg + "schema_mode=" + mode;
+                    LongTextSchemaHandler handler = new LongTextSchemaHandler(340, 350, ColumnType.INT);
+                    handler.isDeferringDeferredFrameAcks = true;
+                    TestWebSocketServer server = new TestWebSocketServer(handler);
+                    server.setAdvertiseSchema(true);
+                    server.setRollbackSupported(true);
+                    server.setAdvertisedMaxBatchSize(4_000);
+                    server.setAdvertisedMaxUncommittedRows(10_000);
+                    AtomicLong backlogClock = new AtomicLong(1_000_000L);
+                    try (TestWebSocketServer ignored = start(server);
+                         QwpWebSocketSender sender = (QwpWebSocketSender) frozenClock(Sender.fromConfig(
+                                 "ws::addr=localhost:" + server.getPort()
+                                         + ";schema_mode=" + mode + ";" + cfg
+                                         + "close_flush_timeout_millis=0;"))) {
+                        sender.setBacklogNanoClockForTesting(backlogClock::get);
+
+                        // Write enough rows to auto-flush at least one deferred frame (without committing).
+                        String pad = TestUtils.repeat("p", 350);
+                        for (int i = 0; i < 12; i++) {
+                            sender.table("events").longColumn("value", i).stringColumn("pad", pad).atNow();
+                        }
+                        Assert.assertTrue(run + ": expected at least one deferred frame",
+                                handler.awaitDataFrames(1).size() >= 1);
+                        Assert.assertTrue(run + ": expected open deferred transaction",
+                                sender.hasDeferredMessagesForTesting());
+                        // Wait until the I/O loop has actually sent all published deferred frames.
+                        long published = sender.getCursorEngineForTesting().publishedFsn();
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                        while (sender.cursorSendLoopForTest().getHighestSentFsn() < published) {
+                            if (System.nanoTime() > deadline) {
+                                Assert.fail(run + ": timed out waiting for deferred frames to be sent");
+                            }
+                            LockSupport.parkNanos(1_000_000L);
+                        }
+
+                        // Advance backlog clock well past 250 ms while the server holds deferred OK ACKs.
+                        backlogClock.addAndGet(TimeUnit.SECONDS.toNanos(5));
+
+                        // 1) A newly encountered table must still DESCRIBE rather than falling back to legacy.
+                        int describesBeforeNewTable = handler.describeRequests.get();
+                        sender.table("other").longColumn("value", 1L).atNow();
+                        Assert.assertEquals(run + ": unseen table must trigger DESCRIBE on idle open txn",
+                                describesBeforeNewTable + 1, handler.describeRequests.get());
+
+                        // 2) An altered column on the cached table must discover SCHEMA_CHANGED, not INVALID_VALUE.
+                        handler.targetType = ColumnType.VARCHAR;
+                        handler.version = 351;
+                        int describesBeforeReject = handler.describeRequests.get();
+                        LineSenderSchemaException changed = Assert.assertThrows(LineSenderSchemaException.class,
+                                () -> sender.table("events").stringColumn("value", "v2-after-alter"));
+                        Assert.assertEquals(run + ": altered column must report SCHEMA_CHANGED",
+                                LineSenderSchemaException.Reason.SCHEMA_CHANGED, changed.getReason());
+                        Assert.assertEquals(run + ": rejection must DESCRIBE on idle open txn",
+                                describesBeforeReject + 1, handler.describeRequests.get());
+
+                        sender.table("events").stringColumn("value", "v2-after-alter").atNow();
+                        sender.flush();
+                        Assert.assertTrue(run + ": drain timed out", sender.drain(5_000));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLocallyRetiredRollbackDoesNotLeaveSendBacklogTripped() throws Exception {
+        // Both local rollback retirement paths (server without X-QWP-Rollback via
+        // retireRollbackFrame, and strict STATUS_TRANSACTION_TOO_LARGE via
+        // retireRefusedTransaction) acknowledge [R] locally without a server OK.
+        // Once retired and drained, advancing >= 250 ms on the idle wire with no
+        // intervening commit must NOT trip send_backlog.
+        assertMemoryLeak(() -> {
+            for (boolean isRefusedStrict : new boolean[]{false, true}) {
+                String run = isRefusedStrict ? "refused-strict" : "non-rollback-server";
+                LongTextSchemaHandler handler = new LongTextSchemaHandler(345, 355, ColumnType.INT);
+                if (isRefusedStrict) {
+                    handler.ackStatus = WebSocketResponse.STATUS_TRANSACTION_TOO_LARGE;
+                } else {
+                    handler.isDeferringDeferredFrameAcks = true;
+                }
+                TestWebSocketServer server = new TestWebSocketServer(handler);
+                server.setAdvertiseSchema(true);
+                server.setRollbackSupported(isRefusedStrict);
+                server.setAdvertisedMaxBatchSize(4_000);
+                server.setAdvertisedMaxUncommittedRows(10_000);
+                AtomicLong backlogClock = new AtomicLong(1_000_000L);
+                try (TestWebSocketServer ignored = start(server);
+                     QwpWebSocketSender sender = (QwpWebSocketSender) frozenClock(Sender.fromConfig(
+                             "ws::addr=localhost:" + server.getPort()
+                                     + ";schema_mode=auto;transaction=strict;"
+                                     + "auto_flush_rows=1;auto_flush_bytes=off;auto_flush_interval=off;"
+                                     + "close_flush_timeout_millis=0;"))) {
+                    sender.setBacklogNanoClockForTesting(backlogClock::get);
+
+                    // Publish one deferred frame (FSN 0).
+                    sender.table("events").longColumn("value", 1L).atNow();
+                    Assert.assertEquals(run, 1, handler.awaitDataFrames(1).size());
+
+                    if (isRefusedStrict) {
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                        while (sender.cursorSendLoopForTest().getRefusedTransactionFsn() != 0L) {
+                            if (System.nanoTime() > deadline) {
+                                Assert.fail(run + ": timed out waiting for server refusal");
+                            }
+                            LockSupport.parkNanos(1_000_000L);
+                        }
+                        // Server accepts normal frames after rollback recycles the connection.
+                        handler.ackStatus = WebSocketResponse.STATUS_OK;
+                    }
+
+                    // Roll back: publishes [R] (FSN 1), which the loop retires locally and reconnects.
+                    long epochBefore = sender.cursorSendLoopForTest().getConnectionEpoch();
+                    sender.rollback();
+                    long rollbackFsn = sender.getCursorEngineForTesting().publishedFsn();
+                    Assert.assertTrue(run + ": rollback FSN did not drain",
+                            sender.awaitAckedFsn(rollbackFsn, 5_000));
+                    // Wait for the post-retirement reconnect to install the new connection epoch.
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (sender.cursorSendLoopForTest().getConnectionEpoch() <= epochBefore
+                            || !sender.cursorSendLoopForTest().isWireUp()
+                            || sender.cursorSendLoopForTest().isCatchingUp()) {
+                        if (System.nanoTime() > deadline) {
+                            Assert.fail(run + ": timed out waiting for live wire after rollback retirement");
+                        }
+                        LockSupport.parkNanos(1_000_000L);
+                    }
+
+                    // Advance well past 250 ms with no intervening commit frame.
+                    backlogClock.addAndGet(TimeUnit.SECONDS.toNanos(5));
+
+                    // First, publish a new commit frame on cached "events" while holding its ACK:
+                    // sealAndSwapBuffer() -> okFsn() must see the retired rollbackFsn as drained
+                    // so evictAcked() does NOT record a 5 s lastAckedLatencyNanos on the new commit.
+                    handler.isAckSilent = true;
+                    sender.table("events").longColumn("value", 2L).atNow();
+                    sender.flush();
+
+                    // Unseen table must still DESCRIBE (no false send_backlog legacy fallback).
+                    int describesBeforeNew = handler.describeRequests.get();
+                    sender.table("other").longColumn("value", 3L).atNow();
+                    Assert.assertEquals(run + ": unseen table must DESCRIBE after locally-retired rollback",
+                            describesBeforeNew + 1, handler.describeRequests.get());
+
+                    // Altered column must report SCHEMA_CHANGED, not INVALID_VALUE.
+                    handler.targetType = ColumnType.VARCHAR;
+                    handler.version = 356;
+                    LineSenderSchemaException changed = Assert.assertThrows(LineSenderSchemaException.class,
+                            () -> sender.table("events").stringColumn("value", "v2"));
+                    Assert.assertEquals(run, LineSenderSchemaException.Reason.SCHEMA_CHANGED, changed.getReason());
+                    handler.isAckSilent = false;
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPartialSplitFailureInvalidatesContractAndRecordsFreshnessForSentPrefix() throws Exception {
+        assertMemoryLeak(() -> {
+            // Subcase 1 & 2: interleaved a -> b -> a batch splits during AUTO-FLUSH (not
+            // flushAndGetSequence()), publishes & resets a, and fails on b (oversize for
+            // segment cap). This pins keepUnsentTables()'s invalidateRowContract() directly.
+            // Subsequent implicit rows on now-empty a must re-resolve schema after TTL expiry.
+            for (boolean isVarcharAlter : new boolean[]{false, true}) {
+                LongTextSchemaHandler handler = new LongTextSchemaHandler(360, 370, ColumnType.INT);
+                TestWebSocketServer server = new TestWebSocketServer(handler);
+                server.setAdvertiseSchema(true);
+                server.setRollbackSupported(true);
+                server.setAdvertisedMaxBatchSize(4_000);
+                server.setAdvertisedMaxUncommittedRows(10_000);
+                AtomicLong clock = new AtomicLong(TimeUnit.MILLISECONDS.toNanos(1_000L));
+                try (TestWebSocketServer ignored = start(server);
+                     QwpWebSocketSender sender = (QwpWebSocketSender) Sender.fromConfig(
+                             "ws::addr=localhost:" + server.getPort()
+                                     + ";schema_mode=auto;transaction=off;"
+                                     + "schema_ttl_millis=1000;"
+                                     + "auto_flush_rows=3;auto_flush_bytes=off;auto_flush_interval=off;"
+                                     + "sf_max_segment_bytes=3072;sf_max_total_bytes=65536;"
+                                     + "close_flush_timeout_millis=0;")) {
+                    sender.setNanoClockForTesting(clock::get);
+                    sender.setBacklogNanoClockForTesting(clock::get);
+
+                    // Build interleaved a -> b -> a so pendingTables = [a, b] and currentTableBuffer = a.
+                    // The 3rd row triggers auto-flush: combined size > 4000 (triggers split); a fits 3072-byte
+                    // segment; b (~3300 B) fits serverMaxBatchSize (4000) but exceeds sf_max_segment_bytes (3072).
+                    sender.table("a").longColumn("value", 1L).stringColumn("pad", TestUtils.repeat("a", 900)).atNow();
+                    sender.table("b").longColumn("value", 2L).stringColumn("pad", TestUtils.repeat("b", 3_200)).atNow();
+                    Assert.assertThrows(LineSenderException.class,
+                            () -> sender.table("a").longColumn("value", 3L)
+                                    .stringColumn("pad", TestUtils.repeat("a", 900)).atNow());
+                    Assert.assertEquals(1, handler.awaitDataFrames(1).size());
+                    // Wait for FSN 0's ACK (which also ensures highestSentFsn >= 0) before
+                    // advancing the shared backlog/TTL clock and mutating handler.version.
+                    Assert.assertTrue(sender.awaitAckedFsn(0L, 5_000));
+                    // Advance past schema TTL and alter server schema for a.
+                    clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(2_000L));
+                    handler.version = 371;
+                    handler.targetType = isVarcharAlter ? ColumnType.VARCHAR : ColumnType.DOUBLE;
+                    int describesBefore = handler.describeRequests.get();
+
+                    // Implicit row on now-empty currentTableBuffer (a), without calling table("a"):
+                    // must re-describe and adopt v2 cleanly.
+                    if (isVarcharAlter) {
+                        sender.stringColumn("value", "hello-v2").atNow();
+                    } else {
+                        sender.longColumn("value", 42L).atNow();
+                    }
+                    Assert.assertEquals("implicit row on emptied table must re-DESCRIBE after TTL",
+                            describesBefore + 1, handler.describeRequests.get());
+                    // Discard oversize b, flush a's new row, and verify wire type when DOUBLE.
+                    sender.reset();
+                    if (isVarcharAlter) {
+                        sender.table("a").stringColumn("value", "hello-v2").atNow();
+                    } else {
+                        sender.table("a").longColumn("value", 42L).atNow();
+                    }
+                    sender.flush();
+                    Assert.assertTrue(sender.drain(5_000));
+                    List<byte[]> frames = handler.awaitDataFrames(2);
+                    if (!isVarcharAlter) {
+                        new FrameReader(Collections.singletonList(frames.get(1)))
+                                .singleDoubleBlock("a", 42.0);
+                    }
+                }
+            }
+
+            // Subcase 3: in transaction=strict, after a partial split publishes deferred a (FSN 0) and
+            // throws on b, the server refuses FSN 0 with STATUS_TRANSACTION_TOO_LARGE and alters schema.
+            // An implicit row setter on emptied a must throw TransactionTooLargeException, not SCHEMA_CHANGED.
+            LongTextSchemaHandler nackHandler = new LongTextSchemaHandler(362, 372, ColumnType.INT);
+            nackHandler.ackStatus = WebSocketResponse.STATUS_TRANSACTION_TOO_LARGE;
+            TestWebSocketServer nackServer = new TestWebSocketServer(nackHandler);
+            nackServer.setAdvertiseSchema(true);
+            nackServer.setRollbackSupported(true);
+            nackServer.setAdvertisedMaxBatchSize(4_000);
+            nackServer.setAdvertisedMaxUncommittedRows(10_000);
+            try (TestWebSocketServer ignored = start(nackServer);
+                 QwpWebSocketSender sender = (QwpWebSocketSender) frozenClock(Sender.fromConfig(
+                         "ws::addr=localhost:" + nackServer.getPort()
+                                 + ";schema_mode=auto;transaction=strict;"
+                                 + "auto_flush_rows=off;auto_flush_bytes=off;auto_flush_interval=off;"
+                                 + "sf_max_segment_bytes=3072;sf_max_total_bytes=65536;"
+                                 + "close_flush_timeout_millis=0;"))) {
+                sender.table("a").longColumn("value", 1L).stringColumn("pad", TestUtils.repeat("a", 900)).atNow();
+                sender.table("b").longColumn("value", 2L).stringColumn("pad", TestUtils.repeat("b", 3_200)).atNow();
+                sender.table("a").longColumn("value", 3L).stringColumn("pad", TestUtils.repeat("a", 900)).atNow();
+
+                Assert.assertThrows(LineSenderException.class, sender::flush);
+                Assert.assertEquals(1, nackHandler.awaitDataFrames(1).size());
+
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (sender.cursorSendLoopForTest().getRefusedTransactionFsn() != 0L) {
+                    if (System.nanoTime() > deadline) {
+                        Assert.fail("timed out waiting for server refusal to reach loop");
+                    }
+                    LockSupport.parkNanos(1_000_000L);
+                }
+
+                nackHandler.version = 373;
+                nackHandler.targetType = ColumnType.VARCHAR;
+                Assert.assertThrows(TransactionTooLargeException.class,
+                        () -> sender.stringColumn("value", "v2-after-nack").atNow());
+                sender.rollback();
+            }
+
+            // Subcase 3b: explicit flush() failing at sentTables == 0 (without entering
+            // keepUnsentTables or hitting flushPendingRows's !hasTransactionRoom invalidation)
+            // must still invalidate activeSchemaBinding via flushAndGetSequence()'s finally
+            // block so a subsequent server refusal surfaces on the very next implicit setter.
+            LongTextSchemaHandler fullHandler = new LongTextSchemaHandler(363, 373, ColumnType.INT);
+            fullHandler.isDeferringDeferredFrameAcks = true;
+            TestWebSocketServer fullServer = new TestWebSocketServer(fullHandler);
+            fullServer.setAdvertiseSchema(true);
+            fullServer.setRollbackSupported(true);
+            fullServer.setAdvertisedMaxBatchSize(4_000);
+            fullServer.setAdvertisedMaxUncommittedRows(10_000);
+            try (TestWebSocketServer ignored = start(fullServer);
+                 QwpWebSocketSender sender = (QwpWebSocketSender) frozenClock(Sender.fromConfig(
+                         "ws::addr=localhost:" + fullServer.getPort()
+                                 + ";schema_mode=auto;transaction=strict;"
+                                 + "auto_flush_rows=off;auto_flush_bytes=off;auto_flush_interval=off;"
+                                 + "sf_max_segment_bytes=3072;sf_max_total_bytes=65536;"
+                                 + "close_flush_timeout_millis=0;"))) {
+                // Publish deferred FSN 0 (small enough to fit segment 0), then buffer a single
+                // oversize row on "events" (~3300 B > 3072 B segment cap) so flush() throws
+                // at sentTables == 0 inside sealAndSwapBuffer() without setting txnBufferFull.
+                sender.table("events").longColumn("value", 1L).atNow();
+                sender.setDeferCommit(true);
+                sender.flush();
+                Assert.assertEquals(1, fullHandler.awaitDataFrames(1).size());
+                sender.setDeferCommit(false);
+
+                sender.table("events").longColumn("value", 2L).stringColumn("pad", TestUtils.repeat("z", 3_200)).atNow();
+                Assert.assertThrows(LineSenderException.class, sender::flush);
+
+                // Even with "events" still non-empty, activeSchemaBinding must be invalidated so
+                // an implicit setter re-enters resolveBindingForEffectiveWrite() rather than
+                // bypassing checks through a stale cached binding.
+                fullHandler.ackStatus = WebSocketResponse.STATUS_TRANSACTION_TOO_LARGE;
+                fullHandler.isDeferringDeferredFrameAcks = false;
+                fullServer.dropAllConnections();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (sender.cursorSendLoopForTest().getRefusedTransactionFsn() != 0L) {
+                    if (System.nanoTime() > deadline) {
+                        Assert.fail("timed out waiting for server refusal after reconnect");
+                    }
+                    LockSupport.parkNanos(1_000_000L);
+                }
+                Assert.assertThrows(TransactionTooLargeException.class,
+                        () -> sender.longColumn("value", 3L));
+                sender.rollback();
+            }
+
+            // Subcase 4: partial split failure records schema frame freshness for the already-sent prefix
+            // (0..sentTables-1), so once retry flush() commits and ACKs the group, a later table("a")
+            // within TTL from the partial split does not fire a redundant DESCRIBE.
+            LongTextSchemaHandler freshHandler = new LongTextSchemaHandler(364, 374, ColumnType.INT);
+            freshHandler.isAckSilent = true;
+            TestWebSocketServer freshServer = new TestWebSocketServer(freshHandler);
+            freshServer.setAdvertiseSchema(true);
+            freshServer.setRollbackSupported(true);
+            freshServer.setAdvertisedMaxBatchSize(4_000);
+            freshServer.setAdvertisedMaxUncommittedRows(10_000);
+            AtomicLong freshClock = new AtomicLong(TimeUnit.MILLISECONDS.toNanos(1_000L));
+            try (TestWebSocketServer ignored = start(freshServer);
+                 QwpWebSocketSender sender = (QwpWebSocketSender) Sender.fromConfig(
+                         "ws::addr=localhost:" + freshServer.getPort()
+                                 + ";schema_mode=auto;transaction=off;"
+                                 + "schema_ttl_millis=1000;"
+                                 + "auto_flush_rows=2147483647;auto_flush_bytes=off;auto_flush_interval=off;"
+                                 + "sf_max_segment_bytes=4096;sf_max_total_bytes=8192;"
+                                 + "sf_append_deadline_millis=150;"
+                                 + "close_flush_timeout_millis=0;")) {
+                sender.setNanoClockForTesting(freshClock::get);
+                sender.setBacklogNanoClockForTesting(freshClock::get);
+
+                // Fill segment 0 and part of segment 1 with silent-ACK filler frames so the next
+                // split publishes a into segment 1 and times out rotating for b.
+                for (int i = 0; i < 2; i++) {
+                    sender.table("filler").longColumn("value", i).stringColumn("pad", TestUtils.repeat("f", 2_400)).atNow();
+                    sender.flush();
+                }
+                Assert.assertEquals(2, freshHandler.awaitDataFrames(2).size());
+
+                // At t=1000ms, describe a and b; at t=1800ms, partial split publishes a and throws on b.
+                // Combined (~4300 B) exceeds cap (4000 B) -> splits; a (~1350 B) fits segment 1's remaining
+                // ~1550 B; b (~2950 B) requires segment 2 and hits the 2-segment sf_max_total_bytes cap.
+                sender.table("a").longColumn("value", 1L).stringColumn("pad", TestUtils.repeat("a", 1_300)).atNow();
+                sender.table("b").longColumn("value", 2L).stringColumn("pad", TestUtils.repeat("b", 2_900)).atNow();
+                freshClock.set(TimeUnit.MILLISECONDS.toNanos(1_800L));
+                Assert.assertThrows(LineSenderException.class, sender::flush);
+                Assert.assertEquals(3, freshHandler.awaitDataFrames(3).size());
+
+                // Re-enable ACKs, reconnect, and wait until frames 0..2 are ACKed and trimmed before
+                // retrying flush() so the retry never races async reconnect against the 150 ms deadline.
+                freshHandler.isAckSilent = false;
+                freshServer.dropAllConnections();
+                Assert.assertTrue("filler frames and partial-split prefix did not drain",
+                        sender.awaitAckedFsn(2L, 5_000));
+                sender.flush();
+                Assert.assertTrue(sender.drain(5_000));
+
+                // At t=2200ms: >1000ms after initial DESCRIBE (1000ms), but only 400ms after a's
+                // flushed+ACKed frame (1800ms) -> freshness from the partial split avoids re-DESCRIBE.
+                freshClock.set(TimeUnit.MILLISECONDS.toNanos(2_200L));
+                int describesBefore = freshHandler.describeRequests.get();
+                sender.table("a").longColumn("value", 9L).atNow();
+                Assert.assertEquals("recorded partial-split freshness must suppress redundant DESCRIBE",
+                        describesBefore, freshHandler.describeRequests.get());
             }
         });
     }
@@ -6426,6 +7115,16 @@ public class QwpSchemaSenderIntegrationTest {
             eof();
         }
 
+        private void singleDoubleBlock(String table, double doubleValue) {
+            messageHeader(1);
+            Assert.assertEquals(0, varint());
+            Assert.assertEquals(0, varint());
+            schemaBlockHeader(table, 1, "value", QwpConstants.TYPE_DOUBLE);
+            Assert.assertEquals(0, u8());
+            Assert.assertEquals(Double.doubleToRawLongBits(doubleValue), i64());
+            eof();
+        }
+
         private void twoDoubleAndVarcharBlocks(String table) {
             messageHeader(2);
             Assert.assertEquals(0, varint());
@@ -6725,6 +7424,7 @@ public class QwpSchemaSenderIntegrationTest {
         private volatile boolean hasExtraColumn;
         private volatile boolean hasValueParams;
         private volatile boolean isAckSilent;
+        private volatile boolean isDeferringDeferredFrameAcks;
         private volatile boolean isDescribeSilent;
         private volatile boolean isValueDropped;
         private volatile Runnable onDescribeIgnored = () -> {
@@ -6774,6 +7474,12 @@ public class QwpSchemaSenderIntegrationTest {
                     return;
                 }
                 long sequence = ackSequence++;
+                if (isDeferringDeferredFrameAcks
+                        && data.length >= QwpConstants.HEADER_SIZE
+                        && (data[QwpConstants.HEADER_OFFSET_FLAGS] & QwpConstants.FLAG_DEFER_COMMIT) != 0
+                        && (data[QwpConstants.HEADER_OFFSET_FLAGS] & QwpConstants.FLAG_ROLLBACK) == 0) {
+                    return;
+                }
                 if (ackStatus != WebSocketResponse.STATUS_OK) {
                     send(client, QwpWireTestUtils.buildNack(sequence, ackStatus));
                 } else if (version == deliveredVersion) {

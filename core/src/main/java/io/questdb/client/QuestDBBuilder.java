@@ -408,7 +408,9 @@ public final class QuestDBBuilder {
      * The pooled senders share one {@code sf_max_total_bytes} budget for data
      * the server has not acknowledged yet, so a larger pool adds connections,
      * not buffer memory -- apart from the minimum working set of two segments
-     * every live sender keeps.
+     * every live sender keeps. A larger maximum does make each pooled sender's
+     * share of that budget, which bounds its strict transactions, smaller (see
+     * {@link io.questdb.client.Sender.LineSenderBuilder#strictTransactional(boolean)}).
      */
     public QuestDBBuilder senderPoolMax(int max) {
         if (max < 1) {

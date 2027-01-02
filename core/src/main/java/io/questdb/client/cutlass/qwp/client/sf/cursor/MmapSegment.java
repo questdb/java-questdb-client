@@ -50,7 +50,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>
  * On-disk layout — header and frame format:
  * <pre>
- *   [u32 magic 'SF01'] [u8 ver=1] [u8 flags]   [u16 reserved=0]
+ *   [u32 magic 'SF01'] [u8 ver=1|2] [u8 flags] [u16 reserved=0]
  *   [u64 baseSeq]      [u64 createdMicros]                        24-byte header
  *   frame, frame, ...                                              each frame:
  *                                                                  [u32 crc32c]
@@ -73,6 +73,14 @@ public final class MmapSegment implements QuietCloseable {
     public static final int HEADER_SIZE = 24;
     public static final byte MANIFEST_REQUIRED_FLAG = 1;
     public static final byte VERSION = 1;
+    /**
+     * Segment format version stamped when a segment carries a QWP rollback
+     * control frame. The on-disk byte layout is identical to {@link #VERSION};
+     * bumping the version byte makes older builds that predate rollback frame
+     * handling refuse the slot intact instead of replaying the rollback frame
+     * as an empty deferred frame to a server without rollback support.
+     */
+    public static final byte VERSION_ROLLBACK = 2;
     private static final Logger LOG = LoggerFactory.getLogger(MmapSegment.class);
     // Deduplicates the process-wide "mlock refused" warning: the refusal is a
     // soft downgrade (see syncPublished) and must not spam the log once per
@@ -87,6 +95,11 @@ public final class MmapSegment implements QuietCloseable {
     private final long fileGeneration;
     private volatile String path;
     private final long sizeBytes;
+    // Serializes msync+fsync barriers on this live segment's fd between
+    // SegmentManager.syncPublished() and producer-thread markRollbackVersion()
+    // so a concurrent header sync cannot consume a Linux single-shot errseq_t
+    // writeback error out from under syncPublished().
+    private final Object syncLock = new Object();
     // memoryBacked: true when the segment buffer lives in malloc'd native
     // memory rather than an mmap'd file. The "non-SF async" path uses
     // memory-backed segments — same cursor architecture, no disk involvement.
@@ -533,6 +546,65 @@ public final class MmapSegment implements QuietCloseable {
         syncHeader();
     }
 
+    /**
+     * On-disk segment format version from header byte 4 ({@link #VERSION} or
+     * {@link #VERSION_ROLLBACK}).
+     */
+    public byte version() {
+        return Unsafe.getUnsafe().getByte(mmapAddress + 4);
+    }
+
+    /**
+     * Stamps {@link #VERSION_ROLLBACK} into header byte 4 without syncing yet.
+     * Used on the rotation path so {@link #syncHeader()} covers both the
+     * rebased sequence and the version bump in a single barrier.
+     */
+    void setRollbackVersion() {
+        if (memoryBacked) {
+            Unsafe.getUnsafe().putByte(mmapAddress + 4, VERSION_ROLLBACK);
+            return;
+        }
+        if (Unsafe.getUnsafe().getByte(mmapAddress + 4) == VERSION_ROLLBACK && headerDurable) {
+            return;
+        }
+        headerDurable = false;
+        Unsafe.getUnsafe().putByte(mmapAddress + 4, VERSION_ROLLBACK);
+    }
+
+    /**
+     * Marks this segment as carrying a QWP rollback control frame by stamping
+     * {@link #VERSION_ROLLBACK} into header byte 4 and durably syncing the
+     * header before the frame is written. Keyed on both the version byte and
+     * {@link #headerDurable}: after a failed barrier, a retry re-stamps byte 4
+     * (re-dirtying page 0) and re-runs the barrier. Producer thread only.
+     * <p>
+     * On a live active segment that already holds not-yet-durable published
+     * frames ({@code publishedCursor > durableCursor}), the barrier runs under
+     * {@link #syncLock} and covers {@code [0, published)} with {@code mlock}
+     * and failure-arm {@link #redirtyRange}: {@code fsync(fd)} flushes the
+     * entire file and consumes Linux's single-shot {@code errseq_t} error, so
+     * a writeback failure must re-dirty every affected data page or a
+     * concurrent/subsequent {@link #syncPublished()} would receive a vacuous 0
+     * and advance {@code durableCursor} past unpersisted frames.
+     */
+    void markRollbackVersion() {
+        if (memoryBacked) {
+            Unsafe.getUnsafe().putByte(mmapAddress + 4, VERSION_ROLLBACK);
+            return;
+        }
+        if (Unsafe.getUnsafe().getByte(mmapAddress + 4) == VERSION_ROLLBACK && headerDurable) {
+            return;
+        }
+        synchronized (syncLock) {
+            setRollbackVersion();
+            if (!headerDurable) {
+                long published = publishedCursor;
+                long syncEnd = published > durableCursor ? published : HEADER_SIZE;
+                syncRangeLocked(0L, syncEnd, true);
+            }
+        }
+    }
+
     void syncHeader() {
         if (memoryBacked) {
             return;
@@ -599,17 +671,24 @@ public final class MmapSegment implements QuietCloseable {
      * @return the captured byte offset covered by the successful barrier
      */
     public long syncPublished() {
-        long published = publishedCursor;
         if (memoryBacked) {
+            long published = publishedCursor;
             durableCursor = published;
             return published;
         }
-        if (published <= durableCursor) {
-            return durableCursor;
+        synchronized (syncLock) {
+            long published = publishedCursor;
+            if (published <= durableCursor) {
+                return durableCursor;
+            }
+            return syncRangeLocked(durableCursor, published, false);
         }
-        long lockOffset = durableCursor & -Files.PAGE_SIZE;
+    }
+
+    private long syncRangeLocked(long lockStartOffset, long endOffset, boolean isHeaderSync) {
+        long lockOffset = lockStartOffset & -Files.PAGE_SIZE;
         long lockAddr = mmapAddress + lockOffset;
-        long lockLen = published - lockOffset;
+        long lockLen = endOffset - lockOffset;
         boolean locked = filesFacade.mlock(lockAddr, lockLen) == 0;
         if (!locked && MLOCK_REFUSAL_WARNED.compareAndSet(false, true)) {
             LOG.warn("mlock refused for SF barrier range in {} (degrading to re-dirty-only retry protection); "
@@ -617,20 +696,29 @@ public final class MmapSegment implements QuietCloseable {
         }
         boolean durable = false;
         try {
-            if (filesFacade.msync(mmapAddress, published, false) != 0) {
-                throw new MmapSegmentException("could not sync segment data " + path());
+            if (filesFacade.msync(mmapAddress, endOffset, false) != 0) {
+                throw new MmapSegmentException(isHeaderSync
+                        ? "could not sync segment header " + path()
+                        : "could not sync segment data " + path());
             }
             // FlushViewOfFile alone is not power-loss durable on Windows. Keep the
             // fd barrier on every platform so this method has one portable contract.
             if (filesFacade.fsync(fd) != 0) {
-                throw new MmapSegmentException("could not sync segment file " + path());
+                throw new MmapSegmentException(isHeaderSync
+                        ? "could not sync segment header " + path()
+                        : "could not sync segment file " + path());
             }
             durable = true;
-            durableCursor = published;
-            return published;
+            if (isHeaderSync) {
+                headerDurable = true;
+            }
+            if (endOffset > durableCursor) {
+                durableCursor = endOffset;
+            }
+            return endOffset;
         } finally {
             if (!durable) {
-                redirtyRange(lockAddr, mmapAddress + published);
+                redirtyRange(lockAddr, mmapAddress + endOffset);
             }
             if (locked) {
                 filesFacade.munlock(lockAddr, lockLen);
@@ -808,6 +896,33 @@ public final class MmapSegment implements QuietCloseable {
     }
 
     /**
+     * Feeds recovered frames whose FSN lies in {@code [fromFsn, toFsn]} to
+     * {@code analysis}, skipping segments outside that range in O(1).
+     */
+    void scanRecoveryRange(RecoveredFrameAnalysis analysis, long fromFsn, long toFsn) {
+        long frames = frameCount;
+        if (frames <= 0L) {
+            return;
+        }
+        long lastFsn = baseSeq + frames - 1L;
+        if (lastFsn < fromFsn || baseSeq > toFsn) {
+            return;
+        }
+        long off = HEADER_SIZE;
+        for (long i = 0; i < frames; i++) {
+            long fsn = baseSeq + i;
+            if (fsn > toFsn) {
+                break;
+            }
+            int payloadLen = Unsafe.getUnsafe().getInt(mmapAddress + off + 4);
+            if (fsn >= fromFsn) {
+                analysis.accept(fsn, mmapAddress + off + FRAME_HEADER_SIZE, payloadLen);
+            }
+            off += FRAME_HEADER_SIZE + payloadLen;
+        }
+    }
+
+    /**
      * Number of frames written since {@link #create} (or recovered by
      * {@link #openExisting}). Used by {@code SegmentRing} to compute
      * {@code lastSeq = baseSeq + frameCount - 1} for ACK / trim decisions.
@@ -916,7 +1031,7 @@ public final class MmapSegment implements QuietCloseable {
                         "bad magic in " + path + ": 0x" + Integer.toHexString(magic));
             }
             byte version = reader.getByte(4L);
-            if (version != VERSION) {
+            if (version != VERSION && version != VERSION_ROLLBACK) {
                 // Deliberately NOT the corruption subtype: an unsupported
                 // version is a well-formed segment written by a different
                 // client build (e.g. after a downgrade). Quarantine-renaming

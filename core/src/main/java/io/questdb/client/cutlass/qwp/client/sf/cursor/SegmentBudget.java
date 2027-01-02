@@ -24,8 +24,9 @@
 
 package io.questdb.client.cutlass.qwp.client.sf.cursor;
 
-import io.questdb.client.std.ObjList;
+import org.jetbrains.annotations.TestOnly;
 
+import java.util.Arrays;
 import java.util.function.LongSupplier;
 
 /**
@@ -38,7 +39,9 @@ import java.util.function.LongSupplier;
  * hands one budget to every sender it builds, so {@code sf_max_total_bytes}
  * caps the pool as a whole: growing the pool adds connections, not buffer
  * memory. Each {@link SegmentManager} keeps its own worker thread and charges
- * the budget as it provisions and trims segments.
+ * the budget as it provisions and trims segments. The pool declares its maximum
+ * size as the budget's sharers ({@link #getMaxSharers()}), against whose share
+ * each sender sizes its strict transactions.
  * <p>
  * The cap is enforced when a ring's {@link SegmentProvisioner} creates the
  * segment a rotation needs, and a pre-created one only ever takes free room;
@@ -56,23 +59,53 @@ import java.util.function.LongSupplier;
  */
 public final class SegmentBudget {
 
+    private static final LongSupplier[] EMPTY_GAUGES = new LongSupplier[0];
     private final long capacityBytes;
+    // The declared upper bound on senders that charge this budget at once: 1 for
+    // a private budget, the maximum size of a pool for the pool's budget.
+    private final int maxSharers;
+    // Published for wait-free reads on hasTransactionRoom(): max(maxSharers, registeredRings).
+    private volatile int effectiveSharers;
+    private int registeredRings;
+    private long segmentBytes;
     // Live gauges of each charged slot's .symbol-dict side-file bytes. Read on
     // every cap check rather than folded into segmentBytes: a dictionary
     // grows out-of-band on producer threads, so an incremental mirror would
-    // drift, while a live read cannot. Each gauge is a pair of volatile reads
-    // (PersistedSymbolDict.occupiedDiskBytes()) and must stay wait-free: a
-    // producer can hold its dictionary's monitor across ff.allocate and mmap,
-    // and a gauge that took that monitor would stall every manager charging
-    // this budget behind one producer's append I/O.
-    private final ObjList<LongSupplier> sideFileGauges = new ObjList<>();
-    private long segmentBytes;
+    // drift, while a live read cannot. Copy-on-write snapshot array so
+    // getSideFileBytes() stays wait-free on hasTransactionRoom() (O(1) when
+    // empty in memory mode) while add/remove run only on cold ring register/
+    // deregister under this monitor. Each gauge is a pair of volatile reads
+    // (PersistedSymbolDict.occupiedDiskBytes()) and must stay wait-free.
+    private volatile LongSupplier[] sideFileGauges = EMPTY_GAUGES;
 
+    /**
+     * A budget declared for one sender ({@link #getMaxSharers()} is {@code 1}).
+     * <p>
+     * Callers sharing one budget across several senders via
+     * {@code storeAndForwardSharedBudget} should prefer
+     * {@link #SegmentBudget(long, int)} so every sender knows the full sharer
+     * count before sibling senders are constructed. If more than
+     * {@code maxSharers} rings register on this budget at once, strict
+     * transactions automatically size against the live registered count.
+     */
     public SegmentBudget(long capacityBytes) {
+        this(capacityBytes, 1);
+    }
+
+    /**
+     * A budget that at most {@code maxSharers} senders charge at once, as the
+     * senders of a pool of that maximum size do. See {@link #getMaxSharers()}.
+     */
+    public SegmentBudget(long capacityBytes, int maxSharers) {
         if (capacityBytes <= 0) {
             throw new IllegalArgumentException("capacityBytes must be positive: " + capacityBytes);
         }
+        if (maxSharers < 1) {
+            throw new IllegalArgumentException("maxSharers must be positive: " + maxSharers);
+        }
         this.capacityBytes = capacityBytes;
+        this.maxSharers = maxSharers;
+        this.effectiveSharers = maxSharers;
     }
 
     /**
@@ -86,24 +119,81 @@ public final class SegmentBudget {
         return capacityBytes;
     }
 
+    @TestOnly
+    public int getEffectiveSharersForTesting() {
+        return effectiveSharers;
+    }
+
+    /**
+     * The declared upper bound on senders that charge this budget at once. A
+     * strict transaction pins its segments until the server commits it, and trim
+     * cannot release them, so all sharers may pin segments at the same time: a
+     * sender sizes a strict transaction that spans segments against its share of
+     * the capacity (using the larger of this value and the rings currently
+     * registered on this budget), or the transactions of several senders could
+     * fill the budget together and leave each other's commits no room.
+     */
+    public int getMaxSharers() {
+        return maxSharers;
+    }
+
     public synchronized long getSegmentBytes() {
         return segmentBytes;
     }
 
-    public synchronized long getSideFileBytes() {
+    public long getSideFileBytes() {
         return sideFileBytes();
     }
 
     synchronized void addSideFileGauge(LongSupplier gauge) {
-        sideFileGauges.add(gauge);
+        LongSupplier[] current = sideFileGauges;
+        LongSupplier[] next = Arrays.copyOf(current, current.length + 1);
+        next[current.length] = gauge;
+        sideFileGauges = next;
     }
 
     /**
-     * Charges {@code bytes} unconditionally: segments a ring already owns when
-     * it registers, and segments created under the liveness floor.
+     * Charges {@code bytes} unconditionally: segments created under the liveness
+     * floor.
      */
     synchronized void charge(long bytes) {
         segmentBytes += bytes;
+    }
+
+    /**
+     * Reverses a ring's registration and its remaining segment bytes. Paired
+     * with {@link #registerRing(long)} under {@link SegmentManager#deregister}.
+     */
+    synchronized void deregisterRing(long bytes) {
+        segmentBytes -= bytes;
+        registeredRings--;
+        assert registeredRings >= 0 : "deregistered more rings than registered";
+        int next = Math.max(maxSharers, registeredRings);
+        if (effectiveSharers != next) {
+            effectiveSharers = next;
+        }
+    }
+
+    /**
+     * Larger of {@link #getMaxSharers()} and the rings currently registered on
+     * this budget. Wait-free: written only under this monitor when the live
+     * count crosses {@code maxSharers}.
+     */
+    int effectiveSharers() {
+        return effectiveSharers;
+    }
+
+    /**
+     * Registers a ring and charges the segment bytes it already owns (initial
+     * active or recovered segments). Paired with {@link #deregisterRing(long)}
+     * under {@link SegmentManager#register}.
+     */
+    synchronized void registerRing(long bytes) {
+        segmentBytes += bytes;
+        registeredRings++;
+        if (registeredRings > maxSharers) {
+            effectiveSharers = registeredRings;
+        }
     }
 
     synchronized void release(long bytes) {
@@ -112,9 +202,18 @@ public final class SegmentBudget {
 
     // Identity, not equals(): each registration hands in its own gauge instance.
     synchronized void removeSideFileGauge(LongSupplier gauge) {
-        for (int i = 0, n = sideFileGauges.size(); i < n; i++) {
-            if (sideFileGauges.getQuick(i) == gauge) {
-                sideFileGauges.remove(i);
+        LongSupplier[] current = sideFileGauges;
+        int n = current.length;
+        for (int i = 0; i < n; i++) {
+            if (current[i] == gauge) {
+                if (n == 1) {
+                    sideFileGauges = EMPTY_GAUGES;
+                } else {
+                    LongSupplier[] next = new LongSupplier[n - 1];
+                    System.arraycopy(current, 0, next, 0, i);
+                    System.arraycopy(current, i + 1, next, i, n - i - 1);
+                    sideFileGauges = next;
+                }
                 return;
             }
         }
@@ -135,9 +234,14 @@ public final class SegmentBudget {
     }
 
     private long sideFileBytes() {
+        LongSupplier[] gauges = sideFileGauges;
+        int n = gauges.length;
+        if (n == 0) {
+            return 0L;
+        }
         long total = 0L;
-        for (int i = 0, n = sideFileGauges.size(); i < n; i++) {
-            total += sideFileGauges.getQuick(i).getAsLong();
+        for (int i = 0; i < n; i++) {
+            total += gauges[i].getAsLong();
         }
         return total;
     }

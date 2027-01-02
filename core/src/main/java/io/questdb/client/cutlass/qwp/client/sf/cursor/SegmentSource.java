@@ -61,6 +61,14 @@ public interface SegmentSource extends QuietCloseable {
     }
 
     /**
+     * True when a background worker currently holds budget to pre-create the
+     * next segment (or has already installed one ready for {@link #next}).
+     */
+    default boolean isProvisionInFlight() {
+        return false;
+    }
+
+    /**
      * Called on the producer thread after a rotation committed the segment
      * {@link #next} returned, just before the ring wakes its manager. A source
      * that prepares segments ahead of time asks for the next one here.

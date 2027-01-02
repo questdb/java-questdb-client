@@ -36,6 +36,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -229,15 +230,46 @@ public class MmapSegmentTest {
             try (MmapSegment seg = MmapSegment.create(path, 7L, 4096)) {
                 assertEquals(7L, seg.baseSeq());
             }
-            try (RandomAccessFile file = new RandomAccessFile(path, "rw")) {
-                file.seek(4L);
-                file.writeByte(MmapSegment.VERSION + 1);
+            for (byte badVersion : new byte[]{0, (byte) (MmapSegment.VERSION_ROLLBACK + 1)}) {
+                try (RandomAccessFile file = new RandomAccessFile(path, "rw")) {
+                    file.seek(4L);
+                    file.writeByte(badVersion);
+                }
+                try {
+                    MmapSegment.openExisting(path).close();
+                    fail("openExisting should reject unknown version " + badVersion);
+                } catch (MmapSegmentException expected) {
+                    assertTrue(expected.getMessage(), expected.getMessage().contains("unsupported version"));
+                }
             }
+        });
+    }
+
+    @Test
+    public void testSegmentWithRollbackVersionOpensCleanly() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            String path = tmpDir + "/seg-rollback-version.sfa";
+            byte[] payload = "frame-body".getBytes(StandardCharsets.UTF_8);
+            long payloadBuf = Unsafe.malloc(payload.length, MemoryTag.NATIVE_DEFAULT);
             try {
-                MmapSegment.openExisting(path).close();
-                fail("openExisting should reject an unknown version");
-            } catch (MmapSegmentException expected) {
-                assertTrue(expected.getMessage(), expected.getMessage().contains("unsupported version"));
+                for (int i = 0; i < payload.length; i++) {
+                    Unsafe.getUnsafe().putByte(payloadBuf + i, payload[i]);
+                }
+                try (MmapSegment seg = MmapSegment.create(path, 7L, 4096)) {
+                    assertEquals(MmapSegment.VERSION, seg.version());
+                    assertTrue(seg.tryAppend(payloadBuf, payload.length) >= MmapSegment.HEADER_SIZE);
+                }
+                try (RandomAccessFile file = new RandomAccessFile(path, "rw")) {
+                    file.seek(4L);
+                    file.writeByte(MmapSegment.VERSION_ROLLBACK);
+                }
+                try (MmapSegment recovered = MmapSegment.openExisting(path)) {
+                    assertEquals(MmapSegment.VERSION_ROLLBACK, recovered.version());
+                    assertEquals(7L, recovered.baseSeq());
+                    assertEquals(1L, recovered.frameCount());
+                }
+            } finally {
+                Unsafe.free(payloadBuf, payload.length, MemoryTag.NATIVE_DEFAULT);
             }
         });
     }
