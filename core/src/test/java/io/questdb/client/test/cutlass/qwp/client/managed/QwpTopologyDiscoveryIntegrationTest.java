@@ -2387,6 +2387,101 @@ public class QwpTopologyDiscoveryIntegrationTest {
                     p1.setRejectConnections(false);
                     p1.setBeforeQueryReplyHook(null);
                 }
+
+                // 9(c): Pass 9 — (i) An unrelated replica watch update advancing cursor (37 -> 38) during P1's
+                //       TCP drop MUST NOT suppress the post-exhaustion discovery refresh for watchless cursor 39
+                //       (planned_upgrade); (ii) target=replica with ZERO eligible replicas during planned_upgrade
+                //       MUST fail fast in 1 round (never waiting 30s for a primary upgrade).
+                DiscoveryServer sR1NotReady = replica(NODE_R1, 1L, 1L, r1.getPort(), "r1.internal", "eu-west-1a", false);
+                c5.setState(cursor(AUTH_ID, 37L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b1), Arrays.asList(sP1, sR1NotReady)));
+                final Thread[] switcherRef3 = new Thread[1];
+                try (QwpQueryClient unrelatedWatchClient = QwpQueryClient.fromConfig(primaryCfg)) {
+                    unrelatedWatchClient.connect();
+                    Assert.assertEquals(100L, executeSingleLong(unrelatedWatchClient, "SELECT 1"));
+                    int lookupsBeforeUnrelated = c5.lookupCount();
+                    final AtomicBoolean sawUnrelatedHook = new AtomicBoolean(false);
+                    final AtomicBoolean triggeredUnrelated = new AtomicBoolean(false);
+                    p1.setOnRejectConnectionHook(() -> {
+                        if (sawUnrelatedHook.compareAndSet(false, true)) {
+                            // Broadcast an unrelated replica readiness update (cursor 38, same P1) over watch,
+                            // then advance coordinator to watchless cursor 39 (planned_upgrade).
+                            c5.setState(cursor(AUTH_ID, 38L), new DiscoverySnapshot(
+                                    PrimaryProjection.active(b1), Arrays.asList(sP1, sR1)));
+                            c5.setStateWithoutWatchBroadcast(cursor(AUTH_ID, 39L), DiscoverySnapshot.noActive(
+                                    PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1)));
+                            Thread switcher = new Thread(() -> {
+                                try {
+                                    Thread.sleep(350L);
+                                    c5.setState(cursor(AUTH_ID, 40L), new DiscoverySnapshot(
+                                            PrimaryProjection.active(b2), Arrays.asList(sP2, sR1)));
+                                } catch (InterruptedException ignored) {
+                                    Thread.currentThread().interrupt();
+                                }
+                            }, "test-unrelated-watch-switcher");
+                            switcher.setDaemon(true);
+                            switcherRef3[0] = switcher;
+                            switcher.start();
+                        }
+                    });
+                    p1.setBeforeQueryReplyHook(() -> {
+                        if (triggeredUnrelated.compareAndSet(false, true)) {
+                            p1.setRejectConnections(true);
+                        }
+                    });
+                    long val = executeSingleLong(unrelatedWatchClient, "SELECT 1");
+                    Assert.assertEquals("unrelated replica watch commit must not skip post-exhaustion planned_upgrade refresh",
+                            200L, val);
+                    Assert.assertTrue("post-exhaustion refresh must have queried coordinator after cursor 38",
+                            c5.lookupCount() >= lookupsBeforeUnrelated + 2);
+                } finally {
+                    p1.setOnRejectConnectionHook(null);
+                    p1.setRejectConnections(false);
+                    p1.setBeforeQueryReplyHook(null);
+                    if (switcherRef3[0] != null) {
+                        switcherRef3[0].join(5_000L);
+                    }
+                }
+
+                // (ii) target=replica with zero eligible replicas during NoActive(planned_upgrade) fails fast (1 round):
+                c5.setState(cursor(AUTH_ID, 41L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b2), Arrays.asList(sP2, sR1)));
+                try (QwpQueryClient zeroReplicaClient = QwpQueryClient.fromConfig(replicaUnboundedCfg)) {
+                    zeroReplicaClient.connect();
+                    Assert.assertEquals(301L, executeSingleLong(zeroReplicaClient, "SELECT 1"));
+                    c5.setState(cursor(AUTH_ID, 42L), DiscoverySnapshot.noActive(
+                            PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.emptyList()));
+                    java.lang.reflect.Field reconnectNeededZeroRep = QwpQueryClient.class.getDeclaredField("reconnectNeeded");
+                    reconnectNeededZeroRep.setAccessible(true);
+                    long zeroWaitEnd = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (!reconnectNeededZeroRep.getBoolean(zeroReplicaClient) && System.nanoTime() < zeroWaitEnd) {
+                        Thread.sleep(10L);
+                    }
+                    Assert.assertTrue("watch must mark reconnectNeeded on zero-replica transition",
+                            reconnectNeededZeroRep.getBoolean(zeroReplicaClient));
+                    long t0 = System.nanoTime();
+                    final AtomicReference<String> zeroRepErr = new AtomicReference<>();
+                    zeroReplicaClient.execute("SELECT 1", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                        }
+
+                        @Override
+                        public void onError(byte status, String message) {
+                            zeroRepErr.set(message);
+                        }
+                    });
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+                    Assert.assertNotNull("target=replica with 0 eligible replicas must fail cleanly", zeroRepErr.get());
+                    Assert.assertTrue("target=replica with 0 replicas must fail fast without 200ms planned_upgrade retry loop (got "
+                            + elapsedMs + "ms)", elapsedMs < 2_000L);
+                    Assert.assertEquals("target=replica with 0 replicas must not retry past 1 round",
+                            1L, zeroReplicaClient.health().getFailedRounds());
+                }
             }
         });
     }

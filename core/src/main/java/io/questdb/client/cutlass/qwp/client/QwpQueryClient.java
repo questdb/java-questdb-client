@@ -2286,7 +2286,8 @@ public class QwpQueryClient implements QuietCloseable {
     }
 
     private boolean isFreshZeroEligiblePlannedUpgrade(TopologyEndpointRouter.EligibilitySnapshot es) {
-        return lastDiscoveryRefreshFresh
+        return !TARGET_REPLICA.equals(target)
+                && lastDiscoveryRefreshFresh
                 && es != null
                 && es.summary.eligible == 0
                 && es.snapshot != null
@@ -2578,7 +2579,8 @@ public class QwpQueryClient implements QuietCloseable {
             lastDiscoveryRefreshFresh = true;
             TopologyEndpointRouter router = topologyRouter;
             DiscoverySnapshot lookupSnapshot = lookup.snapshot();
-            boolean lookupZeroEligiblePlannedUpgrade = lookupSnapshot.isPlannedUpgrade()
+            boolean lookupZeroEligiblePlannedUpgrade = !TARGET_REPLICA.equals(target)
+                    && lookupSnapshot.isPlannedUpgrade()
                     && router.countEligibleInSnapshot(lookupSnapshot) == 0;
             router.updateTopology(lookup.cursor(), lookupSnapshot);
             int plannedUpgradeTransition = 0;
@@ -2686,6 +2688,7 @@ public class QwpQueryClient implements QuietCloseable {
                 if (!refreshedAfterExhaustion
                         && !refreshedOnRoleMismatch
                         && !sawZeroEligiblePlannedUpgrade
+                        && !TARGET_REPLICA.equals(target)
                         && lastTransportError != null
                         && lastObservedMismatch == null
                         && lastUpgradeRoleReject == null
@@ -2693,34 +2696,25 @@ public class QwpQueryClient implements QuietCloseable {
                     // On an in-place Primary upgrade (P(g) exit(75)), P(g) may close/refuse the socket right as
                     // the coordinator publishes NoActive(planned_upgrade) or Active(P(g+1)) before the watch
                     // stream delivers it. Refresh once and immediately retry if a newer eligible topology arrived.
-                    TopologyEndpointRouter.EligibilitySnapshot preRefresh =
+                    refreshedAfterExhaustion = true;
+                    try {
+                        if (refreshDiscoveryTopologyForRead()) {
+                            sawZeroEligiblePlannedUpgrade = true;
+                        }
+                    } catch (RuntimeException refreshErr) {
+                        if (closedFlag.get() || isShutdownRequested) {
+                            throw refreshErr;
+                        }
+                    }
+                    TopologyEndpointRouter.EligibilitySnapshot afterRefresh =
                             topologyRouter.summarizeEligibilityWithSnapshot();
-                    if (isFreshZeroEligiblePlannedUpgrade(preRefresh)) {
+                    if (isFreshZeroEligiblePlannedUpgrade(afterRefresh)) {
                         sawZeroEligiblePlannedUpgrade = true;
-                    } else if (preRefresh.summary.eligible > 0) {
-                        refreshedAfterExhaustion = true;
-                        if (preRefresh.cursor != null
-                                && (initial.cursor == null || !preRefresh.cursor.equals(initial.cursor))) {
-                            topologyRouter.beginRound(false);
-                            continue;
-                        }
-                        try {
-                            if (refreshDiscoveryTopologyForRead()) {
-                                sawZeroEligiblePlannedUpgrade = true;
-                            }
-                        } catch (RuntimeException refreshErr) {
-                            if (closedFlag.get() || isShutdownRequested) {
-                                throw refreshErr;
-                            }
-                        }
-                        TopologyEndpointRouter.EligibilitySnapshot afterRefresh =
-                                topologyRouter.summarizeEligibilityWithSnapshot();
-                        if (afterRefresh.cursor != null
-                                && (initial.cursor == null || !afterRefresh.cursor.equals(initial.cursor))
-                                && afterRefresh.summary.eligible > 0) {
-                            topologyRouter.beginRound(false);
-                            continue;
-                        }
+                    } else if (afterRefresh.cursor != null
+                            && (initial.cursor == null || !afterRefresh.cursor.equals(initial.cursor))
+                            && afterRefresh.summary.eligible > 0) {
+                        topologyRouter.beginRound(false);
+                        continue;
                     }
                 }
                 break;
@@ -3440,6 +3434,7 @@ public class QwpQueryClient implements QuietCloseable {
         }
         if ((requireFailoverEnabled && !failoverEnabled)
                 || !isDiscoveryMode()
+                || TARGET_REPLICA.equals(target)
                 || !lastConnectWalkZeroEligiblePlannedUpgrade
                 || isShutdownRequested
                 || closedFlag.get()) {
