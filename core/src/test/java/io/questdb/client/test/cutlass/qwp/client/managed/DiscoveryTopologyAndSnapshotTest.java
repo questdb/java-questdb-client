@@ -474,6 +474,18 @@ public class DiscoveryTopologyAndSnapshotTest {
         Assert.assertEquals("/v1/discovery?caps=other,planned_upgrade&foo=1",
                 CoordinatorDiscoveryClient.appendPlannedUpgradeCap("/v1/discovery?caps=other&foo=1"));
         Assert.assertEquals("/v1/discovery?caps=planned_upgrade",
+                CoordinatorDiscoveryClient.appendPlannedUpgradeCap("/v1/discovery?caps="));
+        Assert.assertEquals("/v1/discovery?caps=a,planned_upgrade,b",
+                CoordinatorDiscoveryClient.appendPlannedUpgradeCap("/v1/discovery?caps=a,planned_upgrade,b"));
+        Assert.assertEquals("/v1/discovery?caps=foo&caps=planned_upgrade",
+                CoordinatorDiscoveryClient.appendPlannedUpgradeCap("/v1/discovery?caps=foo&caps=planned_upgrade"));
+        Assert.assertEquals("/v1/discovery?caps=foo,planned_upgrade&caps=bar",
+                CoordinatorDiscoveryClient.appendPlannedUpgradeCap("/v1/discovery?caps=foo&caps=bar"));
+        Assert.assertEquals("/v1/discovery?foo=1&caps=planned_upgrade",
+                CoordinatorDiscoveryClient.appendPlannedUpgradeCap("/v1/discovery?foo=1&"));
+        Assert.assertEquals("/v1/discovery?caps=foo,planned_upgrade",
+                CoordinatorDiscoveryClient.appendPlannedUpgradeCap("/v1/discovery?caps=foo,"));
+        Assert.assertEquals("/v1/discovery?caps=planned_upgrade",
                 CoordinatorDiscoveryClient.appendPlannedUpgradeCap("/v1/discovery?"));
         Assert.assertEquals("/v1/discovery?caps=planned_upgrade",
                 CoordinatorDiscoveryClient.appendPlannedUpgradeCap(""));

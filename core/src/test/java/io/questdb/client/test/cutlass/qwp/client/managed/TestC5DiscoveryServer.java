@@ -811,6 +811,7 @@ public final class TestC5DiscoveryServer implements Closeable {
             }
             String requestTarget = reqLine[1];
             lastUpgradeRequestTarget = requestTarget;
+            lastClientPlannedUpgradeCap = false;
             int queryIdx = requestTarget.indexOf('?');
             String requestPath = queryIdx < 0 ? requestTarget : requestTarget.substring(0, queryIdx);
             if (!"/v1/discovery".equals(requestPath)) {

@@ -1380,6 +1380,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             }
             long nowForSleep = nanoClock.getAsLong();
             boolean usePlannedCadence = attemptPlannedUpgrade
+                    && initialBackoffMillis > 0L
                     && plannedUpgradeWindowActive
                     && (nowForSleep - plannedUpgradeWindowStartNanos)
                             < CoordinatorWatchStateMachine.PLANNED_UPGRADE_RECONNECT_WINDOW_NANOS;
@@ -2492,6 +2493,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             // running=false and unparks, exiting promptly.
             parkConnectWalkMillis(backoffWithJitterMillis(paceFirstAttemptMillis));
         }
+        final LongSupplier clock = this.nanoClock;
         int attempts = 0;
         boolean hasLogged = false;
         long lastLogNanos = 0L;
@@ -2771,7 +2773,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                             "managed-discovery-refused: " + e.getMessage()
                     );
                 }
-                long now = nanoClock.getAsLong();
+                long now = clock.getAsLong();
                 if (e.isPlannedUpgrade()) {
                     attemptPlannedUpgrade = true;
                     if (!plannedUpgradeWindowActive) {
@@ -2894,8 +2896,9 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 }
             }
             if (running) {
-                long nowForSleep = nanoClock.getAsLong();
+                long nowForSleep = clock.getAsLong();
                 if (attemptPlannedUpgrade
+                        && reconnectInitialBackoffMillis > 0L
                         && plannedUpgradeWindowActive
                         && (nowForSleep - plannedUpgradeWindowStartNanos)
                                 < CoordinatorWatchStateMachine.PLANNED_UPGRADE_RECONNECT_WINDOW_NANOS) {

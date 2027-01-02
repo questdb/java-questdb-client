@@ -47,6 +47,7 @@ import org.slf4j.LoggerFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 
 /**
  * Empties one orphan slot, then exits. Owned by
@@ -230,6 +231,7 @@ public final class BackgroundDrainer implements Runnable {
     private volatile CursorSendEngine engineForTesting;
     @TestOnly
     private Consumer<CursorWebSocketSendLoop> afterAckPollHookForTesting;
+    private volatile LongSupplier nanoClock = System::nanoTime;
     // Ends a connect of connectWithDurableAckRetry() that blocks; requestStop() cancels it.
     private final CursorWebSocketSendLoop.ConnectCancellation connectCancellation =
             new CursorWebSocketSendLoop.ConnectCancellation();
@@ -429,6 +431,7 @@ public final class BackgroundDrainer implements Runnable {
         // on that path but wires up direct callers so requestStop()
         // can unpark them too.
         runnerThread = Thread.currentThread();
+        final LongSupplier clock = this.nanoClock;
         long backoffMillis = reconnectInitialBackoffMillis;
         // Capability-gap settle budget. Counts ONLY consecutive
         // QwpDurableAckMismatchException sweeps; the wall-clock half
@@ -681,7 +684,7 @@ public final class BackgroundDrainer implements Runnable {
                 capabilityGapElapsedNanos = 0L;
                 lastCapabilityGapNanos = 0L;
                 firstDynamicCredentialAuthFailureNanos = 0L;
-                long nowLog = System.nanoTime();
+                long nowLog = clock.getAsLong();
                 if (e.isPlannedUpgrade()) {
                     attemptPlannedUpgrade = true;
                     if (!plannedUpgradeWindowActive) {
@@ -841,8 +844,9 @@ public final class BackgroundDrainer implements Runnable {
             // retries indefinitely and just backs off (capped exponential),
             // never busy-looping past an exhausted budget.
             boolean usePlannedCadence = attemptPlannedUpgrade
+                    && reconnectInitialBackoffMillis > 0L
                     && plannedUpgradeWindowActive
-                    && (System.nanoTime() - plannedUpgradeWindowStartNanos)
+                    && (clock.getAsLong() - plannedUpgradeWindowStartNanos)
                             < CoordinatorWatchStateMachine.PLANNED_UPGRADE_RECONNECT_WINDOW_NANOS;
             long sleepMillis = usePlannedCadence
                     ? CoordinatorWatchStateMachine.plannedUpgradeReconnectDelayMillis()
@@ -868,6 +872,11 @@ public final class BackgroundDrainer implements Runnable {
         }
         outcome = DrainOutcome.STOPPED;
         return null;
+    }
+
+    @TestOnly
+    public void setNanoClockForTest(LongSupplier nanoClock) {
+        this.nanoClock = nanoClock != null ? nanoClock : System::nanoTime;
     }
 
     public long getAckedFsn() {

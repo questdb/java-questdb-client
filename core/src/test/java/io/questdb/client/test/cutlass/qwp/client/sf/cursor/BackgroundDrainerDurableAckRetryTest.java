@@ -24,8 +24,16 @@
 
 package io.questdb.client.test.cutlass.qwp.client.sf.cursor;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import io.questdb.client.SenderConnectionEvent;
 import io.questdb.client.cutlass.qwp.client.DurableAckTiers;
+import io.questdb.client.cutlass.qwp.client.managed.PrimaryProjection;
+import io.questdb.client.cutlass.qwp.client.sf.cursor.DefaultSenderConnectionListener;
 import io.questdb.client.test.tools.TestWebSocketClient;
+import org.slf4j.LoggerFactory;
 import io.questdb.client.DefaultHttpClientConfiguration;
 import io.questdb.client.SenderError;
 import io.questdb.client.cutlass.http.client.WebSocketClient;
@@ -68,9 +76,11 @@ import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -1902,6 +1912,149 @@ public class BackgroundDrainerDurableAckRetryTest {
             }
             return drainer;
         }
+    }
+
+    @Test
+    public void testPlannedUpgradeInfoLoggingCadence30sExpiryAndDisabledBackoff() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicLong fakeNowNanos = new AtomicLong(0L);
+            final AtomicInteger attempts = new AtomicInteger();
+            final List<Long> sleepIntervalsMs = new CopyOnWriteArrayList<>();
+            final AtomicLong lastAttemptWallNanos = new AtomicLong();
+            final WebSocketClient sentinel = stubClient();
+
+            CursorWebSocketSendLoop.ReconnectFactory factory = () -> {
+                int n = attempts.incrementAndGet();
+                long wallNow = System.nanoTime();
+                if (n > 1) {
+                    sleepIntervalsMs.add(Long.valueOf(TimeUnit.NANOSECONDS.toMillis(wallNow - lastAttemptWallNanos.get())));
+                }
+                lastAttemptWallNanos.set(wallNow);
+                if (n <= 2) {
+                    fakeNowNanos.set(TimeUnit.SECONDS.toNanos(n == 1 ? 0L : 5L));
+                    throw new QwpManagedDiscoveryUnavailableException(
+                            QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY,
+                            PrimaryProjection.REASON_PLANNED_UPGRADE,
+                            "no active primary published (planned_upgrade)"
+                    );
+                }
+                if (n == 3) {
+                    fakeNowNanos.set(TimeUnit.SECONDS.toNanos(31L));
+                    throw new QwpManagedDiscoveryUnavailableException(
+                            QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY,
+                            PrimaryProjection.REASON_PLANNED_UPGRADE,
+                            "no active primary published (planned_upgrade)"
+                    );
+                }
+                if (n == 4) {
+                    fakeNowNanos.set(TimeUnit.SECONDS.toNanos(32L));
+                    throw new QwpManagedDiscoveryUnavailableException(
+                            QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY,
+                            PrimaryProjection.REASON_PLANNED_UPGRADE,
+                            "no active primary published (planned_upgrade)"
+                    );
+                }
+                return sentinel;
+            };
+
+            List<ILoggingEvent> logs = TestUtils.captureLog(BackgroundDrainer.class, Level.INFO, () -> {
+                BackgroundDrainer drainer = newDrainerWithBudgets(factory, 60_000L, 400L, 2_000L);
+                drainer.setNanoClockForTest(fakeNowNanos::get);
+                WebSocketClient connected = drainer.connectWithDurableAckRetry();
+                assertSame(sentinel, connected);
+                assertFalse("planned_upgrade must never drop a .failed sentinel",
+                        Files.exists(slotPath + "/" + OrphanScanner.FAILED_SENTINEL_NAME));
+            });
+
+            assertEquals(4, sleepIntervalsMs.size());
+            assertTrue("attempt 1->2 must stay tight [130, 350]ms, got " + sleepIntervalsMs.get(0) + "ms",
+                    sleepIntervalsMs.get(0).longValue() >= 130L && sleepIntervalsMs.get(0).longValue() < 350L);
+            assertTrue("attempt 2->3 must stay tight [130, 350]ms, got " + sleepIntervalsMs.get(1) + "ms",
+                    sleepIntervalsMs.get(1).longValue() >= 130L && sleepIntervalsMs.get(1).longValue() < 350L);
+            assertTrue("attempt 3->4 after 30s must revert to initial backoff [380, 950]ms, got " + sleepIntervalsMs.get(2) + "ms",
+                    sleepIntervalsMs.get(2).longValue() >= 380L && sleepIntervalsMs.get(2).longValue() <= 950L);
+            assertTrue("attempt 4->5 must escalate exponentially (>= 750ms), got " + sleepIntervalsMs.get(3) + "ms",
+                    sleepIntervalsMs.get(3).longValue() >= 750L);
+
+            boolean sawInfo = false;
+            for (ILoggingEvent ev : logs) {
+                assertNotEquals("drainer must not log ERROR during planned_upgrade", Level.ERROR, ev.getLevel());
+                assertNotEquals("drainer must not log WARN during planned_upgrade", Level.WARN, ev.getLevel());
+                if (ev.getLevel() == Level.INFO && ev.getFormattedMessage().contains("planned primary upgrade")) {
+                    sawInfo = true;
+                }
+            }
+            assertTrue("expected INFO log on planned_upgrade in BackgroundDrainer", sawInfo);
+
+            // Disabled backoff (0ms) must not sleep 200ms during planned_upgrade.
+            final AtomicInteger zeroAttempts = new AtomicInteger();
+            final WebSocketClient sentinel2 = stubClient();
+            long zeroStartNanos = System.nanoTime();
+            BackgroundDrainer zeroDrainer = newDrainerWithBudgets(() -> {
+                if (zeroAttempts.incrementAndGet() <= 3) {
+                    throw new QwpManagedDiscoveryUnavailableException(
+                            QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY,
+                            PrimaryProjection.REASON_PLANNED_UPGRADE,
+                            "no active primary published (planned_upgrade)"
+                    );
+                }
+                return sentinel2;
+            }, 5_000L, 0L, 0L);
+            assertSame(sentinel2, zeroDrainer.connectWithDurableAckRetry());
+            long zeroElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - zeroStartNanos);
+            assertTrue("disabled backoff (0ms) must not sleep 200ms, got " + zeroElapsedMs + "ms", zeroElapsedMs < 120L);
+        });
+    }
+
+    @Test
+    public void testDefaultSenderConnectionListenerLogsPlannedUpgradeAtInfoAndOtherUnavailableAtWarn() {
+        Logger logger = (Logger) LoggerFactory.getLogger("io.questdb.client.SenderConnection");
+        Level prevLevel = logger.getLevel();
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        logger.setLevel(Level.INFO);
+        try {
+            QwpManagedDiscoveryUnavailableException plannedCause = new QwpManagedDiscoveryUnavailableException(
+                    QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY,
+                    PrimaryProjection.REASON_PLANNED_UPGRADE,
+                    "planned primary upgrade in progress"
+            );
+            QwpManagedDiscoveryUnavailableException quorumCause = new QwpManagedDiscoveryUnavailableException(
+                    QwpManagedDiscoveryUnavailableException.Reason.QUORUM_UNAVAILABLE,
+                    "authority_unavailable",
+                    "coordinator quorum unavailable"
+            );
+            DefaultSenderConnectionListener.INSTANCE.onEvent(new SenderConnectionEvent(
+                    SenderConnectionEvent.Kind.ALL_ENDPOINTS_UNREACHABLE,
+                    null,
+                    SenderConnectionEvent.NO_PORT,
+                    null,
+                    SenderConnectionEvent.NO_PORT,
+                    1L,
+                    1L,
+                    plannedCause,
+                    System.currentTimeMillis()
+            ));
+            DefaultSenderConnectionListener.INSTANCE.onEvent(new SenderConnectionEvent(
+                    SenderConnectionEvent.Kind.ALL_ENDPOINTS_UNREACHABLE,
+                    null,
+                    SenderConnectionEvent.NO_PORT,
+                    null,
+                    SenderConnectionEvent.NO_PORT,
+                    2L,
+                    2L,
+                    quorumCause,
+                    System.currentTimeMillis()
+            ));
+        } finally {
+            logger.detachAppender(appender);
+            logger.setLevel(prevLevel);
+            appender.stop();
+        }
+        assertEquals(2, appender.list.size());
+        assertEquals("planned_upgrade ALL_ENDPOINTS_UNREACHABLE must log at INFO", Level.INFO, appender.list.get(0).getLevel());
+        assertEquals("non-planned_upgrade ALL_ENDPOINTS_UNREACHABLE must log at WARN", Level.WARN, appender.list.get(1).getLevel());
     }
 
     private BackgroundDrainer newDrainer(ScriptedFactory factory) {

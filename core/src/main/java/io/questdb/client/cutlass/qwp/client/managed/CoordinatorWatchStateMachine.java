@@ -77,9 +77,9 @@ public final class CoordinatorWatchStateMachine {
     private String observedCluster;
     private String observedStorageNamespace;
     private boolean pendingStaleOnDiscard;
-    private boolean plannedUpgradeActive;
-    private boolean plannedUpgradeWindowActive;
-    private long plannedUpgradeWindowStartNanos;
+    private volatile boolean plannedUpgradeActive;
+    private volatile boolean plannedUpgradeWindowActive;
+    private volatile long plannedUpgradeWindowStartNanos;
     private boolean resnapshotRequired;
     private volatile long staleDeadlineNanos;
     private volatile boolean viewStale;
@@ -193,8 +193,12 @@ public final class CoordinatorWatchStateMachine {
      * is still within {@link #PLANNED_UPGRADE_RECONNECT_WINDOW_MILLIS} (30s) of its start.
      */
     public boolean isWithinPlannedUpgradeWindow(long nowNanos) {
+        if (!plannedUpgradeWindowActive) {
+            return false;
+        }
+        long startNanos = plannedUpgradeWindowStartNanos;
         return plannedUpgradeWindowActive
-                && (nowNanos - plannedUpgradeWindowStartNanos) < PLANNED_UPGRADE_RECONNECT_WINDOW_NANOS;
+                && (nowNanos - startNanos) < PLANNED_UPGRADE_RECONNECT_WINDOW_NANOS;
     }
 
     public boolean isResnapshotRequired() {
@@ -452,8 +456,8 @@ public final class CoordinatorWatchStateMachine {
     private void updatePlannedUpgradeState(DiscoverySnapshot snapshot, long nowNanos) {
         if (snapshot.isPlannedUpgrade()) {
             if (!plannedUpgradeWindowActive) {
-                plannedUpgradeWindowActive = true;
                 plannedUpgradeWindowStartNanos = nowNanos;
+                plannedUpgradeWindowActive = true;
             }
             plannedUpgradeActive = true;
         } else {

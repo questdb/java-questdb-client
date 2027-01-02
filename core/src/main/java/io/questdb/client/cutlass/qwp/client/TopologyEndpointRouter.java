@@ -161,6 +161,24 @@ public final class TopologyEndpointRouter {
         }
     }
 
+    CursorSnapshot currentCursorAndSnapshot() {
+        synchronized (lock) {
+            return currentCursor != null && currentSnapshot != null
+                    ? new CursorSnapshot(currentCursor, currentSnapshot)
+                    : null;
+        }
+    }
+
+    static final class CursorSnapshot {
+        final ManagedCursor cursor;
+        final DiscoverySnapshot snapshot;
+
+        CursorSnapshot(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+            this.cursor = cursor;
+            this.snapshot = snapshot;
+        }
+    }
+
     public boolean hasSnapshot() {
         synchronized (lock) {
             return currentSnapshot != null;

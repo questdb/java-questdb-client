@@ -2559,6 +2559,8 @@ public class CoordinatorDiscoveryClientTest {
         final List<String> seenTargets = new CopyOnWriteArrayList<String>();
         final AtomicInteger watchConns = new AtomicInteger();
         final List<Long> watchConnNanos = new CopyOnWriteArrayList<Long>();
+        final AtomicBoolean publishActiveNow = new AtomicBoolean(false);
+        final CountDownLatch afterConn4 = new CountDownLatch(1);
         final AtomicLong activePublishedNanos = new AtomicLong();
         final AtomicLong activeObservedNanos = new AtomicLong();
         final CountDownLatch activeObserved = new CountDownLatch(1);
@@ -2587,19 +2589,19 @@ public class CoordinatorDiscoveryClientTest {
                 conn.sendCloseFrame(1011);
                 return;
             }
-            if (connNo <= 4) {
+            if (!publishActiveNow.get()) {
                 // Simulate brief unavailable replies during planned upgrade window so 200ms +/- 50ms cadence repeats.
                 conn.sendTextFrame(lookupUnavailableJson(reqId, "authority_unavailable"));
+                if (connNo == 4) {
+                    afterConn4.countDown();
+                }
                 return;
             }
-            if (connNo == 5) {
-                activePublishedNanos.set(System.nanoTime());
-                conn.sendTextFrame(snapshotFrameJson(reqId, c2, activeSnap));
-                try {
-                    releaseWatch.await(10, TimeUnit.SECONDS);
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                }
+            conn.sendTextFrame(snapshotFrameJson(reqId, c2, activeSnap));
+            try {
+                releaseWatch.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
             }
         })) {
             CoordinatorDiscoveryConfig cfg = CoordinatorDiscoveryConfig.fromConnectString(
@@ -2616,7 +2618,7 @@ public class CoordinatorDiscoveryClientTest {
                 Assert.assertEquals("/v1/discovery?caps=planned_upgrade", seenTargets.get(0));
 
                 // 2. Watch receives planned_upgrade at INFO level (zero ERROR/WARN), reconnects at 200ms +/- 50ms,
-                //    and resumes Active within < 300ms.
+                //    and resumes Active within < 300ms of publication (measured BEFORE the next reconnect arrives).
                 List<ILoggingEvent> logs = TestUtils.captureLog(CoordinatorDiscoveryClient.class, Level.INFO, () -> {
                     ManagedDiscoveryClient.WatchHandle handle = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
                         @Override
@@ -2635,6 +2637,11 @@ public class CoordinatorDiscoveryClientTest {
                     });
                     try {
                         Assert.assertTrue("planned_upgrade snapshot must be delivered", plannedObserved.await(5, TimeUnit.SECONDS));
+                        Assert.assertTrue("expected 4 watch reconnect attempts", afterConn4.await(5, TimeUnit.SECONDS));
+                        // Publish Active mid-sleep after attempt 4 so the client's 200ms +/- 50ms reconnect picks it up < 300ms!
+                        Thread.sleep(50L);
+                        activePublishedNanos.set(System.nanoTime());
+                        publishActiveNow.set(true);
                         Assert.assertTrue("active snapshot must resume promptly", activeObserved.await(5, TimeUnit.SECONDS));
                     } finally {
                         releaseWatch.countDown();
@@ -2822,18 +2829,13 @@ public class CoordinatorDiscoveryClientTest {
                     + ",\"cursor\":" + StrictMc1Json.encodeCanonical(c2.toJsonMap())
                     + ",\"payload\":" + weirdReasonSnapJson + "}";
             conn.sendTextFrame(ev2);
-            String ev3 = "{\"kind\":\"event\",\"stream_id\":\"fwd-stream\",\"previous_cursor\":"
-                    + StrictMc1Json.encodeCanonical(c2.toJsonMap())
-                    + ",\"cursor\":" + StrictMc1Json.encodeCanonical(c3.toJsonMap())
-                    + ",\"payload\":" + StrictMc1Json.encodeCanonical(
-                    DiscoverySnapshot.noActive(PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(replicaR1)).toJsonMap())
-                    + "}";
-            conn.sendTextFrame(ev3);
-            String ev4 = "{\"kind\":\"event\",\"stream_id\":\"fwd-stream\",\"previous_cursor\":"
-                    + StrictMc1Json.encodeCanonical(c3.toJsonMap())
-                    + ",\"cursor\":" + StrictMc1Json.encodeCanonical(c4.toJsonMap())
-                    + ",\"payload\":" + StrictMc1Json.encodeCanonical(activeSnap.toJsonMap()) + "}";
-            conn.sendTextFrame(ev4);
+            conn.sendTextFrame(eventFrameJson(
+                    "fwd-stream",
+                    c2,
+                    c3,
+                    DiscoverySnapshot.noActive(PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(replicaR1))
+            ));
+            conn.sendTextFrame(eventFrameJson("fwd-stream", c3, c4, activeSnap));
             try {
                 releaseWatch.await(10, TimeUnit.SECONDS);
             } catch (InterruptedException ignored) {
@@ -2878,6 +2880,340 @@ public class CoordinatorDiscoveryClientTest {
                     releaseWatch.countDown();
                     handle.close();
                 }
+            }
+        }
+    }
+
+    @Test
+    public void testPreWaveU400FallbackDeadlineExpiryReturnsTimeoutPreservesShareBudgetAndHonorsClose() throws Exception {
+        Path dir = tmp.newFolder("pre-wave-u-400-deadline-share").toPath();
+        CertAndKey ca = ManagedTestPki.createCa("pre-wave-u-deadline-ca");
+        CertAndKey lbCert = ManagedTestPki.issueLeaf(ca, "coord-lb", new String[]{LB_HOST}, null, new String[]{"127.0.0.1"});
+        Path caPath = ca.writeCert(dir, "ca.pem");
+        SSLContext serverCtx = TestC5DiscoveryServer.buildServerSslContext(lbCert, null);
+
+        final ManagedBinding binding = makeBinding(NODE_P1, 3L, 3L, 9443, "p1.internal");
+        final DiscoverySnapshot activeSnap = new DiscoverySnapshot(
+                PrimaryProjection.active(binding),
+                Collections.singletonList(primary(NODE_P1, 3L, 3L, 9443, "p1.internal", "us-east-1a", true))
+        );
+        final ManagedCursor c1 = cursor(AUTH_ID, 30L);
+
+        // Part A: when the upgrade deadline expires before fallback can run, return UNAVAILABLE(request_timeout),
+        // NEVER REFUSED(invalid_message)!
+        final AtomicLong clockA = new AtomicLong(1_000_000_000L);
+        try (MockLbServer slowLegacy = new MockLbServer(serverCtx, false, InetAddress.getByName("127.0.0.1"), conn -> {
+            conn.readUpgradeRequest();
+            // Advance fake clock past the 5_000ms lookup deadline before sending 400.
+            clockA.addAndGet(TimeUnit.MILLISECONDS.toNanos(5_500L));
+            conn.sendHttpJsonError(400, "Bad Request", "invalid_message", null);
+        })) {
+            CoordinatorDiscoveryConfig cfg = CoordinatorDiscoveryConfig.fromConnectString(
+                    "wss::discovery=" + LB_HOST + ":" + slowLegacy.port() + ";discovery_tls_roots=" + caPath + ";"
+            );
+            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                    cfg, clockA::get, fixedResolver(LB_HOST, "127.0.0.1"))) {
+                ManagedDiscoveryClient.LookupResult res = client.lookupFresh(5_000L);
+                Assert.assertTrue("expired pre-Wave-U fallback must be UNAVAILABLE, not REFUSED: " + res, res.isUnavailable());
+                Assert.assertFalse("must never return REFUSED on our own injected ?caps= 400", res.isRefused());
+                Assert.assertEquals("request_timeout", res.reason());
+                Assert.assertTrue("expected SocketTimeoutException cause, got " + res.failureCause(),
+                        res.failureCause() instanceof SocketTimeoutException);
+                Assert.assertEquals("must not open fallback connection after deadline expired", 1, slowLegacy.acceptedCount());
+                assertActiveLookupTrackingEmpty(client);
+            }
+        }
+
+        // Part B: 2-endpoint lookup preserves base 3-share budget (fallback shares attempt 1's frozen upgrade deadline)
+        // so coord0 cannot starve coord1!
+        final AtomicLong clockB = new AtomicLong(1_000_000_000L);
+        final AtomicInteger coord0Calls = new AtomicInteger();
+        final AtomicLong coord1RemainingMsAtStart = new AtomicLong(-1L);
+        final long lookupStartNanosB = clockB.get();
+        final long totalBudgetMsB = 32_000L;
+        try (MockLbServer coord0 = new MockLbServer(serverCtx, false, InetAddress.getByName("127.0.0.1"), conn -> {
+            int call = coord0Calls.incrementAndGet();
+            conn.readUpgradeRequest();
+            if (call == 1) {
+                // Consume 10s of coord0's 16s upgrade share, then send 400. Fallback MUST share the same
+                // frozen 16s upgrade deadline (leaving 6s, NOT granting a fresh 16s share!).
+                clockB.addAndGet(TimeUnit.MILLISECONDS.toNanos(10_000L));
+                conn.sendHttpJsonError(400, "Bad Request", "invalid_message", null);
+            } else {
+                // Fallback arrives: consume remaining 6s of coord0's frozen upgrade deadline and return 503.
+                clockB.addAndGet(TimeUnit.MILLISECONDS.toNanos(6_000L));
+                conn.sendHttpJsonError(503, "Service Unavailable", "authority_unavailable", null);
+            }
+        });
+             MockLbServer coord1 = new MockLbServer(serverCtx, false, InetAddress.getByName("127.0.0.1"), conn -> {
+                 long elapsedMs = TimeUnit.NANOSECONDS.toMillis(clockB.get() - lookupStartNanosB);
+                 coord1RemainingMsAtStart.set(totalBudgetMsB - elapsedMs);
+                 Map<String, String> headers = conn.readUpgradeRequest();
+                 conn.send101(headers.get("sec-websocket-key"), AUTH_ID);
+                 String reqId = extractRequestId(conn.readClientTextFrame());
+                 conn.sendTextFrame(lookupOkJson(reqId, c1, activeSnap));
+             })) {
+            CoordinatorDiscoveryConfig cfg = CoordinatorDiscoveryConfig.fromConnectString(
+                    "wss::discovery=" + LB_HOST + ":" + coord0.port() + "," + LB_HOST + ":" + coord1.port()
+                            + ";discovery_tls_roots=" + caPath + ";"
+            );
+            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                    cfg, clockB::get, fixedResolver(LB_HOST, "127.0.0.1"))) {
+                ManagedDiscoveryClient.LookupResult res = client.lookupFresh(totalBudgetMsB);
+                Assert.assertTrue("coord1 must succeed with remaining budget, got " + res, res.isActive());
+                Assert.assertEquals(2, coord0Calls.get());
+                Assert.assertTrue("coord1 must retain >= 8000ms budget (got " + coord1RemainingMsAtStart.get() + "ms)",
+                        coord1RemainingMsAtStart.get() >= 8_000L);
+                assertActiveLookupTrackingEmpty(client);
+            }
+        }
+
+        // Part C: closing client during 400 response prevents opening a fallback socket.
+        final AtomicReference<CoordinatorDiscoveryClient> clientRef = new AtomicReference<CoordinatorDiscoveryClient>();
+        try (MockLbServer closingLegacy = new MockLbServer(serverCtx, false, InetAddress.getByName("127.0.0.1"), conn -> {
+            conn.readUpgradeRequest();
+            CoordinatorDiscoveryClient c = clientRef.get();
+            if (c != null) {
+                c.close();
+            }
+            conn.sendHttpJsonError(400, "Bad Request", "invalid_message", null);
+        })) {
+            CoordinatorDiscoveryConfig cfg = CoordinatorDiscoveryConfig.fromConnectString(
+                    "wss::discovery=" + LB_HOST + ":" + closingLegacy.port() + ";discovery_tls_roots=" + caPath + ";"
+            );
+            CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                    cfg, System::nanoTime, fixedResolver(LB_HOST, "127.0.0.1"));
+            clientRef.set(client);
+            try {
+                ManagedDiscoveryClient.LookupResult res = client.lookupFresh(5_000L);
+                Assert.assertTrue(res.isUnavailable());
+                Assert.assertEquals("must not dial fallback after client.close()", 1, closingLegacy.acceptedCount());
+            } finally {
+                client.close();
+            }
+        }
+    }
+
+    @Test
+    public void testWatchPlannedUpgradeStreamLoggingNoResnapshotSpamBackoffGuardsAnd30sExpiry() throws Exception {
+        Path dir = tmp.newFolder("watch-planned-upgrade-guards").toPath();
+        CertAndKey ca = ManagedTestPki.createCa("watch-guards-ca");
+        CertAndKey lbCert = ManagedTestPki.issueLeaf(ca, "coord-lb", new String[]{LB_HOST}, null, new String[]{"127.0.0.1"});
+        Path caPath = ca.writeCert(dir, "ca.pem");
+        SSLContext serverCtx = TestC5DiscoveryServer.buildServerSslContext(lbCert, null);
+
+        final ManagedBinding b1 = makeBinding(NODE_P1, 1L, 1L, 9443, "p1.internal");
+        final ManagedBinding b2 = makeBinding(NODE_P1, 2L, 2L, 9443, "p1.internal");
+        final DiscoveryServer r1 = replica(NODE_R1, 1L, 1L, 9444, "r1.internal", "us-east-1a", true);
+        final DiscoverySnapshot active1 = new DiscoverySnapshot(
+                PrimaryProjection.active(b1),
+                Arrays.asList(primary(NODE_P1, 1L, 1L, 9443, "p1.internal", "us-east-1a", true), r1));
+        final DiscoverySnapshot plannedSnap = DiscoverySnapshot.noActive(
+                PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(r1));
+        final DiscoverySnapshot active2 = new DiscoverySnapshot(
+                PrimaryProjection.active(b2),
+                Arrays.asList(primary(NODE_P1, 2L, 2L, 9443, "p1.internal", "us-east-1a", true), r1));
+        final ManagedCursor c1 = cursor(AUTH_ID, 40L);
+        final ManagedCursor c2 = cursor(AUTH_ID, 41L);
+        final ManagedCursor c3 = cursor(AUTH_ID, 42L);
+
+        // Part 1: Stream event planned_upgrade -> non-1001 resnapshot reattaches (NO duplicate INFO!) ->
+        //         two 1001 graceful closes -> single-LB 503 Retry-After floor -> stream event Active restore!
+        final AtomicInteger step = new AtomicInteger();
+        final List<Long> connNanos = new CopyOnWriteArrayList<Long>();
+        final CountDownLatch restored = new CountDownLatch(1);
+        final CountDownLatch release1 = new CountDownLatch(1);
+
+        try (MockLbServer lb = new MockLbServer(serverCtx, false, InetAddress.getByName("127.0.0.1"), conn -> {
+            int n = step.incrementAndGet();
+            connNanos.add(Long.valueOf(System.nanoTime()));
+            Map<String, String> headers = conn.readUpgradeRequest();
+            if (n == 5) {
+                // Single-LB 503 with Retry-After: 1s during planned_upgrade must honor Retry-After floor!
+                conn.sendHttpJsonError(503, "Service Unavailable", "authority_unavailable", Long.valueOf(1_000L));
+                return;
+            }
+            conn.send101(headers.get("sec-websocket-key"), AUTH_ID);
+            String reqId = extractRequestId(conn.readClientTextFrame());
+            if (n == 1) {
+                conn.sendTextFrame(snapshotFrameJson(reqId, c1, active1));
+                conn.sendTextFrame(eventFrameJson("s1", c1, c2, plannedSnap));
+                // Non-1001 disconnect triggers resnapshot while in planned_upgrade.
+                conn.sendCloseFrame(1011);
+            } else if (n == 2) {
+                // Reattach still in planned_upgrade: must NOT log a duplicate INFO!
+                conn.sendTextFrame(snapshotFrameJson(reqId, c2, plannedSnap));
+                // First graceful 1001 close -> immediate 1..20ms reconnect.
+                conn.sendCloseFrame(1001);
+            } else if (n == 3) {
+                // Second graceful 1001 close -> consecutiveGracefulCloses >= 2 uses 200ms +/- 50ms!
+                conn.sendTextFrame(snapshotFrameJson(reqId, c2, plannedSnap));
+                conn.sendCloseFrame(1001);
+            } else if (n == 4) {
+                conn.sendTextFrame(snapshotFrameJson(reqId, c2, plannedSnap));
+                conn.sendCloseFrame(1011);
+            } else if (n == 6) {
+                conn.sendTextFrame(snapshotFrameJson(reqId, c2, plannedSnap));
+                conn.sendTextFrame(eventFrameJson("s2", c2, c3, active2));
+                try {
+                    release1.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        })) {
+            CoordinatorDiscoveryConfig cfg = CoordinatorDiscoveryConfig.fromConnectString(
+                    "wss::discovery=" + LB_HOST + ":" + lb.port() + ";discovery_tls_roots=" + caPath + ";"
+            );
+            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                    cfg, System::nanoTime, fixedResolver(LB_HOST, "127.0.0.1"))) {
+                List<ILoggingEvent> logs = TestUtils.captureLog(CoordinatorDiscoveryClient.class, Level.INFO, () -> {
+                    ManagedDiscoveryClient.WatchHandle handle = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
+                        @Override
+                        public void onProjection(ManagedCursor c, DiscoverySnapshot s) {
+                            if (c.equals(c3) && s.primary().isActive()) {
+                                restored.countDown();
+                            }
+                        }
+
+                        @Override
+                        public void onResnapshotRequired(String reason) {
+                        }
+                    });
+                    try {
+                        Assert.assertTrue("watch must reach Active(c3)", restored.await(10, TimeUnit.SECONDS));
+                    } finally {
+                        release1.countDown();
+                        handle.close();
+                    }
+                });
+
+                int plannedInfoCount = 0;
+                int restoredInfoCount = 0;
+                for (ILoggingEvent ev : logs) {
+                    Assert.assertNotEquals("no ERROR allowed: " + ev.getFormattedMessage(), Level.ERROR, ev.getLevel());
+                    Assert.assertNotEquals("no WARN allowed: " + ev.getFormattedMessage(), Level.WARN, ev.getLevel());
+                    if (ev.getLevel() == Level.INFO && ev.getFormattedMessage().contains("planned primary upgrade")) {
+                        plannedInfoCount++;
+                    }
+                    if (ev.getLevel() == Level.INFO && ev.getFormattedMessage().contains("active primary restored")) {
+                        restoredInfoCount++;
+                    }
+                }
+                Assert.assertEquals("planned_upgrade INFO must fire ONCE (no spam across resnapshot reattaches)", 1, plannedInfoCount);
+                Assert.assertEquals("active primary restored INFO must fire ONCE on stream event", 1, restoredInfoCount);
+
+                Assert.assertTrue("expected 6 connections, got " + connNanos.size(), connNanos.size() >= 6);
+                long afterFirst1001Ms = TimeUnit.NANOSECONDS.toMillis(connNanos.get(2).longValue() - connNanos.get(1).longValue());
+                long afterSecond1001Ms = TimeUnit.NANOSECONDS.toMillis(connNanos.get(3).longValue() - connNanos.get(2).longValue());
+                long afterRetryAfterMs = TimeUnit.NANOSECONDS.toMillis(connNanos.get(5).longValue() - connNanos.get(4).longValue());
+                Assert.assertTrue("1st 1001 must reconnect promptly (< 130ms), got " + afterFirst1001Ms + "ms", afterFirst1001Ms < 130L);
+                Assert.assertTrue("2nd 1001 must use 200ms +/- 50ms (>= 130ms), got " + afterSecond1001Ms + "ms", afterSecond1001Ms >= 130L);
+                Assert.assertTrue("Retry-After: 1 must floor pause >= 950ms, got " + afterRetryAfterMs + "ms", afterRetryAfterMs >= 950L);
+            }
+        }
+
+        // Part 2: HTTP 403 refusal during planned_upgrade MUST use exponential backoff (not hammer at 200ms).
+        final AtomicInteger authStep = new AtomicInteger();
+        final List<Long> authConnNanos = new CopyOnWriteArrayList<Long>();
+        final CountDownLatch reached6 = new CountDownLatch(1);
+        try (MockLbServer authLb = new MockLbServer(serverCtx, false, InetAddress.getByName("127.0.0.1"), conn -> {
+            int n = authStep.incrementAndGet();
+            authConnNanos.add(Long.valueOf(System.nanoTime()));
+            Map<String, String> headers = conn.readUpgradeRequest();
+            if (n == 1) {
+                conn.send101(headers.get("sec-websocket-key"), AUTH_ID);
+                String reqId = extractRequestId(conn.readClientTextFrame());
+                conn.sendTextFrame(snapshotFrameJson(reqId, c2, plannedSnap));
+                conn.sendCloseFrame(1011);
+                return;
+            }
+            conn.sendHttpJsonError(403, "Forbidden", "not_authorized", null);
+            if (n >= 6) {
+                reached6.countDown();
+            }
+        })) {
+            CoordinatorDiscoveryConfig cfg = CoordinatorDiscoveryConfig.fromConnectString(
+                    "wss::discovery=" + LB_HOST + ":" + authLb.port() + ";discovery_tls_roots=" + caPath + ";"
+            );
+            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                    cfg, System::nanoTime, fixedResolver(LB_HOST, "127.0.0.1"))) {
+                ManagedDiscoveryClient.WatchHandle handle = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
+                    @Override
+                    public void onProjection(ManagedCursor c, DiscoverySnapshot s) {
+                    }
+
+                    @Override
+                    public void onResnapshotRequired(String reason) {
+                    }
+                });
+                try {
+                    Assert.assertTrue("expected 6 attempts", reached6.await(10, TimeUnit.SECONDS));
+                } finally {
+                    handle.close();
+                }
+                // Attempts 2..6 are 403s: sleeps after 2,3,4,5 are 50 -> 100 -> 200 -> 400ms (attempt 6 - attempt 5 >= 350ms, NOT 200ms!).
+                long gap5To6Ms = TimeUnit.NANOSECONDS.toMillis(authConnNanos.get(5).longValue() - authConnNanos.get(4).longValue());
+                Assert.assertTrue("403 refusal during planned_upgrade must escalate backoff (>= 350ms), got " + gap5To6Ms + "ms",
+                        gap5To6Ms >= 350L);
+            }
+        }
+
+        // Part 3: Watch 30s planned_upgrade window expiry reverts to exponential backoff via injectable nanoClock.
+        final AtomicLong fakeWatchClock = new AtomicLong(1_000_000_000L);
+        final AtomicInteger expStep = new AtomicInteger();
+        final List<Long> expConnNanos = new CopyOnWriteArrayList<Long>();
+        final CountDownLatch plannedDelivered = new CountDownLatch(1);
+        final CountDownLatch reachedExp5 = new CountDownLatch(1);
+        try (MockLbServer expLb = new MockLbServer(serverCtx, false, InetAddress.getByName("127.0.0.1"), conn -> {
+            int n = expStep.incrementAndGet();
+            expConnNanos.add(Long.valueOf(System.nanoTime()));
+            Map<String, String> headers = conn.readUpgradeRequest();
+            conn.send101(headers.get("sec-websocket-key"), AUTH_ID);
+            String reqId = extractRequestId(conn.readClientTextFrame());
+            if (n == 1) {
+                conn.sendTextFrame(snapshotFrameJson(reqId, c2, plannedSnap));
+                // Wait until client has recorded plannedUpgradeWindowStartNanos at t=1s before jumping clock +31s!
+                try {
+                    plannedDelivered.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                fakeWatchClock.addAndGet(TimeUnit.SECONDS.toNanos(31L));
+                conn.sendCloseFrame(1011);
+                return;
+            }
+            conn.sendTextFrame(lookupUnavailableJson(reqId, "authority_unavailable"));
+            if (n >= 5) {
+                reachedExp5.countDown();
+            }
+        })) {
+            CoordinatorDiscoveryConfig cfg = CoordinatorDiscoveryConfig.fromConnectString(
+                    "wss::discovery=" + LB_HOST + ":" + expLb.port() + ";discovery_tls_roots=" + caPath + ";"
+            );
+            try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                    cfg, fakeWatchClock::get, fixedResolver(LB_HOST, "127.0.0.1"))) {
+                ManagedDiscoveryClient.WatchHandle handle = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
+                    @Override
+                    public void onProjection(ManagedCursor c, DiscoverySnapshot s) {
+                        if (s.isPlannedUpgrade()) {
+                            plannedDelivered.countDown();
+                        }
+                    }
+
+                    @Override
+                    public void onResnapshotRequired(String reason) {
+                    }
+                });
+                try {
+                    Assert.assertTrue("expected 5 attempts after 30s expiry", reachedExp5.await(10, TimeUnit.SECONDS));
+                } finally {
+                    handle.close();
+                }
+                // After 30s expiry: backoff escalates 50 -> 100 -> 200 -> 400ms (attempt 5 - attempt 4 >= 350ms!).
+                long gap4To5Ms = TimeUnit.NANOSECONDS.toMillis(expConnNanos.get(4).longValue() - expConnNanos.get(3).longValue());
+                Assert.assertTrue("after 30s window expiry watch must revert to exponential backoff (>= 350ms), got " + gap4To5Ms + "ms",
+                        gap4To5Ms >= 350L);
             }
         }
     }

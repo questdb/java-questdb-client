@@ -378,6 +378,7 @@ public class QwpQueryClient implements QuietCloseable {
     private volatile Thread inFlightDiscoveryLookupThread;
     private volatile boolean ownsDiscoveryClient;
     private boolean plannedUpgradeActive;
+    private ManagedCursor plannedUpgradeCursor;
     private boolean plannedUpgradeWindowActive;
     private long plannedUpgradeWindowStartNanos;
     private volatile boolean reconnectNeeded;
@@ -1812,6 +1813,7 @@ public class QwpQueryClient implements QuietCloseable {
         synchronized (discoveryStateLock) {
             connectedDiscoveryServer = null;
             plannedUpgradeActive = false;
+            plannedUpgradeCursor = null;
             plannedUpgradeWindowActive = false;
             plannedUpgradeWindowStartNanos = 0L;
             reconnectNeeded = false;
@@ -2274,7 +2276,15 @@ public class QwpQueryClient implements QuietCloseable {
         }
     }
 
-    private int updatePlannedUpgradeStateLocked(DiscoverySnapshot snapshot, long nowNanos) {
+    private int updatePlannedUpgradeStateLocked(ManagedCursor cursor, DiscoverySnapshot snapshot, long nowNanos) {
+        if (cursor == null || snapshot == null) {
+            return 0;
+        }
+        if (plannedUpgradeCursor != null
+                && Long.compareUnsigned(cursor.index(), plannedUpgradeCursor.index()) <= 0) {
+            return 0;
+        }
+        plannedUpgradeCursor = cursor;
         boolean nowPlanned = snapshot.isPlannedUpgrade();
         if (nowPlanned) {
             if (!plannedUpgradeWindowActive) {
@@ -2309,6 +2319,7 @@ public class QwpQueryClient implements QuietCloseable {
         synchronized (discoveryStateLock) {
             connectedDiscoveryServer = null;
             plannedUpgradeActive = false;
+            plannedUpgradeCursor = null;
             plannedUpgradeWindowActive = false;
             plannedUpgradeWindowStartNanos = 0L;
             reconnectNeeded = false;
@@ -2410,7 +2421,11 @@ public class QwpQueryClient implements QuietCloseable {
                                     healthTracker.discoveryHealthy();
                                 }
                                 if (outcome == TopologyEndpointRouter.UpdateOutcome.UPDATED) {
-                                    plannedUpgradeTransition = updatePlannedUpgradeStateLocked(snapshot, failoverNanoClock.getAsLong());
+                                    TopologyEndpointRouter.CursorSnapshot latest = router.currentCursorAndSnapshot();
+                                    if (latest != null) {
+                                        plannedUpgradeTransition = updatePlannedUpgradeStateLocked(
+                                                latest.cursor, latest.snapshot, failoverNanoClock.getAsLong());
+                                    }
                                 }
                                 DiscoveryServer current = connectedDiscoveryServer;
                                 if (current != null && !router.isConnectedServerStillValid(current)) {
@@ -2531,11 +2546,16 @@ public class QwpQueryClient implements QuietCloseable {
             );
         }
         if (lookup.isOk()) {
-            boolean updated = topologyRouter.updateTopology(lookup.cursor(), lookup.snapshot());
+            TopologyEndpointRouter router = topologyRouter;
+            boolean updated = router.updateTopology(lookup.cursor(), lookup.snapshot());
             int plannedUpgradeTransition = 0;
             synchronized (discoveryStateLock) {
-                if (updated) {
-                    plannedUpgradeTransition = updatePlannedUpgradeStateLocked(lookup.snapshot(), failoverNanoClock.getAsLong());
+                if (updated && !closedFlag.get() && !isShutdownRequested && topologyRouter == router) {
+                    TopologyEndpointRouter.CursorSnapshot latest = router.currentCursorAndSnapshot();
+                    if (latest != null) {
+                        plannedUpgradeTransition = updatePlannedUpgradeStateLocked(
+                                latest.cursor, latest.snapshot, failoverNanoClock.getAsLong());
+                    }
                 }
             }
             logPlannedUpgradeTransition(plannedUpgradeTransition);
@@ -3157,17 +3177,11 @@ public class QwpQueryClient implements QuietCloseable {
                 }
             }
             if (failoverInitialBackoffMs > 0L) {
+                // failoverMaxBackoffMs >= failoverInitialBackoffMs > 0L implies capped >= failoverInitialBackoffMs >= 1L.
+                long capped = failoverBackoffCapMs(failoverInitialBackoffMs, failoverMaxBackoffMs, attempt);
                 long delay;
-                if (isWithinPlannedUpgradeWindow(failoverNanoClock.getAsLong())) {
-                    synchronized (failoverRandomLock) {
-                        delay = CoordinatorWatchStateMachine.plannedUpgradeReconnectDelayMillis(failoverRandom);
-                    }
-                } else {
-                    // failoverMaxBackoffMs >= failoverInitialBackoffMs > 0L implies capped >= failoverInitialBackoffMs >= 1L.
-                    long capped = failoverBackoffCapMs(failoverInitialBackoffMs, failoverMaxBackoffMs, attempt);
-                    synchronized (failoverRandomLock) {
-                        delay = (failoverRandom.nextLong() & Long.MAX_VALUE) % capped;
-                    }
+                synchronized (failoverRandomLock) {
+                    delay = (failoverRandom.nextLong() & Long.MAX_VALUE) % capped;
                 }
                 if (hasFailoverDeadline) {
                     long remaining = remainingNanos / 1_000_000L;
@@ -3188,12 +3202,63 @@ public class QwpQueryClient implements QuietCloseable {
                 }
             }
             try {
-                try {
-                    reconnectViaTracker();
-                    healthTracker.upgraded();
-                } catch (RuntimeException e) {
-                    healthTracker.roundFailed(e);
-                    throw e;
+                int zeroBackoffPlannedRetries = 0;
+                while (true) {
+                    try {
+                        reconnectViaTracker();
+                        healthTracker.upgraded();
+                        break;
+                    } catch (QwpRoleMismatchException | QwpNoEligibleServerException plannedErr) {
+                        healthTracker.roundFailed(plannedErr);
+                        if (!isDiscoveryMode()
+                                || isShutdownRequested
+                                || closedFlag.get()
+                                || !isWithinPlannedUpgradeWindow(failoverNanoClock.getAsLong())) {
+                            throw plannedErr;
+                        }
+                        long waitRemainingNanos = 0L;
+                        if (hasFailoverDeadline) {
+                            waitRemainingNanos = failoverRemainingNanos(
+                                    failoverStartNanos, failoverDurationNanos, nanoClock.getAsLong());
+                            if (waitRemainingNanos <= 0L) {
+                                throw plannedErr;
+                            }
+                        }
+                        if (failoverInitialBackoffMs <= 0L) {
+                            if (++zeroBackoffPlannedRetries >= failoverMaxAttempts) {
+                                throw plannedErr;
+                            }
+                        } else {
+                            long plannedDelay;
+                            synchronized (failoverRandomLock) {
+                                plannedDelay = CoordinatorWatchStateMachine.plannedUpgradeReconnectDelayMillis(failoverRandom);
+                            }
+                            if (hasFailoverDeadline) {
+                                long remainingMs = waitRemainingNanos / 1_000_000L;
+                                if (plannedDelay > remainingMs) {
+                                    plannedDelay = remainingMs;
+                                }
+                            }
+                            if (plannedDelay > 0L) {
+                                try {
+                                    Thread.sleep(plannedDelay);
+                                } catch (InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                    deliverClientError(handler, probe.interceptedRequestId, probe.interceptedStatus,
+                                            "failover interrupted while waiting for planned primary upgrade after attempt "
+                                                    + attempt + "; last error: " + probe.interceptedMessage);
+                                    return;
+                                }
+                            }
+                        }
+                        if (isShutdownRequested || closedFlag.get()) {
+                            deliverClientError(handler, probe.interceptedRequestId, probe.interceptedStatus, "query client shut down");
+                            return;
+                        }
+                    } catch (RuntimeException e) {
+                        healthTracker.roundFailed(e);
+                        throw e;
+                    }
                 }
             } catch (QwpAuthFailedException authErr) {
                 // failover.md S6: AuthError is terminal across all hosts.

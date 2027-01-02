@@ -426,9 +426,13 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             return path + "caps=" + ManagedDiscoveryClient.CAP_PLANNED_UPGRADE;
         }
         String[] params = query.split("&", -1);
+        int firstCapsIdx = -1;
         for (int i = 0; i < params.length; i++) {
             String param = params[i];
             if (param.startsWith("caps=")) {
+                if (firstCapsIdx < 0) {
+                    firstCapsIdx = i;
+                }
                 String rawCaps = param.substring(5);
                 String[] tokens = rawCaps.split(",", -1);
                 for (int t = 0; t < tokens.length; t++) {
@@ -436,26 +440,34 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                         return path;
                     }
                 }
-                StringBuilder rebuilt = new StringBuilder(path.length() + ManagedDiscoveryClient.CAP_PLANNED_UPGRADE.length() + 1);
-                rebuilt.append(path, 0, q + 1);
-                for (int j = 0; j < params.length; j++) {
-                    if (j > 0) {
-                        rebuilt.append('&');
-                    }
-                    if (j == i) {
-                        rebuilt.append("caps=");
-                        if (!rawCaps.isEmpty()) {
-                            rebuilt.append(rawCaps).append(',');
-                        }
-                        rebuilt.append(ManagedDiscoveryClient.CAP_PLANNED_UPGRADE);
-                    } else {
-                        rebuilt.append(params[j]);
-                    }
-                }
-                return rebuilt.toString();
             }
         }
-        return path + "&caps=" + ManagedDiscoveryClient.CAP_PLANNED_UPGRADE;
+        if (firstCapsIdx >= 0) {
+            String rawCaps = params[firstCapsIdx].substring(5);
+            StringBuilder rebuilt = new StringBuilder(path.length() + ManagedDiscoveryClient.CAP_PLANNED_UPGRADE.length() + 1);
+            rebuilt.append(path, 0, q + 1);
+            for (int j = 0; j < params.length; j++) {
+                if (j > 0) {
+                    rebuilt.append('&');
+                }
+                if (j == firstCapsIdx) {
+                    rebuilt.append("caps=");
+                    if (!rawCaps.isEmpty()) {
+                        rebuilt.append(rawCaps);
+                        if (!rawCaps.endsWith(",")) {
+                            rebuilt.append(',');
+                        }
+                    }
+                    rebuilt.append(ManagedDiscoveryClient.CAP_PLANNED_UPGRADE);
+                } else {
+                    rebuilt.append(params[j]);
+                }
+            }
+            return rebuilt.toString();
+        }
+        return path.endsWith("&")
+                ? path + "caps=" + ManagedDiscoveryClient.CAP_PLANNED_UPGRADE
+                : path + "&caps=" + ManagedDiscoveryClient.CAP_PLANNED_UPGRADE;
     }
 
     static String computeWebSocketAccept(String secKey) {
@@ -1162,6 +1174,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
         boolean addedPlannedUpgradeCap = !capPath.equals(basePath);
         InetAddress[][] resolvedRef = new InetAddress[1][];
         int[] connectedAddrIdx = new int[]{-1};
+        long[] upgradeDeadlineRef = new long[1];
         try {
             return connectAndUpgradeOnce(
                     endpoint,
@@ -1172,7 +1185,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     watchRunning,
                     trackedSockets,
                     dialStartOffset,
-                    connectedAddrIdx
+                    connectedAddrIdx,
+                    upgradeDeadlineRef
             );
         } catch (UpgradeRefusedException e) {
             if (!addedPlannedUpgradeCap || e.status != 400) {
@@ -1190,8 +1204,9 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     || (isLookup && Thread.currentThread().isInterrupted())) {
                 throw new IOException("CoordinatorDiscoveryClient operation cancelled or closed");
             }
-            if (remainingMillis(stepDeadline.getAsLong()) <= 0L) {
-                throw e;
+            final long fallbackDeadline = upgradeDeadlineRef[0];
+            if (remainingMillis(fallbackDeadline) <= 0L) {
+                throw new SocketTimeoutException("discovery connect timed out before pre-Wave-U fallback");
             }
             LOG.debug(
                     "coordinator {} rejected ?caps={} with HTTP 400; retrying without ?caps= for pre-Wave-U compatibility",
@@ -1203,11 +1218,12 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     endpoint,
                     basePath,
                     resolvedRef,
-                    stepDeadline,
+                    () -> fallbackDeadline,
                     inFlightSocketRef,
                     watchRunning,
                     trackedSockets,
                     fallbackOffset,
+                    null,
                     null
             );
         }
@@ -1222,7 +1238,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             AtomicBoolean watchRunning,
             Set<Socket> trackedSockets,
             int dialStartOffset,
-            int[] connectedAddrIdxOut
+            int[] connectedAddrIdxOut,
+            long[] upgradeDeadlineOut
     ) throws IOException {
         long deadlineNanos = stepDeadline.getAsLong();
         // Take the material once: the certificate and the identity header of one connection must match.
@@ -1291,6 +1308,9 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
 
             step = ConnectStep.UPGRADE;
             deadlineNanos = stepDeadline.getAsLong();
+            if (upgradeDeadlineOut != null) {
+                upgradeDeadlineOut[0] = deadlineNanos;
+            }
             tcpSocket.setReadDeadlineNanos(deadlineNanos);
             byte[] keyRaw = new byte[16];
             rng.nextBytes(keyRaw);
@@ -1347,6 +1367,13 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 }
             }
             if (openSocket != null) {
+                if (openSocket instanceof SSLSocket && e instanceof UpgradeRefusedException) {
+                    try {
+                        openSocket.setSoTimeout(1);
+                    } catch (IOException ignored) {
+                        // ignore
+                    }
+                }
                 try {
                     openSocket.close();
                 } catch (IOException ignored) {
@@ -2798,6 +2825,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 DiscoveryWsConnection conn = null;
                 boolean gracefulClose = false;
                 Long retryAfterHint = null;
+                boolean suppressPlannedUpgradeCadence = false;
                 try {
                     long attachDeadline = nanoClock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(attachTimeoutMs);
                     conn = connectAndUpgrade(endpoint, () -> attachDeadline, connectingSocket, running, null, dialStartOffset);
@@ -2865,6 +2893,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                         attached = attachOutcome.attached;
                         if (!attached) {
                             retryAfterHint = attachOutcome.retryAfterMs;
+                            suppressPlannedUpgradeCadence = attachOutcome.suppressPlannedUpgrade;
                             // Resnapshot required or unavailable/refused: discard resumeCursor and reconnect.
                             resumeCursor = null;
                             break;
@@ -2924,6 +2953,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                                     );
                                     if (!streamOutcome.keepStreaming) {
                                         retryAfterHint = streamOutcome.retryAfterMs;
+                                        suppressPlannedUpgradeCadence = streamOutcome.suppressPlannedUpgrade;
                                         resumeCursor = null;
                                         break;
                                     }
@@ -2951,6 +2981,12 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                         if (stateMachine.currentCursor() != null) {
                             notifyResnapshotOnce("watch_disconnected");
                         }
+                        if (isDefinitiveUpgradeRefusalStatus(e.status)
+                                || e.status == 429
+                                || isBusyReason(e.errorCode)
+                                || (!singleEndpoint && e.retryAfterMs != null && e.retryAfterMs.longValue() > 0L)) {
+                            suppressPlannedUpgradeCadence = true;
+                        }
                         if (singleEndpoint && isSingleLbRetryableUpgrade(e.status, e.errorCode)) {
                             retryAfterHint = e.retryAfterMs;
                         }
@@ -2960,6 +2996,9 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     if (running.get() && !closed.get()) {
                         LOG.debug("managed discovery watch disconnected from {}: {}", endpoint, e.getMessage());
                         checkStaleness();
+                        if (e instanceof ManagedProtocolException) {
+                            suppressPlannedUpgradeCadence = true;
+                        }
                         if (stateMachine.currentCursor() != null) {
                             notifyResnapshotOnce(
                                     e instanceof ManagedProtocolException ? "protocol_error" : "watch_disconnected"
@@ -2979,7 +3018,8 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                         break;
                     }
                     long sleepMs;
-                    boolean inPlannedUpgradeWindow = stateMachine.isWithinPlannedUpgradeWindow(nanoClock.getAsLong());
+                    boolean inPlannedUpgradeWindow = !suppressPlannedUpgradeCadence
+                            && stateMachine.isWithinPlannedUpgradeWindow(nanoClock.getAsLong());
                     if (gracefulClose) {
                         consecutiveGracefulCloses++;
                         if (consecutiveGracefulCloses == 1) {
@@ -3054,8 +3094,12 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
             if (obj.containsKey("error")) {
                 ErrorReply err = decodeErrorReply(obj, expectedRequestId);
                 notifyResnapshotOnce(err.code);
+                boolean suppress = isBusyReason(err.code)
+                        || (!singleEndpoint && err.retryAfterMs != null && err.retryAfterMs.longValue() > 0L)
+                        || !isWatchRetryableErrorCode(err.code);
                 return WatchAttachOutcome.failed(
-                        singleEndpoint && isWatchRetryableErrorCode(err.code) ? err.retryAfterMs : null
+                        singleEndpoint && isWatchRetryableErrorCode(err.code) ? err.retryAfterMs : null,
+                        suppress
                 );
             }
             if (obj.containsKey("outcome")) {
@@ -3068,8 +3112,12 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     );
                 }
                 notifyResnapshotOnce(reply.reason());
+                boolean suppress = reply.outcome() == LookupResult.Outcome.REFUSED
+                        || isBusyReason(reply.reason())
+                        || (!singleEndpoint && decoded.retryAfterMs != null && decoded.retryAfterMs.longValue() > 0L);
                 return WatchAttachOutcome.failed(
-                        singleEndpoint && isWatchRetryableErrorCode(reply.reason()) ? decoded.retryAfterMs : null
+                        singleEndpoint && isWatchRetryableErrorCode(reply.reason()) ? decoded.retryAfterMs : null,
+                        suppress
                 );
             }
             StrictMc1Json.requireExactKeys(
@@ -3127,7 +3175,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     validateCoherenceLocked(cursor, snapshot, true);
                     shouldDeliver = true;
                     boolean nowPlanned = stateMachine.isPlannedUpgradeActive();
-                    enteredPlannedUpgrade = !wasPlanned && nowPlanned;
+                    enteredPlannedUpgrade = !(wasPlanned || wasWindow) && nowPlanned;
                     restoredAfterPlannedUpgrade = (wasPlanned || wasWindow) && !nowPlanned && snapshot.primary().isActive();
                 }
             }
@@ -3151,8 +3199,12 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                 validateMc1Format(obj);
                 ErrorReply err = decodeErrorReply(obj, null);
                 notifyResnapshotOnce(err.code);
+                boolean suppress = isBusyReason(err.code)
+                        || (!singleEndpoint && err.retryAfterMs != null && err.retryAfterMs.longValue() > 0L)
+                        || !isWatchRetryableErrorCode(err.code);
                 return WatchStreamOutcome.stop(
-                        singleEndpoint && isWatchRetryableErrorCode(err.code) ? err.retryAfterMs : null
+                        singleEndpoint && isWatchRetryableErrorCode(err.code) ? err.retryAfterMs : null,
+                        suppress
                 );
             }
             String kind = StrictMc1Json.requireString(obj, "kind", "WatchFrame");
@@ -3203,7 +3255,7 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
                     }
                     boolean nowPlanned = stateMachine.isPlannedUpgradeActive();
                     enteredPlannedUpgrade = action == CoordinatorWatchStateMachine.EventAction.DELIVERED
-                            && !wasPlanned && nowPlanned;
+                            && !(wasPlanned || wasWindow) && nowPlanned;
                     restoredAfterPlannedUpgrade = action == CoordinatorWatchStateMachine.EventAction.DELIVERED
                             && (wasPlanned || wasWindow) && !nowPlanned && snapshot.primary().isActive();
                 }
@@ -3317,35 +3369,52 @@ public final class CoordinatorDiscoveryClient implements ManagedDiscoveryClient 
     }
 
     private static final class WatchAttachOutcome {
-        private static final WatchAttachOutcome ATTACHED = new WatchAttachOutcome(true, null);
+        private static final WatchAttachOutcome ATTACHED = new WatchAttachOutcome(true, null, false);
         private final boolean attached;
         private final Long retryAfterMs;
+        private final boolean suppressPlannedUpgrade;
 
-        private WatchAttachOutcome(boolean attached, Long retryAfterMs) {
+        private WatchAttachOutcome(boolean attached, Long retryAfterMs, boolean suppressPlannedUpgrade) {
             this.attached = attached;
             this.retryAfterMs = retryAfterMs;
+            this.suppressPlannedUpgrade = suppressPlannedUpgrade;
         }
 
         private static WatchAttachOutcome failed(Long retryAfterMs) {
-            return new WatchAttachOutcome(false, retryAfterMs);
+            return new WatchAttachOutcome(false, retryAfterMs, false);
+        }
+
+        private static WatchAttachOutcome failed(Long retryAfterMs, boolean suppressPlannedUpgrade) {
+            return new WatchAttachOutcome(false, retryAfterMs, suppressPlannedUpgrade);
         }
     }
 
     private static final class WatchStreamOutcome {
-        private static final WatchStreamOutcome DELIVERED = new WatchStreamOutcome(true, true, null);
-        private static final WatchStreamOutcome IGNORED_DUPLICATE = new WatchStreamOutcome(true, false, null);
+        private static final WatchStreamOutcome DELIVERED = new WatchStreamOutcome(true, true, null, false);
+        private static final WatchStreamOutcome IGNORED_DUPLICATE = new WatchStreamOutcome(true, false, null, false);
         private final boolean deliveredNewEvent;
         private final boolean keepStreaming;
         private final Long retryAfterMs;
+        private final boolean suppressPlannedUpgrade;
 
-        private WatchStreamOutcome(boolean keepStreaming, boolean deliveredNewEvent, Long retryAfterMs) {
+        private WatchStreamOutcome(
+                boolean keepStreaming,
+                boolean deliveredNewEvent,
+                Long retryAfterMs,
+                boolean suppressPlannedUpgrade
+        ) {
             this.keepStreaming = keepStreaming;
             this.deliveredNewEvent = deliveredNewEvent;
             this.retryAfterMs = retryAfterMs;
+            this.suppressPlannedUpgrade = suppressPlannedUpgrade;
         }
 
         private static WatchStreamOutcome stop(Long retryAfterMs) {
-            return new WatchStreamOutcome(false, false, retryAfterMs);
+            return new WatchStreamOutcome(false, false, retryAfterMs, false);
+        }
+
+        private static WatchStreamOutcome stop(Long retryAfterMs, boolean suppressPlannedUpgrade) {
+            return new WatchStreamOutcome(false, false, retryAfterMs, suppressPlannedUpgrade);
         }
     }
 
