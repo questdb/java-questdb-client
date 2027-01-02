@@ -95,6 +95,7 @@ final class TestManagedQwpQueryServer implements Closeable {
 
     private volatile int batchCountPerQuery = 1;
     private volatile Runnable beforeQueryReplyHook;
+    private volatile Runnable onReject421Hook;
     private volatile String expectedAuthorizationHeader;
     private volatile String expectedBinding;
     private volatile boolean rejectConnections;
@@ -243,6 +244,10 @@ final class TestManagedQwpQueryServer implements Closeable {
 
     void setRejectReadUpgrade421Role(String roleHeader) {
         this.rejectReadUpgrade421Role = roleHeader;
+    }
+
+    void setOnReject421Hook(Runnable hook) {
+        this.onReject421Hook = hook;
     }
 
     void setRejectConnections(boolean reject) {
@@ -464,6 +469,10 @@ final class TestManagedQwpQueryServer implements Closeable {
                 readHandshakes.incrementAndGet();
                 String reject421Role = rejectReadUpgrade421Role;
                 if (reject421Role != null) {
+                    Runnable hook = onReject421Hook;
+                    if (hook != null) {
+                        hook.run();
+                    }
                     out.write(("HTTP/1.1 421 Misdirected Request\r\n"
                             + "X-QuestDB-Role: " + reject421Role + "\r\n"
                             + "Content-Length: 0\r\n\r\n").getBytes(StandardCharsets.US_ASCII));

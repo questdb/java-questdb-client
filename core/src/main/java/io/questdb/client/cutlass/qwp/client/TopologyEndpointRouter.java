@@ -169,11 +169,29 @@ public final class TopologyEndpointRouter {
         }
     }
 
+    EligibilitySnapshot summarizeEligibilityWithSnapshot() {
+        synchronized (lock) {
+            return new EligibilitySnapshot(summarizeEligibilityLocked(), currentCursor, currentSnapshot);
+        }
+    }
+
     static final class CursorSnapshot {
         final ManagedCursor cursor;
         final DiscoverySnapshot snapshot;
 
         CursorSnapshot(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+            this.cursor = cursor;
+            this.snapshot = snapshot;
+        }
+    }
+
+    static final class EligibilitySnapshot {
+        final EligibilitySummary summary;
+        final ManagedCursor cursor;
+        final DiscoverySnapshot snapshot;
+
+        EligibilitySnapshot(EligibilitySummary summary, ManagedCursor cursor, DiscoverySnapshot snapshot) {
+            this.summary = summary;
             this.cursor = cursor;
             this.snapshot = snapshot;
         }
@@ -359,23 +377,27 @@ public final class TopologyEndpointRouter {
      */
     public EligibilitySummary summarizeEligibility() {
         synchronized (lock) {
-            if (currentSnapshot == null) {
-                return new EligibilitySummary(0, 0, 0);
-            }
-            int total = currentEntries.size();
-            int targetMatched = 0;
-            int eligible = 0;
-            for (int i = 0; i < total; i++) {
-                RankedEntry entry = currentEntries.get(i);
-                if (matchesTargetRole(entry.server.role())) {
-                    targetMatched++;
-                    if (!strictZonePolicy || isStrictSameZone(entry.server, entry.health)) {
-                        eligible++;
-                    }
+            return summarizeEligibilityLocked();
+        }
+    }
+
+    private EligibilitySummary summarizeEligibilityLocked() {
+        if (currentSnapshot == null) {
+            return new EligibilitySummary(0, 0, 0);
+        }
+        int total = currentEntries.size();
+        int targetMatched = 0;
+        int eligible = 0;
+        for (int i = 0; i < total; i++) {
+            RankedEntry entry = currentEntries.get(i);
+            if (matchesTargetRole(entry.server.role())) {
+                targetMatched++;
+                if (!strictZonePolicy || isStrictSameZone(entry.server, entry.health)) {
+                    eligible++;
                 }
             }
-            return new EligibilitySummary(total, targetMatched, eligible);
         }
+        return new EligibilitySummary(total, targetMatched, eligible);
     }
 
     /**

@@ -3925,6 +3925,42 @@ public class CoordinatorDiscoveryClientMtlsTest {
     }
 
     @Test
+    public void testUpgradeRefusedSetsShortSoTimeoutBeforeClosingSslSocket() throws Exception {
+        final List<String> socketEvents = new CopyOnWriteArrayList<>();
+        SSLContext recordingContext = new ScriptedSslContext((tcp, host, port, autoClose) -> {
+            final SSLSocket real = (SSLSocket) clientMtlsContext.getSocketFactory().createSocket(tcp, host, port, autoClose);
+            return new SlowSslSocket(real, new ManualClock()) {
+                @Override
+                public void setSoTimeout(int timeout) {
+                    socketEvents.add("soTimeout:" + timeout);
+                    super.setSoTimeout(timeout);
+                    try {
+                        real.setSoTimeout(timeout);
+                    } catch (IOException ignored) {
+                        // ignore
+                    }
+                }
+
+                @Override
+                public void close() throws IOException {
+                    socketEvents.add("close");
+                    super.close();
+                }
+            };
+        });
+        try (MockDiscoveryServer refusing = answering(serverMtlsContext, httpError(403, "not_authorized"));
+             CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                     configOf(recordingContext, refusing.address()))) {
+            ManagedDiscoveryClient.LookupResult res = client.lookupFresh(5_000L);
+            Assert.assertEquals(ManagedDiscoveryClient.LookupResult.Outcome.REFUSED, res.outcome());
+        }
+        int shortTimeoutIdx = socketEvents.indexOf("soTimeout:1");
+        int closeIdx = socketEvents.indexOf("close");
+        Assert.assertTrue("UpgradeRefusedException on SSLSocket must call setSoTimeout(1) before close, got " + socketEvents,
+                shortTimeoutIdx >= 0 && closeIdx > shortTimeoutIdx);
+    }
+
+    @Test
     public void testWatchOfAConnectLeavesASilentCoordinatorSooner() throws Exception {
         final BlockingQueue<Integer> timeouts = new LinkedBlockingQueue<>();
         SSLContext context = new ScriptedSslContext((tcp, host, port, autoClose) ->
@@ -6691,7 +6727,7 @@ public class CoordinatorDiscoveryClientMtlsTest {
      * then one read after the other. A step that takes at least the socket timeout uses it up and times out. Further reads
      * take no time. The server must send what one read returns in one write.
      */
-    private static final class SlowSslSocket extends FailingSslSocket {
+    private static class SlowSslSocket extends FailingSslSocket {
         private final ManualClock clock;
         private final SSLSocket socket;
         private final long[] stepMillis;

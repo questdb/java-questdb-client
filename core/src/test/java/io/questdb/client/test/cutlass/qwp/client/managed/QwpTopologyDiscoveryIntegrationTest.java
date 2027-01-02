@@ -2247,6 +2247,59 @@ public class QwpTopologyDiscoveryIntegrationTest {
                     )).intValue();
                     Assert.assertEquals("second call after flag consumed must stop retrying (return 0)", 0, secondAction);
                 }
+
+                // 8. Pass 5 (P5-1): Mid-walk HTTP 421 role rejection on target=primary while transitioning to
+                //    fresh NoActive(planned_upgrade) MUST set lastConnectWalkZeroEligiblePlannedUpgrade=true
+                //    so executeImpl enters the planned_upgrade retry loop and succeeds when P2 becomes active!
+                c5.setState(cursor(AUTH_ID, 29L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b1), Arrays.asList(sP1, sR1)));
+                final Thread[] switcherRef = new Thread[1];
+                try (QwpQueryClient midWalk421Client = QwpQueryClient.fromConfig(primaryCfg)) {
+                    midWalk421Client.connect();
+                    Assert.assertEquals(100L, executeSingleLong(midWalk421Client, "SELECT 1"));
+                    // Trigger mid-stream disconnect on P1 while c5 is STILL Active(P1).
+                    // Initial reconnect lookup deterministically observes Active(P1), dials P1, hits HTTP 421;
+                    // P1's onReject421Hook synchronously flips c5 to NoActive(planned_upgrade) BEFORE returning 421,
+                    // so the client's mid-walk refresh deterministically sees fresh planned_upgrade (0 eligible),
+                    // enters awaitPlannedUpgradeRetryStep, and succeeds 350ms later when P2 becomes Active!
+                    final AtomicBoolean saw421Hook = new AtomicBoolean(false);
+                    final AtomicBoolean triggeredMidWalk = new AtomicBoolean(false);
+                    p1.setOnReject421Hook(() -> {
+                        if (saw421Hook.compareAndSet(false, true)) {
+                            c5.setState(cursor(AUTH_ID, 30L), DiscoverySnapshot.noActive(
+                                    PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1)));
+                            Thread switcher = new Thread(() -> {
+                                try {
+                                    Thread.sleep(350L);
+                                    c5.setState(cursor(AUTH_ID, 31L), new DiscoverySnapshot(
+                                            PrimaryProjection.active(b2), Arrays.asList(sP2, sR1)));
+                                } catch (InterruptedException ignored) {
+                                    Thread.currentThread().interrupt();
+                                }
+                            }, "test-midwalk-421-switcher");
+                            switcher.setDaemon(true);
+                            switcherRef[0] = switcher;
+                            switcher.start();
+                        }
+                    });
+                    p1.setBeforeQueryReplyHook(() -> {
+                        if (triggeredMidWalk.compareAndSet(false, true)) {
+                            p1.setRejectReadUpgrade421Role("primary_catchup");
+                            p1.disconnectAll();
+                        }
+                    });
+                    long val = executeSingleLong(midWalk421Client, "SELECT 1");
+                    Assert.assertEquals("mid-walk 421 -> planned_upgrade -> Active(P2) must succeed on P2", 200L, val);
+                    Assert.assertTrue("P1 must have deterministically served HTTP 421 before planned_upgrade refresh",
+                            saw421Hook.get());
+                } finally {
+                    p1.setOnReject421Hook(null);
+                    p1.setRejectReadUpgrade421Role(null);
+                    p1.setBeforeQueryReplyHook(null);
+                    if (switcherRef[0] != null) {
+                        switcherRef[0].join(5_000L);
+                    }
+                }
             }
         });
     }

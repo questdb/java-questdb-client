@@ -3233,12 +3233,14 @@ public class CoordinatorDiscoveryClientTest {
         }
 
         // Part 4 (T4): HTTP 429, ManagedProtocolException, multi-endpoint 503 + Retry-After,
-        // WS attach REFUSED frame, and WS stream busy error frame during planned_upgrade MUST all
-        // suppress tight 200ms cadence and escalate exponential backoff (>= 350ms by attempt 6)!
-        for (int mode = 0; mode < 5; mode++) {
+        // WS attach REFUSED frame, valid mc/1 WS stream error frame (rate_limited), and valid mc/1
+        // WS attach error frame (rate_limited) during planned_upgrade MUST all suppress tight 200ms
+        // cadence and escalate exponential backoff!
+        for (int mode = 0; mode < 6; mode++) {
             final int testMode = mode;
             final AtomicInteger mStep = new AtomicInteger();
             final List<Long> mConnNanos = new CopyOnWriteArrayList<Long>();
+            final List<String> resnapshotReasons = new CopyOnWriteArrayList<String>();
             final CountDownLatch reached6M = new CountDownLatch(1);
             LbHandler mHandler = conn -> {
                 int n = mStep.incrementAndGet();
@@ -3248,7 +3250,9 @@ public class CoordinatorDiscoveryClientTest {
                     conn.send101(headers.get("sec-websocket-key"), AUTH_ID);
                     String reqId = extractRequestId(conn.readClientTextFrame());
                     conn.sendTextFrame(snapshotFrameJson(reqId, c2, plannedSnap));
-                    conn.sendCloseFrame(1011);
+                    // Modes 3-5 use graceful 1001 close so resnapshotNotified stays false until the
+                    // attach/stream error frame arrives, allowing us to assert the exact decoded reason!
+                    conn.sendCloseFrame(testMode >= 3 ? 1001 : 1011);
                     return;
                 }
                 if (testMode == 0) {
@@ -3268,12 +3272,19 @@ public class CoordinatorDiscoveryClientTest {
                     String reqId = extractRequestId(conn.readClientTextFrame());
                     conn.sendTextFrame("{\"format\":\"mc/1\",\"request_id\":\"" + reqId
                             + "\",\"outcome\":\"refused\",\"cursor\":null,\"projection\":null,\"reason\":\"not_authorized\"}");
-                } else {
-                    // WS stream error frame (rate_limited) after attach -> must suppress 200ms cadence and escalate backoff.
+                } else if (testMode == 4) {
+                    // Valid mc/1 WS stream error frame (rate_limited) after attach -> reaches handleStreamFrame
+                    // (NOT ManagedProtocolException!) and suppresses 200ms cadence.
                     conn.send101(headers.get("sec-websocket-key"), AUTH_ID);
                     String reqId = extractRequestId(conn.readClientTextFrame());
                     conn.sendTextFrame(snapshotFrameJson(reqId, c2, plannedSnap));
-                    conn.sendTextFrame("{\"format\":\"mc/1\",\"request_id\":null,\"error\":{\"code\":\"rate_limited\",\"message\":\"busy\",\"retry_after_ms\":null}}");
+                    conn.sendTextFrame(wireErrorJson(null, "rate_limited", null));
+                } else {
+                    // Valid mc/1 WS attach error frame (rate_limited) -> reaches handleAttachFrame
+                    // and escalates exponential backoff (>= 350ms by attempt 6).
+                    conn.send101(headers.get("sec-websocket-key"), AUTH_ID);
+                    String reqId = extractRequestId(conn.readClientTextFrame());
+                    conn.sendTextFrame(wireErrorJson(reqId, "rate_limited", null));
                 }
                 if (n >= 6) {
                     reached6M.countDown();
@@ -3298,6 +3309,7 @@ public class CoordinatorDiscoveryClientTest {
 
                         @Override
                         public void onResnapshotRequired(String reason) {
+                            resnapshotReasons.add(reason);
                         }
                     });
                     try {
@@ -3305,20 +3317,22 @@ public class CoordinatorDiscoveryClientTest {
                     } finally {
                         handle.close();
                     }
-                    long gap5To6Ms = TimeUnit.NANOSECONDS.toMillis(mConnNanos.get(5).longValue() - mConnNanos.get(4).longValue());
-                    if (testMode == 4) {
-                        // Mode 4 attaches before receiving a stream error frame, so runLoop resets backoffMs=50L on attach;
-                        // suppressing planned_upgrade cadence yields ~50ms (< 130ms), whereas unsuppressed sleeps 150..250ms!
-                        Assert.assertTrue(
-                                "mode 4 stream busy error must suppress 200ms +/- 50ms cadence (< 130ms), got " + gap5To6Ms + "ms",
-                                gap5To6Ms < 130L
-                        );
-                    } else {
-                        Assert.assertTrue(
-                                "mode " + testMode + " during planned_upgrade must escalate backoff (>= 350ms), got " + gap5To6Ms + "ms",
-                                gap5To6Ms >= 350L
-                        );
+                    if (testMode == 3) {
+                        Assert.assertTrue("mode 3 must observe not_authorized resnapshot reason, got " + resnapshotReasons,
+                                resnapshotReasons.contains("not_authorized"));
+                        Assert.assertFalse("mode 3 must not fail via protocol_error, got " + resnapshotReasons,
+                                resnapshotReasons.contains("protocol_error"));
+                    } else if (testMode == 4 || testMode == 5) {
+                        Assert.assertTrue("mode " + testMode + " must observe rate_limited resnapshot reason, got " + resnapshotReasons,
+                                resnapshotReasons.contains("rate_limited"));
+                        Assert.assertFalse("mode " + testMode + " must not fail via protocol_error, got " + resnapshotReasons,
+                                resnapshotReasons.contains("protocol_error"));
                     }
+                    long gap5To6Ms = TimeUnit.NANOSECONDS.toMillis(mConnNanos.get(5).longValue() - mConnNanos.get(4).longValue());
+                    Assert.assertTrue(
+                            "mode " + testMode + " during planned_upgrade must escalate backoff (>= 350ms), got " + gap5To6Ms + "ms",
+                            gap5To6Ms >= 350L
+                    );
                 }
             }
         }
