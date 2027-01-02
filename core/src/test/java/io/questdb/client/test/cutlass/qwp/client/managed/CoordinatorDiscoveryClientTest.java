@@ -2593,6 +2593,10 @@ public class CoordinatorDiscoveryClientTest {
                 // Simulate brief unavailable replies during planned upgrade window so 200ms +/- 50ms cadence repeats.
                 conn.sendTextFrame(lookupUnavailableJson(reqId, "authority_unavailable"));
                 if (connNo == 4) {
+                    // Publish Active right as attempt 4 closes (BEFORE attempt 5 sleeps/reconnects) so resumeMs
+                    // genuinely measures the full post-publication reconnect+delivery latency without Thread.sleep races!
+                    activePublishedNanos.set(System.nanoTime());
+                    publishActiveNow.set(true);
                     afterConn4.countDown();
                 }
                 return;
@@ -2638,10 +2642,6 @@ public class CoordinatorDiscoveryClientTest {
                     try {
                         Assert.assertTrue("planned_upgrade snapshot must be delivered", plannedObserved.await(5, TimeUnit.SECONDS));
                         Assert.assertTrue("expected 4 watch reconnect attempts", afterConn4.await(5, TimeUnit.SECONDS));
-                        // Publish Active mid-sleep after attempt 4 so the client's 200ms +/- 50ms reconnect picks it up < 300ms!
-                        Thread.sleep(50L);
-                        activePublishedNanos.set(System.nanoTime());
-                        publishActiveNow.set(true);
                         Assert.assertTrue("active snapshot must resume promptly", activeObserved.await(5, TimeUnit.SECONDS));
                     } finally {
                         releaseWatch.countDown();
@@ -2925,9 +2925,12 @@ public class CoordinatorDiscoveryClientTest {
         }
 
         // Part B: 2-endpoint lookup preserves base 3-share budget (fallback shares attempt 1's frozen upgrade deadline)
-        // so coord0 cannot starve coord1!
+        // so coord0 cannot starve coord1! Record the actual connect timeout passed to SocketConnector on coord0's
+        // fallback attempt: with frozen fallbackDeadline it MUST be 6_000ms (16s - 10s), whereas recomputing
+        // shareDeadlineNanos (C2 bug) would hand it 11_000ms ((32s - 10s) / 2)!
         final AtomicLong clockB = new AtomicLong(1_000_000_000L);
         final AtomicInteger coord0Calls = new AtomicInteger();
+        final List<Integer> coord0DialTimeoutsMs = new CopyOnWriteArrayList<Integer>();
         final AtomicLong coord1RemainingMsAtStart = new AtomicLong(-1L);
         final long lookupStartNanosB = clockB.get();
         final long totalBudgetMsB = 32_000L;
@@ -2936,7 +2939,7 @@ public class CoordinatorDiscoveryClientTest {
             conn.readUpgradeRequest();
             if (call == 1) {
                 // Consume 10s of coord0's 16s upgrade share, then send 400. Fallback MUST share the same
-                // frozen 16s upgrade deadline (leaving 6s, NOT granting a fresh 16s share!).
+                // frozen 16s upgrade deadline (leaving 6s, NOT granting a fresh 11s share!).
                 clockB.addAndGet(TimeUnit.MILLISECONDS.toNanos(10_000L));
                 conn.sendHttpJsonError(400, "Bad Request", "invalid_message", null);
             } else {
@@ -2953,17 +2956,28 @@ public class CoordinatorDiscoveryClientTest {
                  String reqId = extractRequestId(conn.readClientTextFrame());
                  conn.sendTextFrame(lookupOkJson(reqId, c1, activeSnap));
              })) {
+            final int coord0Port = coord0.port();
+            CoordinatorDiscoveryClient.SocketConnector recordingConnector = (socket, endpoint, timeoutMs) -> {
+                if (endpoint.getPort() == coord0Port) {
+                    coord0DialTimeoutsMs.add(Integer.valueOf(timeoutMs));
+                }
+                socket.connect(endpoint, timeoutMs);
+            };
             CoordinatorDiscoveryConfig cfg = CoordinatorDiscoveryConfig.fromConnectString(
                     "wss::discovery=" + LB_HOST + ":" + coord0.port() + "," + LB_HOST + ":" + coord1.port()
                             + ";discovery_tls_roots=" + caPath + ";"
             );
             try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
-                    cfg, clockB::get, fixedResolver(LB_HOST, "127.0.0.1"))) {
+                    cfg, clockB::get, fixedResolver(LB_HOST, "127.0.0.1"), recordingConnector)) {
                 ManagedDiscoveryClient.LookupResult res = client.lookupFresh(totalBudgetMsB);
                 Assert.assertTrue("coord1 must succeed with remaining budget, got " + res, res.isActive());
                 Assert.assertEquals(2, coord0Calls.get());
-                Assert.assertTrue("coord1 must retain >= 8000ms budget (got " + coord1RemainingMsAtStart.get() + "ms)",
-                        coord1RemainingMsAtStart.get() >= 8_000L);
+                Assert.assertEquals("coord0 must record initial + fallback dial timeouts", 2, coord0DialTimeoutsMs.size());
+                Assert.assertEquals("initial dial gets first 16s share", 16_000, coord0DialTimeoutsMs.get(0).intValue());
+                Assert.assertEquals("fallback dial must reuse frozen 16s upgrade deadline (6s left, NOT recomputed 11s share)",
+                        6_000, coord0DialTimeoutsMs.get(1).intValue());
+                Assert.assertTrue("coord1 must retain >= 16000ms budget (got " + coord1RemainingMsAtStart.get() + "ms)",
+                        coord1RemainingMsAtStart.get() >= 16_000L);
                 assertActiveLookupTrackingEmpty(client);
             }
         }
@@ -3214,6 +3228,75 @@ public class CoordinatorDiscoveryClientTest {
                 long gap4To5Ms = TimeUnit.NANOSECONDS.toMillis(expConnNanos.get(4).longValue() - expConnNanos.get(3).longValue());
                 Assert.assertTrue("after 30s window expiry watch must revert to exponential backoff (>= 350ms), got " + gap4To5Ms + "ms",
                         gap4To5Ms >= 350L);
+            }
+        }
+
+        // Part 4 (T4): HTTP 429, ManagedProtocolException, and multi-endpoint 503 + Retry-After during planned_upgrade
+        // MUST all suppress tight 200ms cadence and escalate exponential backoff (>= 350ms by attempt 6)!
+        for (int mode = 0; mode < 3; mode++) {
+            final int testMode = mode;
+            final AtomicInteger mStep = new AtomicInteger();
+            final List<Long> mConnNanos = new CopyOnWriteArrayList<Long>();
+            final CountDownLatch reached6M = new CountDownLatch(1);
+            LbHandler mHandler = conn -> {
+                int n = mStep.incrementAndGet();
+                mConnNanos.add(Long.valueOf(System.nanoTime()));
+                Map<String, String> headers = conn.readUpgradeRequest();
+                if (n == 1) {
+                    conn.send101(headers.get("sec-websocket-key"), AUTH_ID);
+                    String reqId = extractRequestId(conn.readClientTextFrame());
+                    conn.sendTextFrame(snapshotFrameJson(reqId, c2, plannedSnap));
+                    conn.sendCloseFrame(1011);
+                    return;
+                }
+                if (testMode == 0) {
+                    // HTTP 429 rate_limited (single endpoint with no Retry-After -> exponential backoff, NOT 200ms!).
+                    conn.sendHttpJsonError(429, "Too Many Requests", "rate_limited", null);
+                } else if (testMode == 1) {
+                    // Protocol violation (invalid JSON frame on attach -> ManagedProtocolException -> exponential backoff).
+                    conn.send101(headers.get("sec-websocket-key"), AUTH_ID);
+                    conn.readClientTextFrame();
+                    conn.sendTextFrame("{\"format\":\"mc/1\",\"kind\":\"bogus_kind\"}");
+                } else {
+                    // Multi-endpoint 503 with Retry-After: 2000ms -> must suppress 200ms cadence and escalate backoff.
+                    conn.sendHttpJsonError(503, "Service Unavailable", "authority_unavailable", Long.valueOf(2_000L));
+                }
+                if (n >= 6) {
+                    reached6M.countDown();
+                }
+            };
+            try (MockLbServer lbA = new MockLbServer(serverCtx, false, InetAddress.getByName("127.0.0.1"), mHandler);
+                 MockLbServer lbB = testMode == 2
+                         ? new MockLbServer(serverCtx, false, InetAddress.getByName("127.0.0.1"), mHandler)
+                         : null) {
+                String endpoints = testMode == 2
+                        ? LB_HOST + ":" + lbA.port() + "," + LB_HOST + ":" + lbB.port()
+                        : LB_HOST + ":" + lbA.port();
+                CoordinatorDiscoveryConfig cfg = CoordinatorDiscoveryConfig.fromConnectString(
+                        "wss::discovery=" + endpoints + ";discovery_tls_roots=" + caPath + ";"
+                );
+                try (CoordinatorDiscoveryClient client = new CoordinatorDiscoveryClient(
+                        cfg, System::nanoTime, fixedResolver(LB_HOST, "127.0.0.1"))) {
+                    ManagedDiscoveryClient.WatchHandle handle = client.watch(null, new ManagedDiscoveryClient.WatchListener() {
+                        @Override
+                        public void onProjection(ManagedCursor c, DiscoverySnapshot s) {
+                        }
+
+                        @Override
+                        public void onResnapshotRequired(String reason) {
+                        }
+                    });
+                    try {
+                        Assert.assertTrue("mode " + testMode + " expected 6 attempts", reached6M.await(10, TimeUnit.SECONDS));
+                    } finally {
+                        handle.close();
+                    }
+                    long gap5To6Ms = TimeUnit.NANOSECONDS.toMillis(mConnNanos.get(5).longValue() - mConnNanos.get(4).longValue());
+                    Assert.assertTrue(
+                            "mode " + testMode + " during planned_upgrade must escalate backoff (>= 350ms), got " + gap5To6Ms + "ms",
+                            gap5To6Ms >= 350L
+                    );
+                }
             }
         }
     }

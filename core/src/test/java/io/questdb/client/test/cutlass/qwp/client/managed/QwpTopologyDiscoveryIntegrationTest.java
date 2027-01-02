@@ -1144,6 +1144,18 @@ public class QwpTopologyDiscoveryIntegrationTest {
                         Assert.assertEquals(301L, executePooledSingleLong(q, "SELECT 1"));
                     }
                     Assert.assertTrue(p1.writeFramesReceived() >= 1);
+
+                    // T7: verify pre-Wave-U fallback client without ?caps=planned_upgrade receives "shutdown"
+                    // (not "planned_upgrade") when server projects planned_upgrade for non-opting clients.
+                    legacyC5.setState(cursor(AUTH_ID, 2L), DiscoverySnapshot.noActive(
+                            PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1)));
+                    try (CoordinatorDiscoveryClient legacyClient = new CoordinatorDiscoveryClient(
+                            io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryConfig.fromConnectString(cfg))) {
+                        ManagedDiscoveryClient.LookupResult projected = legacyClient.lookupFresh(5_000L);
+                        Assert.assertTrue("legacy lookup must succeed with NoActive", projected.isNoActive());
+                        Assert.assertEquals("non-opting client must see shutdown projection", "shutdown", projected.reason());
+                        Assert.assertFalse(projected.isPlannedUpgrade());
+                    }
                 }
             }
         });
@@ -1302,19 +1314,32 @@ public class QwpTopologyDiscoveryIntegrationTest {
                         try (Query q = db.borrowQuery()) {
                             Assert.assertEquals(301L, executePooledSingleLong(q, "SELECT 1"));
                         }
+                        // Synchronize deterministically on SharedDiscoveryHub's plannedUpgradeActive flag
+                        // instead of arbitrary Thread.sleep pauses.
+                        SharedDiscoveryHub hub = ((io.questdb.client.impl.QuestDBImpl) db).getSharedDiscoveryHubForTesting();
+                        java.lang.reflect.Field hubPlannedField = SharedDiscoveryHub.class.getDeclaredField("plannedUpgradeActive");
+                        hubPlannedField.setAccessible(true);
+
                         // Transition Active -> planned_upgrade -> Active via shared watch!
                         c5.setState(cursor(AUTH_ID, 2L), DiscoverySnapshot.noActive(
                                 PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1)));
                         p1.disconnectAll();
-                        // Give watch thread time to process event 2 before sending event 3.
-                        Thread.sleep(150L);
+                        long d1 = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                        while (!hubPlannedField.getBoolean(hub) && System.nanoTime() < d1) {
+                            Thread.sleep(5L);
+                        }
+                        Assert.assertTrue("SharedDiscoveryHub must observe planned_upgrade entry", hubPlannedField.getBoolean(hub));
+
                         ManagedBinding b2 = makeBinding(NODE_P1, 2L, 2L, p2.getPort(), "p2.internal");
                         p2.setExpectedBinding(b2.base64UrlBinding());
                         DiscoveryServer sP2 = primary(NODE_P1, 2L, 2L, p2.getPort(), "p2.internal", "eu-west-1a", true);
                         c5.setState(cursor(AUTH_ID, 3L), new DiscoverySnapshot(
                                 PrimaryProjection.active(b2), Arrays.asList(sP2, sR1)));
-                        // Wait briefly for watch fanout of Active(c3) to reach SharedDiscoveryHub before borrowing sender.
-                        Thread.sleep(150L);
+                        long d2 = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                        while (hubPlannedField.getBoolean(hub) && System.nanoTime() < d2) {
+                            Thread.sleep(5L);
+                        }
+                        Assert.assertFalse("SharedDiscoveryHub must observe active primary restoration", hubPlannedField.getBoolean(hub));
                         try (Sender sender = db.borrowSender()) {
                             sender.table("metrics").longColumn("v", 99L).at(1_000_000L, ChronoUnit.MICROS);
                             sender.flush();
@@ -1421,6 +1446,38 @@ public class QwpTopologyDiscoveryIntegrationTest {
                 }
             }
             Assert.assertTrue("expected INFO log on planned_upgrade in connectWalk", sawInfo);
+
+            // T2: Disabled backoff (reconnectInitialBackoffMillis == 0L) in connectWalk must NOT sleep 200ms!
+            final AtomicInteger zeroWalkAttempts = new AtomicInteger();
+            final CountDownLatch zeroWalkDone = new CountDownLatch(1);
+            long zeroWalkStartNanos = System.nanoTime();
+            try (CursorSendEngine engine2 = new CursorSendEngine(
+                    tmp.newFolder("connect-walk-zero-backoff").getAbsolutePath(), 16_384)) {
+                try (CursorWebSocketSendLoop loop2 = new CursorWebSocketSendLoop(
+                        null,
+                        engine2,
+                        0L,
+                        () -> {
+                            if (zeroWalkAttempts.incrementAndGet() >= 4) {
+                                zeroWalkDone.countDown();
+                                Thread.sleep(20L);
+                            }
+                            throw new QwpManagedDiscoveryUnavailableException(
+                                    QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY,
+                                    PrimaryProjection.REASON_PLANNED_UPGRADE,
+                                    "no active primary published (planned_upgrade)"
+                            );
+                        },
+                        0L,
+                        0L
+                )) {
+                    loop2.start();
+                    Assert.assertTrue("connectWalk 0ms backoff must reach 4 attempts promptly", zeroWalkDone.await(5, TimeUnit.SECONDS));
+                }
+            }
+            long zeroWalkElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - zeroWalkStartNanos);
+            Assert.assertTrue("connectWalk disabled backoff (0ms) must not sleep 200ms, got " + zeroWalkElapsedMs + "ms",
+                    zeroWalkElapsedMs < 150L);
         });
     }
 
@@ -1446,8 +1503,10 @@ public class QwpTopologyDiscoveryIntegrationTest {
                 DiscoveryServer sP1 = primary(NODE_P1, 1L, 1L, p1.getPort(), "p1.internal", "eu-west-1a", true);
                 DiscoveryServer sR1 = replica(NODE_R1, 1L, 1L, r1.getPort(), "r1.internal", "eu-west-1a", true);
 
-                // Part A (C4a): target=any with failoverMaxBackoffMs=20ms failing over to healthy replica during
-                // planned_upgrade MUST NOT be slowed down to 150..250ms!
+                // Part A (C4a + T5): target=any with failover_backoff_max_ms=20ms failing over to healthy replica during
+                // planned_upgrade MUST NOT be slowed down to 150..250ms! Wait for watch to activate plannedUpgradeWindowActive
+                // BEFORE disconnecting p1, and measure pure backoff sleep (afterFailoverCleanupHook -> onLookupHook) so TLS
+                // jitter cannot cause CI flakiness and a C4a regression is deterministically caught!
                 c5.setState(cursor(AUTH_ID, 1L), new DiscoverySnapshot(
                         PrimaryProjection.active(b1), Collections.singletonList(sP1)));
                 String anyCfg = "wss::discovery=127.0.0.1:" + c5.getPort()
@@ -1456,27 +1515,56 @@ public class QwpTopologyDiscoveryIntegrationTest {
                 try (QwpQueryClient anyClient = QwpQueryClient.fromConfig(anyCfg)) {
                     anyClient.connect();
                     Assert.assertEquals(100L, executeSingleLong(anyClient, "SELECT 1"));
-                    // Transition to NoActive(planned_upgrade) with healthy replica R1 available, and drop P1 mid-query.
+                    java.lang.reflect.Field winField = QwpQueryClient.class.getDeclaredField("plannedUpgradeWindowActive");
+                    winField.setAccessible(true);
+                    java.lang.reflect.Field stateLockFieldA = QwpQueryClient.class.getDeclaredField("discoveryStateLock");
+                    stateLockFieldA.setAccessible(true);
+                    java.lang.reflect.Field cleanupHookField = QwpQueryClient.class.getDeclaredField("afterFailoverCleanupHook");
+                    cleanupHookField.setAccessible(true);
+                    final AtomicLong cleanupDoneNanos = new AtomicLong();
+                    final AtomicLong firstLookupAfterCleanupNanos = new AtomicLong();
+                    cleanupHookField.set(anyClient, (Runnable) () -> cleanupDoneNanos.set(System.nanoTime()));
+                    c5.setOnLookupHook(() -> {
+                        if (cleanupDoneNanos.get() > 0L) {
+                            firstLookupAfterCleanupNanos.compareAndSet(0L, System.nanoTime());
+                        }
+                    });
                     final AtomicBoolean droppedOnce = new AtomicBoolean(false);
                     p1.setBeforeQueryReplyHook(() -> {
                         if (droppedOnce.compareAndSet(false, true)) {
                             c5.setState(cursor(AUTH_ID, 2L), DiscoverySnapshot.noActive(
                                     PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1)));
+                            // Synchronize on watch delivery so plannedUpgradeWindowActive is GUARANTEED true before backoff!
+                            long waitEnd = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                            while (System.nanoTime() < waitEnd) {
+                                try {
+                                    synchronized (stateLockFieldA.get(anyClient)) {
+                                        if (winField.getBoolean(anyClient)) {
+                                            break;
+                                        }
+                                    }
+                                    Thread.sleep(2L);
+                                } catch (Exception ignored) {
+                                    break;
+                                }
+                            }
                             p1.disconnectAll();
                         }
                     });
-                    long t0 = System.nanoTime();
                     long val = executeSingleLong(anyClient, "SELECT 1");
-                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
                     Assert.assertEquals("target=any must fail over to healthy replica R1", 301L, val);
-                    Assert.assertTrue("healthy-replica failover must NOT sleep 150..250ms (got " + elapsedMs + "ms)",
-                            elapsedMs < 140L);
+                    Assert.assertTrue("afterFailoverCleanupHook and lookup must both have run",
+                            cleanupDoneNanos.get() > 0L && firstLookupAfterCleanupNanos.get() >= cleanupDoneNanos.get());
+                    long pureBackoffMs = TimeUnit.NANOSECONDS.toMillis(firstLookupAfterCleanupNanos.get() - cleanupDoneNanos.get());
+                    Assert.assertTrue("healthy-replica failover backoff must stay < 100ms (got " + pureBackoffMs + "ms)",
+                            pureBackoffMs < 100L);
                 } finally {
                     p1.setBeforeQueryReplyHook(null);
+                    c5.setOnLookupHook(null);
                 }
 
-                // Part B (C4b + INFO logs): target=primary rides planned_upgrade across multiple 200ms +/- 50ms retries
-                // and transparently replays on P(g+1) once Active is published!
+                // Part B (C4b + cadence + INFO logs): target=primary rides planned_upgrade across multiple 200ms +/- 50ms
+                // retries and transparently replays on P(g+1) once Active is published!
                 c5.setState(cursor(AUTH_ID, 3L), new DiscoverySnapshot(
                         PrimaryProjection.active(b1), Arrays.asList(sP1, sR1)));
                 String primaryCfg = "wss::discovery=127.0.0.1:" + c5.getPort()
@@ -1484,16 +1572,20 @@ public class QwpTopologyDiscoveryIntegrationTest {
                         + ";zone=eu-west-1a;target=primary;failover=on;failover_backoff_initial_ms=50;"
                         + "failover_backoff_max_ms=5000;failover_max_duration_ms=5000;";
                 final AtomicInteger plannedLookups = new AtomicInteger();
+                final List<Long> queryPlannedLookupNanos = new CopyOnWriteArrayList<>();
                 final AtomicBoolean inUpgrade = new AtomicBoolean(false);
                 final ManagedBinding b2 = makeBinding(NODE_P1, 2L, 2L, p2.getPort(), "p2.internal");
                 final DiscoveryServer sP2 = primary(NODE_P1, 2L, 2L, p2.getPort(), "p2.internal", "eu-west-1a", true);
                 final ExecutorService bg = Executors.newSingleThreadExecutor();
                 try {
                     c5.setOnLookupHook(() -> {
-                        if (inUpgrade.get() && plannedLookups.incrementAndGet() == 3) {
-                            inUpgrade.set(false);
-                            bg.submit(() -> c5.setState(cursor(AUTH_ID, 5L), new DiscoverySnapshot(
-                                    PrimaryProjection.active(b2), Arrays.asList(sP2, sR1))));
+                        if (inUpgrade.get()) {
+                            queryPlannedLookupNanos.add(Long.valueOf(System.nanoTime()));
+                            if (plannedLookups.incrementAndGet() == 3) {
+                                inUpgrade.set(false);
+                                bg.submit(() -> c5.setState(cursor(AUTH_ID, 5L), new DiscoverySnapshot(
+                                        PrimaryProjection.active(b2), Arrays.asList(sP2, sR1))));
+                            }
                         }
                     });
                     List<ILoggingEvent> qLogs = TestUtils.captureLog(QwpQueryClient.class, Level.INFO, () -> {
@@ -1513,6 +1605,14 @@ public class QwpTopologyDiscoveryIntegrationTest {
                             Assert.assertEquals("target=primary must retry through planned_upgrade and replay on P(g+1)", 200L, val);
                             Assert.assertTrue("expected >= 3 discovery lookups during planned_upgrade, got " + plannedLookups.get(),
                                     plannedLookups.get() >= 3);
+                            for (int i = 1; i < Math.min(queryPlannedLookupNanos.size(), 3); i++) {
+                                long gapMs = TimeUnit.NANOSECONDS.toMillis(
+                                        queryPlannedLookupNanos.get(i).longValue() - queryPlannedLookupNanos.get(i - 1).longValue());
+                                Assert.assertTrue("QwpQueryClient planned_upgrade retry gap " + i + " too short: " + gapMs + "ms",
+                                        gapMs >= 130L);
+                                Assert.assertTrue("QwpQueryClient planned_upgrade retry gap " + i + " too long: " + gapMs + "ms",
+                                        gapMs < 400L);
+                            }
 
                             // Part C (C3 race regression): verify stale planned_upgrade cursor cannot overwrite newer Active cursor!
                             java.lang.reflect.Field activeField = QwpQueryClient.class.getDeclaredField("plannedUpgradeActive");
@@ -1557,6 +1657,228 @@ public class QwpTopologyDiscoveryIntegrationTest {
                 } finally {
                     c5.setOnLookupHook(null);
                     bg.shutdownNow();
+                }
+
+                // Part D (P2-1): Watch delivers NoActive(planned_upgrade) BEFORE P(g) disconnects (idle client ->
+                // reconnectNeeded = true -> pre-execute !connected path) — next execute() MUST ride planned_upgrade
+                // and succeed on P(g+1)!
+                c5.setState(cursor(AUTH_ID, 6L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b1), Arrays.asList(sP1, sR1)));
+                final ExecutorService bgD = Executors.newSingleThreadExecutor();
+                try (QwpQueryClient idlePrimary = QwpQueryClient.fromConfig(primaryCfg)) {
+                    idlePrimary.connect();
+                    Assert.assertEquals(100L, executeSingleLong(idlePrimary, "SELECT 1"));
+                    java.lang.reflect.Field reconnectNeededField = QwpQueryClient.class.getDeclaredField("reconnectNeeded");
+                    reconnectNeededField.setAccessible(true);
+                    c5.setState(cursor(AUTH_ID, 7L), DiscoverySnapshot.noActive(
+                            PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1)));
+                    long waitEnd = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                    while (!reconnectNeededField.getBoolean(idlePrimary) && System.nanoTime() < waitEnd) {
+                        Thread.sleep(5L);
+                    }
+                    Assert.assertTrue("watch must mark reconnectNeeded before P(g) closes", reconnectNeededField.getBoolean(idlePrimary));
+                    final AtomicInteger preExecLookups = new AtomicInteger();
+                    c5.setOnLookupHook(() -> {
+                        if (preExecLookups.incrementAndGet() == 2) {
+                            bgD.submit(() -> c5.setState(cursor(AUTH_ID, 8L), new DiscoverySnapshot(
+                                    PrimaryProjection.active(b2), Arrays.asList(sP2, sR1))));
+                        }
+                    });
+                    long valD = executeSingleLong(idlePrimary, "SELECT 1");
+                    Assert.assertEquals("watch-first pre-execute reconnect must ride planned_upgrade to P(g+1)", 200L, valD);
+                    Assert.assertTrue("expected >= 2 retries on pre-execute path", preExecLookups.get() >= 2);
+                } finally {
+                    c5.setOnLookupHook(null);
+                    bgD.shutdownNow();
+                }
+
+                // Part E (P2-3): cancel() during planned_upgrade retry unwinds promptly (< 1000ms) with STATUS_CANCELLED!
+                c5.setState(cursor(AUTH_ID, 9L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b1), Arrays.asList(sP1, sR1)));
+                final ExecutorService bgE = Executors.newSingleThreadExecutor();
+                try (QwpQueryClient cancelClient = QwpQueryClient.fromConfig(primaryCfg)) {
+                    cancelClient.connect();
+                    Assert.assertEquals(100L, executeSingleLong(cancelClient, "SELECT 1"));
+                    final AtomicBoolean droppedE = new AtomicBoolean(false);
+                    final CountDownLatch enteredPlanned = new CountDownLatch(1);
+                    c5.setOnLookupHook(() -> {
+                        if (droppedE.get()) {
+                            enteredPlanned.countDown();
+                        }
+                    });
+                    p1.setBeforeQueryReplyHook(() -> {
+                        if (droppedE.compareAndSet(false, true)) {
+                            c5.setState(cursor(AUTH_ID, 10L), DiscoverySnapshot.noActive(
+                                    PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1)));
+                            p1.disconnectAll();
+                        }
+                    });
+                    final AtomicReference<Byte> cancelStatus = new AtomicReference<>();
+                    final AtomicReference<String> cancelMsg = new AtomicReference<>();
+                    Future<?> cancelFuture = bgE.submit(() -> {
+                        try {
+                            if (enteredPlanned.await(5, TimeUnit.SECONDS)) {
+                                cancelClient.cancel();
+                            }
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                    });
+                    long cancelT0 = System.nanoTime();
+                    cancelClient.execute("SELECT 1", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                        }
+
+                        @Override
+                        public void onError(byte status, String message) {
+                            cancelStatus.set(Byte.valueOf(status));
+                            cancelMsg.set(message);
+                        }
+                    });
+                    long cancelElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelT0);
+                    cancelFuture.get(5, TimeUnit.SECONDS);
+                    Assert.assertEquals("cancel during planned_upgrade must return STATUS_CANCELLED",
+                            Byte.valueOf(io.questdb.client.cutlass.qwp.protocol.QwpConstants.STATUS_CANCELLED),
+                            cancelStatus.get());
+                    Assert.assertTrue("cancel must unwind promptly (< 1000ms), got " + cancelElapsedMs + "ms (msg=" + cancelMsg.get() + ")",
+                            cancelElapsedMs < 1_000L);
+                } finally {
+                    p1.setBeforeQueryReplyHook(null);
+                    c5.setOnLookupHook(null);
+                    bgE.shutdownNow();
+                }
+
+                // Part F (P2-4 + T3): Coordinator quorum-unavailable fallback after cached planned_upgrade MUST NOT
+                // loop in executeImpl (exits after 1 reconnect round because lastDiscoveryRefreshFresh == false);
+                // also verify 30s window expiry and 0ms backoff cap!
+                c5.setState(cursor(AUTH_ID, 11L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b1), Arrays.asList(sP1, sR1)));
+                String shortLookupPrimaryCfg = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_tls_roots=" + caPath
+                        + ";zone=eu-west-1a;target=primary;failover=on;"
+                        + "failover_backoff_initial_ms=50;failover_backoff_max_ms=5000;failover_max_duration_ms=5000;";
+                try (QwpQueryClient unavailClient = QwpQueryClient.fromConfig(shortLookupPrimaryCfg)) {
+                    java.lang.reflect.Field lookupTimeoutField = QwpQueryClient.class.getDeclaredField("discoveryLookupTimeoutMs");
+                    lookupTimeoutField.setAccessible(true);
+                    lookupTimeoutField.setLong(unavailClient, 500L);
+                    unavailClient.connect();
+                    Assert.assertEquals(100L, executeSingleLong(unavailClient, "SELECT 1"));
+                    final AtomicBoolean droppedF = new AtomicBoolean(false);
+                    java.lang.reflect.Field winFieldF = QwpQueryClient.class.getDeclaredField("plannedUpgradeWindowActive");
+                    winFieldF.setAccessible(true);
+                    java.lang.reflect.Field lockFieldF = QwpQueryClient.class.getDeclaredField("discoveryStateLock");
+                    lockFieldF.setAccessible(true);
+                    p1.setBeforeQueryReplyHook(() -> {
+                        if (droppedF.compareAndSet(false, true)) {
+                            c5.setState(cursor(AUTH_ID, 12L), DiscoverySnapshot.noActive(
+                                    PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1)));
+                            long waitEnd = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                            while (System.nanoTime() < waitEnd) {
+                                try {
+                                    synchronized (lockFieldF.get(unavailClient)) {
+                                        if (winFieldF.getBoolean(unavailClient)) {
+                                            break;
+                                        }
+                                    }
+                                    Thread.sleep(2L);
+                                } catch (Exception ignored) {
+                                    break;
+                                }
+                            }
+                            c5.setQuorumUnavailable(true);
+                            p1.disconnectAll();
+                        }
+                    });
+                    final AtomicReference<String> unavailErr = new AtomicReference<>();
+                    unavailClient.execute("SELECT 1", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                        }
+
+                        @Override
+                        public void onError(byte status, String message) {
+                            unavailErr.set(message);
+                        }
+                    });
+                    Assert.assertNotNull("expected failover error when coordinator is unavailable", unavailErr.get());
+                    Assert.assertEquals("stale cached planned_upgrade on unavailable coordinator must stop after 1 failed round",
+                            1L, unavailClient.health().getFailedRounds());
+                } finally {
+                    c5.setQuorumUnavailable(false);
+                    p1.setBeforeQueryReplyHook(null);
+                    c5.setOnLookupHook(null);
+                }
+
+                // Part G (T3): 30s window expiry via failoverNanoClock + 0ms backoff bounded by failoverMaxAttempts!
+                c5.setState(cursor(AUTH_ID, 13L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b1), Arrays.asList(sP1, sR1)));
+                final AtomicLong fakeQueryClock = new AtomicLong(1_000_000_000L);
+                String zeroBackoffPrimaryCfg = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_tls_roots=" + caPath
+                        + ";zone=eu-west-1a;target=primary;failover=on;failover_max_attempts=3;"
+                        + "failover_backoff_initial_ms=0;failover_backoff_max_ms=0;failover_max_duration_ms=5000;";
+                try (QwpQueryClient zeroBackoffClient = QwpQueryClient.fromConfig(zeroBackoffPrimaryCfg)) {
+                    java.lang.reflect.Field clockField = QwpQueryClient.class.getDeclaredField("failoverNanoClock");
+                    clockField.setAccessible(true);
+                    clockField.set(zeroBackoffClient, (java.util.function.LongSupplier) fakeQueryClock::get);
+                    zeroBackoffClient.connect();
+                    Assert.assertEquals(100L, executeSingleLong(zeroBackoffClient, "SELECT 1"));
+                    final AtomicInteger zeroLookups = new AtomicInteger();
+                    final AtomicBoolean droppedG = new AtomicBoolean(false);
+                    c5.setOnLookupHook(() -> {
+                        if (droppedG.get()) {
+                            zeroLookups.incrementAndGet();
+                        }
+                    });
+                    p1.setBeforeQueryReplyHook(() -> {
+                        if (droppedG.compareAndSet(false, true)) {
+                            c5.setState(cursor(AUTH_ID, 14L), DiscoverySnapshot.noActive(
+                                    PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1)));
+                            p1.disconnectAll();
+                        }
+                    });
+                    final AtomicReference<String> zeroErr = new AtomicReference<>();
+                    long zeroT0 = System.nanoTime();
+                    zeroBackoffClient.execute("SELECT 1", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                        }
+
+                        @Override
+                        public void onError(byte status, String message) {
+                            zeroErr.set(message);
+                        }
+                    });
+                    long zeroMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - zeroT0);
+                    Assert.assertNotNull("0ms backoff planned_upgrade must terminate after failoverMaxAttempts", zeroErr.get());
+                    Assert.assertEquals("0ms backoff must be bounded by failoverMaxAttempts=3", 3, zeroLookups.get());
+                    Assert.assertTrue("0ms backoff must not sleep 200ms (got " + zeroMs + "ms)", zeroMs < 500L);
+                    // Verify 30s window expiry directly on isWithinPlannedUpgradeWindow!
+                    java.lang.reflect.Method withinMethod = QwpQueryClient.class.getDeclaredMethod(
+                            "isWithinPlannedUpgradeWindow", long.class);
+                    withinMethod.setAccessible(true);
+                    Assert.assertTrue("within 30s window at t+29s",
+                            ((Boolean) withinMethod.invoke(zeroBackoffClient,
+                                    Long.valueOf(fakeQueryClock.get() + TimeUnit.SECONDS.toNanos(29L)))).booleanValue());
+                    Assert.assertFalse("expired after 30s window at t+30s",
+                            ((Boolean) withinMethod.invoke(zeroBackoffClient,
+                                    Long.valueOf(fakeQueryClock.get() + TimeUnit.SECONDS.toNanos(30L)))).booleanValue());
+                } finally {
+                    p1.setBeforeQueryReplyHook(null);
+                    c5.setOnLookupHook(null);
                 }
             }
         });

@@ -377,6 +377,7 @@ public class QwpQueryClient implements QuietCloseable {
     private volatile ManagedDiscoveryClient.WatchHandle discoveryWatch;
     private volatile Thread inFlightDiscoveryLookupThread;
     private volatile boolean ownsDiscoveryClient;
+    private boolean lastDiscoveryRefreshFresh;
     private boolean plannedUpgradeActive;
     private ManagedCursor plannedUpgradeCursor;
     private boolean plannedUpgradeWindowActive;
@@ -2516,6 +2517,7 @@ public class QwpQueryClient implements QuietCloseable {
         if (closedFlag.get() || isShutdownRequested) {
             throw new IllegalStateException("QwpQueryClient is closed");
         }
+        lastDiscoveryRefreshFresh = false;
         ManagedDiscoveryClient client = this.discoveryClient;
         if (client == null) {
             throw new IllegalStateException("QwpQueryClient is closed");
@@ -2546,11 +2548,12 @@ public class QwpQueryClient implements QuietCloseable {
             );
         }
         if (lookup.isOk()) {
+            lastDiscoveryRefreshFresh = true;
             TopologyEndpointRouter router = topologyRouter;
-            boolean updated = router.updateTopology(lookup.cursor(), lookup.snapshot());
+            router.updateTopology(lookup.cursor(), lookup.snapshot());
             int plannedUpgradeTransition = 0;
             synchronized (discoveryStateLock) {
-                if (updated && !closedFlag.get() && !isShutdownRequested && topologyRouter == router) {
+                if (!closedFlag.get() && !isShutdownRequested && topologyRouter == router) {
                     TopologyEndpointRouter.CursorSnapshot latest = router.currentCursorAndSnapshot();
                     if (latest != null) {
                         plannedUpgradeTransition = updatePlannedUpgradeStateLocked(
@@ -2562,6 +2565,7 @@ public class QwpQueryClient implements QuietCloseable {
             healthTracker.discoveryHealthy();
             return;
         }
+        lastDiscoveryRefreshFresh = false;
         // UNAVAILABLE: local cancellation/interrupt is NOT coordinator quorum loss; surface immediately
         // instead of marking discoveryDegraded or continuing into cached-topology connect.
         QwpManagedDiscoveryUnavailableException unavail = new QwpManagedDiscoveryUnavailableException(
@@ -3066,14 +3070,81 @@ public class QwpQueryClient implements QuietCloseable {
             reconnectNeeded = false;
             isReconnectOnNextExecute = true;
         }
+        if (!connected && !isReconnectOnNextExecute) {
+            throw new IllegalStateException("QwpQueryClient not connected; call connect() first");
+        }
+        final boolean hasFailoverDeadline = failoverMaxDurationMs > 0L;
+        final LongSupplier nanoClock = hasFailoverDeadline ? failoverNanoClock : null;
+        final long failoverStartNanos = hasFailoverDeadline ? nanoClock.getAsLong() : 0L;
+        final long failoverDurationNanos = hasFailoverDeadline
+                ? TimeUnit.MILLISECONDS.toNanos(failoverMaxDurationMs)
+                : 0L;
         if (!connected) {
-            if (!isReconnectOnNextExecute) {
-                throw new IllegalStateException("QwpQueryClient not connected; call connect() first");
-            }
             // A previous failover reconnect failed (or a watch update invalidated the prior server).
             // Reconnect on this operation rather than leave the client permanently unusable.
             try {
-                connect();
+                int zeroBackoffPlannedRetries = 0;
+                while (true) {
+                    if (pendingCancel) {
+                        deliverClientError(handler, -1L, QwpConstants.STATUS_CANCELLED, "query cancelled");
+                        return;
+                    }
+                    if (isShutdownRequested || closedFlag.get()) {
+                        deliverClientError(handler, -1L, WebSocketResponse.STATUS_INTERNAL_ERROR, "query client shut down");
+                        return;
+                    }
+                    try {
+                        connect();
+                        break;
+                    } catch (QwpRoleMismatchException | QwpNoEligibleServerException plannedErr) {
+                        if (pendingCancel) {
+                            deliverClientError(handler, -1L, QwpConstants.STATUS_CANCELLED, "query cancelled");
+                            return;
+                        }
+                        if (!failoverEnabled
+                                || !isDiscoveryMode()
+                                || !lastDiscoveryRefreshFresh
+                                || isShutdownRequested
+                                || closedFlag.get()
+                                || !isWithinPlannedUpgradeWindow(failoverNanoClock.getAsLong())) {
+                            throw plannedErr;
+                        }
+                        long waitRemainingNanos = 0L;
+                        if (hasFailoverDeadline) {
+                            waitRemainingNanos = failoverRemainingNanos(
+                                    failoverStartNanos, failoverDurationNanos, nanoClock.getAsLong());
+                            if (waitRemainingNanos <= 0L) {
+                                throw plannedErr;
+                            }
+                        }
+                        if (failoverInitialBackoffMs <= 0L) {
+                            if (++zeroBackoffPlannedRetries >= failoverMaxAttempts) {
+                                throw plannedErr;
+                            }
+                        } else {
+                            long plannedDelay;
+                            synchronized (failoverRandomLock) {
+                                plannedDelay = CoordinatorWatchStateMachine.plannedUpgradeReconnectDelayMillis(failoverRandom);
+                            }
+                            if (hasFailoverDeadline) {
+                                long remainingMs = waitRemainingNanos / 1_000_000L;
+                                if (plannedDelay > remainingMs) {
+                                    plannedDelay = remainingMs;
+                                }
+                            }
+                            if (plannedDelay > 0L) {
+                                try {
+                                    Thread.sleep(plannedDelay);
+                                } catch (InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                    deliverClientError(handler, -1L, WebSocketResponse.STATUS_INTERNAL_ERROR,
+                                            "reconnect interrupted while waiting for planned primary upgrade");
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
             } catch (RuntimeException e) {
                 deliverClientError(handler, -1L, WebSocketResponse.STATUS_INTERNAL_ERROR,
                         "reconnect failed: " + e.getMessage());
@@ -3083,12 +3154,6 @@ public class QwpQueryClient implements QuietCloseable {
         if (!isDiscoveryMode()) {
             hostTracker.beginRound(false);
         }
-        final boolean hasFailoverDeadline = failoverMaxDurationMs > 0L;
-        final LongSupplier nanoClock = hasFailoverDeadline ? failoverNanoClock : null;
-        final long failoverStartNanos = hasFailoverDeadline ? nanoClock.getAsLong() : 0L;
-        final long failoverDurationNanos = hasFailoverDeadline
-                ? TimeUnit.MILLISECONDS.toNanos(failoverMaxDurationMs)
-                : 0L;
         int attempt = 0;
         while (true) {
             if (isShutdownRequested) {
@@ -3204,13 +3269,29 @@ public class QwpQueryClient implements QuietCloseable {
             try {
                 int zeroBackoffPlannedRetries = 0;
                 while (true) {
+                    if (pendingCancel) {
+                        deliverClientError(handler, probe.interceptedRequestId, QwpConstants.STATUS_CANCELLED,
+                                "query cancelled");
+                        return;
+                    }
+                    if (isShutdownRequested || closedFlag.get()) {
+                        deliverClientError(handler, probe.interceptedRequestId, probe.interceptedStatus,
+                                "query client shut down");
+                        return;
+                    }
                     try {
                         reconnectViaTracker();
                         healthTracker.upgraded();
                         break;
                     } catch (QwpRoleMismatchException | QwpNoEligibleServerException plannedErr) {
                         healthTracker.roundFailed(plannedErr);
+                        if (pendingCancel) {
+                            deliverClientError(handler, probe.interceptedRequestId, QwpConstants.STATUS_CANCELLED,
+                                    "query cancelled");
+                            return;
+                        }
                         if (!isDiscoveryMode()
+                                || !lastDiscoveryRefreshFresh
                                 || isShutdownRequested
                                 || closedFlag.get()
                                 || !isWithinPlannedUpgradeWindow(failoverNanoClock.getAsLong())) {
@@ -3250,6 +3331,11 @@ public class QwpQueryClient implements QuietCloseable {
                                     return;
                                 }
                             }
+                        }
+                        if (pendingCancel) {
+                            deliverClientError(handler, probe.interceptedRequestId, QwpConstants.STATUS_CANCELLED,
+                                    "query cancelled");
+                            return;
                         }
                         if (isShutdownRequested || closedFlag.get()) {
                             deliverClientError(handler, probe.interceptedRequestId, probe.interceptedStatus, "query client shut down");
