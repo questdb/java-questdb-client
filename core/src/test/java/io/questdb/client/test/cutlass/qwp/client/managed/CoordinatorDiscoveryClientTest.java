@@ -3232,9 +3232,10 @@ public class CoordinatorDiscoveryClientTest {
             }
         }
 
-        // Part 4 (T4): HTTP 429, ManagedProtocolException, and multi-endpoint 503 + Retry-After during planned_upgrade
-        // MUST all suppress tight 200ms cadence and escalate exponential backoff (>= 350ms by attempt 6)!
-        for (int mode = 0; mode < 3; mode++) {
+        // Part 4 (T4): HTTP 429, ManagedProtocolException, multi-endpoint 503 + Retry-After,
+        // WS attach REFUSED frame, and WS stream busy error frame during planned_upgrade MUST all
+        // suppress tight 200ms cadence and escalate exponential backoff (>= 350ms by attempt 6)!
+        for (int mode = 0; mode < 5; mode++) {
             final int testMode = mode;
             final AtomicInteger mStep = new AtomicInteger();
             final List<Long> mConnNanos = new CopyOnWriteArrayList<Long>();
@@ -3258,9 +3259,21 @@ public class CoordinatorDiscoveryClientTest {
                     conn.send101(headers.get("sec-websocket-key"), AUTH_ID);
                     conn.readClientTextFrame();
                     conn.sendTextFrame("{\"format\":\"mc/1\",\"kind\":\"bogus_kind\"}");
-                } else {
+                } else if (testMode == 2) {
                     // Multi-endpoint 503 with Retry-After: 2000ms -> must suppress 200ms cadence and escalate backoff.
                     conn.sendHttpJsonError(503, "Service Unavailable", "authority_unavailable", Long.valueOf(2_000L));
+                } else if (testMode == 3) {
+                    // WS attach REFUSED outcome frame -> must suppress 200ms cadence and escalate backoff.
+                    conn.send101(headers.get("sec-websocket-key"), AUTH_ID);
+                    String reqId = extractRequestId(conn.readClientTextFrame());
+                    conn.sendTextFrame("{\"format\":\"mc/1\",\"request_id\":\"" + reqId
+                            + "\",\"outcome\":\"refused\",\"cursor\":null,\"projection\":null,\"reason\":\"not_authorized\"}");
+                } else {
+                    // WS stream error frame (rate_limited) after attach -> must suppress 200ms cadence and escalate backoff.
+                    conn.send101(headers.get("sec-websocket-key"), AUTH_ID);
+                    String reqId = extractRequestId(conn.readClientTextFrame());
+                    conn.sendTextFrame(snapshotFrameJson(reqId, c2, plannedSnap));
+                    conn.sendTextFrame("{\"format\":\"mc/1\",\"request_id\":null,\"error\":{\"code\":\"rate_limited\",\"message\":\"busy\",\"retry_after_ms\":null}}");
                 }
                 if (n >= 6) {
                     reached6M.countDown();
@@ -3293,10 +3306,19 @@ public class CoordinatorDiscoveryClientTest {
                         handle.close();
                     }
                     long gap5To6Ms = TimeUnit.NANOSECONDS.toMillis(mConnNanos.get(5).longValue() - mConnNanos.get(4).longValue());
-                    Assert.assertTrue(
-                            "mode " + testMode + " during planned_upgrade must escalate backoff (>= 350ms), got " + gap5To6Ms + "ms",
-                            gap5To6Ms >= 350L
-                    );
+                    if (testMode == 4) {
+                        // Mode 4 attaches before receiving a stream error frame, so runLoop resets backoffMs=50L on attach;
+                        // suppressing planned_upgrade cadence yields ~50ms (< 130ms), whereas unsuppressed sleeps 150..250ms!
+                        Assert.assertTrue(
+                                "mode 4 stream busy error must suppress 200ms +/- 50ms cadence (< 130ms), got " + gap5To6Ms + "ms",
+                                gap5To6Ms < 130L
+                        );
+                    } else {
+                        Assert.assertTrue(
+                                "mode " + testMode + " during planned_upgrade must escalate backoff (>= 350ms), got " + gap5To6Ms + "ms",
+                                gap5To6Ms >= 350L
+                        );
+                    }
                 }
             }
         }

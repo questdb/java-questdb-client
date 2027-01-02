@@ -2093,7 +2093,13 @@ public class QwpTopologyDiscoveryIntegrationTest {
                     Future<?> interrupter = bgInt.submit(() -> {
                         try {
                             if (firstLookupHit.await(5, TimeUnit.SECONDS)) {
-                                Thread.sleep(30L);
+                                // Wait deterministically until execThread enters Thread.sleep(plannedDelay)
+                                // (TIMED_WAITING) before interrupting, avoiding any fixed-sleep race against lookupFresh!
+                                long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                                while (execThread.getState() != Thread.State.TIMED_WAITING
+                                        && System.nanoTime() < waitDeadline) {
+                                    Thread.sleep(1L);
+                                }
                                 execThread.interrupt();
                             }
                         } catch (InterruptedException ignored) {
@@ -2126,6 +2132,120 @@ public class QwpTopologyDiscoveryIntegrationTest {
                     p1.setBeforeQueryReplyHook(null);
                     c5.setOnLookupHook(null);
                     bgInt.shutdownNow();
+                }
+
+                // 6. P4-T3: failover=off on pre-execute reconnectNeeded during planned_upgrade MUST fail in 1 round!
+                c5.setState(cursor(AUTH_ID, 25L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b1), Arrays.asList(sP1, sR1)));
+                String noFailoverPrimaryCfg = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_tls_roots=" + caPath
+                        + ";zone=eu-west-1a;target=primary;failover=off;";
+                try (QwpQueryClient noFailoverClient = QwpQueryClient.fromConfig(noFailoverPrimaryCfg)) {
+                    noFailoverClient.connect();
+                    java.lang.reflect.Field reconnectNeededOff = QwpQueryClient.class.getDeclaredField("reconnectNeeded");
+                    reconnectNeededOff.setAccessible(true);
+                    c5.setState(cursor(AUTH_ID, 26L), DiscoverySnapshot.noActive(
+                            PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1)));
+                    long waitEnd = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                    while (!reconnectNeededOff.getBoolean(noFailoverClient) && System.nanoTime() < waitEnd) {
+                        Thread.sleep(5L);
+                    }
+                    Assert.assertTrue(reconnectNeededOff.getBoolean(noFailoverClient));
+                    final AtomicReference<String> offErr = new AtomicReference<>();
+                    noFailoverClient.execute("SELECT 1", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                        }
+
+                        @Override
+                        public void onError(byte status, String message) {
+                            offErr.set(message);
+                        }
+                    });
+                    Assert.assertNotNull("failover=off must fail immediately on planned_upgrade", offErr.get());
+                    Assert.assertEquals("failover=off must not retry past 1 round", 1L, noFailoverClient.health().getFailedRounds());
+                }
+
+                // 7. P4-1 & P4-T2:
+                //    (a) target=replica with HTTP 421 rejecting replica during planned_upgrade (even with
+                //        failover_max_duration_ms=0!) MUST NOT spin (fails immediately in 1 round because
+                //        lastConnectWalkZeroEligiblePlannedUpgrade == false)!
+                //    (b) Deterministic primaryRestoredDuringAttempt: when lastConnectWalkZeroEligiblePlannedUpgrade
+                //        is true and watch delivers Active P(g+1) (clearing plannedUpgradeWindowActive),
+                //        awaitPlannedUpgradeRetryStep returns 1 immediately (< 50ms) and consumes the flag!
+                c5.setState(cursor(AUTH_ID, 27L), DiscoverySnapshot.noActive(
+                        PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1)));
+                String replicaUnboundedCfg = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_tls_roots=" + caPath
+                        + ";zone=eu-west-1a;target=replica;failover=on;failover_max_duration_ms=0;";
+                try (QwpQueryClient replicaClient = QwpQueryClient.fromConfig(replicaUnboundedCfg)) {
+                    replicaClient.connect();
+                    Assert.assertEquals(301L, executeSingleLong(replicaClient, "SELECT 1"));
+                    final AtomicBoolean droppedR = new AtomicBoolean(false);
+                    r1.setBeforeQueryReplyHook(() -> {
+                        if (droppedR.compareAndSet(false, true)) {
+                            r1.setRejectReadUpgrade421Role("primary_catchup");
+                            r1.disconnectAll();
+                        }
+                    });
+                    final AtomicReference<String> repErr = new AtomicReference<>();
+                    replicaClient.execute("SELECT 1", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                        }
+
+                        @Override
+                        public void onError(byte status, String message) {
+                            repErr.set(message);
+                        }
+                    });
+                    Assert.assertNotNull("target=replica with 421-rejecting replica must fail cleanly", repErr.get());
+                    Assert.assertEquals("P4-1: target=replica 421 during planned_upgrade must not spin (1 round only)",
+                            1L, replicaClient.health().getFailedRounds());
+                } finally {
+                    r1.setRejectReadUpgrade421Role(null);
+                    r1.setBeforeQueryReplyHook(null);
+                }
+
+                // (b) Deterministic primaryRestoredDuringAttempt immediate 0ms retry & flag consumption:
+                c5.setState(cursor(AUTH_ID, 28L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b2), Arrays.asList(sP2, sR1)));
+                try (QwpQueryClient restoredRaceClient = QwpQueryClient.fromConfig(primaryCfg)) {
+                    restoredRaceClient.connect();
+                    java.lang.reflect.Field zeroEligF = QwpQueryClient.class.getDeclaredField("lastConnectWalkZeroEligiblePlannedUpgrade");
+                    zeroEligF.setAccessible(true);
+                    zeroEligF.setBoolean(restoredRaceClient, true);
+                    java.lang.reflect.Method stepM = QwpQueryClient.class.getDeclaredMethod(
+                            "awaitPlannedUpgradeRetryStep",
+                            boolean.class, int.class, boolean.class, long.class, long.class,
+                            java.util.function.LongSupplier.class, QwpColumnBatchHandler.class,
+                            long.class, byte.class, String.class);
+                    stepM.setAccessible(true);
+                    long t0 = System.nanoTime();
+                    int firstAction = ((Integer) stepM.invoke(
+                            restoredRaceClient,
+                            Boolean.FALSE, Integer.valueOf(1), Boolean.FALSE, Long.valueOf(0L), Long.valueOf(0L),
+                            null, null, Long.valueOf(-1L), Byte.valueOf((byte) 0), "interrupted"
+                    )).intValue();
+                    long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+                    Assert.assertEquals("primaryRestoredDuringAttempt must return 1 to retry immediately", 1, firstAction);
+                    Assert.assertTrue("primaryRestoredDuringAttempt must not sleep 200ms (got " + elapsedMs + "ms)", elapsedMs < 80L);
+                    Assert.assertFalse("primaryRestoredDuringAttempt must consume flag after one immediate retry",
+                            zeroEligF.getBoolean(restoredRaceClient));
+                    int secondAction = ((Integer) stepM.invoke(
+                            restoredRaceClient,
+                            Boolean.FALSE, Integer.valueOf(2), Boolean.FALSE, Long.valueOf(0L), Long.valueOf(0L),
+                            null, null, Long.valueOf(-1L), Byte.valueOf((byte) 0), "interrupted"
+                    )).intValue();
+                    Assert.assertEquals("second call after flag consumed must stop retrying (return 0)", 0, secondAction);
                 }
             }
         });

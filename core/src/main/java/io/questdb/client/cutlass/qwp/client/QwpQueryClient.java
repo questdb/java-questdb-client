@@ -379,8 +379,8 @@ public class QwpQueryClient implements QuietCloseable {
     private volatile ManagedDiscoveryClient.WatchHandle discoveryWatch;
     private volatile Thread inFlightDiscoveryLookupThread;
     private volatile boolean ownsDiscoveryClient;
+    private boolean lastConnectWalkZeroEligiblePlannedUpgrade;
     private boolean lastDiscoveryRefreshFresh;
-    private boolean lastDiscoveryRefreshPlannedUpgrade;
     private boolean plannedUpgradeActive;
     private ManagedCursor plannedUpgradeCursor;
     private boolean plannedUpgradeWindowActive;
@@ -2533,7 +2533,6 @@ public class QwpQueryClient implements QuietCloseable {
             throw new IllegalStateException("QwpQueryClient is closed");
         }
         lastDiscoveryRefreshFresh = false;
-        lastDiscoveryRefreshPlannedUpgrade = false;
         ManagedDiscoveryClient client = this.discoveryClient;
         if (client == null) {
             throw new IllegalStateException("QwpQueryClient is closed");
@@ -2565,7 +2564,6 @@ public class QwpQueryClient implements QuietCloseable {
         }
         if (lookup.isOk()) {
             lastDiscoveryRefreshFresh = true;
-            lastDiscoveryRefreshPlannedUpgrade = lookup.isPlannedUpgrade();
             TopologyEndpointRouter router = topologyRouter;
             router.updateTopology(lookup.cursor(), lookup.snapshot());
             int plannedUpgradeTransition = 0;
@@ -2611,10 +2609,15 @@ public class QwpQueryClient implements QuietCloseable {
     private void connectWalkDiscovery(boolean isFailoverReconnect) {
         ensureDiscoveryInitialized();
         lastCloseTimedOut = false;
+        lastConnectWalkZeroEligiblePlannedUpgrade = false;
         refreshDiscoveryTopologyForRead();
 
         TopologyEndpointRouter.EligibilitySummary summary = topologyRouter.summarizeEligibility();
         if (summary.eligible == 0) {
+            TopologyEndpointRouter.CursorSnapshot snap = topologyRouter.currentCursorAndSnapshot();
+            lastConnectWalkZeroEligiblePlannedUpgrade = lastDiscoveryRefreshFresh
+                    && snap != null
+                    && snap.snapshot.isPlannedUpgrade();
             if (summary.totalServers > 0 && summary.targetMatched == 0) {
                 throw new QwpRoleMismatchException(
                         target,
@@ -3359,14 +3362,15 @@ public class QwpQueryClient implements QuietCloseable {
         }
         if ((requireFailoverEnabled && !failoverEnabled)
                 || !isDiscoveryMode()
-                || !lastDiscoveryRefreshFresh
+                || !lastConnectWalkZeroEligiblePlannedUpgrade
                 || isShutdownRequested
                 || closedFlag.get()) {
             return 0;
         }
         TopologyEndpointRouter router = topologyRouter;
-        boolean primaryRestoredDuringAttempt = lastDiscoveryRefreshPlannedUpgrade
-                && router != null
+        TopologyEndpointRouter.CursorSnapshot latestNow = router != null ? router.currentCursorAndSnapshot() : null;
+        boolean primaryRestoredDuringAttempt = latestNow != null
+                && latestNow.snapshot.primary().isActive()
                 && router.summarizeEligibility().eligible > 0;
         if (!primaryRestoredDuringAttempt && !isWithinPlannedUpgradeWindow(failoverNanoClock.getAsLong())) {
             return 0;
@@ -3380,8 +3384,9 @@ public class QwpQueryClient implements QuietCloseable {
             }
         }
         if (primaryRestoredDuringAttempt) {
-            // Watch delivered Active P(g+1) right after our lookup saw planned_upgrade:
-            // retry immediately rather than failing or sleeping another 200ms.
+            // Watch delivered Active P(g+1) right after our zero-eligible planned_upgrade lookup:
+            // consume the flag and retry immediately rather than failing or sleeping another 200ms.
+            lastConnectWalkZeroEligiblePlannedUpgrade = false;
             return 1;
         }
         if (failoverInitialBackoffMs <= 0L) {
