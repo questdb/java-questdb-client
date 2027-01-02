@@ -5754,8 +5754,10 @@ public class CoordinatorDiscoveryClientMtlsTest {
         try (MockDiscoveryServer server = new MockDiscoveryServer(serverMtlsContext, true, null) {
             @Override
             protected void beforeHandshake(SSLSocket sock) {
-                // Only a busy coordinator is asked again.
-                if (connections.incrementAndGet() == 2) {
+                // Only a busy coordinator is asked again. HTTP 400 triggers one pre-Wave-U fallback
+                // attempt without ?caps=planned_upgrade before failing closed on the bare 400.
+                int failThreshold = status == 400 ? 3 : 2;
+                if (connections.incrementAndGet() == failThreshold) {
                     clock.advance(1, TimeUnit.HOURS);
                 }
             }

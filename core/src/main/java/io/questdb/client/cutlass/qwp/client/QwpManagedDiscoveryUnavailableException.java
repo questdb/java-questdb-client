@@ -25,6 +25,7 @@
 package io.questdb.client.cutlass.qwp.client;
 
 import io.questdb.client.cutlass.http.client.HttpClientException;
+import io.questdb.client.cutlass.qwp.client.managed.PrimaryProjection;
 
 /**
  * Thrown when managed discovery cannot authorize a fresh QWP connect/reconnect attempt
@@ -54,6 +55,11 @@ public final class QwpManagedDiscoveryUnavailableException extends HttpClientExc
 
     public Reason getReason() {
         return reason;
+    }
+
+    public boolean isPlannedUpgrade() {
+        return reason == Reason.NO_ACTIVE_PRIMARY
+                && PrimaryProjection.REASON_PLANNED_UPGRADE.equals(code);
     }
 
     public boolean isRefused() {

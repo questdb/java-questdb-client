@@ -31,8 +31,19 @@ import java.util.Objects;
 /**
  * Write-authority primary projection inside a {@link DiscoverySnapshot}
  * ({@code managed_types::discovery::PrimaryProjection}).
+ *
+ * <p>Forward-compatible reason parsing ({@code U-20a}): explicitly recognizes
+ * {@link #REASON_PLANNED_UPGRADE} ({@code "planned_upgrade"}) and tolerates any unknown future
+ * {@code reason} string on {@code no_active} / {@code binding_refused} without failing JSON
+ * decoding or tearing down the discovery WebSocket.
  */
 public final class PrimaryProjection {
+
+    /**
+     * Wire reason emitted on {@code PrimaryProjection.NoActive} during a planned in-place Primary
+     * upgrade ({@code U-20a}, gated on {@code :9093} {@code ?caps=planned_upgrade}).
+     */
+    public static final String REASON_PLANNED_UPGRADE = "planned_upgrade";
 
     private final ManagedBinding binding;
     private final Kind kind;
@@ -115,6 +126,14 @@ public final class PrimaryProjection {
 
     public boolean isActive() {
         return kind == Kind.ACTIVE;
+    }
+
+    /**
+     * Returns {@code true} iff this projection is {@link Kind#NO_ACTIVE} with
+     * {@link #REASON_PLANNED_UPGRADE} ({@code "planned_upgrade"}).
+     */
+    public boolean isPlannedUpgrade() {
+        return kind == Kind.NO_ACTIVE && REASON_PLANNED_UPGRADE.equals(reason);
     }
 
     public Kind kind() {

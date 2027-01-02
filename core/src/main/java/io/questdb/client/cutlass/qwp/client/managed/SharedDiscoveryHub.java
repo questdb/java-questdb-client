@@ -66,6 +66,7 @@ public final class SharedDiscoveryHub implements AutoCloseable {
     private volatile boolean closed;
     private PublishedState lastWatchFannedState;
     private PublishedState latestState;
+    private boolean plannedUpgradeActive;
     private long staleSinceNanos;
     private boolean viewStale;
 
@@ -113,6 +114,7 @@ public final class SharedDiscoveryHub implements AutoCloseable {
             subscribers.clear();
             latestState = null;
             lastWatchFannedState = null;
+            plannedUpgradeActive = false;
             viewStale = false;
         }
         try {
@@ -137,6 +139,30 @@ public final class SharedDiscoveryHub implements AutoCloseable {
 
     public ManagedDiscoveryClient underlyingClient() {
         return delegate;
+    }
+
+    private static void logPlannedUpgradeTransition(int transition) {
+        if (transition > 0) {
+            LOG.info(
+                    "shared discovery hub observed planned primary upgrade in progress (reason={}); keeping watch and subscribers active",
+                    PrimaryProjection.REASON_PLANNED_UPGRADE
+            );
+        } else if (transition < 0) {
+            LOG.info("shared discovery hub observed active primary restored after planned upgrade");
+        }
+    }
+
+    private int updatePlannedUpgradeTransitionLocked(DiscoverySnapshot snapshot) {
+        boolean nowPlanned = snapshot.isPlannedUpgrade();
+        if (nowPlanned && !plannedUpgradeActive) {
+            plannedUpgradeActive = true;
+            return 1;
+        }
+        if (!nowPlanned && plannedUpgradeActive) {
+            plannedUpgradeActive = false;
+            return snapshot.primary().isActive() ? -1 : 0;
+        }
+        return 0;
     }
 
     private static boolean isBenignOlderCursor(ManagedCursor older, ManagedCursor newer) {
@@ -229,11 +255,15 @@ public final class SharedDiscoveryHub implements AutoCloseable {
             final SubscriberEntry[] targets;
             final boolean isHistoryFork;
             final boolean allowDuplicateOnStaleRecovery;
+            int plannedUpgradeLogTransition = 0; // +1 entered, -1 restored active
             synchronized (stateLock) {
                 if (closed) {
                     return;
                 }
                 UpdateOutcome latestOutcome = recordLatestLocked(cursor, snapshot);
+                if (latestOutcome == UpdateOutcome.UPDATED) {
+                    plannedUpgradeLogTransition = updatePlannedUpgradeTransitionLocked(snapshot);
+                }
                 if (latestOutcome == UpdateOutcome.HISTORY_FORK) {
                     isHistoryFork = true;
                     allowDuplicateOnStaleRecovery = false;
@@ -269,6 +299,7 @@ public final class SharedDiscoveryHub implements AutoCloseable {
                     targets = subscribers.toArray(new SubscriberEntry[subscribers.size()]);
                 }
             }
+            logPlannedUpgradeTransition(plannedUpgradeLogTransition);
             for (int i = 0; i < targets.length; i++) {
                 targets[i].deliverProjection(cursor, snapshot, isHistoryFork, allowDuplicateOnStaleRecovery);
             }
@@ -322,13 +353,18 @@ public final class SharedDiscoveryHub implements AutoCloseable {
                 return LookupResult.unavailable("client_closed");
             }
             LookupResult result = delegate.lookupFresh(timeoutMs);
+            int plannedUpgradeLogTransition = 0;
             if (result != null && result.isOk()) {
                 synchronized (stateLock) {
                     if (!closed) {
-                        recordLatestLocked(result.cursor(), result.snapshot());
+                        UpdateOutcome outcome = recordLatestLocked(result.cursor(), result.snapshot());
+                        if (outcome == UpdateOutcome.UPDATED) {
+                            plannedUpgradeLogTransition = updatePlannedUpgradeTransitionLocked(result.snapshot());
+                        }
                     }
                 }
             }
+            logPlannedUpgradeTransition(plannedUpgradeLogTransition);
             return result;
         }
 

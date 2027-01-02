@@ -54,6 +54,11 @@ import java.util.Objects;
  */
 public interface ManagedDiscoveryClient extends AutoCloseable {
 
+    /**
+     * Query-parameter capability token opting into {@code ReasonCode::PlannedUpgrade} on
+     * {@code :9093} {@code WSS /v1/discovery?caps=planned_upgrade} ({@code U-20a}, {@code §8.3(2)}).
+     */
+    String CAP_PLANNED_UPGRADE = "planned_upgrade";
     String CONNECT_KEY = "discovery";
     String CONNECT_SCHEME = "wss";
     int MAX_DISCOVERY_REPLY_BYTES = 65_536;
@@ -262,6 +267,10 @@ public interface ManagedDiscoveryClient extends AutoCloseable {
 
         public boolean isNoActive() {
             return outcome == Outcome.OK && snapshot.primary().kind() == PrimaryProjection.Kind.NO_ACTIVE;
+        }
+
+        public boolean isPlannedUpgrade() {
+            return isNoActive() && snapshot.isPlannedUpgrade();
         }
 
         public boolean isOk() {

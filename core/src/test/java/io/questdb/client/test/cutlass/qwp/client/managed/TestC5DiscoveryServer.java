@@ -28,7 +28,9 @@ import io.questdb.client.cutlass.qwp.client.managed.DiscoveryServer;
 import io.questdb.client.cutlass.qwp.client.managed.DiscoveryServerRole;
 import io.questdb.client.cutlass.qwp.client.managed.DiscoverySnapshot;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedCursor;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient.LookupResult;
+import io.questdb.client.cutlass.qwp.client.managed.PrimaryProjection;
 import io.questdb.client.cutlass.qwp.client.managed.StrictMc1Json;
 import io.questdb.client.test.cutlass.qwp.client.TestPorts;
 import io.questdb.client.test.cutlass.qwp.client.managed.ManagedTestPki.CertAndKey;
@@ -133,10 +135,13 @@ public final class TestC5DiscoveryServer implements Closeable {
 
     private volatile DiscoveryState discoveryState = new DiscoveryState(false, null, null);
     private volatile String expectedCluster;
+    private volatile boolean lastClientPlannedUpgradeCap;
     private volatile String lastObservedIdentity;
+    private volatile String lastUpgradeRequestTarget;
     private volatile Map<String, String> lastUpgradeHeaders;
     private volatile int maxSessionsPerIdentity = Integer.MAX_VALUE;
     private volatile int maxWatchesPerIdentity = Integer.MAX_VALUE;
+    private volatile boolean rejectQueryParams;
     private volatile boolean shuffleReplicas = true;
     private volatile String streamId = "c5-stream-1";
 
@@ -258,12 +263,24 @@ public final class TestC5DiscoveryServer implements Closeable {
         this.acceptLoopExitHook = hook;
     }
 
+    public boolean lastClientPlannedUpgradeCap() {
+        return lastClientPlannedUpgradeCap;
+    }
+
     public String lastObservedIdentity() {
         return lastObservedIdentity;
     }
 
+    public String lastUpgradeRequestTarget() {
+        return lastUpgradeRequestTarget;
+    }
+
     public Map<String, String> lastUpgradeHeaders() {
         return lastUpgradeHeaders;
+    }
+
+    public void setRejectQueryParams(boolean reject) {
+        this.rejectQueryParams = reject;
     }
 
     public int lookupCount() {
@@ -387,7 +404,8 @@ public final class TestC5DiscoveryServer implements Closeable {
             if (eventTargets != null) {
                 DiscoverySnapshot snapshot = state.snapshot();
                 while (eventTargets.hasNext()) {
-                    eventTargets.next().sendEvent(streamId, prev, cursor, shuffleForEgress(snapshot));
+                    WatchSession target = eventTargets.next();
+                    target.sendEvent(streamId, prev, cursor, projectForCaps(shuffleForEgress(snapshot), target.plannedUpgradeCap));
                 }
             } else if (resnapshotTargets != null) {
                 String reason = next.unavailableReason();
@@ -743,12 +761,12 @@ public final class TestC5DiscoveryServer implements Closeable {
         }
     }
 
-    private String encodeLookupReply(String reqId) {
+    private String encodeLookupReply(String reqId, boolean plannedUpgradeCap) {
         DiscoveryState snap = discoveryState;
         if (!snap.isPublishable()) {
             return snap.encodeNonPublishableReply(reqId);
         }
-        DiscoverySnapshot shuffled = shuffleForEgress(snap.state.snapshot());
+        DiscoverySnapshot shuffled = projectForCaps(shuffleForEgress(snap.state.snapshot()), plannedUpgradeCap);
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("format", StrictMc1Json.FORMAT_MC1);
         m.put("request_id", reqId);
@@ -787,10 +805,32 @@ public final class TestC5DiscoveryServer implements Closeable {
             String req = new String(headerBytes, StandardCharsets.US_ASCII);
             String[] lines = req.substring(0, req.length() - 4).split("\r\n", -1);
             String[] reqLine = lines[0].split(" ");
-            if (reqLine.length < 3 || !"GET".equals(reqLine[0]) || !"/v1/discovery".equals(reqLine[1])) {
+            if (reqLine.length < 3 || !"GET".equals(reqLine[0])) {
                 writeHttpError(out, 403, "not_authorized");
                 return;
             }
+            String requestTarget = reqLine[1];
+            lastUpgradeRequestTarget = requestTarget;
+            int queryIdx = requestTarget.indexOf('?');
+            String requestPath = queryIdx < 0 ? requestTarget : requestTarget.substring(0, queryIdx);
+            if (!"/v1/discovery".equals(requestPath)) {
+                writeHttpError(out, 403, "not_authorized");
+                return;
+            }
+            boolean plannedUpgradeCap = false;
+            if (queryIdx >= 0) {
+                if (rejectQueryParams) {
+                    writeHttpError(out, 400, "invalid_message");
+                    return;
+                }
+                String rawQuery = requestTarget.substring(queryIdx + 1);
+                if (!("caps=" + ManagedDiscoveryClient.CAP_PLANNED_UPGRADE).equals(rawQuery)) {
+                    writeHttpError(out, 400, "invalid_message");
+                    return;
+                }
+                plannedUpgradeCap = true;
+            }
+            lastClientPlannedUpgradeCap = plannedUpgradeCap;
 
             Map<String, String> headers = new LinkedHashMap<>();
             for (int i = 1; i < lines.length; i++) {
@@ -896,7 +936,7 @@ public final class TestC5DiscoveryServer implements Closeable {
                     }
                 };
                 try {
-                    handleWatch(rawSocket, socket, in, out, principal, reqId, releaseWatchSlot);
+                    handleWatch(rawSocket, socket, in, out, principal, reqId, plannedUpgradeCap, releaseWatchSlot);
                 } finally {
                     releaseWatchSlot.run();
                 }
@@ -910,7 +950,7 @@ public final class TestC5DiscoveryServer implements Closeable {
                 if (hook != null) {
                     hook.run();
                 }
-                String reply = encodeLookupReply(reqId);
+                String reply = encodeLookupReply(reqId, plannedUpgradeCap);
                 sendServerFrame(out, 0x1, reply.getBytes(StandardCharsets.UTF_8));
                 socket.setSoTimeout(500);
                 try {
@@ -965,9 +1005,10 @@ public final class TestC5DiscoveryServer implements Closeable {
             OutputStream out,
             String principal,
             String reqId,
+            boolean plannedUpgradeCap,
             Runnable releaseWatchSlot
     ) throws IOException {
-        WatchSession session = new WatchSession(rawSocket, socket, out, principal, releaseWatchSlot);
+        WatchSession session = new WatchSession(rawSocket, socket, out, principal, plannedUpgradeCap, releaseWatchSlot);
         try {
             synchronized (session) {
                 boolean established = false;
@@ -1015,7 +1056,11 @@ public final class TestC5DiscoveryServer implements Closeable {
                         closeTlsSocketPromptly(socket, rawSocket);
                         return;
                     }
-                    String snapJson = encodeSnapshotFrame(reqId, snap.cursor, shuffleForEgress(snap.state.snapshot()));
+                    String snapJson = encodeSnapshotFrame(
+                            reqId,
+                            snap.cursor,
+                            projectForCaps(shuffleForEgress(snap.state.snapshot()), plannedUpgradeCap)
+                    );
                     sendServerFrame(out, 0x1, snapJson.getBytes(StandardCharsets.UTF_8));
                     runWatchHook(this.afterWatchSnapshotSendHook, session);
                     if (!running.get()) {
@@ -1079,6 +1124,13 @@ public final class TestC5DiscoveryServer implements Closeable {
             session.closeFromReader();
             activeWatches.remove(session);
         }
+    }
+
+    private static DiscoverySnapshot projectForCaps(DiscoverySnapshot snapshot, boolean plannedUpgradeCap) {
+        if (!plannedUpgradeCap && snapshot.isPlannedUpgrade()) {
+            return new DiscoverySnapshot(PrimaryProjection.noActive("shutdown"), snapshot.servers());
+        }
+        return snapshot;
     }
 
     private DiscoverySnapshot shuffleForEgress(DiscoverySnapshot snapshot) {
@@ -1166,6 +1218,7 @@ public final class TestC5DiscoveryServer implements Closeable {
     private static final class WatchSession implements WatchSessionProbe {
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private final OutputStream out;
+        private final boolean plannedUpgradeCap;
         private final String principal;
         private final Socket rawSocket;
         private final Runnable releaseWatchSlot;
@@ -1173,11 +1226,19 @@ public final class TestC5DiscoveryServer implements Closeable {
         // Guarded by this (WatchSession monitor).
         private boolean snapshotSent;
 
-        WatchSession(Socket rawSocket, SSLSocket socket, OutputStream out, String principal, Runnable releaseWatchSlot) {
+        WatchSession(
+                Socket rawSocket,
+                SSLSocket socket,
+                OutputStream out,
+                String principal,
+                boolean plannedUpgradeCap,
+                Runnable releaseWatchSlot
+        ) {
             this.rawSocket = rawSocket;
             this.socket = socket;
             this.out = out;
             this.principal = principal;
+            this.plannedUpgradeCap = plannedUpgradeCap;
             this.releaseWatchSlot = releaseWatchSlot;
         }
 

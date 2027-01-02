@@ -24,6 +24,8 @@
 
 package io.questdb.client.test.cutlass.qwp.client.managed;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
 import io.questdb.client.ConnectionHealth;
 import io.questdb.client.Query;
 import io.questdb.client.QuestDB;
@@ -37,6 +39,7 @@ import io.questdb.client.cutlass.qwp.client.QwpManagedDiscoveryUnavailableExcept
 import io.questdb.client.cutlass.qwp.client.QwpNoEligibleServerException;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.client.cutlass.qwp.client.QwpRoleMismatchException;
+import io.questdb.client.cutlass.qwp.client.sf.cursor.CursorWebSocketSendLoop;
 import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryClient;
 import io.questdb.client.cutlass.qwp.client.managed.DiscoveryConnectConfig;
 import io.questdb.client.cutlass.qwp.client.managed.DiscoveryServer;
@@ -65,7 +68,9 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -968,6 +973,261 @@ public class QwpTopologyDiscoveryIntegrationTest {
     private static DiscoveryServer replica(String nodeId, long gen, long rev, int port, String tlsId, String zone, boolean ready) {
         return new DiscoveryServer(
                 nodeId, gen, rev, DiscoveryServerRole.REPLICA, "wss://127.0.0.1:" + port, tlsId, zone, ready);
+    }
+
+    @Test
+    public void testQwpWebSocketSenderSfDirRidesPlannedUpgradeWithZeroLostDurableAcksAndFastRebind() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Path dir = tmp.newFolder("sf-planned-upgrade").toPath();
+            Path sfDir = tmp.newFolder("sf-planned-upgrade-spool").toPath();
+            CertAndKey ca = ManagedTestPki.createCa("upgrade-ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            CertAndKey p1Cert = ManagedTestPki.issueLeaf(ca, "p1", new String[]{"p1.internal"}, null, new String[]{"127.0.0.1"});
+            CertAndKey p2Cert = ManagedTestPki.issueLeaf(ca, "p2", new String[]{"p2.internal"}, null, new String[]{"127.0.0.1"});
+            CertAndKey r1Cert = ManagedTestPki.issueLeaf(ca, "r1", new String[]{"r1.internal"}, null, new String[]{"127.0.0.1"});
+            Path caPath = ca.writeCert(dir, "ca.pem");
+
+            try (TestC5DiscoveryServer c5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID);
+                 TestManagedQwpQueryServer pGen1 = new TestManagedQwpQueryServer(
+                         p1Cert, "prod", NODE_P1, QwpEgressMsgKind.ROLE_PRIMARY, "eu-west-1a", 100L, "metrics");
+                 TestManagedQwpQueryServer pGen2 = new TestManagedQwpQueryServer(
+                         p2Cert, "prod", NODE_P1, QwpEgressMsgKind.ROLE_PRIMARY, "eu-west-1a", 100L, "metrics");
+                 TestManagedQwpQueryServer replica1 = new TestManagedQwpQueryServer(
+                         r1Cert, "prod", NODE_R1, QwpEgressMsgKind.ROLE_REPLICA, "eu-west-1a", 301L, "metrics")) {
+
+                ManagedBinding b1 = makeBinding(NODE_P1, 1L, 1L, pGen1.getPort(), "p1.internal");
+                pGen1.setExpectedBinding(b1.base64UrlBinding());
+                DiscoveryServer sP1 = primary(NODE_P1, 1L, 1L, pGen1.getPort(), "p1.internal", "eu-west-1a", true);
+                DiscoveryServer sR1 = replica(NODE_R1, 1L, 1L, replica1.getPort(), "r1.internal", "eu-west-1a", true);
+                c5.setState(cursor(AUTH_ID, 1L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b1), Arrays.asList(sP1, sR1)));
+
+                // Configure large normal backoff ceiling (5s) so only the 200ms +/- 50ms planned_upgrade
+                // cadence can keep retries tight across a >1s planned upgrade window.
+                String senderCfg = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_tls_roots=" + caPath
+                        + ";sf_dir=" + sfDir.toAbsolutePath()
+                        + ";reconnect_initial_backoff_millis=100;reconnect_max_backoff_millis=5000;"
+                        + "auto_flush_rows=10000;auto_flush_interval=60000;";
+                String queryCfg = "wss::discovery=127.0.0.1:" + c5.getPort()
+                        + ";discovery_tls_roots=" + caPath
+                        + ";zone=eu-west-1a;target=any;";
+
+                final List<Long> plannedUpgradeLookupNanos = new CopyOnWriteArrayList<>();
+                final AtomicBoolean inPlannedUpgrade = new AtomicBoolean(false);
+                c5.setOnLookupHook(() -> {
+                    if (inPlannedUpgrade.get()) {
+                        plannedUpgradeLookupNanos.add(Long.valueOf(System.nanoTime()));
+                    }
+                });
+
+                List<ILoggingEvent> loopLogs = TestUtils.captureLog(CursorWebSocketSendLoop.class, Level.INFO, () -> {
+                    List<ILoggingEvent> hubLogs = TestUtils.captureLog(SharedDiscoveryHub.class, Level.INFO, () -> {
+                        try (Sender sender = Sender.fromConfig(senderCfg);
+                             QwpQueryClient reader = QwpQueryClient.fromConfig(queryCfg)) {
+                            reader.connect();
+                            Assert.assertTrue("coordinator must see ?caps=planned_upgrade", c5.lastClientPlannedUpgradeCap());
+                            Assert.assertEquals("/v1/discovery?caps=planned_upgrade", c5.lastUpgradeRequestTarget());
+
+                            // 1. Write initial batch to P(gen=1) and wait for durable ACK.
+                            sender.table("metrics").longColumn("seq", 1L).at(1_000_000L, ChronoUnit.MICROS);
+                            sender.flush();
+                            Assert.assertTrue("initial batch must durably ACK on P(g)", sender.drain(5_000L));
+                            int framesOnGen1 = pGen1.writeFramesReceived();
+                            Assert.assertTrue("expected >= 1 write frame on P(g), got " + framesOnGen1, framesOnGen1 >= 1);
+
+                            // 2. Enter §6.1 Step B: Head::Quiesce -> NoActive { reason: "planned_upgrade" } & P(g) shuts down.
+                            inPlannedUpgrade.set(true);
+                            c5.setState(
+                                    cursor(AUTH_ID, 2L),
+                                    DiscoverySnapshot.noActive(PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1))
+                            );
+                            pGen1.disconnectAll();
+
+                            // Keep writing and flushing into sf_dir during planned_upgrade: zero exceptions!
+                            for (long seq = 2L; seq <= 6L; seq++) {
+                                sender.table("metrics").longColumn("seq", seq).at(seq * 1_000_000L, ChronoUnit.MICROS);
+                                sender.flush();
+                                // Reads on healthy replica stay 100% uninterrupted during Primary upgrade!
+                                Assert.assertEquals(301L, executeSingleLong(reader, "SELECT 1"));
+                                Thread.sleep(220L);
+                            }
+
+                            // Verify multiple tight retries ran during the ~1.1s planned upgrade window.
+                            Assert.assertTrue(
+                                    "expected >= 3 tight lookup retries during planned_upgrade, got " + plannedUpgradeLookupNanos.size(),
+                                    plannedUpgradeLookupNanos.size() >= 3
+                            );
+                            for (int i = 1; i < plannedUpgradeLookupNanos.size(); i++) {
+                                long gapMs = TimeUnit.NANOSECONDS.toMillis(
+                                        plannedUpgradeLookupNanos.get(i).longValue() - plannedUpgradeLookupNanos.get(i - 1).longValue());
+                                Assert.assertTrue("planned_upgrade retry gap " + i + " too short: " + gapMs + "ms", gapMs >= 130L);
+                                Assert.assertTrue("planned_upgrade retry gap " + i + " must stay tight (< 380ms), got " + gapMs + "ms", gapMs < 380L);
+                            }
+
+                            // 3. Publish Active P(gen=2) and measure rebind + durable ACK drain!
+                            ManagedBinding b2 = makeBinding(NODE_P1, 2L, 2L, pGen2.getPort(), "p2.internal");
+                            pGen2.setExpectedBinding(b2.base64UrlBinding());
+                            DiscoveryServer sP2 = primary(NODE_P1, 2L, 2L, pGen2.getPort(), "p2.internal", "eu-west-1a", true);
+                            inPlannedUpgrade.set(false);
+                            long activePublishedNanos = System.nanoTime();
+                            c5.setState(cursor(AUTH_ID, 3L), new DiscoverySnapshot(
+                                    PrimaryProjection.active(b2), Arrays.asList(sP2, sR1)));
+
+                            // Wait for all 5 buffered sf_dir batches to replay and durably ACK on P(g+1).
+                            Assert.assertTrue("buffered sf_dir rows must durably ACK on P(g+1)", sender.drain(5_000L));
+                            long drainElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - activePublishedNanos);
+                            Assert.assertTrue(
+                                    "expected P(g+1) reconnect & drain quickly (< 1500ms including TLS/SF replay), got " + drainElapsedMs + "ms",
+                                    drainElapsedMs < 1_500L
+                            );
+                            // Post-upgrade write also lands cleanly on P(g+1).
+                            sender.table("metrics").longColumn("seq", 7L).at(7_000_000L, ChronoUnit.MICROS);
+                            sender.flush();
+                            Assert.assertTrue("post-upgrade batch must durably ACK on P(g+1)", sender.drain(5_000L));
+
+                            // Zero lost batches: 1 on P(g) + 5 buffered during upgrade + 1 post-upgrade = 7 total write frames.
+                            Assert.assertEquals("all 5 buffered + 1 post-upgrade batches must land on P(g+1)", 6, pGen2.writeFramesReceived());
+                            Assert.assertEquals(framesOnGen1, pGen1.writeFramesReceived());
+                        }
+                    });
+                    for (ILoggingEvent ev : hubLogs) {
+                        Assert.assertNotEquals("SharedDiscoveryHub must not log ERROR during planned_upgrade", Level.ERROR, ev.getLevel());
+                    }
+                });
+
+                boolean sawPlannedUpgradeInfo = false;
+                for (ILoggingEvent ev : loopLogs) {
+                    Assert.assertNotEquals("CursorWebSocketSendLoop must not log ERROR during planned_upgrade: " + ev.getFormattedMessage(),
+                            Level.ERROR, ev.getLevel());
+                    if (ev.getLevel() == Level.INFO && ev.getFormattedMessage().contains("planned primary upgrade")) {
+                        sawPlannedUpgradeInfo = true;
+                    }
+                }
+                Assert.assertTrue("expected INFO log for planned_upgrade in CursorWebSocketSendLoop", sawPlannedUpgradeInfo);
+            }
+        });
+    }
+
+    @Test
+    public void testPreWaveULegacyCoordinator400FallbackEndToEndWithQuestDbHub() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            Path dir = tmp.newFolder("pre-wave-u-e2e").toPath();
+            CertAndKey ca = ManagedTestPki.createCa("legacy-ca");
+            CertAndKey coordCert = ManagedTestPki.issueLeaf(ca, "coord", new String[]{"localhost"}, null, new String[]{"127.0.0.1"});
+            CertAndKey p1Cert = ManagedTestPki.issueLeaf(ca, "p1", new String[]{"p1.internal"}, null, new String[]{"127.0.0.1"});
+            CertAndKey r1Cert = ManagedTestPki.issueLeaf(ca, "r1", new String[]{"r1.internal"}, null, new String[]{"127.0.0.1"});
+            Path caPath = ca.writeCert(dir, "ca.pem");
+
+            try (TestC5DiscoveryServer legacyC5 = new TestC5DiscoveryServer(coordCert, null, false, AUTH_ID);
+                 TestManagedQwpQueryServer p1 = new TestManagedQwpQueryServer(
+                         p1Cert, "prod", NODE_P1, QwpEgressMsgKind.ROLE_PRIMARY, "eu-west-1a", 100L, "metrics");
+                 TestManagedQwpQueryServer r1 = new TestManagedQwpQueryServer(
+                         r1Cert, "prod", NODE_R1, QwpEgressMsgKind.ROLE_REPLICA, "eu-west-1a", 301L, "metrics")) {
+                // Simulate pre-Wave-U coordinator rejecting any query string on /v1/discovery with 400 invalid_message.
+                legacyC5.setRejectQueryParams(true);
+                ManagedBinding b1 = makeBinding(NODE_P1, 1L, 1L, p1.getPort(), "p1.internal");
+                p1.setExpectedBinding(b1.base64UrlBinding());
+                DiscoveryServer sP1 = primary(NODE_P1, 1L, 1L, p1.getPort(), "p1.internal", "eu-west-1a", true);
+                DiscoveryServer sR1 = replica(NODE_R1, 1L, 1L, r1.getPort(), "r1.internal", "eu-west-1a", true);
+                legacyC5.setState(cursor(AUTH_ID, 1L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b1), Arrays.asList(sP1, sR1)));
+
+                String cfg = "wss::discovery=127.0.0.1:" + legacyC5.getPort()
+                        + ";discovery_tls_roots=" + caPath
+                        + ";zone=eu-west-1a;target=any;";
+                try (QuestDB db = QuestDB.connect(cfg)) {
+                    awaitWatches(legacyC5, 1);
+                    Assert.assertEquals("/v1/discovery", legacyC5.lastUpgradeRequestTarget());
+                    Assert.assertFalse(legacyC5.lastClientPlannedUpgradeCap());
+                    try (Sender sender = db.borrowSender()) {
+                        sender.table("metrics").longColumn("v", 42L).at(1_000_000L, ChronoUnit.MICROS);
+                        Assert.assertTrue(sender.drain(5_000L));
+                    }
+                    try (Query q = db.borrowQuery()) {
+                        Assert.assertEquals(301L, executePooledSingleLong(q, "SELECT 1"));
+                    }
+                    Assert.assertTrue(p1.writeFramesReceived() >= 1);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testConnectWithRetryPlannedUpgradeCadenceAnd30sReversionToExponentialBackoff() throws Exception {
+        final AtomicLong fakeNowNanos = new AtomicLong(0L);
+        final AtomicInteger attemptCounter = new AtomicInteger();
+        final List<Long> sleepIntervalsMs = new CopyOnWriteArrayList<>();
+        final AtomicLong lastAttemptWallNanos = new AtomicLong();
+
+        List<ILoggingEvent> logs = TestUtils.captureLog(CursorWebSocketSendLoop.class, Level.INFO, () -> {
+            try {
+                CursorWebSocketSendLoop.connectWithRetry(
+                        () -> {
+                            int n = attemptCounter.incrementAndGet();
+                            long wallNow = System.nanoTime();
+                            if (n > 1) {
+                                sleepIntervalsMs.add(Long.valueOf(TimeUnit.NANOSECONDS.toMillis(wallNow - lastAttemptWallNanos.get())));
+                            }
+                            lastAttemptWallNanos.set(wallNow);
+                            if (n <= 2) {
+                                // Within 30s planned upgrade window (t=0s, t=5s): must stay tight 200ms +/- 50ms,
+                                // even though initialBackoffMillis=400ms > 250ms!
+                                fakeNowNanos.set(TimeUnit.SECONDS.toNanos(n == 1 ? 0L : 5L));
+                                throw new QwpManagedDiscoveryUnavailableException(
+                                        QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY,
+                                        PrimaryProjection.REASON_PLANNED_UPGRADE,
+                                        "no active primary published (planned_upgrade)"
+                                );
+                            }
+                            if (n == 3) {
+                                // Jump past 30s planned upgrade window (t=31s): must revert to normal exponential backoff (>= 400ms)!
+                                fakeNowNanos.set(TimeUnit.SECONDS.toNanos(31L));
+                                throw new QwpManagedDiscoveryUnavailableException(
+                                        QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY,
+                                        PrimaryProjection.REASON_PLANNED_UPGRADE,
+                                        "no active primary published (planned_upgrade)"
+                                );
+                            }
+                            // Stop cleanly by advancing fake clock past budget (60s) on attempt 4.
+                            fakeNowNanos.set(TimeUnit.SECONDS.toNanos(61L));
+                            throw new QwpManagedDiscoveryUnavailableException(
+                                    QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY,
+                                    PrimaryProjection.REASON_PLANNED_UPGRADE,
+                                    "no active primary published (planned_upgrade)"
+                            );
+                        },
+                        60_000L,
+                        400L,
+                        2_000L,
+                        "planned-upgrade-test",
+                        fakeNowNanos::get
+                );
+                Assert.fail("expected budget exhaustion after fake clock jumped past 60s");
+            } catch (RuntimeException expected) {
+                Assert.assertTrue(expected.getMessage().contains("planned-upgrade-test failed"));
+            }
+        });
+
+        Assert.assertEquals(3, sleepIntervalsMs.size());
+        // Attempts 1->2 and 2->3 occurred within the 30s window: tight 200ms +/- 50ms (strictly < 350ms, below initial 400ms).
+        Assert.assertTrue("attempt 1->2 must use tight 200ms +/- 50ms cadence, got " + sleepIntervalsMs.get(0) + "ms",
+                sleepIntervalsMs.get(0).longValue() >= 130L && sleepIntervalsMs.get(0).longValue() < 350L);
+        Assert.assertTrue("attempt 2->3 must use tight 200ms +/- 50ms cadence, got " + sleepIntervalsMs.get(1) + "ms",
+                sleepIntervalsMs.get(1).longValue() >= 130L && sleepIntervalsMs.get(1).longValue() < 350L);
+        // Attempt 3->4 occurred at t=31s (>= 30s): reverted to exponential backoff starting at initialBackoffMillis=400ms (>= 380ms)!
+        Assert.assertTrue("attempt 3->4 after 30s must revert to normal exponential backoff (>= 380ms), got " + sleepIntervalsMs.get(2) + "ms",
+                sleepIntervalsMs.get(2).longValue() >= 380L);
+
+        boolean sawInfo = false;
+        for (ILoggingEvent ev : logs) {
+            Assert.assertNotEquals("must never log ERROR during planned_upgrade", Level.ERROR, ev.getLevel());
+            Assert.assertNotEquals("must never log WARN during planned_upgrade", Level.WARN, ev.getLevel());
+            if (ev.getLevel() == Level.INFO && ev.getFormattedMessage().contains("planned primary upgrade")) {
+                sawInfo = true;
+            }
+        }
+        Assert.assertTrue("expected INFO log on planned_upgrade in connectWithRetry", sawInfo);
     }
 
     private interface Check {

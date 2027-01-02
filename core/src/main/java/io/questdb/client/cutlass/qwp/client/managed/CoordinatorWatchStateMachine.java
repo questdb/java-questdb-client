@@ -25,6 +25,8 @@
 package io.questdb.client.cutlass.qwp.client.managed;
 
 import java.util.Objects;
+import java.util.Random;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -47,6 +49,20 @@ import java.util.concurrent.TimeUnit;
  */
 public final class CoordinatorWatchStateMachine {
 
+    /**
+     * Target reconnect cadence during a planned Primary upgrade window ({@code U-20a}):
+     * {@code 200ms ± 50ms} (uniformly sampled in {@code [150, 250]} ms).
+     */
+    public static final long PLANNED_UPGRADE_RECONNECT_BASE_MILLIS = 200L;
+    public static final long PLANNED_UPGRADE_RECONNECT_JITTER_MILLIS = 50L;
+    /**
+     * Maximum duration of tight {@code 200ms ± 50ms} reconnect pacing after entering a
+     * {@code planned_upgrade} window before reverting to normal exponential backoff ({@code U-20a}).
+     */
+    public static final long PLANNED_UPGRADE_RECONNECT_WINDOW_MILLIS = 30_000L;
+    public static final long PLANNED_UPGRADE_RECONNECT_WINDOW_NANOS =
+            TimeUnit.MILLISECONDS.toNanos(PLANNED_UPGRADE_RECONNECT_WINDOW_MILLIS);
+
     private final String expectedAuthorityId;
     private final String expectedCluster;
     private final String expectedDatabaseId;
@@ -61,6 +77,9 @@ public final class CoordinatorWatchStateMachine {
     private String observedCluster;
     private String observedStorageNamespace;
     private boolean pendingStaleOnDiscard;
+    private boolean plannedUpgradeActive;
+    private boolean plannedUpgradeWindowActive;
+    private long plannedUpgradeWindowStartNanos;
     private boolean resnapshotRequired;
     private volatile long staleDeadlineNanos;
     private volatile boolean viewStale;
@@ -135,6 +154,47 @@ public final class CoordinatorWatchStateMachine {
 
     public String currentStreamId() {
         return currentStreamId;
+    }
+
+    /**
+     * Returns a jittered reconnect delay in {@code [150, 250]} ms ({@code 200ms ± 50ms}) for the
+     * planned Primary upgrade reconnect window ({@code U-20a}).
+     */
+    public static long plannedUpgradeReconnectDelayMillis() {
+        long min = PLANNED_UPGRADE_RECONNECT_BASE_MILLIS - PLANNED_UPGRADE_RECONNECT_JITTER_MILLIS;
+        long span = 2L * PLANNED_UPGRADE_RECONNECT_JITTER_MILLIS + 1L;
+        return min + ThreadLocalRandom.current().nextLong(span);
+    }
+
+    /**
+     * Deterministic-RNG overload of {@link #plannedUpgradeReconnectDelayMillis()}.
+     */
+    public static long plannedUpgradeReconnectDelayMillis(Random random) {
+        long min = PLANNED_UPGRADE_RECONNECT_BASE_MILLIS - PLANNED_UPGRADE_RECONNECT_JITTER_MILLIS;
+        long span = 2L * PLANNED_UPGRADE_RECONNECT_JITTER_MILLIS + 1L;
+        long offset = (random.nextLong() & Long.MAX_VALUE) % span;
+        return min + offset;
+    }
+
+    public boolean isPlannedUpgradeActive() {
+        return plannedUpgradeActive;
+    }
+
+    /**
+     * Returns {@code true} if a {@code planned_upgrade} episode has started and has not yet been
+     * superseded by a non-{@code planned_upgrade} snapshot (survives intermediate resnapshots).
+     */
+    public boolean isPlannedUpgradeWindowActive() {
+        return plannedUpgradeWindowActive;
+    }
+
+    /**
+     * Returns {@code true} while a {@code planned_upgrade} episode is active and {@code nowNanos}
+     * is still within {@link #PLANNED_UPGRADE_RECONNECT_WINDOW_MILLIS} (30s) of its start.
+     */
+    public boolean isWithinPlannedUpgradeWindow(long nowNanos) {
+        return plannedUpgradeWindowActive
+                && (nowNanos - plannedUpgradeWindowStartNanos) < PLANNED_UPGRADE_RECONNECT_WINDOW_NANOS;
     }
 
     public boolean isResnapshotRequired() {
@@ -258,6 +318,7 @@ public final class CoordinatorWatchStateMachine {
         lastCommittedSnapshot = snapshot;
         lastActivityNanos = nowNanos;
         updateStaleDeadline(nowNanos);
+        updatePlannedUpgradeState(snapshot, nowNanos);
         viewStale = false;
         pendingStaleOnDiscard = false;
         return EventAction.DELIVERED;
@@ -303,6 +364,7 @@ public final class CoordinatorWatchStateMachine {
         this.resnapshotRequired = false;
         this.lastActivityNanos = nowNanos;
         updateStaleDeadline(nowNanos);
+        updatePlannedUpgradeState(snapshot, nowNanos);
         this.viewStale = false;
         this.pendingStaleOnDiscard = false;
     }
@@ -381,9 +443,24 @@ public final class CoordinatorWatchStateMachine {
     private void discardViewForResnapshot() {
         this.currentSnapshot = null;
         this.currentStreamId = null;
+        this.plannedUpgradeActive = false;
         this.resnapshotRequired = true;
         this.viewStale = true;
         this.staleDeadlineNanos = 0L;
+    }
+
+    private void updatePlannedUpgradeState(DiscoverySnapshot snapshot, long nowNanos) {
+        if (snapshot.isPlannedUpgrade()) {
+            if (!plannedUpgradeWindowActive) {
+                plannedUpgradeWindowActive = true;
+                plannedUpgradeWindowStartNanos = nowNanos;
+            }
+            plannedUpgradeActive = true;
+        } else {
+            plannedUpgradeActive = false;
+            plannedUpgradeWindowActive = false;
+            plannedUpgradeWindowStartNanos = 0L;
+        }
     }
 
     private void discardViewForResnapshot(long nowNanos) {

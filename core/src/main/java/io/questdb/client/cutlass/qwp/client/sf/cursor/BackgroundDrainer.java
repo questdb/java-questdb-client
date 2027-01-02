@@ -38,6 +38,7 @@ import io.questdb.client.cutlass.qwp.client.QwpManagedHandshakeRefusedException;
 import io.questdb.client.cutlass.qwp.client.QwpOwnedByMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpRoleMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpVersionMismatchException;
+import io.questdb.client.cutlass.qwp.client.managed.CoordinatorWatchStateMachine;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedProtocolException;
 import org.jetbrains.annotations.TestOnly;
 import org.slf4j.Logger;
@@ -486,6 +487,10 @@ public final class BackgroundDrainer implements Runnable {
         // per-attempt logging would flood. Mirrors CursorWebSocketSendLoop.
         long lastReplicaWarnNanos = 0L;
         long lastTransportWarnNanos = 0L;
+        boolean hasPlannedUpgradeLogged = false;
+        long lastPlannedUpgradeLogNanos = 0L;
+        boolean plannedUpgradeWindowActive = false;
+        long plannedUpgradeWindowStartNanos = 0L;
         while (!stopRequested) {
             // True only for a genuine CAPABILITY gap, which is
             // bounded by the settle budget / attempt cap. A transient all-replica
@@ -493,6 +498,7 @@ public final class BackgroundDrainer implements Runnable {
             // Invariant B and leaves this false, so its backoff is never clamped
             // to the deadline (which would otherwise busy-loop once past it).
             boolean boundedByBudget = false;
+            boolean attemptPlannedUpgrade = false;
             try {
                 try {
                     return clientFactory.reconnect(connectCancellation);
@@ -675,11 +681,23 @@ public final class BackgroundDrainer implements Runnable {
                 capabilityGapElapsedNanos = 0L;
                 lastCapabilityGapNanos = 0L;
                 firstDynamicCredentialAuthFailureNanos = 0L;
-                long nowWarn = System.nanoTime();
-                if (nowWarn - lastTransportWarnNanos >= 5_000_000_000L) {
+                long nowLog = System.nanoTime();
+                if (e.isPlannedUpgrade()) {
+                    attemptPlannedUpgrade = true;
+                    if (!plannedUpgradeWindowActive) {
+                        plannedUpgradeWindowActive = true;
+                        plannedUpgradeWindowStartNanos = nowLog;
+                    }
+                    if (!hasPlannedUpgradeLogged || nowLog - lastPlannedUpgradeLogNanos >= 5_000_000_000L) {
+                        LOG.info("drainer slot {}: planned primary upgrade in progress [reason={}, code={}]; retrying after backoff",
+                                slotPath, e.getReason(), e.getCode());
+                        lastPlannedUpgradeLogNanos = nowLog;
+                        hasPlannedUpgradeLogged = true;
+                    }
+                } else if (nowLog - lastTransportWarnNanos >= 5_000_000_000L) {
                     LOG.warn("drainer slot {}: managed discovery unavailable [reason={}, code={}]; retrying after backoff: {}",
                             slotPath, e.getReason(), e.getCode(), e.getMessage());
-                    lastTransportWarnNanos = nowWarn;
+                    lastTransportWarnNanos = nowLog;
                 }
             } catch (ManagedProtocolException e) {
                 String msg = e.getMessage();
@@ -822,7 +840,13 @@ public final class BackgroundDrainer implements Runnable {
             // the accumulated gap-time runs out; the transient failover path
             // retries indefinitely and just backs off (capped exponential),
             // never busy-looping past an exhausted budget.
-            long sleepMillis = CursorWebSocketSendLoop.backoffWithJitterMillis(backoffMillis);
+            boolean usePlannedCadence = attemptPlannedUpgrade
+                    && plannedUpgradeWindowActive
+                    && (System.nanoTime() - plannedUpgradeWindowStartNanos)
+                            < CoordinatorWatchStateMachine.PLANNED_UPGRADE_RECONNECT_WINDOW_NANOS;
+            long sleepMillis = usePlannedCadence
+                    ? CoordinatorWatchStateMachine.plannedUpgradeReconnectDelayMillis()
+                    : CursorWebSocketSendLoop.backoffWithJitterMillis(backoffMillis);
             if (boundedByBudget) {
                 long remainingBudgetNanos = capabilityGapElapsedNanos >= reconnectBudgetNanos
                         ? 0L
@@ -838,7 +862,9 @@ public final class BackgroundDrainer implements Runnable {
                     LockSupport.parkNanos(Math.min(parkRemainingNanos, STOP_CHECK_PARK_CHUNK_NANOS));
                 }
             }
-            backoffMillis = CursorWebSocketSendLoop.nextBackoffMillis(backoffMillis, reconnectMaxBackoffMillis);
+            backoffMillis = usePlannedCadence
+                    ? reconnectInitialBackoffMillis
+                    : CursorWebSocketSendLoop.nextBackoffMillis(backoffMillis, reconnectMaxBackoffMillis);
         }
         outcome = DrainOutcome.STOPPED;
         return null;

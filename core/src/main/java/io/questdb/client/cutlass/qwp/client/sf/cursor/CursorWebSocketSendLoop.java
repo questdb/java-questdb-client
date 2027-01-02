@@ -46,6 +46,7 @@ import io.questdb.client.cutlass.qwp.client.QwpRoleMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpSchemaMismatchException;
 import io.questdb.client.cutlass.qwp.client.QwpVersionMismatchException;
 import io.questdb.client.cutlass.qwp.client.WebSocketResponse;
+import io.questdb.client.cutlass.qwp.client.managed.CoordinatorWatchStateMachine;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedProtocolException;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.cutlass.qwp.protocol.QwpSchemaProtocol;
@@ -69,6 +70,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.LongSupplier;
 
 /**
  * The cursor-engine I/O loop. Owns one I/O thread that:
@@ -361,6 +363,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     private final ReconnectFactory reconnectFactory;
     private final long reconnectInitialBackoffMillis;
     private final long reconnectMaxBackoffMillis;
+    private volatile LongSupplier nanoClock = System::nanoTime;
     private final WebSocketResponse response = new WebSocketResponse();
     private final ResponseHandler responseHandler = new ResponseHandler();
     private final CountDownLatch shutdownLatch = new CountDownLatch(1);
@@ -1214,7 +1217,26 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             long maxBackoffMillis,
             String contextLabel
     ) {
-        long startNanos = System.nanoTime();
+        return connectWithRetry(
+                factory,
+                maxDurationMillis,
+                initialBackoffMillis,
+                maxBackoffMillis,
+                contextLabel,
+                System::nanoTime
+        );
+    }
+
+    @TestOnly
+    public static WebSocketClient connectWithRetry(
+            ReconnectFactory factory,
+            long maxDurationMillis,
+            long initialBackoffMillis,
+            long maxBackoffMillis,
+            String contextLabel,
+            LongSupplier nanoClock
+    ) {
+        long startNanos = nanoClock.getAsLong();
         // Saturating budget, compared against ELAPSED rather than an absolute
         // startNanos+budget deadline. A large reconnect_max_duration_millis (e.g.
         // Long.MAX_VALUE, the natural "retry until the server boots") must not collapse
@@ -1227,14 +1249,18 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
         long budgetNanos = TimeUnit.MILLISECONDS.toNanos(maxDurationMillis);
         long backoffMillis = initialBackoffMillis;
         int attempts = 0;
+        boolean hasLogged = false;
         long lastLogNanos = 0L;
+        boolean plannedUpgradeWindowActive = false;
+        long plannedUpgradeWindowStartNanos = 0L;
         Throwable lastError = null;
-        while (System.nanoTime() - startNanos < budgetNanos) {
+        while (nanoClock.getAsLong() - startNanos < budgetNanos) {
             attempts++;
+            boolean attemptPlannedUpgrade = false;
             try {
                 WebSocketClient c = factory.reconnect();
                 if (c != null) {
-                    long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+                    long elapsedMs = (nanoClock.getAsLong() - startNanos) / 1_000_000L;
                     if (attempts > 1) {
                         LOG.info("{} succeeded after {}ms / {} attempts",
                                 contextLabel, elapsedMs, attempts);
@@ -1260,11 +1286,12 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                     throw e;
                 }
                 lastError = e;
-                long now = System.nanoTime();
-                if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                long now = nanoClock.getAsLong();
+                if (!hasLogged || now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
                     LOG.warn("{} attempt {}: managed handshake refused [status={}, code={}]; retrying with fresh discovery: {}",
                             contextLabel, attempts, e.getStatusCode(), e.getErrorCode(), e.getMessage());
                     lastLogNanos = now;
+                    hasLogged = true;
                 }
             } catch (QwpManagedDiscoveryUnavailableException e) {
                 if (e.isRefused() || "client_closed".equals(e.getCode()) || Thread.currentThread().isInterrupted()) {
@@ -1273,11 +1300,24 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                     throw e;
                 }
                 lastError = e;
-                long now = System.nanoTime();
-                if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                long now = nanoClock.getAsLong();
+                if (e.isPlannedUpgrade()) {
+                    attemptPlannedUpgrade = true;
+                    if (!plannedUpgradeWindowActive) {
+                        plannedUpgradeWindowActive = true;
+                        plannedUpgradeWindowStartNanos = now;
+                    }
+                    if (!hasLogged || now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                        LOG.info("{} attempt {}: planned primary upgrade in progress [reason={}, code={}]; retrying within connect budget",
+                                contextLabel, attempts, e.getReason(), e.getCode());
+                        lastLogNanos = now;
+                        hasLogged = true;
+                    }
+                } else if (!hasLogged || now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
                     LOG.warn("{} attempt {}: managed discovery unavailable [reason={}, code={}]; retrying within connect budget: {}",
                             contextLabel, attempts, e.getReason(), e.getCode(), e.getMessage());
                     lastLogNanos = now;
+                    hasLogged = true;
                 }
             } catch (ManagedProtocolException e) {
                 LOG.error("{} hit managed protocol violation [kind={}]: {}",
@@ -1304,11 +1344,12 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                     throw e.providerFailure();
                 }
                 lastError = e;
-                long now = System.nanoTime();
-                if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                long now = nanoClock.getAsLong();
+                if (!hasLogged || now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
                     LOG.warn("{} attempt {}: credential-unavailable (retryable): {}; retrying within connect budget",
                             contextLabel, attempts, e.getMessage());
                     lastLogNanos = now;
+                    hasLogged = true;
                 }
             } catch (Throwable e) {
                 if (e instanceof Error) {
@@ -1318,8 +1359,8 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                     throw (Error) e;
                 }
                 lastError = e;
-                long now = System.nanoTime();
-                if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                long now = nanoClock.getAsLong();
+                if (!hasLogged || now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
                     if (e instanceof QwpVersionMismatchException) {
                         // Reachable but protocol-incompatible: consumes the connect
                         // budget (walks the cluster across a rolling-upgrade window)
@@ -1334,10 +1375,18 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                                 contextLabel, attempts, e.getMessage());
                     }
                     lastLogNanos = now;
+                    hasLogged = true;
                 }
             }
-            long sleepMillis = backoffWithJitterMillis(backoffMillis);
-            long elapsedNanos = Math.max(0L, System.nanoTime() - startNanos);
+            long nowForSleep = nanoClock.getAsLong();
+            boolean usePlannedCadence = attemptPlannedUpgrade
+                    && plannedUpgradeWindowActive
+                    && (nowForSleep - plannedUpgradeWindowStartNanos)
+                            < CoordinatorWatchStateMachine.PLANNED_UPGRADE_RECONNECT_WINDOW_NANOS;
+            long sleepMillis = usePlannedCadence
+                    ? CoordinatorWatchStateMachine.plannedUpgradeReconnectDelayMillis()
+                    : backoffWithJitterMillis(backoffMillis);
+            long elapsedNanos = Math.max(0L, nowForSleep - startNanos);
             long remainingMillis = elapsedNanos >= budgetNanos
                     ? 0L
                     : (budgetNanos - elapsedNanos) / 1_000_000L;
@@ -1351,9 +1400,11 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             if (Thread.currentThread().isInterrupted()) {
                 break;
             }
-            backoffMillis = nextBackoffMillis(backoffMillis, maxBackoffMillis);
+            backoffMillis = usePlannedCadence
+                    ? initialBackoffMillis
+                    : nextBackoffMillis(backoffMillis, maxBackoffMillis);
         }
-        long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+        long elapsedMs = (nanoClock.getAsLong() - startNanos) / 1_000_000L;
         String lastMsg = lastError == null
                 ? "no attempts made"
                 : lastError instanceof QwpCredentialUnavailableException
@@ -2442,7 +2493,10 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
             parkConnectWalkMillis(backoffWithJitterMillis(paceFirstAttemptMillis));
         }
         int attempts = 0;
+        boolean hasLogged = false;
         long lastLogNanos = 0L;
+        boolean plannedUpgradeWindowActive = false;
+        long plannedUpgradeWindowStartNanos = 0L;
         lastReconnectError = initial;
         while (running) {
             clearStrayIoThreadInterrupt();
@@ -2450,6 +2504,7 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 break;
             }
             attempts++;
+            boolean attemptPlannedUpgrade = false;
             counters.reconnectAttempts.incrementAndGet();
             try {
                 WebSocketClient newClient = reconnectFactory.reconnect(connectCancellation);
@@ -2716,11 +2771,24 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                             "managed-discovery-refused: " + e.getMessage()
                     );
                 }
-                long now = System.nanoTime();
-                if (now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                long now = nanoClock.getAsLong();
+                if (e.isPlannedUpgrade()) {
+                    attemptPlannedUpgrade = true;
+                    if (!plannedUpgradeWindowActive) {
+                        plannedUpgradeWindowActive = true;
+                        plannedUpgradeWindowStartNanos = now;
+                    }
+                    if (!hasLogged || now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
+                        LOG.info("{} attempt {}: planned primary upgrade in progress [reason={}, code={}]; retaining SF backlog and retrying without cached route",
+                                phase, attempts, e.getReason(), e.getCode());
+                        lastLogNanos = now;
+                        hasLogged = true;
+                    }
+                } else if (!hasLogged || now - lastLogNanos >= RECONNECT_LOG_THROTTLE_NANOS) {
                     LOG.warn("{} attempt {}: managed discovery unavailable [reason={}, code={}]; retaining SF backlog and retrying without cached route: {}",
                             phase, attempts, e.getReason(), e.getCode(), e.getMessage());
                     lastLogNanos = now;
+                    hasLogged = true;
                 }
             } catch (ManagedProtocolException e) {
                 if (endpointPolicyFailureIsTerminal()) {
@@ -2826,8 +2894,17 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
                 }
             }
             if (running) {
-                parkConnectWalkMillis(backoffWithJitterMillis(backoffMillis));
-                backoffMillis = nextBackoffMillis(backoffMillis, reconnectMaxBackoffMillis);
+                long nowForSleep = nanoClock.getAsLong();
+                if (attemptPlannedUpgrade
+                        && plannedUpgradeWindowActive
+                        && (nowForSleep - plannedUpgradeWindowStartNanos)
+                                < CoordinatorWatchStateMachine.PLANNED_UPGRADE_RECONNECT_WINDOW_NANOS) {
+                    parkConnectWalkMillis(CoordinatorWatchStateMachine.plannedUpgradeReconnectDelayMillis());
+                    backoffMillis = reconnectInitialBackoffMillis;
+                } else {
+                    parkConnectWalkMillis(backoffWithJitterMillis(backoffMillis));
+                    backoffMillis = nextBackoffMillis(backoffMillis, reconnectMaxBackoffMillis);
+                }
             }
         }
         // The loop exits ONLY because running == false, i.e. the sender is
@@ -4348,6 +4425,11 @@ public final class CursorWebSocketSendLoop implements QuietCloseable {
     @TestOnly
     public void accumulateSentDictForTest(long payloadAddr, int payloadLen, int deltaStart) {
         accumulateSentDict(payloadAddr, payloadLen, deltaStart);
+    }
+
+    @TestOnly
+    public void setNanoClockForTest(LongSupplier clock) {
+        this.nanoClock = clock == null ? System::nanoTime : clock;
     }
 
     @TestOnly

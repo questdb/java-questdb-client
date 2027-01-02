@@ -35,11 +35,13 @@ import io.questdb.client.cutlass.auth.TokenProviderRegistry;
 import io.questdb.client.cutlass.auth.TokenProviderSpec;
 import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryClient;
 import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryConfig;
+import io.questdb.client.cutlass.qwp.client.managed.CoordinatorWatchStateMachine;
 import io.questdb.client.cutlass.qwp.client.managed.DiscoveryConnectConfig;
 import io.questdb.client.cutlass.qwp.client.managed.DiscoveryServer;
 import io.questdb.client.cutlass.qwp.client.managed.DiscoverySnapshot;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedCursor;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient;
+import io.questdb.client.cutlass.qwp.client.managed.PrimaryProjection;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.client.impl.ConfigErrorText;
 import io.questdb.client.impl.ConfigString;
@@ -375,6 +377,9 @@ public class QwpQueryClient implements QuietCloseable {
     private volatile ManagedDiscoveryClient.WatchHandle discoveryWatch;
     private volatile Thread inFlightDiscoveryLookupThread;
     private volatile boolean ownsDiscoveryClient;
+    private boolean plannedUpgradeActive;
+    private boolean plannedUpgradeWindowActive;
+    private long plannedUpgradeWindowStartNanos;
     private volatile boolean reconnectNeeded;
     private volatile TopologyEndpointRouter topologyRouter;
     private volatile long watchGeneration;
@@ -1806,6 +1811,9 @@ public class QwpQueryClient implements QuietCloseable {
         }
         synchronized (discoveryStateLock) {
             connectedDiscoveryServer = null;
+            plannedUpgradeActive = false;
+            plannedUpgradeWindowActive = false;
+            plannedUpgradeWindowStartNanos = 0L;
             reconnectNeeded = false;
         }
         if (oldWatch != null) {
@@ -2247,6 +2255,45 @@ public class QwpQueryClient implements QuietCloseable {
         }
     }
 
+    private boolean isWithinPlannedUpgradeWindow(long nowNanos) {
+        synchronized (discoveryStateLock) {
+            return plannedUpgradeWindowActive
+                    && (nowNanos - plannedUpgradeWindowStartNanos)
+                            < CoordinatorWatchStateMachine.PLANNED_UPGRADE_RECONNECT_WINDOW_NANOS;
+        }
+    }
+
+    private static void logPlannedUpgradeTransition(int transition) {
+        if (transition > 0) {
+            LOG.info(
+                    "QwpQueryClient discovery observed planned primary upgrade in progress (reason={}); keeping read topology active",
+                    PrimaryProjection.REASON_PLANNED_UPGRADE
+            );
+        } else if (transition < 0) {
+            LOG.info("QwpQueryClient discovery observed active primary restored after planned upgrade");
+        }
+    }
+
+    private int updatePlannedUpgradeStateLocked(DiscoverySnapshot snapshot, long nowNanos) {
+        boolean nowPlanned = snapshot.isPlannedUpgrade();
+        if (nowPlanned) {
+            if (!plannedUpgradeWindowActive) {
+                plannedUpgradeWindowActive = true;
+                plannedUpgradeWindowStartNanos = nowNanos;
+            }
+            if (!plannedUpgradeActive) {
+                plannedUpgradeActive = true;
+                return 1;
+            }
+            return 0;
+        }
+        boolean wasPlanned = plannedUpgradeActive;
+        plannedUpgradeActive = false;
+        plannedUpgradeWindowActive = false;
+        plannedUpgradeWindowStartNanos = 0L;
+        return wasPlanned && snapshot.primary().isActive() ? -1 : 0;
+    }
+
     private boolean isDiscoveryMode() {
         return discoveryClient != null || discoveryConnectConfig != null;
     }
@@ -2261,6 +2308,9 @@ public class QwpQueryClient implements QuietCloseable {
         }
         synchronized (discoveryStateLock) {
             connectedDiscoveryServer = null;
+            plannedUpgradeActive = false;
+            plannedUpgradeWindowActive = false;
+            plannedUpgradeWindowStartNanos = 0L;
             reconnectNeeded = false;
         }
         if (oldWatch != null) {
@@ -2351,6 +2401,7 @@ public class QwpQueryClient implements QuietCloseable {
                         try {
                             TopologyEndpointRouter.UpdateOutcome outcome =
                                     router.updateTopologyWithOutcome(cursor, snapshot);
+                            int plannedUpgradeTransition = 0;
                             synchronized (discoveryStateLock) {
                                 if (closedFlag.get() || watchGeneration != myWatchGen || topologyRouter != router) {
                                     return;
@@ -2358,11 +2409,15 @@ public class QwpQueryClient implements QuietCloseable {
                                 if (outcome != TopologyEndpointRouter.UpdateOutcome.STALE_IGNORED) {
                                     healthTracker.discoveryHealthy();
                                 }
+                                if (outcome == TopologyEndpointRouter.UpdateOutcome.UPDATED) {
+                                    plannedUpgradeTransition = updatePlannedUpgradeStateLocked(snapshot, failoverNanoClock.getAsLong());
+                                }
                                 DiscoveryServer current = connectedDiscoveryServer;
                                 if (current != null && !router.isConnectedServerStillValid(current)) {
                                     reconnectNeeded = true;
                                 }
                             }
+                            logPlannedUpgradeTransition(plannedUpgradeTransition);
                         } catch (RuntimeException e) {
                             LOG.warn("QwpQueryClient discovery watch rejected projection at {}: {}", cursor, e.getMessage());
                         }
@@ -2476,7 +2531,14 @@ public class QwpQueryClient implements QuietCloseable {
             );
         }
         if (lookup.isOk()) {
-            topologyRouter.updateTopology(lookup.cursor(), lookup.snapshot());
+            boolean updated = topologyRouter.updateTopology(lookup.cursor(), lookup.snapshot());
+            int plannedUpgradeTransition = 0;
+            synchronized (discoveryStateLock) {
+                if (updated) {
+                    plannedUpgradeTransition = updatePlannedUpgradeStateLocked(lookup.snapshot(), failoverNanoClock.getAsLong());
+                }
+            }
+            logPlannedUpgradeTransition(plannedUpgradeTransition);
             healthTracker.discoveryHealthy();
             return;
         }
@@ -3095,11 +3157,17 @@ public class QwpQueryClient implements QuietCloseable {
                 }
             }
             if (failoverInitialBackoffMs > 0L) {
-                // failoverMaxBackoffMs >= failoverInitialBackoffMs > 0L implies capped >= failoverInitialBackoffMs >= 1L.
-                long capped = failoverBackoffCapMs(failoverInitialBackoffMs, failoverMaxBackoffMs, attempt);
                 long delay;
-                synchronized (failoverRandomLock) {
-                    delay = (failoverRandom.nextLong() & Long.MAX_VALUE) % capped;
+                if (isWithinPlannedUpgradeWindow(failoverNanoClock.getAsLong())) {
+                    synchronized (failoverRandomLock) {
+                        delay = CoordinatorWatchStateMachine.plannedUpgradeReconnectDelayMillis(failoverRandom);
+                    }
+                } else {
+                    // failoverMaxBackoffMs >= failoverInitialBackoffMs > 0L implies capped >= failoverInitialBackoffMs >= 1L.
+                    long capped = failoverBackoffCapMs(failoverInitialBackoffMs, failoverMaxBackoffMs, attempt);
+                    synchronized (failoverRandomLock) {
+                        delay = (failoverRandom.nextLong() & Long.MAX_VALUE) % capped;
+                    }
                 }
                 if (hasFailoverDeadline) {
                     long remaining = remainingNanos / 1_000_000L;

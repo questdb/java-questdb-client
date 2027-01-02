@@ -24,11 +24,15 @@
 
 package io.questdb.client.test.cutlass.qwp.client.managed;
 
+import io.questdb.client.cutlass.qwp.client.QwpManagedDiscoveryUnavailableException;
+import io.questdb.client.cutlass.qwp.client.managed.CoordinatorDiscoveryClient;
+import io.questdb.client.cutlass.qwp.client.managed.CoordinatorWatchStateMachine;
 import io.questdb.client.cutlass.qwp.client.managed.DiscoveryConnectConfig;
 import io.questdb.client.cutlass.qwp.client.managed.DiscoveryServer;
 import io.questdb.client.cutlass.qwp.client.managed.DiscoveryServerRole;
 import io.questdb.client.cutlass.qwp.client.managed.DiscoverySnapshot;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedBinding;
+import io.questdb.client.cutlass.qwp.client.managed.ManagedCursor;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryClient;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryConfigException;
 import io.questdb.client.cutlass.qwp.client.managed.ManagedDiscoveryConfigException.ErrorKind;
@@ -50,6 +54,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Random;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Exhaustive unit tests for Wave-T discovery wire models ({@link DiscoveryServer},
@@ -331,6 +337,148 @@ public class DiscoveryTopologyAndSnapshotTest {
             Assert.assertEquals(ManagedProtocolException.Kind.MESSAGE_TOO_LARGE, expected.getKind());
             Assert.assertTrue(expected.getMessage().contains("64512"));
         }
+    }
+
+    @Test
+    public void testPlannedUpgradeAndForwardCompatUnknownNoActiveReasons() {
+        // Explicit "planned_upgrade" recognition.
+        Map<String, Object> plannedJson = new LinkedHashMap<>();
+        plannedJson.put("outcome", "no_active");
+        plannedJson.put("reason", "planned_upgrade");
+        PrimaryProjection planned = PrimaryProjection.fromJsonMap(plannedJson);
+        Assert.assertEquals(PrimaryProjection.Kind.NO_ACTIVE, planned.kind());
+        Assert.assertEquals(PrimaryProjection.REASON_PLANNED_UPGRADE, planned.reason());
+        Assert.assertTrue(planned.isPlannedUpgrade());
+
+        DiscoverySnapshot plannedSnap = DiscoverySnapshot.noActive(PrimaryProjection.REASON_PLANNED_UPGRADE);
+        Assert.assertTrue(plannedSnap.isPlannedUpgrade());
+        ManagedCursor cur1 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 1L);
+        Assert.assertTrue(ManagedDiscoveryClient.LookupResult.ok(plannedSnap, cur1).isPlannedUpgrade());
+
+        // Forward-compatible unknown future reason string on NoActive: parsed without exception.
+        Map<String, Object> futureJson = new LinkedHashMap<>();
+        futureJson.put("outcome", "no_active");
+        futureJson.put("reason", "future_reason");
+        PrimaryProjection future = PrimaryProjection.fromJsonMap(futureJson);
+        Assert.assertEquals(PrimaryProjection.Kind.NO_ACTIVE, future.kind());
+        Assert.assertEquals("future_reason", future.reason());
+        Assert.assertFalse(future.isPlannedUpgrade());
+
+        // Non-snake-case or oversized future reason string is sanitized to "malformed_code" rather than throwing.
+        Map<String, Object> nonCodeJson = new LinkedHashMap<>();
+        nonCodeJson.put("outcome", "no_active");
+        nonCodeJson.put("reason", "Future-Reason-With-Caps");
+        PrimaryProjection nonCode = PrimaryProjection.fromJsonMap(nonCodeJson);
+        Assert.assertEquals(PrimaryProjection.Kind.NO_ACTIVE, nonCode.kind());
+        Assert.assertEquals("malformed_code", nonCode.reason());
+        Assert.assertFalse(nonCode.isPlannedUpgrade());
+
+        // BindingRefused with reason "planned_upgrade" is NOT NoActive planned_upgrade.
+        PrimaryProjection refusedWithSameText = PrimaryProjection.bindingRefused("planned_upgrade");
+        Assert.assertFalse(refusedWithSameText.isPlannedUpgrade());
+        QwpManagedDiscoveryUnavailableException refusedEx = new QwpManagedDiscoveryUnavailableException(
+                QwpManagedDiscoveryUnavailableException.Reason.REFUSED, "planned_upgrade", "refused");
+        Assert.assertFalse(refusedEx.isPlannedUpgrade());
+        QwpManagedDiscoveryUnavailableException noActiveEx = new QwpManagedDiscoveryUnavailableException(
+                QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY, "planned_upgrade", "no active");
+        Assert.assertTrue(noActiveEx.isPlannedUpgrade());
+        QwpManagedDiscoveryUnavailableException otherNoActiveEx = new QwpManagedDiscoveryUnavailableException(
+                QwpManagedDiscoveryUnavailableException.Reason.NO_ACTIVE_PRIMARY, "shutdown", "no active");
+        Assert.assertFalse(otherNoActiveEx.isPlannedUpgrade());
+    }
+
+    @Test
+    public void testWatchStateMachinePlannedUpgradeWindowAndReconnectDelayBounds() {
+        CoordinatorWatchStateMachine sm = new CoordinatorWatchStateMachine(AUTH_ID, "prod", STORAGE_NS, DB_ID, 30_000L);
+        ManagedCursor c0 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 1L);
+        ManagedCursor c1 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 2L);
+        ManagedCursor c2 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 3L);
+        ManagedCursor c3 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 4L);
+        ManagedCursor c4 = new ManagedCursor(AUTH_ID, DB_ID, 1L, 1L, 5L);
+        DiscoverySnapshot planned = DiscoverySnapshot.noActive(PrimaryProjection.REASON_PLANNED_UPGRADE);
+        DiscoverySnapshot futureUnknown = DiscoverySnapshot.noActive("future_reason");
+        ManagedBinding binding = makeBinding(NODE_A, 2L, 2L, "wss://qdb-a.test:9000", "qdb-a.test");
+        DiscoverySnapshot active = DiscoverySnapshot.activePrimaryOnly(binding, "eu-west-1a", true);
+
+        Assert.assertFalse(sm.isPlannedUpgradeActive());
+        Assert.assertFalse(sm.isWithinPlannedUpgradeWindow(0L));
+
+        // Works when nowNanos == 0L (ManualClock origin).
+        sm.onSnapshot(c1, planned, 0L);
+        Assert.assertTrue(sm.isPlannedUpgradeActive());
+        Assert.assertTrue(sm.isWithinPlannedUpgradeWindow(0L));
+        Assert.assertTrue(sm.isWithinPlannedUpgradeWindow(TimeUnit.SECONDS.toNanos(29)));
+        Assert.assertFalse(sm.isWithinPlannedUpgradeWindow(TimeUnit.SECONDS.toNanos(30)));
+
+        // Duplicate event does not shift the window anchor.
+        Assert.assertEquals(
+                CoordinatorWatchStateMachine.EventAction.IGNORED_DUPLICATE,
+                sm.onEvent("stream-1", c0, c1, planned, TimeUnit.SECONDS.toNanos(20))
+        );
+        Assert.assertFalse(sm.isWithinPlannedUpgradeWindow(TimeUnit.SECONDS.toNanos(30)));
+
+        // Resnapshot clears current view (isPlannedUpgradeActive=false) while preserving the 30s reconnect window anchor.
+        sm.onResnapshotRequired();
+        Assert.assertFalse(sm.isPlannedUpgradeActive());
+        Assert.assertTrue(sm.isWithinPlannedUpgradeWindow(TimeUnit.SECONDS.toNanos(15)));
+        Assert.assertFalse(sm.isWithinPlannedUpgradeWindow(TimeUnit.SECONDS.toNanos(30)));
+
+        // Re-entering planned_upgrade after resnapshot does not extend the original window anchor.
+        sm.onSnapshot(c2, planned, TimeUnit.SECONDS.toNanos(25));
+        Assert.assertTrue(sm.isPlannedUpgradeActive());
+        Assert.assertTrue(sm.isWithinPlannedUpgradeWindow(TimeUnit.SECONDS.toNanos(29)));
+        Assert.assertFalse(sm.isWithinPlannedUpgradeWindow(TimeUnit.SECONDS.toNanos(30)));
+
+        // Transitioning to unknown future reason clears planned_upgrade state without error.
+        Assert.assertEquals(
+                CoordinatorWatchStateMachine.EventAction.DELIVERED,
+                sm.onEvent("stream-2", c2, c3, futureUnknown, TimeUnit.SECONDS.toNanos(26))
+        );
+        Assert.assertFalse(sm.isPlannedUpgradeActive());
+        Assert.assertFalse(sm.isWithinPlannedUpgradeWindow(TimeUnit.SECONDS.toNanos(26)));
+
+        // Transitioning back to Active keeps planned_upgrade cleared.
+        Assert.assertEquals(
+                CoordinatorWatchStateMachine.EventAction.DELIVERED,
+                sm.onEvent("stream-2", c3, c4, active, TimeUnit.SECONDS.toNanos(27))
+        );
+        Assert.assertFalse(sm.isPlannedUpgradeActive());
+        Assert.assertFalse(sm.isWithinPlannedUpgradeWindow(TimeUnit.SECONDS.toNanos(27)));
+
+        // Delay sampler strictly within [150, 250] ms (200ms +/- 50ms).
+        long minSeen = Long.MAX_VALUE;
+        long maxSeen = Long.MIN_VALUE;
+        Random rng = new Random(42L);
+        for (int i = 0; i < 1_000; i++) {
+            long d1 = CoordinatorWatchStateMachine.plannedUpgradeReconnectDelayMillis();
+            long d2 = CoordinatorWatchStateMachine.plannedUpgradeReconnectDelayMillis(rng);
+            Assert.assertTrue("delay out of [150,250]: " + d1, d1 >= 150L && d1 <= 250L);
+            Assert.assertTrue("deterministic delay out of [150,250]: " + d2, d2 >= 150L && d2 <= 250L);
+            minSeen = Math.min(minSeen, Math.min(d1, d2));
+            maxSeen = Math.max(maxSeen, Math.max(d1, d2));
+        }
+        Assert.assertTrue("expected samples near lower bound 150ms, minSeen=" + minSeen, minSeen <= 160L);
+        Assert.assertTrue("expected samples near upper bound 250ms, maxSeen=" + maxSeen, maxSeen >= 240L);
+    }
+
+    @Test
+    public void testAppendPlannedUpgradeCapQueryFormatting() {
+        Assert.assertEquals("/v1/discovery?caps=planned_upgrade",
+                CoordinatorDiscoveryClient.appendPlannedUpgradeCap("/v1/discovery"));
+        Assert.assertEquals("/v1/discovery?caps=planned_upgrade",
+                CoordinatorDiscoveryClient.appendPlannedUpgradeCap("/v1/discovery?caps=planned_upgrade"));
+        Assert.assertEquals("/v1/discovery?foo=1&caps=planned_upgrade",
+                CoordinatorDiscoveryClient.appendPlannedUpgradeCap("/v1/discovery?foo=1"));
+        Assert.assertEquals("/v1/discovery?caps=other,planned_upgrade",
+                CoordinatorDiscoveryClient.appendPlannedUpgradeCap("/v1/discovery?caps=other"));
+        Assert.assertEquals("/v1/discovery?caps=other,planned_upgrade&foo=1",
+                CoordinatorDiscoveryClient.appendPlannedUpgradeCap("/v1/discovery?caps=other&foo=1"));
+        Assert.assertEquals("/v1/discovery?caps=planned_upgrade",
+                CoordinatorDiscoveryClient.appendPlannedUpgradeCap("/v1/discovery?"));
+        Assert.assertEquals("/v1/discovery?caps=planned_upgrade",
+                CoordinatorDiscoveryClient.appendPlannedUpgradeCap(""));
+        Assert.assertEquals("/v1/discovery?caps=planned_upgrade",
+                CoordinatorDiscoveryClient.appendPlannedUpgradeCap(null));
     }
 
     private static void assertConfigError(String raw, ErrorKind expectedKind) {

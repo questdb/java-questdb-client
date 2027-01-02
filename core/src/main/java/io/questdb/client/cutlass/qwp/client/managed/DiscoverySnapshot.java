@@ -217,6 +217,14 @@ public final class DiscoverySnapshot {
         return primary.binding();
     }
 
+    /**
+     * Returns {@code true} iff the primary projection reports {@code no_active} with
+     * {@link PrimaryProjection#REASON_PLANNED_UPGRADE} ({@code "planned_upgrade"}).
+     */
+    public boolean isPlannedUpgrade() {
+        return primary.isPlannedUpgrade();
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) {
