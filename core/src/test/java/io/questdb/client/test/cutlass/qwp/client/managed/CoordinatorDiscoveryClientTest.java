@@ -3232,11 +3232,11 @@ public class CoordinatorDiscoveryClientTest {
             }
         }
 
-        // Part 4 (T4): HTTP 429, ManagedProtocolException, multi-endpoint 503 + Retry-After,
-        // WS attach REFUSED frame, valid mc/1 WS stream error frame (rate_limited), and valid mc/1
-        // WS attach error frame (rate_limited) during planned_upgrade MUST all suppress tight 200ms
-        // cadence and escalate exponential backoff!
-        for (int mode = 0; mode < 6; mode++) {
+        // Part 4 (T4): HTTP 429, pre-attach ManagedProtocolException, multi-endpoint 503 + Retry-After,
+        // WS attach REFUSED frame, valid mc/1 WS stream error frame (rate_limited), valid mc/1
+        // WS attach error frame (rate_limited), and post-attach stream ManagedProtocolException during
+        // planned_upgrade MUST all suppress tight 200ms cadence and escalate exponential backoff!
+        for (int mode = 0; mode < 7; mode++) {
             final int testMode = mode;
             final AtomicInteger mStep = new AtomicInteger();
             final List<Long> mConnNanos = new CopyOnWriteArrayList<Long>();
@@ -3281,12 +3281,19 @@ public class CoordinatorDiscoveryClientTest {
                     String reqId = extractRequestId(conn.readClientTextFrame());
                     conn.sendTextFrame(snapshotFrameJson(reqId, c2, plannedSnap));
                     conn.sendTextFrame(wireErrorJson(null, "rate_limited", null));
-                } else {
+                } else if (testMode == 5) {
                     // Valid mc/1 WS attach error frame (rate_limited) -> reaches handleAttachFrame
                     // and escalates exponential backoff (>= 350ms by attempt 6).
                     conn.send101(headers.get("sec-websocket-key"), AUTH_ID);
                     String reqId = extractRequestId(conn.readClientTextFrame());
                     conn.sendTextFrame(wireErrorJson(reqId, "rate_limited", null));
+                } else {
+                    // Post-attach stream ManagedProtocolException with consecutiveGracefulCloses==0 ->
+                    // restores preAttachBackoffMs and escalates exponential backoff (>= 350ms by attempt 6).
+                    conn.send101(headers.get("sec-websocket-key"), AUTH_ID);
+                    String reqId = extractRequestId(conn.readClientTextFrame());
+                    conn.sendTextFrame(snapshotFrameJson(reqId, c2, plannedSnap));
+                    conn.sendTextFrame("{\"kind\":\"bogus_kind\"}");
                 }
                 if (n >= 6) {
                     reached6M.countDown();
@@ -3328,6 +3335,9 @@ public class CoordinatorDiscoveryClientTest {
                         Assert.assertTrue("mode " + testMode + " must observe rate_limited resnapshot reason, got " + resnapshotReasons,
                                 resnapshotReasons.contains("rate_limited"));
                         Assert.assertFalse("mode " + testMode + " must not fail via protocol_error, got " + resnapshotReasons,
+                                resnapshotReasons.contains("protocol_error"));
+                    } else if (testMode == 6) {
+                        Assert.assertTrue("mode 6 must observe protocol_error resnapshot reason, got " + resnapshotReasons,
                                 resnapshotReasons.contains("protocol_error"));
                     }
                     long gap5To6Ms = TimeUnit.NANOSECONDS.toMillis(mConnNanos.get(5).longValue() - mConnNanos.get(4).longValue());

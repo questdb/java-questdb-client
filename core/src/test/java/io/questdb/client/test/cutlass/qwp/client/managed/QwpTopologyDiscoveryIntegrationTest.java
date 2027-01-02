@@ -2301,21 +2301,26 @@ public class QwpTopologyDiscoveryIntegrationTest {
                     }
                 }
 
-                // 9. Pass 6 (P6-1): Mid-walk TCP close/reject (HttpClientException on P(g) exit(75)) on
+                // 9. Pass 6 & Pass 7: Mid-walk TCP close/reject (HttpClientException on P(g) exit(75)) on
                 //    target=primary right as coordinator transitions Active(P1) -> NoActive(planned_upgrade)
-                //    MUST perform post-walk discovery refresh, set lastConnectWalkZeroEligiblePlannedUpgrade=true,
-                //    enter awaitPlannedUpgradeRetryStep, and succeed on P2!
+                //    (with watch NOT broadcasting cursor 33 so only post-exhaustion refresh can observe it!)
+                //    MUST perform post-exhaustion discovery refresh, enter awaitPlannedUpgradeRetryStep, and
+                //    succeed on P2; and (b) if coordinator already jumped straight to Active(P2) before the
+                //    post-exhaustion refresh, MUST immediately retry P2 within the same walk!
                 c5.setState(cursor(AUTH_ID, 32L), new DiscoverySnapshot(
                         PrimaryProjection.active(b1), Arrays.asList(sP1, sR1)));
                 final Thread[] switcherRef2 = new Thread[1];
                 try (QwpQueryClient tcpDropClient = QwpQueryClient.fromConfig(primaryCfg)) {
                     tcpDropClient.connect();
                     Assert.assertEquals(100L, executeSingleLong(tcpDropClient, "SELECT 1"));
+                    int lookupsBeforeTcpDrop = c5.lookupCount();
                     final AtomicBoolean sawTcpDropHook = new AtomicBoolean(false);
                     final AtomicBoolean triggeredTcpDrop = new AtomicBoolean(false);
                     p1.setOnRejectConnectionHook(() -> {
                         if (sawTcpDropHook.compareAndSet(false, true)) {
-                            c5.setState(cursor(AUTH_ID, 33L), DiscoverySnapshot.noActive(
+                            // Do NOT broadcast cursor 33 over watch so preRefresh stays Active(P1) and
+                            // only connectWalkDiscovery's post-exhaustion refreshDiscoveryTopologyForRead() can observe it!
+                            c5.setStateWithoutWatchBroadcast(cursor(AUTH_ID, 33L), DiscoverySnapshot.noActive(
                                     PrimaryProjection.REASON_PLANNED_UPGRADE, Collections.singletonList(sR1)));
                             Thread switcher = new Thread(() -> {
                                 try {
@@ -2340,6 +2345,9 @@ public class QwpTopologyDiscoveryIntegrationTest {
                     Assert.assertEquals("P(g) exit(75) TCP drop -> planned_upgrade -> Active(P2) must succeed on P2", 200L, val);
                     Assert.assertTrue("P1 must have deterministically dropped reconnect socket before planned_upgrade refresh",
                             sawTcpDropHook.get());
+                    Assert.assertTrue("post-exhaustion refresh must have issued fresh lookup beyond initial lookup (delta="
+                            + (c5.lookupCount() - lookupsBeforeTcpDrop) + ")",
+                            c5.lookupCount() >= lookupsBeforeTcpDrop + 2);
                 } finally {
                     p1.setOnRejectConnectionHook(null);
                     p1.setRejectConnections(false);
@@ -2347,6 +2355,37 @@ public class QwpTopologyDiscoveryIntegrationTest {
                     if (switcherRef2[0] != null) {
                         switcherRef2[0].join(5_000L);
                     }
+                }
+
+                // 9(b): P(g) exit(75) TCP drop where coordinator already reached Active(P2) (watch suppressed) ->
+                // post-exhaustion refresh discovers newer cursor with Active(P2) and succeeds in the SAME walk!
+                c5.setState(cursor(AUTH_ID, 35L), new DiscoverySnapshot(
+                        PrimaryProjection.active(b1), Arrays.asList(sP1, sR1)));
+                try (QwpQueryClient tcpDropFastRestoreClient = QwpQueryClient.fromConfig(primaryCfg)) {
+                    tcpDropFastRestoreClient.connect();
+                    Assert.assertEquals(100L, executeSingleLong(tcpDropFastRestoreClient, "SELECT 1"));
+                    final AtomicBoolean sawFastRestoreHook = new AtomicBoolean(false);
+                    final AtomicBoolean triggeredFastRestore = new AtomicBoolean(false);
+                    p1.setOnRejectConnectionHook(() -> {
+                        if (sawFastRestoreHook.compareAndSet(false, true)) {
+                            c5.setStateWithoutWatchBroadcast(cursor(AUTH_ID, 36L), new DiscoverySnapshot(
+                                    PrimaryProjection.active(b2), Arrays.asList(sP2, sR1)));
+                        }
+                    });
+                    p1.setBeforeQueryReplyHook(() -> {
+                        if (triggeredFastRestore.compareAndSet(false, true)) {
+                            p1.setRejectConnections(true);
+                        }
+                    });
+                    long val = executeSingleLong(tcpDropFastRestoreClient, "SELECT 1");
+                    Assert.assertEquals("P(g) exit(75) TCP drop -> immediate Active(P2) on post-exhaustion refresh must succeed", 200L, val);
+                    Assert.assertTrue("P1 reject hook must have fired", sawFastRestoreHook.get());
+                    Assert.assertEquals("must succeed within the single reconnect round (0 failed rounds)",
+                            0L, tcpDropFastRestoreClient.health().getFailedRounds());
+                } finally {
+                    p1.setOnRejectConnectionHook(null);
+                    p1.setRejectConnections(false);
+                    p1.setBeforeQueryReplyHook(null);
                 }
             }
         });

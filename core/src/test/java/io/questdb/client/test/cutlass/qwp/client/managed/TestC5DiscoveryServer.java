@@ -416,6 +416,20 @@ public final class TestC5DiscoveryServer implements Closeable {
         }
     }
 
+    public void setStateWithoutWatchBroadcast(ManagedCursor cursor, DiscoverySnapshot snapshot) {
+        assertNotInWatchHook("setStateWithoutWatchBroadcast");
+        synchronized (eventBroadcastLock) {
+            synchronized (stateLock) {
+                DiscoveryState cur = discoveryState;
+                discoveryState = new DiscoveryState(
+                        cur.quorumUnavailable,
+                        cursor,
+                        LookupResult.ok(snapshot, cursor)
+                );
+            }
+        }
+    }
+
     public void setSkipAuthorityValidation(boolean skip) {
         this.skipAuthorityValidation = skip;
     }

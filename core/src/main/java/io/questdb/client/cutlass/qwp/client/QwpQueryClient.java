@@ -2540,7 +2540,7 @@ public class QwpQueryClient implements QuietCloseable {
         }
     }
 
-    private void refreshDiscoveryTopologyForRead() {
+    private boolean refreshDiscoveryTopologyForRead() {
         if (closedFlag.get() || isShutdownRequested) {
             throw new IllegalStateException("QwpQueryClient is closed");
         }
@@ -2577,7 +2577,10 @@ public class QwpQueryClient implements QuietCloseable {
         if (lookup.isOk()) {
             lastDiscoveryRefreshFresh = true;
             TopologyEndpointRouter router = topologyRouter;
-            router.updateTopology(lookup.cursor(), lookup.snapshot());
+            DiscoverySnapshot lookupSnapshot = lookup.snapshot();
+            boolean lookupZeroEligiblePlannedUpgrade = lookupSnapshot.isPlannedUpgrade()
+                    && router.countEligibleInSnapshot(lookupSnapshot) == 0;
+            router.updateTopology(lookup.cursor(), lookupSnapshot);
             int plannedUpgradeTransition = 0;
             synchronized (discoveryStateLock) {
                 if (!closedFlag.get() && !isShutdownRequested && topologyRouter == router) {
@@ -2590,7 +2593,7 @@ public class QwpQueryClient implements QuietCloseable {
             }
             logPlannedUpgradeTransition(plannedUpgradeTransition);
             healthTracker.discoveryHealthy();
-            return;
+            return lookupZeroEligiblePlannedUpgrade;
         }
         lastDiscoveryRefreshFresh = false;
         // UNAVAILABLE: local cancellation/interrupt is NOT coordinator quorum loss; surface immediately
@@ -2613,7 +2616,7 @@ public class QwpQueryClient implements QuietCloseable {
             LOG.warn("QwpQueryClient coordinator discovery unavailable ({}); falling back to last-known topology snapshot",
                     unavail.getMessage());
             healthTracker.discoveryDegraded(unavail);
-            return;
+            return false;
         }
         throw unavail;
     }
@@ -2622,12 +2625,13 @@ public class QwpQueryClient implements QuietCloseable {
         ensureDiscoveryInitialized();
         lastCloseTimedOut = false;
         lastConnectWalkZeroEligiblePlannedUpgrade = false;
-        refreshDiscoveryTopologyForRead();
+        boolean sawZeroEligiblePlannedUpgrade = refreshDiscoveryTopologyForRead();
 
         TopologyEndpointRouter.EligibilitySnapshot initial = topologyRouter.summarizeEligibilityWithSnapshot();
         TopologyEndpointRouter.EligibilitySummary summary = initial.summary;
         if (summary.eligible == 0) {
-            lastConnectWalkZeroEligiblePlannedUpgrade = isFreshZeroEligiblePlannedUpgrade(initial);
+            lastConnectWalkZeroEligiblePlannedUpgrade = sawZeroEligiblePlannedUpgrade
+                    || isFreshZeroEligiblePlannedUpgrade(initial);
             if (summary.totalServers > 0 && summary.targetMatched == 0) {
                 throw new QwpRoleMismatchException(
                         target,
@@ -2653,7 +2657,7 @@ public class QwpQueryClient implements QuietCloseable {
         Throwable lastTransportError = null;
         boolean retriedAfterReset = !isFailoverReconnect;
         boolean refreshedOnRoleMismatch = false;
-        boolean sawZeroEligiblePlannedUpgrade = false;
+        boolean refreshedAfterExhaustion = false;
         boolean sawStrictZoneReject = false;
         boolean sawAnyAttempt = false;
         boolean strictZone = ZONE_POLICY_STRICT.equals(zonePolicy);
@@ -2678,6 +2682,39 @@ public class QwpQueryClient implements QuietCloseable {
                     topologyRouter.beginRound(true);
                     retriedAfterReset = true;
                     continue;
+                }
+                if (!refreshedAfterExhaustion
+                        && !refreshedOnRoleMismatch
+                        && !sawZeroEligiblePlannedUpgrade
+                        && lastTransportError != null
+                        && lastObservedMismatch == null
+                        && lastUpgradeRoleReject == null
+                        && lastDiscoveryRefreshFresh) {
+                    // On an in-place Primary upgrade (P(g) exit(75)), P(g) may close/refuse the socket right as
+                    // the coordinator publishes NoActive(planned_upgrade) or Active(P(g+1)) before the watch
+                    // stream delivers it. Refresh once and immediately retry if a newer eligible topology arrived.
+                    TopologyEndpointRouter.EligibilitySnapshot preRefresh =
+                            topologyRouter.summarizeEligibilityWithSnapshot();
+                    if (!isFreshZeroEligiblePlannedUpgrade(preRefresh) && preRefresh.summary.eligible > 0) {
+                        refreshedAfterExhaustion = true;
+                        try {
+                            if (refreshDiscoveryTopologyForRead()) {
+                                sawZeroEligiblePlannedUpgrade = true;
+                            }
+                        } catch (RuntimeException refreshErr) {
+                            if (closedFlag.get() || isShutdownRequested) {
+                                throw refreshErr;
+                            }
+                        }
+                        TopologyEndpointRouter.EligibilitySnapshot afterRefresh =
+                                topologyRouter.summarizeEligibilityWithSnapshot();
+                        if (afterRefresh.cursor != null
+                                && (preRefresh.cursor == null || !afterRefresh.cursor.equals(preRefresh.cursor))
+                                && afterRefresh.summary.eligible > 0) {
+                            topologyRouter.beginRound(false);
+                            continue;
+                        }
+                    }
                 }
                 break;
             }
@@ -2709,8 +2746,8 @@ public class QwpQueryClient implements QuietCloseable {
                 if (!refreshedOnRoleMismatch) {
                     refreshedOnRoleMismatch = true;
                     try {
-                        refreshDiscoveryTopologyForRead();
-                        if (isFreshZeroEligiblePlannedUpgrade(topologyRouter.summarizeEligibilityWithSnapshot())) {
+                        if (refreshDiscoveryTopologyForRead()
+                                || isFreshZeroEligiblePlannedUpgrade(topologyRouter.summarizeEligibilityWithSnapshot())) {
                             sawZeroEligiblePlannedUpgrade = true;
                         }
                     } catch (RuntimeException refreshErr) {
@@ -2762,8 +2799,8 @@ public class QwpQueryClient implements QuietCloseable {
                 if (!refreshedOnRoleMismatch) {
                     refreshedOnRoleMismatch = true;
                     try {
-                        refreshDiscoveryTopologyForRead();
-                        if (isFreshZeroEligiblePlannedUpgrade(topologyRouter.summarizeEligibilityWithSnapshot())) {
+                        if (refreshDiscoveryTopologyForRead()
+                                || isFreshZeroEligiblePlannedUpgrade(topologyRouter.summarizeEligibilityWithSnapshot())) {
                             sawZeroEligiblePlannedUpgrade = true;
                         }
                     } catch (RuntimeException refreshErr) {
@@ -2842,23 +2879,6 @@ public class QwpQueryClient implements QuietCloseable {
             );
         }
         TopologyEndpointRouter.EligibilitySnapshot postWalk = topologyRouter.summarizeEligibilityWithSnapshot();
-        if (!sawZeroEligiblePlannedUpgrade
-                && !isFreshZeroEligiblePlannedUpgrade(postWalk)
-                && lastDiscoveryRefreshFresh
-                && postWalk.summary.eligible > 0
-                && !refreshedOnRoleMismatch) {
-            // On an in-place Primary upgrade (P(g) exit(75)), P(g) may close/refuse the socket right as
-            // the coordinator publishes NoActive(planned_upgrade) before the watch stream delivers it.
-            // Perform one best-effort fresh discovery lookup so zero-eligible planned_upgrade is observed.
-            try {
-                refreshDiscoveryTopologyForRead();
-                postWalk = topologyRouter.summarizeEligibilityWithSnapshot();
-            } catch (RuntimeException refreshErr) {
-                if (closedFlag.get() || isShutdownRequested) {
-                    throw refreshErr;
-                }
-            }
-        }
         lastConnectWalkZeroEligiblePlannedUpgrade = sawZeroEligiblePlannedUpgrade
                 || isFreshZeroEligiblePlannedUpgrade(postWalk);
         HttpClientException failure = new HttpClientException(

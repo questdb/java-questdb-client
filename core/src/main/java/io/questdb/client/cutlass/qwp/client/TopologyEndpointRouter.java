@@ -175,6 +175,30 @@ public final class TopologyEndpointRouter {
         }
     }
 
+    int countEligibleInSnapshot(DiscoverySnapshot snapshot) {
+        if (snapshot == null) {
+            return 0;
+        }
+        synchronized (lock) {
+            int eligible = 0;
+            List<DiscoveryServer> servers = snapshot.servers();
+            for (int i = 0, n = servers.size(); i < n; i++) {
+                DiscoveryServer s = servers.get(i);
+                if (matchesTargetRole(s.role())) {
+                    if (!strictZonePolicy) {
+                        eligible++;
+                    } else {
+                        ServerHealth h = healthByKey.get(ServerKey.of(s));
+                        if (isStrictSameZone(s, h)) {
+                            eligible++;
+                        }
+                    }
+                }
+            }
+            return eligible;
+        }
+    }
+
     static final class CursorSnapshot {
         final ManagedCursor cursor;
         final DiscoverySnapshot snapshot;
